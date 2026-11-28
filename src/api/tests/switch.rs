@@ -1052,7 +1052,7 @@ fn zero_tip(a2: &Block) -> Block {
 }
 
 /// Story 6.12: [`two_creator_chain`] with [`zero_tip`] as the tip `z3`.
-fn zero_tip_chain() -> (TestChain, Block, Block, Block) {
+pub(super) fn zero_tip_chain() -> (TestChain, Block, Block, Block) {
     let (mut bc, _, b1) = ready_genesis(16);
     let a2 = alt(2, b1.view().hash(), 0, 0, 1, 7, true);
     let z3 = zero_tip(&a2);
@@ -1092,7 +1092,7 @@ fn honest_depth_two(a2: &Block, salt: u64) -> (Block, Block) {
 /// (node #0's block; #2 is a clean slot, Story 6.7 D8), so a block of node
 /// #1 above `b3` is an honest fork beside node #0's active block at its
 /// sequence. Returns `b3` and `b5`.
-fn full_w6_genesis_with_node_one() -> (Chain16<W6Storage>, Block, Block) {
+pub(super) fn full_w6_genesis_with_node_one() -> (Chain16<W6Storage>, Block, Block) {
     let (mut bc, _, b3) = w6_node_one_prefix();
     // Node #0's transfers vote for node #1, which `b3` registered (node #0
     // may not vote for itself then, DEC-190).
@@ -1110,7 +1110,7 @@ fn full_w6_genesis_with_node_one() -> (Chain16<W6Storage>, Block, Block) {
 
 /// The prefix of [`full_w6_genesis_with_node_one`]: `#0, #1, b2, b3`, the
 /// head at `b3`. Returns `b2` and `b3`.
-fn w6_node_one_prefix() -> (Chain16<W6Storage>, Block, Block) {
+pub(super) fn w6_node_one_prefix() -> (Chain16<W6Storage>, Block, Block) {
     let (mut bc, _, b1) = ready_genesis_w6();
     let b2 = transfer(2, b1.view().hash(), 0, 7);
     // `b3` registers node #1 and funds it, so node #1 can cast the votes for
@@ -1132,7 +1132,11 @@ fn w6_node_one_prefix() -> (Chain16<W6Storage>, Block, Block) {
 
 /// Story 6.12: a balance block by node #0 (worth 0) at `seq` on `prev`
 /// seeding nodes #0 and #1 from `state` with their real keys.
-fn seeding_balance_block<S: StorageTrait>(state: &Chain16<S>, seq: u32, prev: [u8; 32]) -> Block {
+pub(super) fn seeding_balance_block<S: StorageTrait>(
+    state: &Chain16<S>,
+    seq: u32,
+    prev: [u8; 32],
+) -> Block {
     use moonblokz_chain_types::NodeInfo;
     let header = BlockHeader {
         version: 1,

@@ -274,6 +274,9 @@ impl<
         if let (Some(entry), Some(h)) = (self.blocks.get(idx), self.verification_horizon()) {
             self.reclaim_out_of_bound(entry.sequence().saturating_sub(h + 1));
         }
+        // FR32 step (3) (DEC-365): per promoted block — the bound only rises,
+        // so this equals once at completion.
+        self.expire_mempool();
     }
 
     /// Story 6.0 AC4 — continues the active head over children that are

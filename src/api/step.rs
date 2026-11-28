@@ -56,6 +56,22 @@ pub(super) fn transaction_fee(tx: &TransactionView<'_>, is_genesis_zero: bool) -
     }
 }
 
+/// DEC-174 (I-45): whether `anchor` lies below `max(0, seq − w)`, the window
+/// bound of a block `seq` — 0 while `seq ≤ w`, so nothing lies below it then,
+/// block #0 included. The one definition behind the step's
+/// [`Blockchain::anchor_below_window`] and FR32 step (3) (DEC-363).
+pub(super) fn anchor_outside(anchor: u32, seq: u32, w: u32) -> bool {
+    anchor < seq.saturating_sub(w)
+}
+
+/// DEC-196: whether a UTXO reference to `block_sequence` lies `w` or more
+/// below a block `seq`; a reference at or above `seq` is never too old (its
+/// causality is judged apart). The one definition behind
+/// [`Blockchain::locate_utxo_source`] and FR32 step (3) (DEC-363).
+pub(super) fn utxo_outside(block_sequence: u32, seq: u32, w: u32) -> bool {
+    seq.saturating_sub(block_sequence) >= w
+}
+
 /// FR36(b): the transaction-fee total the per-block step credited to the
 /// block's creator, recomputed for the committed-block undo (Story 6.3 AC2)
 /// from [`transaction_fee`] — whose sum the step checked, so it is exact —
@@ -514,6 +530,9 @@ impl<
         // the open deviation run moves with the head (D4).
         self.blocks.mark_signatures_accepted(idx);
         self.active_open_run = run_after(self.active_open_run, view);
+        // FR32 step (2) (Story 7.4, DEC-365): after the last fallible
+        // operation, and after `derive_block`'s verified-entry lookups.
+        self.confirm_in_mempool(view);
         Ok(())
     }
 
@@ -571,10 +590,8 @@ impl<
     /// half of the bound, in every phase (Tier 1 judges it once `W` is
     /// locked). Without a configuration there is no window to judge.
     pub(super) fn anchor_below_window(&self, anchor: u32, seq: u32) -> bool {
-        seq != 0
-            && self
-                .active_chain_length()
-                .is_some_and(|w| anchor < seq.saturating_sub(w))
+        self.active_chain_length()
+            .is_some_and(|w| anchor_outside(anchor, seq, w))
     }
 
     /// DEC-190 (I-13): whether node #0 initiates `tx` — a transfer or
@@ -802,7 +819,7 @@ impl<
             // signature precedes every check a later state can cure (DEC-350).
             let seeded = self.node_info.is_seeded(init);
             if seeded
-                && !self.signatures_accepted(idx)
+                && !self.signatures_known_valid(tx, idx)
                 && !self.verify_tx_signature(tx.as_bytes(), init)
             {
                 return Err(invalid(ValidationReason::TransactionSignatureInvalid));
@@ -880,7 +897,7 @@ impl<
             // that registration seeds it (DEC-271) — before every check a later
             // state can cure (DEC-350).
             if (debits || is_genesis_zero)
-                && !self.signatures_accepted(idx)
+                && !self.signatures_known_valid(tx, idx)
                 && !self.verify_tx_signature(tx.as_bytes(), init)
             {
                 return Err(invalid(ValidationReason::TransactionSignatureInvalid));
@@ -979,6 +996,8 @@ impl<
         let cx = tx
             .as_complex()
             .ok_or(invalid(ValidationReason::MalformedPayload))?;
+        // One lookup for every input signature (DEC-364).
+        let signatures_known = cx.input_count() != 0 && self.signatures_known_valid(tx, idx);
         // Every input declares its amount (DEC-131) and Tier 1 has checked
         // both sums against `u64` and `Σ inputs ≥ Σ outputs` (DEC-011).
         let mut in_sum: u64 = 0;
@@ -1004,7 +1023,7 @@ impl<
                 // against: pass 2 judges it.
                 if !is_genesis_zero
                     && self.node_info.is_seeded(binit)
-                    && !self.signatures_accepted(idx)
+                    && !signatures_known
                     && !self.verify_balance_input(tx, bi.signature(), binit)
                 {
                     return Err(invalid(ValidationReason::InputSignatureInvalid));
@@ -1051,7 +1070,7 @@ impl<
                     Err(UtxoSpendError::MissingBlock) => return Err(ProcessingError::MissingBlock),
                 };
                 if let Some(address) = address
-                    && !self.signatures_accepted(idx)
+                    && !signatures_known
                     && !self.verify_input_signature(tx, ui.signature(), &address)
                 {
                     return Err(fail(derivation, ValidationReason::UtxoSignatureInvalid));
@@ -1351,6 +1370,20 @@ impl<
             .is_some_and(|entry| entry.is_signatures_accepted())
     }
 
+    /// Whether `tx`'s signatures in the block at `idx` need no verification:
+    /// the block carries bit 6 (Story 6.7 D2), or — in a Ready Tier-3
+    /// derivation of a slotted block, never at intake (`NONE_REF`) — the
+    /// mempool holds these exact bytes as a verified entry (DEC-364). Every
+    /// set bit names a verification against keys on the active head's
+    /// ancestry: bits clear at each undo of the head, and every block derived
+    /// in Ready extends that head, so the skip never accepts what
+    /// verification would refuse. The hash is computed only when bit 6 did
+    /// not already decide, and never outside Ready (the FR3 pass).
+    fn signatures_known_valid(&self, tx: &TransactionView<'_>, idx: u32) -> bool {
+        self.signatures_accepted(idx)
+            || (idx != NONE_REF && self.is_ready() && self.mempool.verified_by_hash(&tx.hash()))
+    }
+
     /// Verifies a node-transfer / registration transaction signature (AC3): the
     /// signer (the `signer_node_id`, resolved to its derived key) signs the full
     /// transaction bytes with the trailing signature field zero-filled (the
@@ -1538,7 +1571,7 @@ impl<
         // made it the candidate's own, tentative or durable (DEC-129).
         if self
             .active_chain_length()
-            .is_some_and(|w| consuming_seq - block_sequence >= w)
+            .is_some_and(|w| utxo_outside(block_sequence, consuming_seq, w))
         {
             return Err(unresolvable);
         }

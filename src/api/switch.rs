@@ -275,6 +275,9 @@ impl<
     pub(super) fn reenter_collecting(&mut self, now: u64) -> Option<Option<u32>> {
         // Story 6.6 AC4: the accumulator is Ready-state work.
         self.approval.clear();
+        // DEC-315: the mempool restarts empty, as after FR59's restart; no
+        // FR32 trigger exists for the FR3 → Ready return.
+        self.mempool.clear();
         self.active_open_run = NO_OPEN_RUN;
         // Story 6.7 AC8: this re-entry is the one a failed restore asked for.
         self.reentry_due = false;
@@ -322,10 +325,11 @@ impl<
     /// writes no block bytes. The walk is these `Blockchain` methods, not
     /// `reconciliation.rs` (D6, DEC-171): the fields are private to `api`.
     ///
-    /// Story 7.4 wires the mempool into the walk's three FR32 points: the
-    /// re-add of each undone block's transactions, the removal of each
-    /// applied block's, and the window expiry after the commit — the restore
-    /// carries the same hooks.
+    /// The mempool follows the walk through the step pair (FR32, DEC-365):
+    /// each undone block's transactions return as Deferred entries
+    /// (`undo_committed_block`), each applied block's leave
+    /// (`commit_block`), and the window expiry runs after the commit — the
+    /// restore takes the same path and expires at its end.
     ///
     /// FR64 (Epic 11 `LogSink`): emit the active-branch change per FR22 with
     /// the old head, the new head and the common ancestor, and the walk's
@@ -357,8 +361,8 @@ impl<
         let old_head = self.active_chain_head_idx;
         let old_value = self.active_branch_value;
 
-        // AC3 — the backward walk. Story 7.4: re-add each undone block's
-        // transactions to the mempool here (FR32 (1)).
+        // AC3 — the backward walk; each undo re-adds its block's
+        // transactions to the mempool (FR32 (1)).
         while self.active_chain_head_idx != ancestor {
             if self.undo_active_head().is_err() {
                 return self.restore_original(ancestor, old_head, old_value, None);
@@ -366,9 +370,8 @@ impl<
         }
 
         // AC4 — the forward replay, with the tail advances against a virtual
-        // tail and released only at the commit (D3, DEC-168). Story 7.4:
-        // remove each applied block's transactions from the mempool here
-        // (FR32 (2)).
+        // tail and released only at the commit (D3, DEC-168); each commit
+        // removes its block's transactions from the mempool (FR32 (2)).
         //
         // Story 6.4 D2: the active set follows the virtual window — each
         // replayed block enters it, and each virtual advance removes the block
@@ -769,6 +772,9 @@ impl<
         self.invert_transactions(&view, idx, usize::MAX);
         self.active_branch_value = remaining_value;
         self.active_open_run = run_before(self.active_open_run, &view);
+        // FR32 step (1) (Story 7.4, DEC-365): the infallible tail, with the
+        // view in scope.
+        self.readd_to_mempool(&view);
         Ok(view.creator())
     }
 
@@ -791,7 +797,8 @@ impl<
     /// subtraction, and last the FR58 reclamation of every block that left the
     /// switch bound between the old head and the new one — the demoted branch
     /// included once its common ancestor did (DEC-208). No comparison follows
-    /// (FR22 (d)). Story 7.4 adds the mempool window expiry (FR32 (3)).
+    /// (FR22 (d)). The mempool window expiry (FR32 (3), DEC-365) reads only
+    /// the new head, so it runs first.
     fn commit_switch(
         &mut self,
         head: u32,
@@ -800,6 +807,7 @@ impl<
         advances: usize,
         released_value: u64,
     ) {
+        self.expire_mempool();
         let old_head_seq = self.blocks.get(old_head).map(|entry| entry.sequence());
         self.chain_heads.recompute_all_caches(&self.blocks);
         // The active value is never an entry (DEC-144); the old head, if an
@@ -873,6 +881,9 @@ impl<
         // deferred-work.md.
         self.active_branch_value = old_value;
         self.chain_heads.recompute_all_caches(&self.blocks);
+        // FR32 step (3) (DEC-365): the undone new blocks returned entries
+        // whose references may lie below the original head's bound.
+        self.expire_mempool();
         match offender {
             Some((block, parent_value)) => {
                 self.delete_offender(block, Some(parent_value));
