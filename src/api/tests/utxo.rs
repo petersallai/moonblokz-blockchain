@@ -517,7 +517,15 @@ fn failing_read_utxo_chain() -> (FailingReadChain, Block, u32) {
         reads: core::cell::Cell::new(0),
     };
     let mut slot = core::mem::MaybeUninit::<FailingReadChain>::uninit();
-    FailingReadChain::init(&mut slot, crypto, storage, chain_config, 5, node_zero, 0);
+    FailingReadChain::init(
+        &mut slot,
+        crypto,
+        storage,
+        chain_config,
+        5,
+        node_zero,
+        crate::test_seed(0),
+    );
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     let mut bc = unsafe { slot.assume_init() };
 
@@ -1063,7 +1071,7 @@ fn an_integrity_failure_on_the_dropping_block_is_local() {
         chain_config,
         5,
         node_zero,
-        0,
+        crate::test_seed(0),
     );
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     let mut bc = unsafe { slot.assume_init() };

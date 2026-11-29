@@ -278,6 +278,8 @@ impl<
         // DEC-315: the mempool restarts empty, as after FR59's restart; no
         // FR32 trigger exists for the FR3 → Ready return.
         self.mempool.clear();
+        // DEC-371: nothing is left to re-judge.
+        self.reevaluation_due = false;
         self.active_open_run = NO_OPEN_RUN;
         // Story 6.7 AC8: this re-entry is the one a failed restore asked for.
         self.reentry_due = false;

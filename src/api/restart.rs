@@ -234,6 +234,9 @@ impl<
             let driver_best = self.connect_side_branches();
             self.compare_and_switch([None, driver_best], now);
         }
+        // DEC-371: a switch here ran FR32 step (3); its FR15 pass belongs to
+        // this call (the pool is empty after a restart, FR59).
+        self.reevaluate_if_due();
 
         let outcome = if self.is_ready() {
             InitOutcome::ResumedReady

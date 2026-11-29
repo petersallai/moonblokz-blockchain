@@ -269,6 +269,7 @@ impl<
             utxo_outputs: 0,
             liveness,
             hold_exit,
+            signatures_verified: false,
         };
         // How many transactions have applied their effects, for the prefix
         // inversion on a later failure.
@@ -785,6 +786,7 @@ impl<
             block_idx: idx,
             reason,
         };
+        derivation.signatures_verified = false;
         let vote = tx.vote();
         // The rules decidable from the transaction and the configuration.
         if !is_genesis_zero {
@@ -824,6 +826,8 @@ impl<
             {
                 return Err(invalid(ValidationReason::TransactionSignatureInvalid));
             }
+            // DEC-374: the one signature is verified once its key is known.
+            derivation.signatures_verified = seeded;
             // The receiver (output) must name a node that can exist.
             if projection.roster_bounded && !is_genesis_zero {
                 self.check_node_id_in_range(receiver).map_err(&invalid)?;
@@ -902,6 +906,7 @@ impl<
             {
                 return Err(invalid(ValidationReason::TransactionSignatureInvalid));
             }
+            derivation.signatures_verified = debits || is_genesis_zero;
             if !is_genesis_zero {
                 // FR6 registration monotonicity: `new_node_id == running
                 // watermark + 1`, authoritative once the watermark is
@@ -1010,6 +1015,9 @@ impl<
         // does not hold, a block above `seq` (intake only, Tier 1 refuses it
         // in a block) — is remembered and reported after every signature.
         let mut deferred: Option<(ValidationReason, u32)> = None;
+        // DEC-374: whether every input's key was known, so that pass 1
+        // verified (or already knew) every signature.
+        let mut every_key_known = true;
         for input in cx.inputs() {
             if let Some(bi) = input.as_balance() {
                 let binit = bi.initializer();
@@ -1021,13 +1029,14 @@ impl<
                 // skipped where this node accepted the block's signatures
                 // (DEC-334). An unseeded initializer has no key to verify
                 // against: pass 2 judges it.
-                if !is_genesis_zero
-                    && self.node_info.is_seeded(binit)
+                let key_known = !is_genesis_zero && self.node_info.is_seeded(binit);
+                if key_known
                     && !signatures_known
                     && !self.verify_balance_input(tx, bi.signature(), binit)
                 {
                     return Err(invalid(ValidationReason::InputSignatureInvalid));
                 }
+                every_key_known &= key_known;
             } else if let Some(ui) = input.as_utxo() {
                 // [H] ADR-016: resolve along this block's own ancestry and
                 // verify the input's signature against the output's address
@@ -1075,11 +1084,26 @@ impl<
                 {
                     return Err(fail(derivation, ValidationReason::UtxoSignatureInvalid));
                 }
+                every_key_known &= address.is_some();
             }
         }
+        derivation.signatures_verified = every_key_known;
         if let Some((reason, reference)) = deferred {
             derivation.failed_utxo_ref = reference;
             return Err(invalid(reason));
+        }
+        // FR37: the vote target of a transaction with no balance input (UTXO
+        // inputs only, or none) must exist too (a balance input's arm below checks it under its
+        // seeded initializer). Curable, so after every signature (DEC-350)
+        // and before any effect; judged by the watermark once it is
+        // authoritative — a complete projection, or a window-anchored one
+        // past its first balance block, as for a registration's watermark.
+        // Node ids are never retired, so a carry-forward's target passes too.
+        if !is_genesis_zero
+            && cx.inputs().all(|input| input.as_balance().is_none())
+            && (projection.complete || projection.saw_balance_block)
+        {
+            self.check_vote_target(vote).map_err(&invalid)?;
         }
         // Pass 2, in order: the checks a later state can cure, then each
         // input's effect — a later input of the same initializer sees the
@@ -1371,17 +1395,19 @@ impl<
     }
 
     /// Whether `tx`'s signatures in the block at `idx` need no verification:
-    /// the block carries bit 6 (Story 6.7 D2), or — in a Ready Tier-3
-    /// derivation of a slotted block, never at intake (`NONE_REF`) — the
-    /// mempool holds these exact bytes as a verified entry (DEC-364). Every
+    /// the block carries bit 6 (Story 6.7 D2), or — in Ready — the mempool
+    /// holds these exact bytes as a verified entry (DEC-364, DEC-374). Every
     /// set bit names a verification against keys on the active head's
-    /// ancestry: bits clear at each undo of the head, and every block derived
-    /// in Ready extends that head, so the skip never accepts what
-    /// verification would refuse. The hash is computed only when bit 6 did
-    /// not already decide, and never outside Ready (the FR3 pass).
+    /// ancestry: bits clear at each undo of the head, and every block or
+    /// transaction judged in Ready extends that head, so the skip never
+    /// accepts what verification would refuse. FR15's dry-run of an entry
+    /// (`NONE_REF`) finds its own bit; intake never does, because an exact
+    /// copy of the pool is answered Duplicate-in-mempool before the dry-run
+    /// (DEC-374 dropped the `NONE_REF` guard). The hash is computed only when
+    /// bit 6 did not already decide, and never outside Ready (the FR3 pass).
     fn signatures_known_valid(&self, tx: &TransactionView<'_>, idx: u32) -> bool {
         self.signatures_accepted(idx)
-            || (idx != NONE_REF && self.is_ready() && self.mempool.verified_by_hash(&tx.hash()))
+            || (self.is_ready() && self.mempool.verified_by_hash(&tx.hash()))
     }
 
     /// Verifies a node-transfer / registration transaction signature (AC3): the

@@ -200,6 +200,15 @@ impl<
         todo!("FR40 ready-state transaction-state query — Epic 10")
     }
 
+    /// The bytes of the mempool transaction with this hash, for the bridge to
+    /// send the FR13 addendum ([`ReceiveBlockOutcome::AcceptedAndSendReDisseminatedTx`])
+    /// in the same task (DEC-316, DEC-378). `None` when no entry holds it — an
+    /// eviction or removal since the outcome, and always outside Ready, where
+    /// the pool is empty (DEC-315): the bridge then drops the addendum.
+    pub fn mempool_transaction(&self, hash: &[u8; 32]) -> Option<TransactionView<'_>> {
+        self.mempool.get_by_hash(hash)
+    }
+
     // FR44 creator-role determination is deliberately NOT a public query here.
     // It is an Epic-8-internal input to FR45 block creation (phase-gated inside
     // the scheduler — the determination is simply not made while collecting); any

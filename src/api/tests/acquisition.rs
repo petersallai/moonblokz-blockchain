@@ -82,7 +82,7 @@ fn fr2_active_length_is_the_configured_w_not_the_capacity() {
         chain_config,
         5,
         node_zero,
-        0,
+        crate::test_seed(0),
     );
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     let mut bc = unsafe { slot.assume_init() };

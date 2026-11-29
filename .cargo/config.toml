@@ -1,0 +1,7 @@
+# Miri cannot execute sha2's hardware SHA intrinsics (aarch64 `sha256h`,
+# x86 SHA-NI), and `Blockchain::init` derives its sub-seeds with SHA-256 since
+# Story 7.5 (DEC-377). Under Miri only, select sha2's portable backend, so the
+# plain `cargo +nightly miri test init_` gate (AGENTS.md) runs. Normal builds,
+# and the node firmware (built from its own repository), are unaffected.
+[target.'cfg(miri)']
+rustflags = ["--cfg", 'sha2_backend="soft"']

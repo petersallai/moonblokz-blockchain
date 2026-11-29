@@ -679,7 +679,7 @@ fn fr59_a_store_whose_every_slot_is_corrupt_is_refused() {
         chain_config,
         5,
         node_zero,
-        0,
+        crate::test_seed(0),
     );
 
     let (outcome, _) = bc.initialize_from_storage(500);
@@ -881,7 +881,7 @@ fn a_no_usable_tree_refusal_also_stops_accepting_blocks() {
         empty_chain_config(TestChain::BUILD_LIMITS),
         5,
         node_zero,
-        0,
+        crate::test_seed(0),
     );
     let (outcome, _) = bc.initialize_from_storage(500);
     assert_eq!(
@@ -919,4 +919,28 @@ fn a_duplicate_initialize_call_does_not_stop_a_healthy_node() {
         ReceiveBlockOutcome::Rejected(RejectReason::Unstorable),
         "a healthy node must keep working after a spurious second init call"
     );
+}
+
+/// DEC-371 — a pass due under `initialize_from_storage` runs in that call (the
+/// pool is empty after a restart, FR59); outside Ready a due flag is consumed
+/// without a pass.
+#[test]
+fn the_restart_root_consumes_a_due_pass() {
+    use crate::approval::test_seams::{FR15_PASSES, counted};
+    let (bc, _, _) = node_ready_from_the_mesh();
+    let mut restarted = restart(bc);
+    let before = counted(&FR15_PASSES);
+    restarted.reevaluation_due = true;
+    restarted.reevaluate_if_due();
+    assert!(!restarted.reevaluation_due);
+    assert_eq!(counted(&FR15_PASSES), before, "Collecting: no pass");
+
+    restarted.reevaluation_due = true;
+    let (outcome, _) = restarted.initialize_from_storage(500);
+    assert_eq!(outcome, InitOutcome::ResumedReady);
+    assert!(
+        !restarted.reevaluation_due,
+        "consumed in the restart's own call"
+    );
+    assert_eq!(counted(&FR15_PASSES) - before, 1);
 }

@@ -1772,7 +1772,10 @@ fn a_tentative_intake_judges_only_rules_one_to_three() {
 /// N35b (AC6) — the registration signature is final with bit 6: an
 /// aborted switch over junk undoes and restores node 1's registration
 /// block `x6` (heavier than node 5's `d@6`) without verifying its
-/// registration again; only `d`'s transaction is verified, forward.
+/// registration again; only `d`'s transaction is verified, forward — and
+/// once more when FR15 judges its re-added copy on the kept chain at the
+/// restore's end (DEC-371): `d` holds transfers only, so the registration
+/// still is not.
 #[test]
 fn a_restore_verifies_no_registration_again() {
     let (d5, e5, _) = evidence_by(5);
@@ -1805,6 +1808,8 @@ fn a_restore_verifies_no_registration_again() {
         "the registration restored"
     );
     let d_txs = d5.view().transactions().expect("txs").iter().count() as u32;
-    assert_eq!(counted(&TX_SIGNATURE_VERIFICATIONS) - signatures, d_txs);
+    // `d`'s transactions once forward, and once more when FR15 judges their
+    // re-added copies on the kept chain at the restore's end (DEC-371).
+    assert_eq!(counted(&TX_SIGNATURE_VERIFICATIONS) - signatures, 2 * d_txs);
     assert_eq!(g.active_branch_value, value);
 }

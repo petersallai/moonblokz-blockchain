@@ -2,10 +2,23 @@
 //! bootstrap and the lifecycle phase helpers (Stories 1.4, 5.1).
 
 use super::*;
+use crate::prng::derive_subseed;
+use rand_xoshiro::rand_core::SeedableRng;
 
 /// The PRNG sub-seed label of the mempool's FR33 eviction stream (DEC-090,
 /// DEC-201): replayable per node, apart from every other stream.
-const MEMPOOL_SEED_LABEL: &[u8] = b"mempool";
+pub(super) const MEMPOOL_SEED_LABEL: &[u8] = b"mempool";
+const _: () = assert!(MEMPOOL_SEED_LABEL.len() <= crate::prng::MAX_LABEL);
+/// The FR13 re-dissemination stream's sub-seed label (DEC-310, DEC-377).
+pub(super) const REDISSEMINATION_SEED_LABEL: &[u8] = b"redissemination";
+const _: () = assert!(REDISSEMINATION_SEED_LABEL.len() <= crate::prng::MAX_LABEL);
+
+/// The FR26 relay-dedupe salt (DEC-230): the first 8 bytes of the node seed's
+/// `support-dedupe` sub-seed (DEC-377).
+pub(super) fn dedupe_salt(node_seed: &[u8; 32]) -> u64 {
+    let sub = derive_subseed(node_seed, DEDUPE_SALT_LABEL);
+    u64::from_le_bytes(core::array::from_fn(|i| sub[i]))
+}
 
 impl<
     Crypto: CryptoTrait,
@@ -175,7 +188,7 @@ impl<
         chain_config: Config,
         local_node_id: u32,
         node_zero_public_key: [u8; PUBLIC_KEY_SIZE],
-        prng_seed: u64,
+        node_seed: [u8; 32],
     ) -> &mut Self {
         // The two §6 capacities this build states to the configuration module
         // must leave a bound violation expressible in each parameter's declared
@@ -197,7 +210,6 @@ impl<
             (&raw mut (*p).chain_config).write(chain_config);
             (&raw mut (*p).local_node_id).write(local_node_id);
             (&raw mut (*p).node_zero_public_key).write(node_zero_public_key);
-            (&raw mut (*p).prng).write(Prng::new(prng_seed));
             (&raw mut (*p).lifecycle_phase).write(LifecyclePhase::Collecting);
             (&raw mut (*p).restart_refused).write(false);
             BlockTable::init(field_slot(&raw mut (*p).blocks));
@@ -217,17 +229,20 @@ impl<
             (&raw mut (*p).active_branch_value).write(0);
             ActiveSetCounter::init(field_slot(&raw mut (*p).active_set));
             (&raw mut (*p).non_conflict).write(NonConflictRing::new());
-            (&raw mut (*p).support_dedupe).write(SupportDedupe::new(
-                Prng::new(prng_seed).derive_subseed(DEDUPE_SALT_LABEL),
-            ));
+            (&raw mut (*p).support_dedupe).write(SupportDedupe::new(dedupe_salt(&node_seed)));
             ApprovalAccumulator::init(field_slot(&raw mut (*p).approval));
             (&raw mut (*p).active_open_run).write(NO_OPEN_RUN);
             (&raw mut (*p).reentry_due).write(false);
+            (&raw mut (*p).reevaluation_due).write(false);
             Mempool::init(
                 field_slot(&raw mut (*p).mempool),
-                Prng::new(prng_seed).derive_subseed(MEMPOOL_SEED_LABEL),
+                derive_subseed(&node_seed, MEMPOOL_SEED_LABEL),
                 local_node_id,
             );
+            (&raw mut (*p).redissemination).write(Xoshiro256PlusPlus::from_seed(derive_subseed(
+                &node_seed,
+                REDISSEMINATION_SEED_LABEL,
+            )));
         }
         // SAFETY: every field of `Self` was written above.
         unsafe { slot.assume_init_mut() }
@@ -249,7 +264,7 @@ impl<
         chain_config: Config,
         local_node_id: u32,
         node_zero_public_key: [u8; PUBLIC_KEY_SIZE],
-        prng_seed: u64,
+        node_seed: [u8; 32],
     ) -> Self {
         Self {
             crypto,
@@ -257,7 +272,6 @@ impl<
             chain_config,
             local_node_id,
             node_zero_public_key,
-            prng: Prng::new(prng_seed),
             lifecycle_phase: LifecyclePhase::Collecting,
             restart_refused: false,
             blocks: BlockTable::new(),
@@ -271,24 +285,27 @@ impl<
             active_branch_value: 0,
             active_set: ActiveSetCounter::new(),
             non_conflict: NonConflictRing::new(),
-            support_dedupe: SupportDedupe::new(
-                Prng::new(prng_seed).derive_subseed(DEDUPE_SALT_LABEL),
-            ),
+            support_dedupe: SupportDedupe::new(dedupe_salt(&node_seed)),
             approval: ApprovalAccumulator::new(),
             active_open_run: NO_OPEN_RUN,
             reentry_due: false,
+            reevaluation_due: false,
             mempool: {
                 // The crate's by-value constructors are its own tests'; its
                 // one public constructor builds in place.
                 let mut slot = core::mem::MaybeUninit::uninit();
                 Mempool::init(
                     &mut slot,
-                    Prng::new(prng_seed).derive_subseed(MEMPOOL_SEED_LABEL),
+                    derive_subseed(&node_seed, MEMPOOL_SEED_LABEL),
                     local_node_id,
                 );
                 // SAFETY: `init` returned, so the slot is initialized.
                 unsafe { slot.assume_init() }
             },
+            redissemination: Xoshiro256PlusPlus::from_seed(derive_subseed(
+                &node_seed,
+                REDISSEMINATION_SEED_LABEL,
+            )),
         }
     }
 

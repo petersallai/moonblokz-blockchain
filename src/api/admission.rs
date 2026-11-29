@@ -529,6 +529,10 @@ impl<
             self.reentry_due = false;
             self.reenter_after_failed_restore(now);
         }
+        // Story 7.5 D1 (DEC-371): FR15 once per call, at the root, when FR32
+        // step (3) ran in it — after every extension, switch and restore, on
+        // the state the node now holds.
+        self.reevaluate_if_due();
         // Story 6.4 (FR12, D3): support is decided once, here, on the state
         // the node now holds, and replaces `AcceptedSilently` only in the
         // return value.
@@ -540,6 +544,16 @@ impl<
                 self.evaluate_support(x_idx, block.creator(), block.first_voted_node())
         {
             outcome = ReceiveBlockOutcome::AcceptedAndSendSupport(message);
+        }
+        // Story 7.5 (FR13, DEC-376): after FR15, on the same post-state, and
+        // only when support did not take the call's one component — then the
+        // addendum is dropped, not deferred, and the stream is not drawn
+        // (DEC-378).
+        if outcome == ReceiveBlockOutcome::AcceptedSilently
+            && self.is_ready()
+            && let Some(hash) = self.choose_redissemination(&block)
+        {
+            outcome = ReceiveBlockOutcome::AcceptedAndSendReDisseminatedTx(hash);
         }
         (outcome, self.next_parent_recovery_call())
     }

@@ -32,7 +32,7 @@ pub(super) fn w6_founder() -> (W6Chain, Block, Block) {
         chain_config,
         0,
         node_zero,
-        0,
+        crate::test_seed(0),
     );
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     let mut founder = unsafe { slot.assume_init() };
@@ -714,7 +714,15 @@ fn snake_restart_rereleases_a_resurrected_tail_block() {
     let chain_config = empty_chain_config(W6Chain::BUILD_LIMITS);
     let node_zero = *crypto.public_key().serialize();
     let mut slot = core::mem::MaybeUninit::uninit();
-    W6Chain::init(&mut slot, crypto, storage, chain_config, 5, node_zero, 0);
+    W6Chain::init(
+        &mut slot,
+        crypto,
+        storage,
+        chain_config,
+        5,
+        node_zero,
+        crate::test_seed(0),
+    );
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     let mut restarted = unsafe { slot.assume_init() };
     restarted.initialize_from_storage(500);
@@ -992,7 +1000,15 @@ fn the_horizon_holds_only_the_active_path() {
     let chain_config = empty_chain_config(W6Chain::BUILD_LIMITS);
     let node_zero = *crypto.public_key().serialize();
     let mut slot = core::mem::MaybeUninit::uninit();
-    W6Chain::init(&mut slot, crypto, storage, chain_config, 5, node_zero, 0);
+    W6Chain::init(
+        &mut slot,
+        crypto,
+        storage,
+        chain_config,
+        5,
+        node_zero,
+        crate::test_seed(0),
+    );
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     let mut restarted = unsafe { slot.assume_init() };
     restarted.initialize_from_storage(500);
@@ -1079,7 +1095,15 @@ fn a_restart_equals_a_fresh_node_once_every_vote_is_seeded() {
     let chain_config = empty_chain_config(W6Chain::BUILD_LIMITS);
     let node_zero = *crypto.public_key().serialize();
     let mut slot = core::mem::MaybeUninit::uninit();
-    W6Chain::init(&mut slot, crypto, storage, chain_config, 5, node_zero, 0);
+    W6Chain::init(
+        &mut slot,
+        crypto,
+        storage,
+        chain_config,
+        5,
+        node_zero,
+        crate::test_seed(0),
+    );
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     let mut restarted = unsafe { slot.assume_init() };
     restarted.initialize_from_storage(500);
