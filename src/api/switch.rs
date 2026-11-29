@@ -328,7 +328,7 @@ impl<
     /// The mempool follows the walk through the step pair (FR32, DEC-365):
     /// each undone block's transactions return as Deferred entries
     /// (`undo_committed_block`), each applied block's leave
-    /// (`commit_block`), and the window expiry runs after the commit — the
+    /// (`commit_block`), and the window expiry runs first in the commit — the
     /// restore takes the same path and expires at its end.
     ///
     /// FR64 (Epic 11 `LogSink`): emit the active-branch change per FR22 with
@@ -798,7 +798,8 @@ impl<
     /// switch bound between the old head and the new one — the demoted branch
     /// included once its common ancestor did (DEC-208). No comparison follows
     /// (FR22 (d)). The mempool window expiry (FR32 (3), DEC-365) reads only
-    /// the new head, so it runs first.
+    /// the new head and `W` (literal under the irrevocable lock), neither of
+    /// which the commit changes, so it runs first.
     fn commit_switch(
         &mut self,
         head: u32,

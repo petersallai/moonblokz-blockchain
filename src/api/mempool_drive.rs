@@ -8,16 +8,18 @@
 //! - Step (1), [`Blockchain::readd_to_mempool`]: at the end of
 //!   `undo_committed_block`, every verified bit clears (DEC-364) and the
 //!   block's transactions return as Deferred, unverified entries (DEC-309).
-//! - Step (3), [`Blockchain::expire_mempool`]: once per completion — a head
-//!   extension, a switch, a restore that kept the chain (DEC-365) — every entry
-//!   the next block could not include for its window leaves (DEC-363).
+//! - Step (3), [`Blockchain::expire_mempool`]: once per completion — after
+//!   each promoted head extension (Trigger A: the bound only rises, so this
+//!   equals once at its end), a switch's commit, a restore that kept the chain
+//!   (DEC-365) — every entry the next block could not include for its window
+//!   leaves (DEC-363).
 //!
 //! The block's view is in scope at each site, so nothing is read again
 //! (DEC-136), and every call sits after the last fallible operation of its
 //! half: a mempool call never fails the step. Nothing is journaled across a
 //! failed switch: FR33 evictions and same-key variant swaps stand (DEC-365).
 
-use super::duplicate::confirms;
+use super::duplicate::{confirms, same_key};
 use super::step::{anchor_outside, transaction_fee, utxo_outside};
 use super::*;
 use moonblokz_chain_types::TransactionBlockPayloadView;
@@ -124,16 +126,22 @@ impl<
     /// were verified against may now differ, so every verified bit clears
     /// (DEC-364); then each transaction of the block but a zero-input
     /// carry-forward returns as a Deferred, unverified entry, subject to FR33
-    /// (DEC-309) — a refusal is a capacity outcome, not an error. No duplicate
-    /// search: step (2) removed every same-key entry when the block joined,
-    /// and intake answered Already-confirmed while it stayed.
+    /// (DEC-309) — a refusal is a capacity outcome, not an error. One whose
+    /// key the pool already holds is skipped (DEC-370): step (2) removed every
+    /// same-key entry when the block joined, but intake admits a transaction
+    /// already on the chain as Deferred when its scan read fails (DEC-350).
     pub(super) fn readd_to_mempool(&mut self, view: &BlockView<'_>) {
         self.mempool.clear_verified();
         let Some(txs) = view.transactions() else {
             return;
         };
         for tx in txs.iter() {
-            if tx.as_complex().is_some_and(|cx| cx.input_count() == 0) {
+            if tx.as_complex().is_some_and(|cx| cx.input_count() == 0)
+                || self
+                    .mempool
+                    .entries_iter()
+                    .any(|entry| same_key(&entry, &tx))
+            {
                 continue;
             }
             let fee = transaction_fee(&tx, false);

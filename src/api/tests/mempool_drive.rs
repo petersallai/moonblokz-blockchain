@@ -161,6 +161,9 @@ fn step_two_marks_a_competing_utxo_variant_deferred() {
     for tx in [&a, &b, &c] {
         assert_eq!(submit(&mut bc, tx.as_bytes()), O::AcceptedToMempool);
     }
+    // Output 0 of another block: the same index, another `block_sequence`.
+    let d = utxo_tx(4, &[(2, 0, 40 + CX_FEE)], None, &[Ok(40)]);
+    put(&mut bc, d.as_bytes(), false, true);
     let o4 = o4_of(&bc, &mint);
     assert_eq!(receive(&mut bc, &o4), ReceiveBlockOutcome::AcceptedSilently);
     assert!(!in_pool(&bc, a.as_bytes()), "the confirmed twin left");
@@ -170,6 +173,7 @@ fn step_two_marks_a_competing_utxo_variant_deferred() {
         "its signature still holds here"
     );
     assert!(in_pool(&bc, c.as_bytes()) && !is_deferred(&bc, c.as_bytes()));
+    assert!(in_pool(&bc, d.as_bytes()) && !is_deferred(&bc, d.as_bytes()));
 }
 
 // --- Step (1) and the switch ------------------------------------------------------
@@ -226,22 +230,31 @@ fn a_switch_re_adds_the_undone_block_and_clears_every_verified_bit() {
     );
 }
 
-/// DEC-364 — after the switch the surviving entry is verified again when a
-/// block of the new branch includes it.
+/// DEC-364 — after the switch, a surviving entry and a re-added one are
+/// verified again when a block of the new branch includes them.
 #[test]
-fn a_surviving_entry_is_verified_again_after_a_switch() {
+fn surviving_and_re_added_entries_are_verified_again_after_a_switch() {
     use crate::approval::test_seams::counted;
     let (mut bc, mint) = faulty_utxo_genesis();
-    let o4 = o4_of(&bc, &mint);
+    let spend = spend_of_mint(&[Ok(60)]);
+    let cx = utxo_tx_vote(1, 4, &[], Some((0, 5 + CX_FEE)), &[Err((1, 5))]);
+    let o4 = real_on(
+        &bc,
+        &complex_tx_block(4, mint.view().hash(), 0, 0, &[&spend, &cx]),
+        0,
+        1,
+    );
     assert_eq!(receive(&mut bc, &o4), ReceiveBlockOutcome::AcceptedSilently);
     let t = zero_transfer(3, TEST_TRANSFER_FEE);
     assert_eq!(submit(&mut bc, t.as_bytes()), O::AcceptedToMempool);
     let n4 = n4_of(&mint);
     assert_eq!(receive(&mut bc, &n4), ReceiveBlockOutcome::AcceptedSilently);
+    assert!(is_deferred(&bc, cx.as_bytes()), "re-added");
     let n5 = real_on(
         &bc,
         &tx_block(5, n4.view().hash(), 0, |b| {
             b.add_node_transfer(&t).ok().expect("transfer");
+            b.add_complex_transaction(&cx).ok().expect("balance spend");
         }),
         0,
         1,
@@ -251,10 +264,58 @@ fn a_surviving_entry_is_verified_again_after_a_switch() {
     assert_eq!(head_of(&bc), (5, n5.view().hash()));
     assert_eq!(
         counted(&TX_SIGNATURE_VERIFICATIONS) - before,
-        1,
-        "verified again"
+        2,
+        "both verified again"
     );
-    assert!(!in_pool(&bc, t.as_bytes()));
+    assert!(!in_pool(&bc, t.as_bytes()) && !in_pool(&bc, cx.as_bytes()));
+}
+
+/// DEC-370 — a re-add skips a transaction whose key the pool already holds:
+/// the same bytes, or a same-key variant, admitted Deferred while its twin
+/// was on the chain (7.3's scan read fault, DEC-350).
+#[test]
+fn a_re_add_skips_a_key_the_pool_already_holds() {
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let t = zero_transfer(3, TEST_TRANSFER_FEE);
+    let t2 = transfer_by(0, 1, 1, 7, 3, TEST_TRANSFER_FEE, 1, 0);
+    let t2_variant = transfer_by(0, 1, 1, 7, 3, TEST_TRANSFER_FEE + 1, 1, 0);
+    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
+        b.add_node_transfer(&t).ok().expect("transfer");
+        b.add_node_transfer(&t2).ok().expect("second transfer");
+    });
+    assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
+    put(&mut bc, t.as_bytes(), true, false);
+    put(&mut bc, t2_variant.as_bytes(), true, false);
+    assert_eq!(bc.undo_active_head(), Ok(()));
+    let copies = bc
+        .mempool
+        .entries_iter()
+        .filter(|tx| tx.as_bytes() == t.as_bytes())
+        .count();
+    assert_eq!(copies, 1, "not twice");
+    assert!(!in_pool(&bc, t2.as_bytes()), "the variant holds its key");
+    assert_eq!(bc.mempool.entry_count(), 2);
+}
+
+/// The blocks of the failed switch below: node #1's `x3` on `a2`, node #0's
+/// `x4` with a forged vote header, and node #1's `x5` on it.
+fn failed_switch_blocks(a2: &Block) -> (Block, Block, Block) {
+    let x3 = alt(3, a2.view().hash(), 1, 1, 1, 50, false);
+    let x4_honest = alt(4, x3.view().hash(), 0, 1, 1, 51, false);
+    let x4 = resign(&x4_honest, 0, x4_honest.view().consumed_votes() + 7, 1);
+    let x5 = alt(5, x4.view().hash(), 1, 1, 0, 52, false);
+    (x3, x4, x5)
+}
+
+/// A full pool of node #1's transfers (not own for node #0).
+fn fill_pool<S: StorageTrait>(bc: &mut Chain16<S>) -> std::vec::Vec<NodeTransfer> {
+    let fillers: std::vec::Vec<NodeTransfer> = (0..TEST_MEMPOOL_ENTRIES as u64)
+        .map(|i| transfer_by(1, NODE_ONE_KEY, 2, 100 + i, 1, TEST_TRANSFER_FEE, 0, 0))
+        .collect();
+    for filler in &fillers {
+        put(bc, filler.as_bytes(), false, false);
+    }
+    fillers
 }
 
 /// DEC-365 — a failed switch restores through the same step pair: the
@@ -266,17 +327,8 @@ fn a_surviving_entry_is_verified_again_after_a_switch() {
 #[test]
 fn a_restore_runs_through_the_step_pair_without_a_journal() {
     let (mut bc, _, a2, z3) = zero_tip_chain();
-    let x3 = alt(3, a2.view().hash(), 1, 1, 1, 50, false);
-    let x4_honest = alt(4, x3.view().hash(), 0, 1, 1, 51, false);
-    let x4 = resign(&x4_honest, 0, x4_honest.view().consumed_votes() + 7, 1);
-    let x5 = alt(5, x4.view().hash(), 1, 1, 0, 52, false);
-    // Fill the pool with node #1's entries (not own for node #0).
-    let fillers: std::vec::Vec<NodeTransfer> = (0..TEST_MEMPOOL_ENTRIES as u64)
-        .map(|i| transfer_by(1, NODE_ONE_KEY, 2, 100 + i, 1, TEST_TRANSFER_FEE, 0, 0))
-        .collect();
-    for filler in &fillers {
-        put(&mut bc, filler.as_bytes(), false, false);
-    }
+    let (x3, x4, x5) = failed_switch_blocks(&a2);
+    let fillers = fill_pool(&mut bc);
     for blk in [&x5, &x4, &x3] {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
@@ -298,8 +350,15 @@ fn a_restore_runs_through_the_step_pair_without_a_journal() {
         .into_iter()
         .filter(|bytes| in_pool(&bc, bytes))
         .collect();
+    assert!(!readded.is_empty(), "x3's transfer won its draw");
     for bytes in &readded {
         assert!(is_deferred(&bc, bytes), "an undone new-branch transaction");
+    }
+    let entries: std::vec::Vec<_> = bc.mempool.entries_iter().collect();
+    for (i, x) in entries.iter().enumerate() {
+        for y in &entries[i + 1..] {
+            assert!(!same_key(x, y), "no two entries share a key");
+        }
     }
     let kept = fillers
         .iter()
@@ -312,20 +371,40 @@ fn a_restore_runs_through_the_step_pair_without_a_journal() {
     );
 }
 
-/// DEC-309 — the undo re-adds no zero-input carry-forward: it is the block
-/// creator's own (FR51), never a submittable transaction (DEC-360).
+/// DEC-309 — the undo re-adds the block's ordinary transaction but no
+/// zero-input carry-forward: that is the block creator's own (FR51), never a
+/// submittable transaction (DEC-360).
 #[test]
 fn an_undo_re_adds_no_carry_forward() {
     let (mut bc, _, b1) = ready_genesis(16);
-    let carry_a = utxo_tx(2, &[], None, &[Ok(5)]);
-    let carry_b = utxo_tx(2, &[], None, &[Ok(6)]);
-    let carrying = complex_tx_block(2, b1.view().hash(), 0, 0, &[&carry_a, &carry_b]);
+    let carry = utxo_tx(2, &[], None, &[Ok(5)]);
+    let ordinary = utxo_tx(2, &[], Some((0, 10 + CX_FEE)), &[Err((0, 10))]);
+    let block = complex_tx_block(2, b1.view().hash(), 0, 0, &[&carry, &ordinary]);
     assert_eq!(
-        receive(&mut bc, &carrying),
+        receive(&mut bc, &block),
         ReceiveBlockOutcome::AcceptedSilently
     );
     assert_eq!(bc.undo_active_head(), Ok(()));
-    assert_eq!(bc.mempool.entry_count(), 0);
+    assert_eq!(bc.mempool.entry_count(), 1);
+    assert!(is_deferred(&bc, ordinary.as_bytes()));
+    assert!(!in_pool(&bc, carry.as_bytes()));
+}
+
+/// DEC-309 / DEC-364 — undoing a balance block re-adds nothing but still
+/// clears every verified bit.
+#[test]
+fn an_undone_balance_block_re_adds_nothing_and_clears_the_bits() {
+    let (mut bc, _, b1) = ready_genesis(16);
+    let balance = snapshot_block(&bc, 2, b1.view().hash());
+    assert_eq!(
+        receive(&mut bc, &balance),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    let t = transfer_by(0, 1, 0, 5, 1, TEST_TRANSFER_FEE, 0, 0);
+    put(&mut bc, t.as_bytes(), false, true);
+    assert_eq!(bc.undo_active_head(), Ok(()));
+    assert_eq!(bc.mempool.entry_count(), 1);
+    assert!(!is_verified(&bc, t.as_bytes()));
 }
 
 /// DEC-365 — a committed switch expires at the new head's bound: on `W = 6`
@@ -583,6 +662,32 @@ fn only_verified_exact_bytes_skip_verification() {
         !is_verified(&bc, future.as_bytes()),
         "Deferred: never verified"
     );
+    // When the chain reaches its anchor, its block verifies it.
+    let b5 = real_on(
+        &bc,
+        &tx_block(5, good.view().hash(), 0, |b| {
+            let t2 = transfer_by(0, 1, 1, 7, 4, TEST_TRANSFER_FEE, 1, 0);
+            b.add_node_transfer(&t2).ok().expect("transfer");
+        }),
+        0,
+        1,
+    );
+    assert_eq!(receive(&mut bc, &b5), ReceiveBlockOutcome::AcceptedSilently);
+    let b6 = real_on(
+        &bc,
+        &tx_block(6, b5.view().hash(), 0, |b| {
+            b.add_node_transfer(&future).ok().expect("future transfer");
+        }),
+        0,
+        1,
+    );
+    let before = counted(&TX_SIGNATURE_VERIFICATIONS);
+    assert_eq!(receive(&mut bc, &b6), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(
+        counted(&TX_SIGNATURE_VERIFICATIONS) - before,
+        1,
+        "verified when its block arrives"
+    );
 }
 
 // --- DEC-315 and determinism ------------------------------------------------------
@@ -600,8 +705,17 @@ fn a_reentry_clears_the_mempool() {
     assert_eq!(bc.mempool.byte_usage(), 0);
 }
 
-/// FR63 / NFR25 — the same calls give the same mempool, entry by entry,
-/// flags included.
+/// Every ordinary entry with its stored fee, in priority order.
+fn fees_of<S: StorageTrait>(bc: &Chain16<S>) -> std::vec::Vec<(std::vec::Vec<u8>, u64)> {
+    bc.mempool
+        .top_n_for_exchange(usize::MAX)
+        .map(|(tx, fee)| (tx.as_bytes().to_vec(), fee))
+        .collect()
+}
+
+/// FR63 / NFR18 / NFR25 — the same calls give the same mempool, entry by
+/// entry, flags and fees included: a switch, and a failed switch whose
+/// re-adds draw against a full pool (FR33) followed by a DEC-205 re-entry.
 #[test]
 fn the_drive_is_deterministic() {
     let run = || {
@@ -620,7 +734,20 @@ fn the_drive_is_deterministic() {
             receive(&mut bc, &n4_of(&mint)),
             ReceiveBlockOutcome::AcceptedSilently
         );
-        (pool_snapshot(&bc), bc.mempool.byte_usage())
+        (pool_snapshot(&bc), fees_of(&bc), bc.mempool.byte_usage())
     };
     assert_eq!(run(), run());
+
+    let restore = || {
+        let (mut bc, _, a2, _) = zero_tip_chain();
+        let (x3, x4, x5) = failed_switch_blocks(&a2);
+        let _ = fill_pool(&mut bc);
+        for blk in [&x5, &x4, &x3] {
+            assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
+        }
+        let after_restore = (pool_snapshot(&bc), fees_of(&bc), bc.mempool.byte_usage());
+        let _ = bc.reenter_collecting(0);
+        (after_restore, bc.mempool.entry_count())
+    };
+    assert_eq!(restore(), restore());
 }
