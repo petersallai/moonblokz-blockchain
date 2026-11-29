@@ -12,37 +12,52 @@ use super::*;
 
 type O = ReceiveTransactionOutcome;
 
-fn submit<S: StorageTrait>(bc: &mut Chain16<S>, bytes: &[u8]) -> O {
+pub(super) fn submit<S: StorageTrait>(bc: &mut Chain16<S>, bytes: &[u8]) -> O {
     let tx = TransactionView::from_bytes(bytes).expect("a transaction");
     bc.receive_transaction(tx, 0).0
 }
 
 /// Puts `bytes` into the mempool directly, bypassing FR14 (the drive's rules
 /// read only the entry's bytes).
-fn put<S: StorageTrait>(bc: &mut Chain16<S>, bytes: &[u8], deferred: bool, verified: bool) {
+pub(super) fn put<S: StorageTrait>(
+    bc: &mut Chain16<S>,
+    bytes: &[u8],
+    deferred: bool,
+    verified: bool,
+) {
     let tx = TransactionView::from_bytes(bytes).expect("a transaction");
     assert!(matches!(
-        bc.mempool.try_add(tx, 1, deferred, verified),
+        bc.mempool.try_add(tx, 1, deferred, verified, false),
         AddResult::Admitted
     ));
 }
 
-fn hash_of(bytes: &[u8]) -> [u8; 32] {
+/// Admitted, with or without an FR13 addendum (Story 7.5): a block that joins
+/// the active chain may return one of the pool's transactions to send again.
+pub(super) fn accepted(outcome: &ReceiveBlockOutcome) -> bool {
+    matches!(
+        outcome,
+        ReceiveBlockOutcome::AcceptedSilently
+            | ReceiveBlockOutcome::AcceptedAndSendReDisseminatedTx(_)
+    )
+}
+
+pub(super) fn hash_of(bytes: &[u8]) -> [u8; 32] {
     TransactionView::from_bytes(bytes)
         .expect("a transaction")
         .hash()
 }
 
-fn in_pool<S: StorageTrait>(bc: &Chain16<S>, bytes: &[u8]) -> bool {
+pub(super) fn in_pool<S: StorageTrait>(bc: &Chain16<S>, bytes: &[u8]) -> bool {
     bc.mempool.contains(&hash_of(bytes))
 }
 
 /// Present and Deferred: present, but not among the eligible entries.
-fn is_deferred<S: StorageTrait>(bc: &Chain16<S>, bytes: &[u8]) -> bool {
+pub(super) fn is_deferred<S: StorageTrait>(bc: &Chain16<S>, bytes: &[u8]) -> bool {
     in_pool(bc, bytes) && !bc.mempool.eligible_iter().any(|tx| tx.as_bytes() == bytes)
 }
 
-fn is_verified<S: StorageTrait>(bc: &Chain16<S>, bytes: &[u8]) -> bool {
+pub(super) fn is_verified<S: StorageTrait>(bc: &Chain16<S>, bytes: &[u8]) -> bool {
     bc.mempool.verified_by_hash(&hash_of(bytes))
 }
 
@@ -52,12 +67,14 @@ fn zero_transfer(anchor: u32, fee: u32) -> NodeTransfer {
 }
 
 /// The spend of the mint's output `(3, 0)` into `outputs` (node #0, vote 0).
-fn spend_of_mint(outputs: &[Result<u64, (u32, u64)>]) -> moonblokz_chain_types::ComplexTransaction {
+pub(super) fn spend_of_mint(
+    outputs: &[Result<u64, (u32, u64)>],
+) -> moonblokz_chain_types::ComplexTransaction {
     utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, outputs)
 }
 
 /// Node #0's `o4` on the mint, spending `(3, 0)` into one output.
-fn o4_of<S: StorageTrait>(bc: &Chain16<S>, mint: &Block) -> Block {
+pub(super) fn o4_of<S: StorageTrait>(bc: &Chain16<S>, mint: &Block) -> Block {
     let tx = spend_of_mint(&[Ok(60)]);
     real_on(
         bc,
@@ -69,7 +86,7 @@ fn o4_of<S: StorageTrait>(bc: &Chain16<S>, mint: &Block) -> Block {
 
 /// Node #1's `n4`, spending `(3, 0)` into two outputs: worth 1100, it
 /// outranks node #0's `o4` (Story 6.3).
-fn n4_of(mint: &Block) -> Block {
+pub(super) fn n4_of(mint: &Block) -> Block {
     let tx = spend_of_mint(&[Ok(30), Ok(30)]);
     resign(
         &complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]),
@@ -200,13 +217,16 @@ fn a_switch_re_adds_the_undone_block_and_clears_every_verified_bit() {
 
     let n4 = n4_of(&mint);
     for chain in [&mut bc, &mut replica] {
-        assert_eq!(receive(chain, &n4), ReceiveBlockOutcome::AcceptedSilently);
+        assert!(accepted(&receive(chain, &n4)));
         assert_eq!(head_of(chain), (4, n4.view().hash()), "switched");
     }
     let o4_tx = spend_of_mint(&[Ok(60)]);
     let n4_tx = spend_of_mint(&[Ok(30), Ok(30)]);
     assert!(is_deferred(&bc, o4_tx.as_bytes()), "re-added Deferred");
-    assert!(!is_verified(&bc, o4_tx.as_bytes()));
+    // FR15 judged it at the switch's end (DEC-371): its input is spent on the
+    // new branch, so it stays Deferred, but its signature was verified there
+    // against the output's address (DEC-353), which the bit records (DEC-374).
+    assert!(is_verified(&bc, o4_tx.as_bytes()));
     assert!(!in_pool(&bc, n4_tx.as_bytes()));
     for survivor in [t.as_bytes(), c.as_bytes()] {
         assert!(
@@ -231,7 +251,9 @@ fn a_switch_re_adds_the_undone_block_and_clears_every_verified_bit() {
 }
 
 /// DEC-364 — after the switch, a surviving entry and a re-added one are
-/// verified again when a block of the new branch includes them.
+/// verified again: the surviving ordinary one when a block of the new branch
+/// includes it (DEC-367), the re-added one by FR15 at the switch's end, which
+/// promotes it (DEC-371, DEC-374).
 #[test]
 fn surviving_and_re_added_entries_are_verified_again_after_a_switch() {
     use crate::approval::test_seams::counted;
@@ -248,8 +270,15 @@ fn surviving_and_re_added_entries_are_verified_again_after_a_switch() {
     let t = zero_transfer(3, TEST_TRANSFER_FEE);
     assert_eq!(submit(&mut bc, t.as_bytes()), O::AcceptedToMempool);
     let n4 = n4_of(&mint);
-    assert_eq!(receive(&mut bc, &n4), ReceiveBlockOutcome::AcceptedSilently);
-    assert!(is_deferred(&bc, cx.as_bytes()), "re-added");
+    let before = counted(&TX_SIGNATURE_VERIFICATIONS);
+    assert!(accepted(&receive(&mut bc, &n4)));
+    assert!(
+        in_pool(&bc, cx.as_bytes()) && !is_deferred(&bc, cx.as_bytes()),
+        "re-added, then promoted"
+    );
+    assert!(is_verified(&bc, cx.as_bytes()));
+    assert!(!is_verified(&bc, t.as_bytes()), "the surviving bit cleared");
+    let at_switch = counted(&TX_SIGNATURE_VERIFICATIONS) - before;
     let n5 = real_on(
         &bc,
         &tx_block(5, n4.view().hash(), 0, |b| {
@@ -264,9 +293,14 @@ fn surviving_and_re_added_entries_are_verified_again_after_a_switch() {
     assert_eq!(head_of(&bc), (5, n5.view().hash()));
     assert_eq!(
         counted(&TX_SIGNATURE_VERIFICATIONS) - before,
-        2,
-        "both verified again"
+        1,
+        "the surviving entry; the re-added one skips"
     );
+    // n4's own transaction, then FR15's judgments of the two re-added ones:
+    // `cx` (promoted) and o4's `spend`, whose input n4 spent — verified first,
+    // then Remains-Deferred (DEC-353, DEC-374).
+    assert_eq!(at_switch, 3);
+    assert!(is_deferred(&bc, spend.as_bytes()) && is_verified(&bc, spend.as_bytes()));
     assert!(!in_pool(&bc, t.as_bytes()) && !in_pool(&bc, cx.as_bytes()));
 }
 
@@ -352,7 +386,12 @@ fn a_restore_runs_through_the_step_pair_without_a_journal() {
         .collect();
     assert!(!readded.is_empty(), "x3's transfer won its draw");
     for bytes in &readded {
-        assert!(is_deferred(&bc, bytes), "an undone new-branch transaction");
+        // Re-added Deferred, then judged by FR15 at the restore's end
+        // (DEC-371): valid on the kept chain, it is Promoted and verified.
+        assert!(
+            !is_deferred(&bc, bytes) && is_verified(&bc, bytes),
+            "an undone new-branch transaction, promoted by FR15"
+        );
     }
     let entries: std::vec::Vec<_> = bc.mempool.entries_iter().collect();
     for (i, x) in entries.iter().enumerate() {
@@ -659,10 +698,10 @@ fn only_verified_exact_bytes_skip_verification() {
     let future = zero_transfer(5, TEST_TRANSFER_FEE);
     assert_eq!(submit(&mut bc, future.as_bytes()), O::Deferred);
     assert!(
-        !is_verified(&bc, future.as_bytes()),
-        "Deferred: never verified"
+        is_verified(&bc, future.as_bytes()),
+        "DEC-374: Deferred by its future anchor, its signature verified"
     );
-    // When the chain reaches its anchor, its block verifies it.
+    // When the chain reaches its anchor, its block skips it.
     let b5 = real_on(
         &bc,
         &tx_block(5, good.view().hash(), 0, |b| {
@@ -685,8 +724,8 @@ fn only_verified_exact_bytes_skip_verification() {
     assert_eq!(receive(&mut bc, &b6), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(
         counted(&TX_SIGNATURE_VERIFICATIONS) - before,
-        1,
-        "verified when its block arrives"
+        0,
+        "verified at intake, skipped when its block arrives (DEC-374)"
     );
 }
 
@@ -730,11 +769,14 @@ fn the_drive_is_deterministic() {
         ] {
             assert_eq!(submit(&mut bc, &tx), O::AcceptedToMempool);
         }
-        assert_eq!(
-            receive(&mut bc, &n4_of(&mint)),
-            ReceiveBlockOutcome::AcceptedSilently
-        );
-        (pool_snapshot(&bc), fees_of(&bc), bc.mempool.byte_usage())
+        let outcome = receive(&mut bc, &n4_of(&mint));
+        assert!(accepted(&outcome));
+        (
+            outcome,
+            pool_snapshot(&bc),
+            fees_of(&bc),
+            bc.mempool.byte_usage(),
+        )
     };
     assert_eq!(run(), run());
 
@@ -750,4 +792,279 @@ fn the_drive_is_deterministic() {
         (after_restore, bc.mempool.entry_count())
     };
     assert_eq!(restore(), restore());
+}
+
+// --- Story 7.5: FR15 re-evaluation (DEC-371..375) --------------------------------
+
+/// Whether `bytes` is a Deferred entry whose duplicate scan is pending
+/// (DEC-373).
+fn scan_pending<S: StorageTrait>(bc: &Chain16<S>, bytes: &[u8]) -> bool {
+    let mut slot = 0;
+    while let Some((at, tx, pending)) = bc.mempool.deferred_from(slot) {
+        if tx.as_bytes() == bytes {
+            return pending;
+        }
+        slot = at + 1;
+    }
+    false
+}
+
+/// Node #1's transfer to node #0 of `amount`, anchored at `anchor`, voting
+/// for `vote`, at `fee`.
+fn one_transfer(amount: u64, anchor: u32, fee: u32, vote: u32, comment: u64) -> NodeTransfer {
+    transfer_by(1, NODE_ONE_KEY, 0, amount, anchor, fee, vote, comment)
+}
+
+/// A node-#0 block at `seq` on `prev` carrying `txs`.
+fn transfers_block(seq: u32, prev: &Block, txs: &[&NodeTransfer]) -> Block {
+    tx_block(seq, prev.view().hash(), 0, |b| {
+        for tx in txs {
+            b.add_node_transfer(tx).ok().expect("transfer");
+        }
+    })
+}
+
+/// DEC-371..374 — a transfer Deferred for its vote target is admitted with
+/// its signature verified, stays Deferred while the target is missing, and
+/// is promoted, without another verification and without a window scan
+/// (DEC-372), by the head extension that registers the target. An ordinary
+/// entry is left as it is.
+#[test]
+fn a_vote_target_registration_promotes_the_waiting_transfer() {
+    use crate::approval::test_seams::{DUPLICATE_SCAN_READS, counted};
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let waiting = one_transfer(10, 3, TEST_TRANSFER_FEE, 2, 1);
+    assert_eq!(submit(&mut bc, waiting.as_bytes()), O::Deferred);
+    assert!(is_deferred(&bc, waiting.as_bytes()));
+    assert!(is_verified(&bc, waiting.as_bytes()), "DEC-374");
+    // A registration for a later slot waits too, its signature verified.
+    let later_slot = registration_tx(3, 0, 3, 0x33);
+    assert_eq!(submit(&mut bc, later_slot.as_bytes()), O::Deferred);
+    assert!(
+        is_verified(&bc, later_slot.as_bytes()),
+        "DEC-374, registration"
+    );
+    let ordinary = one_transfer(11, 3, TEST_TRANSFER_FEE, 0, 2);
+    put(&mut bc, ordinary.as_bytes(), false, false);
+
+    let other = zero_transfer(3, TEST_TRANSFER_FEE);
+    let b4 = transfers_block(4, &mint, &[&other]);
+    assert!(accepted(&receive(&mut bc, &b4)));
+    assert!(
+        is_deferred(&bc, waiting.as_bytes()),
+        "node 2 is still missing"
+    );
+
+    let reg = registration_tx(4, 0, 2, 0x32);
+    let b5 = tx_block(5, b4.view().hash(), 0, |b| {
+        b.add_registration(&reg).ok().expect("registration");
+    });
+    let (signatures, scans) = (
+        counted(&TX_SIGNATURE_VERIFICATIONS),
+        counted(&DUPLICATE_SCAN_READS),
+    );
+    assert!(accepted(&receive(&mut bc, &b5)));
+    assert!(
+        in_pool(&bc, waiting.as_bytes()) && !is_deferred(&bc, waiting.as_bytes()),
+        "promoted"
+    );
+    assert_eq!(
+        counted(&TX_SIGNATURE_VERIFICATIONS) - signatures,
+        1,
+        "the registration's own; the promoted transfer skips"
+    );
+    assert_eq!(counted(&DUPLICATE_SCAN_READS) - scans, 0, "no window scan");
+    assert!(
+        !is_deferred(&bc, ordinary.as_bytes()) && !is_verified(&bc, ordinary.as_bytes()),
+        "an ordinary entry is untouched"
+    );
+}
+
+/// FR15 — a debit the balance does not cover stays Deferred, never removed,
+/// and is promoted once a credit covers it.
+#[test]
+fn a_credit_promotes_a_balance_short_transfer() {
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let short = one_transfer(NODE_ONE_FUNDS, 3, TEST_TRANSFER_FEE, 0, 1);
+    assert_eq!(submit(&mut bc, short.as_bytes()), O::Deferred);
+    let unrelated = zero_transfer(3, TEST_TRANSFER_FEE);
+    let b4 = transfers_block(4, &mint, &[&unrelated]);
+    assert!(accepted(&receive(&mut bc, &b4)));
+    assert!(is_deferred(&bc, short.as_bytes()), "Remains-Deferred, kept");
+    let credit = transfer_by(0, 1, 1, 1_000, 4, TEST_TRANSFER_FEE, 1, 0);
+    let b5 = transfers_block(5, &b4, &[&credit]);
+    assert!(accepted(&receive(&mut bc, &b5)));
+    assert!(in_pool(&bc, short.as_bytes()) && !is_deferred(&bc, short.as_bytes()));
+}
+
+/// DEC-374 — an unseeded initializer's transfer is unverified; once its
+/// key is registered FR15 verifies it once (Remains-Deferred: no balance),
+/// and the credit that promotes it costs no further verification.
+#[test]
+fn an_unseeded_initializer_is_verified_once_its_key_arrives() {
+    use crate::approval::test_seams::counted;
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let two = transfer_by(2, 0x32, 0, 10, 3, TEST_TRANSFER_FEE, 0, 0);
+    assert_eq!(submit(&mut bc, two.as_bytes()), O::Deferred);
+    assert!(
+        !is_verified(&bc, two.as_bytes()),
+        "no key to verify against"
+    );
+
+    let reg = registration_tx(3, 0, 2, 0x32);
+    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
+        b.add_registration(&reg).ok().expect("registration");
+    });
+    let before = counted(&TX_SIGNATURE_VERIFICATIONS);
+    assert!(accepted(&receive(&mut bc, &b4)));
+    assert_eq!(
+        counted(&TX_SIGNATURE_VERIFICATIONS) - before,
+        2,
+        "the registration and FR15"
+    );
+    assert!(is_deferred(&bc, two.as_bytes()) && is_verified(&bc, two.as_bytes()));
+
+    let credit = transfer_by(0, 1, 2, 1_000, 4, TEST_TRANSFER_FEE, 1, 0);
+    let b5 = transfers_block(5, &b4, &[&credit]);
+    let before = counted(&TX_SIGNATURE_VERIFICATIONS);
+    assert!(accepted(&receive(&mut bc, &b5)));
+    assert_eq!(
+        counted(&TX_SIGNATURE_VERIFICATIONS) - before,
+        1,
+        "the credit's own"
+    );
+    assert!(!is_deferred(&bc, two.as_bytes()), "promoted");
+}
+
+/// FR15 — an entry referencing a later block waits, verified, and is
+/// promoted once the next block may include it.
+#[test]
+fn a_future_anchor_is_promoted_when_the_chain_reaches_it() {
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let later = one_transfer(10, 5, TEST_TRANSFER_FEE, 0, 1);
+    assert_eq!(submit(&mut bc, later.as_bytes()), O::Deferred);
+    assert!(is_verified(&bc, later.as_bytes()));
+    let b4 = transfers_block(4, &mint, &[&zero_transfer(3, TEST_TRANSFER_FEE)]);
+    assert!(accepted(&receive(&mut bc, &b4)));
+    assert!(
+        is_deferred(&bc, later.as_bytes()),
+        "block 5 cannot include it"
+    );
+    let b5 = transfers_block(
+        5,
+        &b4,
+        &[&transfer_by(0, 1, 1, 7, 4, TEST_TRANSFER_FEE, 1, 0)],
+    );
+    assert!(accepted(&receive(&mut bc, &b5)));
+    assert!(!is_deferred(&bc, later.as_bytes()), "block 6 can");
+}
+
+/// DEC-366 → FR15 (7.4 code-review deferral) — a competing UTXO variant
+/// marked Deferred when its input was spent is promoted, with the re-added
+/// spend itself, when a switch undoes the spending block.
+#[test]
+fn a_switch_promotes_the_variants_its_undo_revives() {
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let variant = spend_of_mint(&[Ok(59)]);
+    assert_eq!(submit(&mut bc, variant.as_bytes()), O::AcceptedToMempool);
+    let o4 = o4_of(&bc, &mint);
+    assert!(accepted(&receive(&mut bc, &o4)));
+    assert!(is_deferred(&bc, variant.as_bytes()), "its input is spent");
+
+    // Node #1's heavier block at 4 spends nothing: the switch revives (3, 0).
+    let n4 = resign(
+        &transfers_block(4, &mint, &[&one_transfer(10, 3, TEST_TRANSFER_FEE, 0, 9)]),
+        1,
+        vote_snapshot(1000),
+        NODE_ONE_KEY,
+    );
+    assert!(accepted(&receive(&mut bc, &n4)));
+    assert_eq!(head_of(&bc), (4, n4.view().hash()), "switched");
+    let o4_tx = spend_of_mint(&[Ok(60)]);
+    for bytes in [variant.as_bytes(), o4_tx.as_bytes()] {
+        assert!(in_pool(&bc, bytes) && !is_deferred(&bc, bytes), "promoted");
+    }
+}
+
+/// DEC-371 — one FR15 pass per call, however many blocks Trigger A
+/// promotes; none outside Ready, and a re-entry clears a due pass.
+#[test]
+fn one_pass_per_call() {
+    use crate::approval::test_seams::{FR15_PASSES, counted};
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let b4 = transfers_block(4, &mint, &[&zero_transfer(3, TEST_TRANSFER_FEE)]);
+    let b5 = transfers_block(
+        5,
+        &b4,
+        &[&transfer_by(0, 1, 1, 7, 4, TEST_TRANSFER_FEE, 1, 0)],
+    );
+    let b6 = transfers_block(
+        6,
+        &b5,
+        &[&transfer_by(0, 1, 1, 8, 5, TEST_TRANSFER_FEE, 1, 0)],
+    );
+    let before = counted(&FR15_PASSES);
+    for orphan in [&b6, &b5] {
+        assert!(accepted(&receive(&mut bc, orphan)));
+    }
+    assert_eq!(counted(&FR15_PASSES), before, "orphans change no chain");
+    assert!(accepted(&receive(&mut bc, &b4)));
+    assert_eq!(head_of(&bc).0, 6, "three blocks promoted");
+    assert_eq!(counted(&FR15_PASSES) - before, 1, "one pass");
+    assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::DuplicateKnown);
+    assert_eq!(counted(&FR15_PASSES) - before, 1, "the flag was consumed");
+
+    bc.reevaluation_due = true;
+    let _ = bc.reenter_collecting(0);
+    assert!(!bc.reevaluation_due, "a re-entry has nothing to re-judge");
+}
+
+/// DEC-373 — a transaction admitted through a scan read fault is rescanned
+/// by the next pass: removed if it is on the chain, judged if it is not, and
+/// left pending (and Deferred) when the read fails again.
+#[test]
+fn a_scan_fault_admission_is_rescanned() {
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let included = one_transfer(10, 3, TEST_TRANSFER_FEE, 0, 1);
+    let b4 = transfers_block(4, &mint, &[&included]);
+    assert!(accepted(&receive(&mut bc, &b4)));
+    let b4_slot = bc.blocks.find(4, &b4.view().hash()).expect("b4");
+
+    // The scan of either reads #4, which fails.
+    let fresh = one_transfer(11, 3, TEST_TRANSFER_FEE, 0, 2);
+    bc.storage.failing_read_slot = b4_slot;
+    for bytes in [included.as_bytes(), fresh.as_bytes()] {
+        assert_eq!(submit(&mut bc, bytes), O::Deferred);
+        assert!(scan_pending(&bc, bytes));
+    }
+    // A pass that cannot read again leaves both as they are. Block #5's own
+    // references lie above #4, so its admission reads nothing below.
+    let b5 = transfers_block(
+        5,
+        &b4,
+        &[&transfer_by(0, 1, 1, 7, 4, TEST_TRANSFER_FEE, 1, 0)],
+    );
+    assert!(accepted(&receive(&mut bc, &b5)));
+    assert_eq!(head_of(&bc).0, 5);
+    for bytes in [included.as_bytes(), fresh.as_bytes()] {
+        assert!(
+            scan_pending(&bc, bytes) && is_deferred(&bc, bytes),
+            "untouched"
+        );
+    }
+
+    bc.storage.failing_read_slot = NONE_REF;
+    let b6 = transfers_block(
+        6,
+        &b5,
+        &[&transfer_by(0, 1, 1, 8, 5, TEST_TRANSFER_FEE, 1, 0)],
+    );
+    assert!(accepted(&receive(&mut bc, &b6)));
+    assert!(!in_pool(&bc, included.as_bytes()), "on the chain: removed");
+    assert!(
+        in_pool(&bc, fresh.as_bytes())
+            && !is_deferred(&bc, fresh.as_bytes())
+            && !scan_pending(&bc, fresh.as_bytes()),
+        "not on the chain: judged and promoted"
+    );
 }

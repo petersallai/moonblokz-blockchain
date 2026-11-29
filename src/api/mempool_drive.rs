@@ -14,6 +14,12 @@
 //!   (DEC-365) — every entry the next block could not include for its window
 //!   leaves (DEC-363).
 //!
+//! - FR15, [`Blockchain::reevaluate_deferred`] (Story 7.5, DEC-371..375):
+//!   once per call at the root, when step (3) ran in it, every Deferred entry
+//!   is judged again by intake's chain half; Promoted ones become ordinary,
+//!   none is rejected, and the only removal is a scan-pending entry the
+//!   rescan finds on the chain (DEC-373).
+//!
 //! The block's view is in scope at each site, so nothing is read again
 //! (DEC-136), and every call sits after the last fallible operation of its
 //! half: a mempool call never fails the step. Nothing is journaled across a
@@ -22,6 +28,7 @@
 use super::duplicate::{confirms, same_key};
 use super::step::{anchor_outside, transaction_fee, utxo_outside};
 use super::*;
+use ReceiveTransactionOutcome as O;
 use moonblokz_chain_types::TransactionBlockPayloadView;
 
 /// DEC-363: whether a block `s` could not include `tx` for its window — an
@@ -145,14 +152,16 @@ impl<
                 continue;
             }
             let fee = transaction_fee(&tx, false);
-            let _ = self.mempool.try_add(tx, fee, true, false);
+            let _ = self.mempool.try_add(tx, fee, true, false, false);
         }
     }
 
     /// FR32 step (3): removes every entry the next block `h + 1` could not
     /// include for its window (DEC-363), once per completion (DEC-365).
-    /// Without a configuration nothing expires.
+    /// Without a configuration nothing expires. FR15 follows it, once per
+    /// call at the root (DEC-371).
     pub(super) fn expire_mempool(&mut self) {
+        self.reevaluation_due = true;
         let (Some(w), Some(h)) = (
             self.active_chain_length(),
             self.blocks
@@ -163,5 +172,72 @@ impl<
         };
         let s = h.saturating_add(1);
         self.mempool.remove_where(|entry| expired(entry, s, w));
+    }
+    /// FR15 (DEC-371..375): when step (3) ran in this call, judges every
+    /// Deferred entry once more, at the root, on the final state of the call.
+    /// Ready only: a re-entry to collecting empties the pool and clears the
+    /// flag.
+    pub(super) fn reevaluate_if_due(&mut self) {
+        if core::mem::take(&mut self.reevaluation_due) && self.is_ready() {
+            self.reevaluate_deferred();
+        }
+    }
+
+    /// The FR15 pass over the Deferred entries, in slot order. Each entry's
+    /// bytes are copied into this frame (the dry-run takes `&mut self`, which
+    /// the pool's own bytes would stay borrowed from) and judged by FR14's
+    /// chain half (DEC-372): Promoted on Accepted-to-mempool, Remains-Deferred
+    /// otherwise — never Rejected, never removed — with its verified bit
+    /// joined (DEC-374). A scan-pending entry (DEC-373) is rescanned first: on
+    /// the chain it is removed (FR32 step (2)'s removal, late: its block
+    /// committed before its admission), a further read fault leaves it as it
+    /// is. Slots stay stable throughout: a removal's compaction moves offsets,
+    /// not slots. No budget (DEC-375).
+    #[inline(never)]
+    fn reevaluate_deferred(&mut self) {
+        #[cfg(test)]
+        crate::approval::test_seams::count(&crate::approval::test_seams::FR15_PASSES);
+        let Ok(next) = self.next_block() else {
+            return;
+        };
+        let mut copy = [0u8; MAX_TRANSACTION_SIZE];
+        let mut slot = 0;
+        loop {
+            let Some((at, len, scan_pending)) =
+                self.mempool
+                    .deferred_from(slot)
+                    .and_then(|(at, tx, scan_pending)| {
+                        let bytes = tx.as_bytes();
+                        let target = copy.get_mut(..bytes.len())?;
+                        target.copy_from_slice(bytes);
+                        Some((at, bytes.len(), scan_pending))
+                    })
+            else {
+                return;
+            };
+            slot = at + 1;
+            let Some(tx) = TransactionView::from_bytes(&copy[..len]) else {
+                continue;
+            };
+            let judgment = self.judge_on_chain(&tx, next, scan_pending);
+            if scan_pending {
+                // For a scan-pending entry the scan runs first, so
+                // Already-confirmed is its verdict (a registration's scan is
+                // the dry-run's registered-key check).
+                if judgment.outcome == O::AlreadyConfirmed {
+                    let bytes = tx.as_bytes();
+                    self.mempool.remove_where(|entry| entry.as_bytes() == bytes);
+                    continue;
+                }
+                if judgment.scan_fault {
+                    continue;
+                }
+            }
+            self.mempool.settle_deferred(
+                at,
+                judgment.outcome == O::AcceptedToMempool,
+                judgment.signatures_verified,
+            );
+        }
     }
 }

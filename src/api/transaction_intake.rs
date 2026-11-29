@@ -35,6 +35,26 @@ struct FailureContext {
     switchable_from: u32,
 }
 
+/// The FR14 judgment of a transaction against the head (DEC-350): the outcome
+/// and what the caller stores with an admitted entry.
+pub(super) struct Judgment {
+    pub(super) outcome: ReceiveTransactionOutcome,
+    /// The dry-run verified every signature of the transaction (DEC-374).
+    pub(super) signatures_verified: bool,
+    /// The window duplicate scan could not read (DEC-350, DEC-373).
+    pub(super) scan_fault: bool,
+}
+
+impl Judgment {
+    fn settled(outcome: ReceiveTransactionOutcome) -> Self {
+        Self {
+            outcome,
+            signatures_verified: false,
+            scan_fault: false,
+        }
+    }
+}
+
 /// The FR14 outcome of a step failure at intake (DEC-350's table): `Deferred`
 /// where a later chain state can cure it — an unknown or unseeded node, a vote
 /// target not yet registered, a balance short of the debit, a registration for
@@ -103,34 +123,51 @@ impl<
         tx: TransactionView<'_>,
     ) -> ReceiveTransactionOutcome {
         use ReceiveTransactionOutcome as O;
-        let is_deferred = match self.classify_transaction(&tx) {
+        let judgment = self.classify_transaction(&tx);
+        let is_deferred = match judgment.outcome {
             O::AcceptedToMempool => false,
             O::Deferred => true,
             settled => return settled,
         };
         let fee = transaction_fee(&tx, false);
-        // DEC-364: an Accepted transaction's signatures were verified at the
-        // head; a Deferred one is never treated as verified.
-        match self.mempool.try_add(tx, fee, is_deferred, !is_deferred) {
+        // DEC-374: the entry is verified when the dry-run verified every
+        // signature, Deferred or not (DEC-364 at Accepted); DEC-373: an
+        // admission whose duplicate scan could not read is rescanned by FR15.
+        match self.mempool.try_add(
+            tx,
+            fee,
+            is_deferred,
+            judgment.signatures_verified,
+            judgment.scan_fault,
+        ) {
             AddResult::Admitted if is_deferred => O::Deferred,
             AddResult::Admitted => O::AcceptedToMempool,
             AddResult::Rejected => O::Rejected,
         }
     }
 
+    /// The judged block `h + 1` on the active head: `(head, h, s)`. `Err`
+    /// carries the FR14 answer when none can be judged — a missing head
+    /// (unreachable in Ready) waits, the FR53 ceiling refuses.
+    pub(super) fn next_block(&self) -> Result<(u32, u32, u32), ReceiveTransactionOutcome> {
+        let head = self.active_chain_head_idx;
+        let Some(h) = self.blocks.get(head).map(|entry| entry.sequence()) else {
+            return Err(ReceiveTransactionOutcome::Deferred);
+        };
+        match h.checked_add(1).filter(|s| *s != u32::MAX) {
+            Some(s) => Ok((head, h, s)),
+            None => Err(ReceiveTransactionOutcome::Rejected),
+        }
+    }
+
     /// The FR14 classification of `tx` against the head `h`, in DEC-350's
     /// cheap-first order; the first step that decides wins. Mutates nothing it
     /// does not restore: the dry-run is undone by the step's exact inverse.
-    fn classify_transaction(&mut self, tx: &TransactionView<'_>) -> ReceiveTransactionOutcome {
+    fn classify_transaction(&mut self, tx: &TransactionView<'_>) -> Judgment {
         use ReceiveTransactionOutcome as O;
-        let head = self.active_chain_head_idx;
-        let Some(h) = self.blocks.get(head).map(|entry| entry.sequence()) else {
-            // A Ready node always holds its head; were it missing, nothing
-            // can be judged now.
-            return O::Deferred;
-        };
-        let Some(s) = h.checked_add(1).filter(|s| *s != u32::MAX) else {
-            return O::Rejected; // FR53: no block can follow the ceiling.
+        let (head, h, s) = match self.next_block() {
+            Ok(next) => next,
+            Err(outcome) => return Judgment::settled(outcome),
         };
 
         // 1. The transaction alone (AC3): DEC-223's size, no carry-forward —
@@ -140,7 +177,7 @@ impl<
         if exceeds_block_room(tx.len(), self.enforceable_block_size_limit())
             || tx.as_complex().is_some_and(|cx| cx.input_count() == 0)
         {
-            return O::Rejected;
+            return Judgment::settled(O::Rejected);
         }
         // A reference above `h + W` is beyond this node's horizon: Rejected,
         // FR14's second named exception beside FR31's (RD1 addendum) — it
@@ -150,13 +187,12 @@ impl<
             .active_chain_length()
             .is_some_and(|w| floor.saturating_sub(1) > h.saturating_add(w))
         {
-            return O::Rejected;
+            return Judgment::settled(O::Rejected);
         }
         // A reference at or above `h + 1` waits for the chain, but is judged
         // as fully as any (RD1): Tier 1 at its inclusion floor, then the
         // mempool, the scan and the dry-run — so a Deferred entry is
         // unverified only where its key is genuinely missing (DEC-350).
-        let future = floor > s;
         match tier1_transaction(
             tx,
             floor.max(s),
@@ -165,10 +201,10 @@ impl<
             &self.crypto,
         ) {
             Ok(utxo_outputs) if utxo_outputs > u32::from(self.enforceable_max_utxo_outputs()) => {
-                return O::Rejected; // no block can carry it (RD4.2)
+                return Judgment::settled(O::Rejected); // no block can carry it (RD4.2)
             }
             Ok(_) => {}
-            Err(_) => return O::Rejected,
+            Err(_) => return Judgment::settled(O::Rejected),
         }
 
         // 2. The mempool, Deferred entries included (AC10, DEC-354 keys).
@@ -177,17 +213,36 @@ impl<
             .entries_iter()
             .any(|entry| same_key(&entry, tx))
         {
-            return O::DuplicateInMempool;
+            return Judgment::settled(O::DuplicateInMempool);
         }
+
+        self.judge_on_chain(tx, (head, h, s), true)
+    }
+
+    /// FR14's chain half (DEC-350 steps 3 and 4), shared by intake and FR15's
+    /// re-evaluation (DEC-372): the window duplicate scan when `scan` is set,
+    /// then the dry-run for `s = h + 1` and the cap of an `Ok` at Deferred for
+    /// a reference above `h + 1` or a scan that could not read. FR15 skips the
+    /// scan except for a scan-pending entry (DEC-373): no other pool entry is
+    /// Already-confirmed on the active chain, since every block that joins it
+    /// passes FR32 step (2) (DEC-362).
+    pub(super) fn judge_on_chain(
+        &mut self,
+        tx: &TransactionView<'_>,
+        (head, h, s): (u32, u32, u32),
+        scan: bool,
+    ) -> Judgment {
+        use ReceiveTransactionOutcome as O;
+        let future = inclusion_floor(tx) > s;
 
         // 3. Already on the active chain (DEC-349, DEC-352, DEC-353). A
         //    failed read is the node's own fault, never a verdict: the
         //    transaction may be on the chain, so it is at most Deferred — after
         //    the dry-run has verified its signatures (DEC-350).
-        let scan_fault = match self.already_confirmed(tx, head, s) {
-            Ok(true) => return O::AlreadyConfirmed,
-            Ok(false) => false,
-            Err(()) => true,
+        let scan_fault = match scan.then(|| self.already_confirmed(tx, head, s)) {
+            Some(Ok(true)) => return Judgment::settled(O::AlreadyConfirmed),
+            Some(Err(())) => true,
+            Some(Ok(false)) | None => false,
         };
 
         // 4. The dry-run of the shared step for `h + 1` on the head's
@@ -202,6 +257,7 @@ impl<
             liveness: None,
             hold_exit: None,
             failed_utxo_ref: 0,
+            signatures_verified: false,
         };
         let projection = Projection::COMPLETE;
         let outcome =
@@ -224,10 +280,14 @@ impl<
                 // A failed read or an inconsistent ancestry is the node's own.
                 Err(_) => O::Deferred,
             };
-        if (scan_fault || future) && outcome == O::AcceptedToMempool {
-            O::Deferred
-        } else {
-            outcome
+        Judgment {
+            outcome: if (scan_fault || future) && outcome == O::AcceptedToMempool {
+                O::Deferred
+            } else {
+                outcome
+            },
+            signatures_verified: derivation.signatures_verified,
+            scan_fault,
         }
     }
 

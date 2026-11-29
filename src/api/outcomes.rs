@@ -243,10 +243,13 @@ pub enum TxStateQueryError {
 ///
 /// Epic 4 realizes the three terminal variants; Story 6.4 adds
 /// [`Self::AcceptedAndSendSupport`], which carries an **owned**
-/// [`SupportMessage`] (D4), so the enum still has no lifetime. The remaining
-/// `AcceptedAndSend*` addendum variant of architecture §3.2,
-/// `AcceptedAndSendBlock(BlockView<'_>)`, is added with its payload type by
-/// Epic 8; that borrowing variant introduces the `<'a>` lifetime when it lands.
+/// [`SupportMessage`] (D4), and Story 7.5 [`Self::AcceptedAndSendReDisseminatedTx`],
+/// which carries a transaction hash (DEC-316), so the enum still has no
+/// lifetime. The remaining `AcceptedAndSend*` addendum variant of architecture
+/// §3.2, `AcceptedAndSendBlock(BlockView<'_>)`, is added with its payload type
+/// by Epic 8; that borrowing variant introduces the `<'a>` lifetime when it
+/// lands. One component per call (FR10): when support is due, the FR13
+/// addendum is dropped, not deferred (DEC-378).
 ///
 /// **FR19 parent recovery is emitted from the tick, not here.** The architecture
 /// §3.2 sketch also lists `AcceptedAndSendParentRecoveryRequest`, and Story 4.3
@@ -275,6 +278,13 @@ pub enum ReceiveBlockOutcome {
     /// support message to its proposer. Issuing support changes no chain
     /// state.
     AcceptedAndSendSupport(SupportMessage),
+    /// FR13 — the block was admitted as [`Self::AcceptedSilently`] would be,
+    /// joined the active chain with ordinary transactions, and left a mempool
+    /// transaction its creator would have chosen: the bridge reads its bytes
+    /// with [`Blockchain::mempool_transaction`] in the same task and sends it
+    /// again. Carries the transaction's SHA-256 hash (DEC-316). A caller that
+    /// does not re-disseminate discards it. Changes no chain state.
+    AcceptedAndSendReDisseminatedTx([u8; 32]),
 }
 
 /// FR26 — the classification of a received support message (Story 6.5,

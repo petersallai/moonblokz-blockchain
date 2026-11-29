@@ -1,0 +1,326 @@
+//! Story 7.5 — the FR13 re-dissemination addendum (DEC-376, DEC-378) and its
+//! seeded stream (DEC-310, DEC-377).
+
+use super::super::redissemination::Bound;
+use super::super::step::transaction_fee;
+use super::intake::transfer_by;
+use super::mempool_drive::{accepted, hash_of, in_pool, n4_of, o4_of, submit};
+use super::*;
+
+type O = ReceiveTransactionOutcome;
+const F: u32 = TEST_TRANSFER_FEE;
+
+/// Node #1's transfer to node #0 at `fee` (non-own on a node-#0 chain).
+fn one(fee: u32, anchor: u32, comment: u64) -> NodeTransfer {
+    transfer_by(1, NODE_ONE_KEY, 0, 10, anchor, fee, 0, comment)
+}
+
+/// Node #0's own transfer to node #1 at `fee`.
+fn own(fee: u32, anchor: u32, comment: u64) -> NodeTransfer {
+    transfer_by(0, 1, 1, 10, anchor, fee, 1, comment)
+}
+
+fn view(tx: &NodeTransfer) -> TransactionView<'_> {
+    TransactionView::from_bytes(tx.as_bytes()).expect("a transaction")
+}
+
+/// A node-#0 block at `seq` on `prev` with the given transfers.
+fn block_of(seq: u32, prev: [u8; 32], txs: &[&NodeTransfer]) -> Block {
+    tx_block(seq, prev, 0, |b| {
+        for tx in txs {
+            b.add_node_transfer(tx).ok().expect("transfer");
+        }
+    })
+}
+
+/// Adds `tx` to the pool as an ordinary entry with its real fee.
+fn add_ordinary<S: StorageTrait>(bc: &mut Chain16<S>, tx: &NodeTransfer) {
+    let v = view(tx);
+    let fee = transaction_fee(&v, false);
+    assert!(matches!(
+        bc.mempool.try_add(v, fee, false, true, false),
+        AddResult::Admitted
+    ));
+}
+
+fn addendum(outcome: ReceiveBlockOutcome) -> Option<[u8; 32]> {
+    match outcome {
+        ReceiveBlockOutcome::AcceptedAndSendReDisseminatedTx(hash) => Some(hash),
+        _ => None,
+    }
+}
+
+// --- The qualification (Bound) -----------------------------------------------
+
+/// DEC-376 (2) — the greedy turn: only the block's transactions of at least
+/// the candidate's fee-per-byte are ahead of it (an equal ratio counts
+/// ahead), and the limit is the whole block's. A full block still qualifies
+/// a transaction that would displace its cheaper ones, which the additive
+/// test never does.
+#[test]
+fn the_size_test_is_the_greedy_turn() {
+    let (hi, lo) = (one(3 * F, 3, 1), one(F, 3, 2));
+    let block = block_of(4, [0; 32], &[&hi, &lo]);
+    let bound = Bound::of(&block.view()).expect("a trigger");
+    let len = hi.as_bytes().len();
+    let fixed = block.view().serialized_bytes().len() - 2 * len;
+    assert_eq!(fixed, HEADER_SIZE + 2);
+
+    // Ratio 2: `hi` (3) is ahead, `lo` (1) is not.
+    let mid = one(2 * F, 3, 3);
+    let at = fixed + len + len;
+    assert!(
+        bound.qualifies(&view(&mid), u64::from(2 * F), at),
+        "== limit"
+    );
+    assert!(
+        !bound.qualifies(&view(&mid), u64::from(2 * F), at - 1),
+        "+1 over"
+    );
+    let full = block.view().serialized_bytes().len();
+    assert!(
+        full + len > at,
+        "the additive test would refuse it at this limit"
+    );
+    // An equal ratio counts ahead; a higher one does not.
+    let equal = one(3 * F, 3, 4);
+    let top = one(4 * F, 3, 5);
+    assert!(!bound.qualifies(&view(&equal), u64::from(3 * F), fixed + len));
+    assert!(bound.qualifies(&view(&top), u64::from(4 * F), fixed + len));
+}
+
+/// DEC-376 (1), (3) — strictly higher than the cheapest, and every
+/// reference below the block.
+#[test]
+fn the_fee_and_reference_tests() {
+    let lo = one(F, 3, 1);
+    let block = block_of(4, [0; 32], &[&lo]);
+    let bound = Bound::of(&block.view()).expect("a trigger");
+    let same = one(F, 3, 2);
+    assert!(
+        !bound.qualifies(&view(&same), u64::from(F), usize::MAX),
+        "equal"
+    );
+    let better = one(F + 1, 3, 3);
+    assert!(bound.qualifies(&view(&better), u64::from(F + 1), usize::MAX));
+    let at_block = one(F + 1, 4, 4);
+    assert!(
+        !bound.qualifies(&view(&at_block), u64::from(F + 1), usize::MAX),
+        "anchored at the block itself"
+    );
+}
+
+/// DEC-376 (4) and the replay exclusion — the content class follows FR6 /
+/// FR45, a carry-forward is fixed space outside the fee bound (and makes the
+/// block complex-class), a block of carry-forwards only or a non-transaction
+/// block never triggers.
+#[test]
+fn content_class_and_replay() {
+    let lo = one(F, 3, 1);
+    let reg = registration_tx(3, 0, 2, 0x32);
+    let spend = utxo_tx(4, &[(3, 1, 40 + CX_FEE)], None, &[Ok(40)]);
+    let reg_view = TransactionView::from_bytes(reg.as_bytes()).expect("reg");
+    let spend_view = TransactionView::from_bytes(spend.as_bytes()).expect("cx");
+
+    let with_complex = tx_block(4, [0; 32], 0, |b| {
+        b.add_node_transfer(&lo).ok().expect("transfer");
+        b.add_complex_transaction(&spend).ok().expect("complex");
+    });
+    let bound = Bound::of(&with_complex.view()).expect("a trigger");
+    assert!(
+        !bound.qualifies(&reg_view, 10_000, usize::MAX),
+        "no registration"
+    );
+    assert!(bound.qualifies(&view(&one(F + 1, 3, 2)), u64::from(F + 1), usize::MAX));
+
+    let with_registration = tx_block(4, [0; 32], 0, |b| {
+        b.add_node_transfer(&lo).ok().expect("transfer");
+        b.add_registration(&reg).ok().expect("registration");
+    });
+    let bound = Bound::of(&with_registration.view()).expect("a trigger");
+    assert!(
+        !bound.qualifies(&spend_view, 10_000, usize::MAX),
+        "no complex"
+    );
+
+    let carry = utxo_tx(4, &[], None, &[Ok(10)]);
+    let with_carry = tx_block(4, [0; 32], 0, |b| {
+        b.add_complex_transaction(&carry)
+            .ok()
+            .expect("carry-forward");
+        b.add_node_transfer(&lo).ok().expect("transfer");
+    });
+    let bound = Bound::of(&with_carry.view()).expect("a trigger");
+    let len = lo.as_bytes().len();
+    let fixed = HEADER_SIZE + 2 + carry.as_bytes().len();
+    let better = one(F + 1, 3, 3);
+    assert!(
+        bound.qualifies(&view(&better), u64::from(F + 1), fixed + len),
+        "the carry-forward is fixed space; its fee never sets the bound"
+    );
+    assert!(!bound.qualifies(&view(&better), u64::from(F + 1), fixed + len - 1));
+    assert!(
+        !bound.qualifies(&reg_view, 10_000, usize::MAX),
+        "complex-class"
+    );
+
+    let only_carry = tx_block(4, [0; 32], 0, |b| {
+        b.add_complex_transaction(&carry)
+            .ok()
+            .expect("carry-forward");
+    });
+    assert!(Bound::of(&only_carry.view()).is_none(), "replay only");
+    let (_, _, blocks) = support_chain(3);
+    let config_block = blocks[1].view();
+    assert_ne!(config_block.payload_type(), PAYLOAD_TYPE_TRANSACTION);
+    assert!(
+        Bound::of(&config_block).is_none(),
+        "not a transaction block"
+    );
+}
+
+// --- The addendum ----------------------------------------------------------
+
+/// FR13 — a delivered block that joins the active chain returns the hash of
+/// the strictly higher-paying transaction it left behind; the bridge reads
+/// its bytes; once a block includes it, the read is `None`.
+#[test]
+fn a_higher_fee_transaction_left_behind_is_returned() {
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let (same, better) = (one(F, 3, 1), one(F + 1, 3, 2));
+    for tx in [&same, &better] {
+        assert_eq!(submit(&mut bc, tx.as_bytes()), O::AcceptedToMempool);
+    }
+    let b4 = block_of(4, mint.view().hash(), &[&own(F, 3, 9)]);
+    let hash = addendum(receive(&mut bc, &b4)).expect("an addendum");
+    assert_eq!(hash, hash_of(better.as_bytes()));
+    assert_eq!(
+        bc.mempool_transaction(&hash)
+            .map(|tx| tx.as_bytes().to_vec()),
+        Some(better.as_bytes().to_vec())
+    );
+    let b5 = block_of(5, b4.view().hash(), &[&better]);
+    assert!(accepted(&receive(&mut bc, &b5)));
+    assert!(bc.mempool_transaction(&hash).is_none(), "confirmed: gone");
+}
+
+/// DEC-376 — the own qualifying transaction is chosen over a higher-paying
+/// other one.
+#[test]
+fn an_own_candidate_comes_first() {
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let mine = own(F + 1, 3, 1);
+    let theirs = one(F + 50, 3, 2);
+    for tx in [&theirs, &mine] {
+        assert_eq!(submit(&mut bc, tx.as_bytes()), O::AcceptedToMempool);
+    }
+    let b4 = block_of(4, mint.view().hash(), &[&own(F, 3, 9)]);
+    assert_eq!(
+        addendum(receive(&mut bc, &b4)),
+        Some(hash_of(mine.as_bytes()))
+    );
+}
+
+/// FR13's subject is the delivered block, judged at the end of its call: a
+/// stored orphan returns nothing; the parent that promotes it is judged
+/// itself; a side block returns nothing; a block whose arrival switches the
+/// chain to it does.
+#[test]
+fn only_a_delivered_block_on_the_active_chain_triggers() {
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let better = one(10 * F, 3, 2);
+    assert_eq!(submit(&mut bc, better.as_bytes()), O::AcceptedToMempool);
+    let b4 = block_of(4, mint.view().hash(), &[&own(F, 3, 9)]);
+    let b5 = block_of(5, b4.view().hash(), &[&own(F, 4, 8)]);
+    assert_eq!(
+        receive(&mut bc, &b5),
+        ReceiveBlockOutcome::AcceptedSilently,
+        "an orphan"
+    );
+    assert_eq!(
+        addendum(receive(&mut bc, &b4)),
+        Some(hash_of(better.as_bytes())),
+        "b4 delivered, b5 promoted with it"
+    );
+
+    let (mut bc, mint) = faulty_utxo_genesis();
+    assert_eq!(submit(&mut bc, better.as_bytes()), O::AcceptedToMempool);
+    let o4 = o4_of(&bc, &mint);
+    let n4 = n4_of(&mint);
+    assert_eq!(
+        addendum(receive(&mut bc, &n4)),
+        Some(hash_of(better.as_bytes())),
+        "n4 joins the active chain"
+    );
+    assert_eq!(
+        receive(&mut bc, &o4),
+        ReceiveBlockOutcome::AcceptedSilently,
+        "the lighter o4 stays a side block"
+    );
+
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let o4 = o4_of(&bc, &mint);
+    assert_eq!(receive(&mut bc, &o4), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(submit(&mut bc, better.as_bytes()), O::AcceptedToMempool);
+    assert_eq!(
+        addendum(receive(&mut bc, &n4_of(&mint))),
+        Some(hash_of(better.as_bytes())),
+        "the switch to n4 brings it onto the active chain"
+    );
+    assert!(in_pool(&bc, better.as_bytes()), "FR13 removes nothing");
+}
+
+/// DEC-378 — support takes the call's one component: no addendum and no
+/// draw. Without support the same delivery returns the addendum.
+#[test]
+fn support_wins_and_the_stream_is_not_drawn() {
+    let extra = one(F + 5, 5, 77);
+    let (g, mut l, blocks) = support_chain(3);
+    let x = deviation_after(&g, &blocks[5], 4, 1);
+    add_ordinary(&mut l, &extra);
+    set_grace_admits(true);
+    let stream = l.redissemination.clone();
+    let outcome = receive(&mut l, &x);
+    set_grace_admits(false);
+    assert!(matches!(
+        outcome,
+        ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+    ));
+    assert!(l.redissemination == stream, "not drawn");
+
+    let (g, mut l, blocks) = support_chain(3);
+    let x = deviation_after(&g, &blocks[5], 4, 1);
+    add_ordinary(&mut l, &extra);
+    assert_eq!(
+        addendum(receive(&mut l, &x)),
+        Some(hash_of(extra.as_bytes())),
+        "no support: the addendum"
+    );
+}
+
+/// DEC-310 / DEC-377 — the choice replays from the node's seed, differs
+/// across seeds, and the stream moves only for an actual choice.
+#[test]
+fn the_choice_is_seeded_per_node() {
+    let pool: std::vec::Vec<NodeTransfer> =
+        (0..6).map(|i| one(F + 1 + i, 3, u64::from(i))).collect();
+    let run = |seed: u64| {
+        let (mut bc, mint) = faulty_utxo_genesis_seeded(seed);
+        for tx in &pool {
+            assert_eq!(submit(&mut bc, tx.as_bytes()), O::AcceptedToMempool);
+        }
+        let b4 = block_of(4, mint.view().hash(), &[&own(F, 3, 9)]);
+        addendum(receive(&mut bc, &b4)).expect("an addendum")
+    };
+    assert_eq!(run(1), run(1), "replayable from the seed");
+    let mut picks: std::vec::Vec<[u8; 32]> = (0..8).map(run).collect();
+    picks.sort_unstable();
+    picks.dedup();
+    assert!(picks.len() > 1, "nodes diverge");
+
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let stream = bc.redissemination.clone();
+    let b4 = block_of(4, mint.view().hash(), &[&own(F, 3, 9)]);
+    assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
+    assert!(bc.redissemination == stream, "no candidate, no draw");
+}

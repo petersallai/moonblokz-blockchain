@@ -679,7 +679,7 @@ fn fr59_a_store_whose_every_slot_is_corrupt_is_refused() {
         chain_config,
         5,
         node_zero,
-        0,
+        crate::test_seed(0),
     );
 
     let (outcome, _) = bc.initialize_from_storage(500);
@@ -881,7 +881,7 @@ fn a_no_usable_tree_refusal_also_stops_accepting_blocks() {
         empty_chain_config(TestChain::BUILD_LIMITS),
         5,
         node_zero,
-        0,
+        crate::test_seed(0),
     );
     let (outcome, _) = bc.initialize_from_storage(500);
     assert_eq!(

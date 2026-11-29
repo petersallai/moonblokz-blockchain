@@ -1805,6 +1805,8 @@ fn a_restore_verifies_no_registration_again() {
         "the registration restored"
     );
     let d_txs = d5.view().transactions().expect("txs").iter().count() as u32;
-    assert_eq!(counted(&TX_SIGNATURE_VERIFICATIONS) - signatures, d_txs);
+    // `d`'s transactions once forward, and once more when FR15 judges their
+    // re-added copies on the kept chain at the restore's end (DEC-371).
+    assert_eq!(counted(&TX_SIGNATURE_VERIFICATIONS) - signatures, 2 * d_txs);
     assert_eq!(g.active_branch_value, value);
 }

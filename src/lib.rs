@@ -11,8 +11,9 @@
 //! ## Replay determinism (FR62 / FR63 precondition)
 //!
 //! The module performs **no internal wall-clock reads and no internal entropy
-//! source**. Callers supply `prng_seed: u64` at construction (rooting the
-//! Xoshiro256PlusPlus PRNG hierarchy, AR11) and `now: u64` to every
+//! source**. Callers supply one `node_seed: [u8; 32]` at construction, from
+//! which every sub-seed derives (AR11, DEC-377; production seeds come from
+//! [`node_seed`]), and `now: u64` to every
 //! time-dependent state-changing method (the one-shot `process_genesis`
 //! bootstrap needs none). Identical construction inputs + identical event sequence yield
 //! identical state and outcomes across runs and across nodes (when seeded
@@ -52,6 +53,16 @@ pub use api::{
     TickOutcome, TransactionState, TxStateQueryError,
 };
 pub use approval::{SupportMessage, SupportView};
+pub use prng::node_seed;
+
+/// A test's 32-byte construction seed from a number (the tests' seeds predate
+/// DEC-377's 32-byte seed).
+#[cfg(test)]
+pub(crate) fn test_seed(n: u64) -> [u8; 32] {
+    let mut seed = [0u8; 32];
+    seed[..8].copy_from_slice(&n.to_le_bytes());
+    seed
+}
 
 #[cfg(test)]
 mod tests {

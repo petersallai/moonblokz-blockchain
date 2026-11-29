@@ -1,6 +1,9 @@
 //! Tests of `api/genesis.rs`.
 
+use super::super::genesis::dedupe_salt;
 use super::*;
+use rand_xoshiro::Xoshiro256PlusPlus;
+use rand_xoshiro::rand_core::SeedableRng;
 
 /// `init`'s field writes (`blocks` / `chain_heads` filled
 /// element-by-element through the nested tables' own `init`, the
@@ -51,7 +54,7 @@ fn init_sets_expected_defaults() {
         chain_config,
         7,
         [3u8; PUBLIC_KEY_SIZE],
-        0xDEAD_BEEF,
+        crate::test_seed(0xDEAD_BEEF),
     );
 
     let Blockchain {
@@ -60,7 +63,6 @@ fn init_sets_expected_defaults() {
         chain_config: _, // moved in as given
         local_node_id,
         node_zero_public_key,
-        prng: _, // seeded from `prng_seed`; its state is opaque by design
         lifecycle_phase,
         restart_refused,
         blocks,
@@ -78,7 +80,9 @@ fn init_sets_expected_defaults() {
         approval,
         active_open_run,
         reentry_due,
+        reevaluation_due,
         mempool,
+        redissemination,
     } = &*bc;
 
     assert_eq!(*local_node_id, 7);
@@ -108,16 +112,22 @@ fn init_sets_expected_defaults() {
     assert!(*non_conflict == NonConflictRing::new());
     assert_eq!(non_conflict.floor(), 0);
     // Story 6.5: an empty relay-dedupe cache.
-    assert!(
-        *support_dedupe
-            == SupportDedupe::new(Prng::new(0xDEAD_BEEF).derive_subseed(DEDUPE_SALT_LABEL))
-    );
+    assert!(*support_dedupe == SupportDedupe::new(dedupe_salt(&crate::test_seed(0xDEAD_BEEF))));
     // Story 6.6: no accumulator.
     assert!(approval.deviation().is_none());
     assert!(*approval == ApprovalAccumulator::new());
     // Story 6.7: no open deviation run.
     assert_eq!(*active_open_run, NO_OPEN_RUN);
     assert!(!*reentry_due);
+    assert!(!*reevaluation_due, "Story 7.5: no FR15 pass is due");
+    // DEC-377: the FR13 stream is the `redissemination` sub-seed's.
+    assert!(
+        *redissemination
+            == Xoshiro256PlusPlus::from_seed(crate::prng::derive_subseed(
+                &crate::test_seed(0xDEAD_BEEF),
+                b"redissemination"
+            ))
+    );
     assert_eq!(mempool.entry_count(), 0, "the mempool starts empty (FR59)");
     assert_eq!(mempool.byte_usage(), 0);
     assert_eq!(bc.local_node_id(), 7);
@@ -166,7 +176,7 @@ fn init_is_equivalent_to_new() {
         chain_config,
         7,
         [3u8; PUBLIC_KEY_SIZE],
-        0xDEAD_BEEF,
+        crate::test_seed(0xDEAD_BEEF),
     );
     let (crypto, storage, chain_config) = construction_backends();
     let spec = Blockchain::<
@@ -186,7 +196,7 @@ fn init_is_equivalent_to_new() {
         chain_config,
         7,
         [3u8; PUBLIC_KEY_SIZE],
-        0xDEAD_BEEF,
+        crate::test_seed(0xDEAD_BEEF),
     );
 
     let Blockchain {
@@ -195,7 +205,6 @@ fn init_is_equivalent_to_new() {
         chain_config: _,
         local_node_id,
         node_zero_public_key,
-        prng,
         lifecycle_phase,
         restart_refused,
         blocks,
@@ -213,7 +222,9 @@ fn init_is_equivalent_to_new() {
         approval,
         active_open_run,
         reentry_due,
+        reevaluation_due,
         mempool,
+        redissemination,
     } = &*built;
     let Blockchain {
         crypto: _,
@@ -221,7 +232,6 @@ fn init_is_equivalent_to_new() {
         chain_config: _,
         local_node_id: spec_local_node_id,
         node_zero_public_key: spec_node_zero_public_key,
-        prng: spec_prng,
         lifecycle_phase: spec_lifecycle_phase,
         restart_refused: spec_restart_refused,
         blocks: spec_blocks,
@@ -239,12 +249,13 @@ fn init_is_equivalent_to_new() {
         approval: spec_approval,
         active_open_run: spec_active_open_run,
         reentry_due: spec_reentry_due,
+        reevaluation_due: spec_reevaluation_due,
         mempool: spec_mempool,
+        redissemination: spec_redissemination,
     } = &spec;
 
     assert_eq!(local_node_id, spec_local_node_id);
     assert_eq!(node_zero_public_key, spec_node_zero_public_key);
-    assert!(prng == spec_prng);
     assert!(lifecycle_phase == spec_lifecycle_phase);
     assert!(restart_refused == spec_restart_refused);
     assert!(blocks == spec_blocks);
@@ -265,6 +276,8 @@ fn init_is_equivalent_to_new() {
     assert!(approval == spec_approval);
     assert_eq!(active_open_run, spec_active_open_run);
     assert_eq!(reentry_due, spec_reentry_due);
+    assert_eq!(reevaluation_due, spec_reevaluation_due);
+    assert!(redissemination == spec_redissemination);
     // The mempool has no `PartialEq`; both sides are its own in-place `init`
     // with the same sub-seed and node id, so its observable state compares.
     assert_eq!(mempool.entry_count(), spec_mempool.entry_count());
@@ -520,7 +533,7 @@ fn walking_skeleton_refuses_storage_save_failure() {
         chain_config,
         0,
         node_zero,
-        0,
+        crate::test_seed(0),
     );
 
     let outcome = bc.process_genesis(1_000_000_000, &BASE_CONFIG_CONTENT);
@@ -562,7 +575,15 @@ fn walking_skeleton_refuses_uninitialized_storage() {
     let chain_config = empty_chain_config(TestChain::BUILD_LIMITS);
     let node_zero = *crypto.public_key().serialize();
     let mut bc_slot = core::mem::MaybeUninit::<TestChain>::uninit();
-    let bc = TestChain::init(&mut bc_slot, crypto, storage, chain_config, 0, node_zero, 0);
+    let bc = TestChain::init(
+        &mut bc_slot,
+        crypto,
+        storage,
+        chain_config,
+        0,
+        node_zero,
+        crate::test_seed(0),
+    );
 
     let outcome = bc.process_genesis(1_000_000_000, &BASE_CONFIG_CONTENT);
 
@@ -592,7 +613,15 @@ fn genesis_refuses_a_key_that_is_not_the_node_zero_anchor() {
     let anchor = *other.public_key().serialize();
     assert_ne!(&anchor, crypto.public_key().serialize());
     let mut bc_slot = core::mem::MaybeUninit::<TestChain>::uninit();
-    let bc = TestChain::init(&mut bc_slot, crypto, storage, chain_config, 0, anchor, 0);
+    let bc = TestChain::init(
+        &mut bc_slot,
+        crypto,
+        storage,
+        chain_config,
+        0,
+        anchor,
+        crate::test_seed(0),
+    );
 
     let outcome = bc.process_genesis(1_000_000_000, &BASE_CONFIG_CONTENT);
 
@@ -620,7 +649,15 @@ fn genesis_checks_the_key_before_probing_storage() {
     let storage = MemoryBackend::<{ 8 * MAX_BLOCK_SIZE + 8000 }>::new();
     let chain_config = empty_chain_config(TestChain::BUILD_LIMITS);
     let mut bc_slot = core::mem::MaybeUninit::<TestChain>::uninit();
-    let bc = TestChain::init(&mut bc_slot, crypto, storage, chain_config, 0, anchor, 0);
+    let bc = TestChain::init(
+        &mut bc_slot,
+        crypto,
+        storage,
+        chain_config,
+        0,
+        anchor,
+        crate::test_seed(0),
+    );
 
     let outcome = bc.process_genesis(1_000_000_000, &BASE_CONFIG_CONTENT);
 

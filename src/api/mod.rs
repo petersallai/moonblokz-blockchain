@@ -7,12 +7,12 @@
 //!
 //! Story 1.3 scope: trait seams (`CryptoTrait`/`StorageTrait`/
 //! `ChainConfigTrait`), construction-time init parameters
-//! (`local_node_id`/`node_zero_public_key`/`prng_seed`), and the
+//! (`local_node_id`/`node_zero_public_key`/`node_seed`), and the
 //! Xoshiro-rooted replay seam. The full 18-method method set and outcome
 //! enums arrive in Story 1.4+ per architecture §3.1–§3.6.
 //!
 //! Replay determinism — the module performs **no internal wall-clock reads
-//! and no internal entropy source**. Callers supply `prng_seed: u64` at
+//! and no internal entropy source**. Callers supply `node_seed: [u8; 32]` at
 //! construction and `now: u64` to every time-dependent state-changing method
 //! (forthcoming); the one-shot `process_genesis` bootstrap schedules nothing and
 //! takes no timestamp. The same construction inputs + the same event sequence
@@ -52,7 +52,6 @@ use crate::chain_heads::ChainHeadsTable;
 use crate::intake::classify_block;
 use crate::lifecycle::is_legal_transition;
 use crate::node_info::{NodeInfoState, SEED_SOURCE_RELEASED};
-use crate::prng::Prng;
 use crate::snake_chain::{
     TailBinding, TailObligation, TailUnreadable, classify_tail_drop, is_replay_bearing,
     tail_drop_binding,
@@ -62,6 +61,7 @@ use crate::staged_validation::{
     verify_signature_bytes,
 };
 use crate::uninit::field_slot;
+use rand_xoshiro::Xoshiro256PlusPlus;
 
 // `LifecyclePhase` is owned by `lifecycle.rs` (architecture §4.2) and
 // re-exported here so the crate's public surface (`api::LifecyclePhase`, and in
@@ -81,6 +81,7 @@ mod genesis;
 mod mempool_drive;
 mod outcomes;
 mod proposer;
+mod redissemination;
 mod restart;
 mod step;
 mod support;
@@ -577,6 +578,11 @@ struct BlockDerivation {
     /// The `block_sequence` of the UTXO input a failure names (amount,
     /// signature, resolution): what intake's outcome reads (RD1, RD4.3).
     failed_utxo_ref: u32,
+    /// Per transaction, reset by each `apply_transaction`: its signature phase
+    /// completed with every signer key known, so every signature was verified
+    /// (or already known valid). A report to intake and FR15, which store it
+    /// in the entry's verified bit (DEC-374); block derivation ignores it.
+    signatures_verified: bool,
 }
 
 /// The FR3 candidate chain-config preload verdict — see
@@ -640,7 +646,6 @@ pub struct Blockchain<
     // FR67 / FR69 / AR11 immutable construction inputs.
     local_node_id: u32,
     node_zero_public_key: [u8; PUBLIC_KEY_SIZE],
-    prng: Prng,
 
     // FR1–FR4 lifecycle state. Default `Collecting`; transitions to
     // `Processing` then `Ready` land in Story 5.1–5.4.
@@ -765,11 +770,20 @@ pub struct Blockchain<
     // no verdict; the root re-enters collecting at the end of its call, never
     // from inside the step or a switch. 1 B.
     reentry_due: bool,
+    // FR15 (Story 7.5, DEC-371): FR32 step (3) ran in this call, so the root
+    // re-judges every Deferred mempool entry once, before support and FR13.
+    // Set by `expire_mempool`, cleared by a re-entry to collecting. 1 B.
+    reevaluation_due: bool,
     // FR30 / FR31 (Story 7.3, DEC-351): the mempool, owned here and changed
     // only by this crate — intake's add (FR31), FR32's reconciliation (Story
-    // 7.4); built in place with the node's `b"mempool"` sub-seed (DEC-090,
-    // DEC-201). Its capacities are build generics (AR9, DEC-088).
+    // 7.4), FR15's re-evaluation (Story 7.5); built in place with the node's
+    // `mempool` sub-seed (DEC-090, DEC-377). Its capacities are build generics
+    // (AR9, DEC-088).
     mempool: Mempool<MEMPOOL_COMPACT_BYTES, MEMPOOL_MAX_ENTRIES>,
+    // FR13 (Story 7.5, DEC-310, DEC-377): the re-dissemination stream, seeded
+    // with the node's `redissemination` sub-seed; drawn only for an actual
+    // choice (DEC-376), never reseeded (a re-entry included). 32 B.
+    redissemination: Xoshiro256PlusPlus,
     // No completeness horizon (Story 6.14 D6, DEC-211, withdrawing DEC-167):
     // a balance entry is a snapshot of its node at its position, so the undo
     // of a seed is identity on the values, and every state below it follows

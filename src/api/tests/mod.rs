@@ -39,6 +39,7 @@ mod intake;
 mod late_hold;
 mod mempool_drive;
 mod proposer;
+mod redissemination;
 mod restart;
 mod rules;
 mod support;
@@ -527,7 +528,7 @@ fn new_chain(
         chain_config,
         local_node_id,
         node_zero,
-        prng_seed,
+        crate::test_seed(prng_seed),
     );
     // SAFETY: `init` returned, so every field of `bc_slot` is initialized.
     unsafe { bc_slot.assume_init() }

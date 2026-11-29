@@ -849,6 +849,8 @@ pub(crate) mod test_seams {
         /// Block reads of the FR6 window duplicate scan on this test thread
         /// (Story 7.3 AC8: a non-transaction block costs none).
         pub(crate) static DUPLICATE_SCAN_READS: Cell<u32> = const { Cell::new(0) };
+        /// FR15 passes on this test thread (Story 7.5 DEC-371: one per call).
+        pub(crate) static FR15_PASSES: Cell<u32> = const { Cell::new(0) };
     }
 
     /// The evidence payload room under this thread's cap.

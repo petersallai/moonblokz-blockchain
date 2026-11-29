@@ -391,7 +391,15 @@ mod tests {
         let node_zero = *c.public_key().serialize();
         let storage = MemoryBackend::<{ 8 * MAX_BLOCK_SIZE + 8000 }>::new();
         let mut bc_slot = core::mem::MaybeUninit::<TestChain>::uninit();
-        TestChain::init(&mut bc_slot, c, storage, chain_config, 5, node_zero, 0);
+        TestChain::init(
+            &mut bc_slot,
+            c,
+            storage,
+            chain_config,
+            5,
+            node_zero,
+            crate::test_seed(0),
+        );
         // SAFETY: `init` returned, so every field of `bc_slot` is initialized.
         unsafe { bc_slot.assume_init() }
     }
@@ -674,7 +682,7 @@ mod tests {
             chain_config_module(Some(&BASE_CONFIG_CONTENT)),
             5,
             node_zero,
-            0,
+            crate::test_seed(0),
         );
         let block = node_transfer_block(5, 3, 4, 7);
         let (outcome, _) = bc.receive_block(block.view(), 0);

@@ -481,7 +481,7 @@ fn a_transaction_must_fit_a_block() {
 fn an_arrival_the_eviction_draw_picks_is_rejected() {
     let (_, mut l, _) = support_chain(3);
     let mut rejected = 0;
-    for comment in 0..40u64 {
+    for comment in 0..120u64 {
         let t = zero_transfer(5, 1, comment);
         let before = l.mempool.entry_count();
         match submit(&mut l, t.as_bytes()) {

@@ -23,7 +23,15 @@ pub(super) fn new_test_chain() -> TestChain {
     let chain_config = locked_chain_config(&crypto, TestChain::BUILD_LIMITS);
     let node_zero = *crypto.public_key().serialize();
     let mut bc_slot = core::mem::MaybeUninit::<TestChain>::uninit();
-    TestChain::init(&mut bc_slot, crypto, storage, chain_config, 5, node_zero, 0);
+    TestChain::init(
+        &mut bc_slot,
+        crypto,
+        storage,
+        chain_config,
+        5,
+        node_zero,
+        crate::test_seed(0),
+    );
     // SAFETY: `init` returned, so every field of `bc_slot` is initialized.
     unsafe { bc_slot.assume_init() }
 }
@@ -244,7 +252,15 @@ pub(super) fn new_w6_chain() -> W6Chain {
         .expect("the W6 configuration is accepted content");
     let node_zero = *crypto.public_key().serialize();
     let mut slot = core::mem::MaybeUninit::uninit();
-    Blockchain::init(&mut slot, crypto, storage, chain_config, 5, node_zero, 0);
+    Blockchain::init(
+        &mut slot,
+        crypto,
+        storage,
+        chain_config,
+        5,
+        node_zero,
+        crate::test_seed(0),
+    );
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     unsafe { slot.assume_init() }
 }
@@ -257,7 +273,15 @@ pub(super) fn new_unconfigured_w6_chain() -> W6Chain {
     let chain_config = empty_chain_config(W6Chain::BUILD_LIMITS);
     let node_zero = *crypto.public_key().serialize();
     let mut slot = core::mem::MaybeUninit::uninit();
-    Blockchain::init(&mut slot, crypto, storage, chain_config, 5, node_zero, 0);
+    Blockchain::init(
+        &mut slot,
+        crypto,
+        storage,
+        chain_config,
+        5,
+        node_zero,
+        crate::test_seed(0),
+    );
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     unsafe { slot.assume_init() }
 }
@@ -516,7 +540,15 @@ pub(super) fn test_chain_on(builder: &mut ChainConfigPayloadBuilder) -> TestChai
         .expect("the override set is accepted content");
     let node_zero = *crypto.public_key().serialize();
     let mut bc_slot = core::mem::MaybeUninit::<TestChain>::uninit();
-    TestChain::init(&mut bc_slot, crypto, storage, chain_config, 5, node_zero, 0);
+    TestChain::init(
+        &mut bc_slot,
+        crypto,
+        storage,
+        chain_config,
+        5,
+        node_zero,
+        crate::test_seed(0),
+    );
     // SAFETY: `init` returned, so every field of `bc_slot` is initialized.
     unsafe { bc_slot.assume_init() }
 }
@@ -995,7 +1027,7 @@ pub(super) fn ready_genesis_w6() -> (Chain16<W6Storage>, Block, Block) {
         chain_config,
         0,
         node_zero,
-        0,
+        crate::test_seed(0),
     );
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     let mut bc = unsafe { slot.assume_init() };
@@ -1254,6 +1286,11 @@ impl StorageTrait for FaultyStorage {
 
 /// [`utxo_genesis`] on a [`FaultyStorage`] whose faults are disarmed.
 pub(super) fn faulty_utxo_genesis() -> (Chain16<FaultyStorage>, Block) {
+    faulty_utxo_genesis_seeded(0)
+}
+
+/// [`faulty_utxo_genesis`] on the construction seed `test_seed(seed)`.
+pub(super) fn faulty_utxo_genesis_seeded(seed: u64) -> (Chain16<FaultyStorage>, Block) {
     let crypto = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("key");
     let chain_config = empty_chain_config(TestChain::BUILD_LIMITS);
     let node_zero = *crypto.public_key().serialize();
@@ -1263,7 +1300,15 @@ pub(super) fn faulty_utxo_genesis() -> (Chain16<FaultyStorage>, Block) {
         fail_saves: false,
     };
     let mut slot = core::mem::MaybeUninit::<Chain16<FaultyStorage>>::uninit();
-    Chain16::<FaultyStorage>::init(&mut slot, crypto, storage, chain_config, 0, node_zero, 0);
+    Chain16::<FaultyStorage>::init(
+        &mut slot,
+        crypto,
+        storage,
+        chain_config,
+        0,
+        node_zero,
+        crate::test_seed(seed),
+    );
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     let mut bc = unsafe { slot.assume_init() };
     let genesis = bc
@@ -1647,7 +1692,15 @@ pub(super) fn faulty_genesis(w: u32) -> (Chain16<FaultyStorage>, Block) {
         fail_saves: false,
     };
     let mut slot = core::mem::MaybeUninit::<Chain16<FaultyStorage>>::uninit();
-    Chain16::<FaultyStorage>::init(&mut slot, crypto, storage, chain_config, 0, node_zero, 0);
+    Chain16::<FaultyStorage>::init(
+        &mut slot,
+        crypto,
+        storage,
+        chain_config,
+        0,
+        node_zero,
+        crate::test_seed(0),
+    );
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     let mut bc = unsafe { slot.assume_init() };
     let genesis = bc
@@ -1876,7 +1929,7 @@ pub(super) fn local_node<S: StorageTrait>(local: u32, storage: S) -> Chain16<S> 
         empty_chain_config(TestChain::BUILD_LIMITS),
         local,
         node_zero,
-        0,
+        crate::test_seed(0),
     );
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     unsafe { slot.assume_init() }
@@ -2313,7 +2366,15 @@ pub(super) fn failing_genesis(w: u32) -> (Chain16<FailingReadStorage>, Block) {
         reads: core::cell::Cell::new(0),
     };
     let mut slot = core::mem::MaybeUninit::<Chain16<FailingReadStorage>>::uninit();
-    Chain16::<FailingReadStorage>::init(&mut slot, crypto, storage, chain_config, 0, node_zero, 0);
+    Chain16::<FailingReadStorage>::init(
+        &mut slot,
+        crypto,
+        storage,
+        chain_config,
+        0,
+        node_zero,
+        crate::test_seed(0),
+    );
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     let mut bc = unsafe { slot.assume_init() };
     let genesis = bc
