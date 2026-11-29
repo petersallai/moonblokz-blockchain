@@ -182,7 +182,10 @@ impl<
     /// registration whose slot the block filled, a balance the block spent.
     /// One that FR14 would not accept now is marked Deferred (DEC-366's
     /// pattern; FR15 may promote it again) and the choice is drawn again among
-    /// the rest (DEC-382), until a valid one is found or none qualifies. Each
+    /// the rest (DEC-382), until a valid one is found or none qualifies; a
+    /// dry-run that verified every signature sets the entry's verified bit
+    /// either way (DEC-374), so no signature is verified twice per ancestry.
+    /// Each
     /// refused entry leaves the candidates, so the retries cost at most one
     /// dry-run per entry a block invalidated, once: they cannot be used to
     /// silence FR13, nor can the node's own invalid entries shadow valid ones.
@@ -213,12 +216,20 @@ impl<
                     Some(bytes.len())
                 })?;
             let chosen = TransactionView::from_bytes(&copy[..len])?;
-            if self.judge_on_chain(&chosen, next, false).outcome == O::AcceptedToMempool {
+            let judgment = self.judge_on_chain(&chosen, next, false);
+            let bytes = chosen.as_bytes();
+            // DEC-374: keep the dry-run's report, so that an entry whose bit a
+            // switch cleared (DEC-367) is verified once per ancestry, not at
+            // every later choice and again in its block.
+            if judgment.signatures_verified {
+                self.mempool
+                    .mark_verified_where(|entry| entry.as_bytes() == bytes);
+            }
+            if judgment.outcome == O::AcceptedToMempool {
                 return Some(chosen.hash());
             }
             // The chosen entry was ordinary, so the mark always lands and the
             // candidates shrink: the loop ends within the pool's size.
-            let bytes = chosen.as_bytes();
             if self.mempool.defer_where(|entry| entry.as_bytes() == bytes) == 0 {
                 return None;
             }

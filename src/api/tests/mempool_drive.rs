@@ -219,8 +219,13 @@ fn a_switch_re_adds_the_undone_block_and_clears_every_verified_bit() {
     assert!(is_verified(&bc, t.as_bytes()));
 
     let n4 = n4_of(&mint);
+    let mut chosen = None;
     for chain in [&mut bc, &mut replica] {
-        assert!(accepted(&receive(chain, &n4)));
+        let outcome = receive(chain, &n4);
+        assert!(accepted(&outcome));
+        if let ReceiveBlockOutcome::AcceptedAndSendReDisseminatedTx(hash) = outcome {
+            chosen.get_or_insert(hash);
+        }
         assert_eq!(head_of(chain), (4, n4.view().hash()), "switched");
     }
     let o4_tx = spend_of_mint(&[Ok(60)]);
@@ -236,8 +241,15 @@ fn a_switch_re_adds_the_undone_block_and_clears_every_verified_bit() {
             in_pool(&bc, survivor) && !is_deferred(&bc, survivor),
             "ordinary"
         );
-        assert!(!is_verified(&bc, survivor), "the bit cleared");
+        // Every bit cleared at the undo; FR13's dry-run of the one it chose
+        // on n4 verified it again and kept the report (DEC-374).
+        assert_eq!(
+            is_verified(&bc, survivor),
+            chosen == Some(hash_of(survivor)),
+            "cleared, unless FR13 chose and verified it"
+        );
     }
+    assert!(chosen.is_some(), "FR13 chose one of the survivors");
     assert_eq!(bc.mempool.entry_count(), 3);
     let entries: std::vec::Vec<_> = bc.mempool.entries_iter().collect();
     for (i, x) in entries.iter().enumerate() {

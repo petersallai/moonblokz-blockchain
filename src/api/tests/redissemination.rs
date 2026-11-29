@@ -491,3 +491,45 @@ fn refused_candidates_give_way_in_the_same_call() {
         );
     }
 }
+
+/// DEC-374 — after a switch clears every verified bit, an ordinary entry FR13
+/// chooses is verified by its dry-run once, and that report is kept: the
+/// block that includes it verifies nothing more.
+#[test]
+fn the_chosen_candidates_verification_is_kept() {
+    use crate::approval::test_seams::counted;
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let o4 = o4_of(&bc, &mint);
+    assert_eq!(receive(&mut bc, &o4), ReceiveBlockOutcome::AcceptedSilently);
+    let better = one(10 * F, 3, 2);
+    assert_eq!(submit(&mut bc, better.as_bytes()), O::AcceptedToMempool);
+    assert!(bc.mempool.verified_by_hash(&hash_of(better.as_bytes())));
+
+    let n4 = n4_of(&mint);
+    assert_eq!(
+        addendum(receive(&mut bc, &n4)),
+        Some(hash_of(better.as_bytes())),
+        "the switch to n4 cleared its bit; FR13 chose it"
+    );
+    assert!(
+        bc.mempool.verified_by_hash(&hash_of(better.as_bytes())),
+        "the dry-run's verification is kept"
+    );
+
+    let n5 = real_on(
+        &bc,
+        &tx_block(5, n4.view().hash(), 0, |b| {
+            b.add_node_transfer(&better).ok().expect("transfer");
+        }),
+        0,
+        1,
+    );
+    let before = counted(&TX_SIGNATURE_VERIFICATIONS);
+    assert!(accepted(&receive(&mut bc, &n5)));
+    assert_eq!(head_of(&bc).0, 5);
+    assert_eq!(
+        counted(&TX_SIGNATURE_VERIFICATIONS) - before,
+        0,
+        "verified once on this ancestry"
+    );
+}
