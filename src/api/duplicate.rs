@@ -96,6 +96,19 @@ pub(super) fn same_key(a: &TransactionView<'_>, b: &TransactionView<'_>) -> bool
             })
 }
 
+/// The FR32 step (2) relation (DEC-362): whether including `included`
+/// makes FR14 answer Already-confirmed for the mempool `entry` — `same_key`,
+/// except that a registration matches by `new_public_key` alone, whichever
+/// sponsor: once the key is registered no registration of it can be included
+/// on this chain (DEC-352), so a copy under another sponsor (DEC-358) leaves
+/// too.
+pub(super) fn confirms(included: &TransactionView<'_>, entry: &TransactionView<'_>) -> bool {
+    match (included.as_registration(), entry.as_registration()) {
+        (Some(x), Some(y)) => x.new_public_key() == y.new_public_key(),
+        _ => same_key(included, entry),
+    }
+}
+
 impl<
     Crypto: CryptoTrait,
     Storage: StorageTrait,

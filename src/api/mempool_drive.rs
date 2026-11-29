@@ -1,0 +1,167 @@
+//! The FR32 mempool drive (Story 7.4; DEC-362..367): the three mutations the
+//! per-block step and its inverse issue to the mempool, and their rules.
+//!
+//! - Step (2), [`Blockchain::confirm_in_mempool`]: at the end of
+//!   `commit_block`, every entry FR14 would now answer Already-confirmed for
+//!   leaves (DEC-362), and an entry spending a UTXO input the block spent
+//!   becomes Deferred (DEC-366).
+//! - Step (1), [`Blockchain::readd_to_mempool`]: at the end of
+//!   `undo_committed_block`, every verified bit clears (DEC-364) and the
+//!   block's transactions return as Deferred, unverified entries (DEC-309).
+//! - Step (3), [`Blockchain::expire_mempool`]: once per completion — after
+//!   each promoted head extension (Trigger A: the bound only rises, so this
+//!   equals once at its end), a switch's commit, a restore that kept the chain
+//!   (DEC-365) — every entry the next block could not include for its window
+//!   leaves (DEC-363).
+//!
+//! The block's view is in scope at each site, so nothing is read again
+//! (DEC-136), and every call sits after the last fallible operation of its
+//! half: a mempool call never fails the step. Nothing is journaled across a
+//! failed switch: FR33 evictions and same-key variant swaps stand (DEC-365).
+
+use super::duplicate::{confirms, same_key};
+use super::step::{anchor_outside, transaction_fee, utxo_outside};
+use super::*;
+use moonblokz_chain_types::TransactionBlockPayloadView;
+
+/// DEC-363: whether a block `s` could not include `tx` for its window — an
+/// anchor (a transfer's, a registration's, any balance input's) below
+/// `s − W`, or a UTXO input `W` or more below `s` — the step's own two rules
+/// ([`Blockchain::anchor_below_window`], [`Blockchain::locate_utxo_source`]).
+/// For `s = h + 1` this is the KB's "anchor `< S_tail` / UTXO `≤ S_tail`" in
+/// every reachable Ready state: once matured, the window stays exactly `W`
+/// (DEC-154 / DEC-209 admit no switch to a shorter tip), and before that both
+/// bounds are 0.
+pub(super) fn expired(tx: &TransactionView<'_>, s: u32, w: u32) -> bool {
+    if let Some(nt) = tx.as_node_transfer() {
+        return anchor_outside(nt.anchor_sequence(), s, w);
+    }
+    if let Some(reg) = tx.as_registration() {
+        return anchor_outside(reg.anchor_sequence(), s, w);
+    }
+    tx.as_complex().is_some_and(|cx| {
+        cx.inputs().any(|input| {
+            input
+                .as_balance()
+                .is_some_and(|bi| anchor_outside(bi.anchor_sequence(), s, w))
+                || input
+                    .as_utxo()
+                    .is_some_and(|ui| utxo_outside(ui.block_sequence(), s, w))
+        })
+    })
+}
+
+/// DEC-366: whether `entry` spends a UTXO output one of `txs` spends — the
+/// same `(block_sequence, output_index)` — so that FR14 now answers Deferred
+/// for it (DEC-353: a spent input).
+fn shares_utxo_input(entry: &TransactionView<'_>, txs: &TransactionBlockPayloadView<'_>) -> bool {
+    let Some(cx) = entry.as_complex() else {
+        return false;
+    };
+    cx.inputs().filter_map(|input| input.as_utxo()).any(|mine| {
+        txs.iter().any(|tx| {
+            tx.as_complex().is_some_and(|spent| {
+                spent
+                    .inputs()
+                    .filter_map(|input| input.as_utxo())
+                    .any(|theirs| {
+                        theirs.block_sequence() == mine.block_sequence()
+                            && theirs.output_index() == mine.output_index()
+                    })
+            })
+        })
+    })
+}
+
+/// Whether any transaction of `txs` has a UTXO input.
+fn spends_utxo(txs: &TransactionBlockPayloadView<'_>) -> bool {
+    txs.iter().any(|tx| {
+        tx.as_complex()
+            .is_some_and(|cx| cx.inputs().any(|input| input.as_utxo().is_some()))
+    })
+}
+
+impl<
+    Crypto: CryptoTrait,
+    Storage: StorageTrait,
+    Config: ChainConfigTrait,
+    const MAX_NODES: usize,
+    const SNAKE_CHAIN_LENGTH_MAX: u32,
+    const MAX_BLOCKS: usize,
+    const MAX_BRANCH_COUNT: usize,
+    const AVAILABLE_UTXO_BYTES: usize,
+    const MEMPOOL_COMPACT_BYTES: usize,
+    const MEMPOOL_MAX_ENTRIES: usize,
+>
+    Blockchain<
+        Crypto,
+        Storage,
+        Config,
+        MAX_NODES,
+        SNAKE_CHAIN_LENGTH_MAX,
+        MAX_BLOCKS,
+        MAX_BRANCH_COUNT,
+        AVAILABLE_UTXO_BYTES,
+        MEMPOOL_COMPACT_BYTES,
+        MEMPOOL_MAX_ENTRIES,
+    >
+{
+    /// FR32 step (2) for the block `view` just committed: removes every entry
+    /// one of its transactions confirms (DEC-362), then marks Deferred every
+    /// entry spending a UTXO input the block spent (DEC-366) — its exact twin
+    /// already left by the key. In the FR3 pass the mempool is empty.
+    pub(super) fn confirm_in_mempool(&mut self, view: &BlockView<'_>) {
+        let Some(txs) = view.transactions() else {
+            return;
+        };
+        self.mempool
+            .remove_where(|entry| txs.iter().any(|tx| confirms(&tx, entry)));
+        if spends_utxo(&txs) {
+            self.mempool
+                .defer_where(|entry| shares_utxo_input(entry, &txs));
+        }
+    }
+
+    /// FR32 step (1) for the block `view` just undone: the keys the entries
+    /// were verified against may now differ, so every verified bit clears
+    /// (DEC-364); then each transaction of the block but a zero-input
+    /// carry-forward returns as a Deferred, unverified entry, subject to FR33
+    /// (DEC-309) — a refusal is a capacity outcome, not an error. One whose
+    /// key the pool already holds is skipped (DEC-370): step (2) removed every
+    /// same-key entry when the block joined, but intake admits a transaction
+    /// already on the chain as Deferred when its scan read fails (DEC-350).
+    pub(super) fn readd_to_mempool(&mut self, view: &BlockView<'_>) {
+        self.mempool.clear_verified();
+        let Some(txs) = view.transactions() else {
+            return;
+        };
+        for tx in txs.iter() {
+            if tx.as_complex().is_some_and(|cx| cx.input_count() == 0)
+                || self
+                    .mempool
+                    .entries_iter()
+                    .any(|entry| same_key(&entry, &tx))
+            {
+                continue;
+            }
+            let fee = transaction_fee(&tx, false);
+            let _ = self.mempool.try_add(tx, fee, true, false);
+        }
+    }
+
+    /// FR32 step (3): removes every entry the next block `h + 1` could not
+    /// include for its window (DEC-363), once per completion (DEC-365).
+    /// Without a configuration nothing expires.
+    pub(super) fn expire_mempool(&mut self) {
+        let (Some(w), Some(h)) = (
+            self.active_chain_length(),
+            self.blocks
+                .get(self.active_chain_head_idx)
+                .map(|entry| entry.sequence()),
+        ) else {
+            return;
+        };
+        let s = h.saturating_add(1);
+        self.mempool.remove_where(|entry| expired(entry, s, w));
+    }
+}

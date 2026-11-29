@@ -109,7 +109,9 @@ impl<
             settled => return settled,
         };
         let fee = transaction_fee(&tx, false);
-        match self.mempool.try_add(tx, fee, is_deferred) {
+        // DEC-364: an Accepted transaction's signatures were verified at the
+        // head; a Deferred one is never treated as verified.
+        match self.mempool.try_add(tx, fee, is_deferred, !is_deferred) {
             AddResult::Admitted if is_deferred => O::Deferred,
             AddResult::Admitted => O::AcceptedToMempool,
             AddResult::Rejected => O::Rejected,
