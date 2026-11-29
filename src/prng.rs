@@ -4,9 +4,10 @@
 //! derives every sub-seed it manages from it, then keeps none of the root:
 //! each consumer owns its own stream, so a draw on one never moves another
 //! (DEC-310). The same seed replays a run, which test environments need; a
-//! node need not repeat its seed across restarts. In production the seed is a
-//! per-node secret, fresh at each boot ([`node_seed`]), so nodes diverge and
-//! nobody outside can predict a node's draws or its relay-dedupe salt
+//! node need not repeat its seed across restarts. In production the board
+//! supplies it, through the node runtime, as a per-node secret fresh at each
+//! boot — which entropy is good is the hardware's question — so nodes diverge
+//! and nobody outside can predict a node's draws or its relay-dedupe salt
 //! (DEC-230).
 //!
 //! Every sub-seed is `SHA-256("MoonBlokz/subseed/v1" ‖ node_seed ‖ label)`:
@@ -22,12 +23,9 @@
 //! event (Epic 11's log sink) must carry a fingerprint only.
 
 use moonblokz_chain_types::calculate_hash;
-use moonblokz_crypto::PRIVATE_KEY_SIZE;
 
 /// The sub-seed domain, `SHA-256(SUBSEED_DOMAIN ‖ node_seed ‖ label)`.
 const SUBSEED_DOMAIN: &[u8] = b"MoonBlokz/subseed/v1";
-/// The production node-seed domain, see [`node_seed`].
-const NODE_SEED_DOMAIN: &[u8] = b"MoonBlokz/node-seed/v1";
 /// The longest label a sub-seed takes (`redissemination` is 15 bytes). Every
 /// label constant asserts it at compile time, so [`derive_subseed`]'s check
 /// cannot fire.
@@ -49,21 +47,6 @@ pub(crate) fn derive_subseed(node_seed: &[u8; 32], label: &[u8]) -> [u8; 32] {
     rest[..32].copy_from_slice(node_seed);
     rest[32..32 + label.len()].copy_from_slice(label);
     calculate_hash(&preimage[..SUBSEED_DOMAIN.len() + 32 + label.len()])
-}
-
-/// A production node's construction seed (DEC-377):
-/// `SHA-256("MoonBlokz/node-seed/v1" ‖ private_key ‖ entropy)`. The key gives
-/// secrecy and per-node difference even where the hardware entropy (the
-/// RP2040's ring oscillator) is weak; the entropy makes the seed fresh at each
-/// boot. Neither carries the guarantee alone. Test environments pass a known
-/// seed to [`crate::Blockchain::init`] instead, which is what replays a run.
-pub fn node_seed(private_key: &[u8; PRIVATE_KEY_SIZE], entropy: &[u8; 32]) -> [u8; 32] {
-    let mut preimage = [0u8; NODE_SEED_DOMAIN.len() + PRIVATE_KEY_SIZE + 32];
-    let (domain, rest) = preimage.split_at_mut(NODE_SEED_DOMAIN.len());
-    domain.copy_from_slice(NODE_SEED_DOMAIN);
-    rest[..PRIVATE_KEY_SIZE].copy_from_slice(private_key);
-    rest[PRIVATE_KEY_SIZE..].copy_from_slice(entropy);
-    calculate_hash(&preimage)
 }
 
 #[cfg(test)]
@@ -99,14 +82,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_node_seed_is_pinned() {
-        assert_eq!(
-            &hex(&node_seed(&[0x11; PRIVATE_KEY_SIZE], &[0x22; 32])),
-            b"66df20a46953774e2611f84ee6fbe625ac1a3b7d11871ce692f8dbd31a7b6c3a"
-        );
-    }
-
     /// The labels of one seed give pairwise different sub-seeds; the same
     /// seed and label always give the same one.
     #[test]
@@ -118,14 +93,5 @@ mod tests {
         assert!(m != d && d != r && m != r);
         assert_eq!(m, derive_subseed(&seed, b"mempool"));
         assert_ne!(m, derive_subseed(&[8u8; 32], b"mempool"));
-    }
-
-    /// Either input changes the node seed.
-    #[test]
-    fn the_key_and_the_entropy_both_count() {
-        let base = node_seed(&[1; PRIVATE_KEY_SIZE], &[2; 32]);
-        assert_ne!(base, node_seed(&[3; PRIVATE_KEY_SIZE], &[2; 32]));
-        assert_ne!(base, node_seed(&[1; PRIVATE_KEY_SIZE], &[4; 32]));
-        assert_eq!(base, node_seed(&[1; PRIVATE_KEY_SIZE], &[2; 32]));
     }
 }
