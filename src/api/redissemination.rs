@@ -5,7 +5,7 @@
 //! ordinary transaction, a mempool transaction the block's creator could have
 //! selected over its cheapest one — by fee-per-byte, room, UTXO outputs,
 //! references and content class (DEC-376, DEC-380), and still valid now
-//! (DEC-379) — is assumed under-disseminated: one is returned by its hash for
+//! (DEC-379, DEC-382) — is assumed under-disseminated: one is returned by its hash for
 //! the radio layer to send again. The choice draws from the
 //! node's own seeded stream, so nodes diverge while each replays from its seed.
 //! Mandatory replay content (zero-input carry-forwards, FR51) is never a
@@ -180,9 +180,13 @@ impl<
     /// qualifies. The chosen one is dry-run on the post-state (DEC-379): an
     /// ordinary entry was admissible, not necessarily valid now (DEC-367) — a
     /// registration whose slot the block filled, a balance the block spent.
-    /// One that FR14 would not accept now yields no addendum and is marked
-    /// Deferred (DEC-366's pattern; FR15 may promote it again). The block's
-    /// view is the caller's: no read (DEC-136).
+    /// One that FR14 would not accept now is marked Deferred (DEC-366's
+    /// pattern; FR15 may promote it again) and the choice is drawn again among
+    /// the rest (DEC-382), until a valid one is found or none qualifies. Each
+    /// refused entry leaves the candidates, so the retries cost at most one
+    /// dry-run per entry a block invalidated, once: they cannot be used to
+    /// silence FR13, nor can the node's own invalid entries shadow valid ones.
+    /// The block's view is the caller's: no read (DEC-136).
     #[inline(never)]
     pub(super) fn choose_redissemination(&mut self, block: &BlockView<'_>) -> Option<[u8; 32]> {
         let bound = Bound::of(block)?;
@@ -193,26 +197,31 @@ impl<
         let next = self.next_block().ok()?;
         let limit = self.enforceable_block_size_limit() as usize;
         let max_outputs = usize::from(self.enforceable_max_utxo_outputs());
-        let stream = &mut self.redissemination;
         // The chosen bytes are copied: the dry-run takes `&mut self`.
         let mut copy = [0u8; MAX_TRANSACTION_SIZE];
-        let len = self
-            .mempool
-            .choose_eligible(
-                |candidate, fee| bound.qualifies(candidate, fee, limit, max_outputs),
-                || stream.next_u64(),
-            )
-            .and_then(|tx| {
-                let bytes = tx.as_bytes();
-                copy.get_mut(..bytes.len())?.copy_from_slice(bytes);
-                Some(bytes.len())
-            })?;
-        let chosen = TransactionView::from_bytes(&copy[..len])?;
-        if self.judge_on_chain(&chosen, next, false).outcome == O::AcceptedToMempool {
-            return Some(chosen.hash());
+        loop {
+            let stream = &mut self.redissemination;
+            let len = self
+                .mempool
+                .choose_eligible(
+                    |candidate, fee| bound.qualifies(candidate, fee, limit, max_outputs),
+                    || stream.next_u64(),
+                )
+                .and_then(|tx| {
+                    let bytes = tx.as_bytes();
+                    copy.get_mut(..bytes.len())?.copy_from_slice(bytes);
+                    Some(bytes.len())
+                })?;
+            let chosen = TransactionView::from_bytes(&copy[..len])?;
+            if self.judge_on_chain(&chosen, next, false).outcome == O::AcceptedToMempool {
+                return Some(chosen.hash());
+            }
+            // The chosen entry was ordinary, so the mark always lands and the
+            // candidates shrink: the loop ends within the pool's size.
+            let bytes = chosen.as_bytes();
+            if self.mempool.defer_where(|entry| entry.as_bytes() == bytes) == 0 {
+                return None;
+            }
         }
-        let bytes = chosen.as_bytes();
-        self.mempool.defer_where(|entry| entry.as_bytes() == bytes);
-        None
     }
 }

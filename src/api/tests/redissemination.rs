@@ -454,3 +454,40 @@ fn the_blocks_own_and_replay_blocks() {
     let balance = seeding_balance_block(&bc, 5, b4.view().hash());
     assert!(Bound::of(&balance.view()).is_none(), "replay content");
 }
+
+/// DEC-382 — refused candidates are marked Deferred and the choice is drawn
+/// again: higher-paying registrations of a slot the block filled (the
+/// node's own, so own-first picks them first) neither silence FR13 nor
+/// shadow the valid other transaction, which is returned in the same call;
+/// each refused one is dry-run once and leaves the candidates.
+#[test]
+fn refused_candidates_give_way_in_the_same_call() {
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let copies: std::vec::Vec<Registration> = (0..3u8)
+        .map(|k| registration_at_fee(3, 2, 0x60 + k, (3 + u64::from(k)) * TEST_REGISTRATION_FEE))
+        .collect();
+    for reg in &copies {
+        assert_eq!(submit(&mut bc, reg.as_bytes()), O::AcceptedToMempool);
+    }
+    let valid = one(F + 5, 3, 1);
+    assert_eq!(submit(&mut bc, valid.as_bytes()), O::AcceptedToMempool);
+    let theirs = registration_tx(3, 0, 2, 0x52);
+    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
+        b.add_registration(&theirs).ok().expect("registration");
+    });
+    assert_eq!(
+        addendum(receive(&mut bc, &b4)),
+        Some(hash_of(valid.as_bytes())),
+        "the valid one, in this call"
+    );
+    for reg in &copies {
+        assert!(
+            in_pool(&bc, reg.as_bytes())
+                && !bc
+                    .mempool
+                    .eligible_iter()
+                    .any(|tx| tx.as_bytes() == reg.as_bytes()),
+            "every refused copy kept, Deferred"
+        );
+    }
+}
