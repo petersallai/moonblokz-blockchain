@@ -7,9 +7,11 @@ use rand_xoshiro::rand_core::SeedableRng;
 
 /// The PRNG sub-seed label of the mempool's FR33 eviction stream (DEC-090,
 /// DEC-201): replayable per node, apart from every other stream.
-const MEMPOOL_SEED_LABEL: &[u8] = b"mempool";
+pub(super) const MEMPOOL_SEED_LABEL: &[u8] = b"mempool";
+const _: () = assert!(MEMPOOL_SEED_LABEL.len() <= crate::prng::MAX_LABEL);
 /// The FR13 re-dissemination stream's sub-seed label (DEC-310, DEC-377).
-const REDISSEMINATION_SEED_LABEL: &[u8] = b"redissemination";
+pub(super) const REDISSEMINATION_SEED_LABEL: &[u8] = b"redissemination";
+const _: () = assert!(REDISSEMINATION_SEED_LABEL.len() <= crate::prng::MAX_LABEL);
 
 /// The FR26 relay-dedupe salt (DEC-230): the first 8 bytes of the node seed's
 /// `support-dedupe` sub-seed (DEC-377).

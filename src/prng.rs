@@ -18,8 +18,8 @@
 //! salt), `redissemination` (FR13), and `exchange` for FR43 when Story 10.4
 //! builds it. Consensus never reads a seed: the ADR-015 subgroup, the FR38
 //! creator order, the FR50 replay order (DEC-201), the FR45 assembly order and
-//! signing are deterministic. The seed is never logged; FR63's initialisation
-//! event carries a fingerprint only.
+//! signing are deterministic. The seed is never logged: FR63's initialisation
+//! event (Epic 11's log sink) must carry a fingerprint only.
 
 use moonblokz_chain_types::calculate_hash;
 use moonblokz_crypto::PRIVATE_KEY_SIZE;
@@ -28,13 +28,16 @@ use moonblokz_crypto::PRIVATE_KEY_SIZE;
 const SUBSEED_DOMAIN: &[u8] = b"MoonBlokz/subseed/v1";
 /// The production node-seed domain, see [`node_seed`].
 const NODE_SEED_DOMAIN: &[u8] = b"MoonBlokz/node-seed/v1";
-/// The longest label a sub-seed takes (`redissemination` is 15 bytes).
-const MAX_LABEL: usize = 32;
+/// The longest label a sub-seed takes (`redissemination` is 15 bytes). Every
+/// label constant asserts it at compile time, so [`derive_subseed`]'s check
+/// cannot fire.
+pub(crate) const MAX_LABEL: usize = 32;
 
 /// The sub-seed of `node_seed` for `label` (DEC-377). Pure.
 ///
 /// # Panics
-/// If `label` is longer than 32 bytes: the labels are this crate's constants.
+/// If `label` is longer than [`MAX_LABEL`]; unreachable, since every label is a
+/// constant checked at compile time where it is defined.
 pub(crate) fn derive_subseed(node_seed: &[u8; 32], label: &[u8]) -> [u8; 32] {
     assert!(
         label.len() <= MAX_LABEL,

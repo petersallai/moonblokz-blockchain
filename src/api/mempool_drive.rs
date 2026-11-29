@@ -175,8 +175,11 @@ impl<
     }
     /// FR15 (DEC-371..375): when step (3) ran in this call, judges every
     /// Deferred entry once more, at the root, on the final state of the call.
-    /// Ready only: a re-entry to collecting empties the pool and clears the
-    /// flag.
+    /// Every root that can run step (3) calls it at its end: `receive_block`
+    /// and `initialize_from_storage` today; Epic 8's roots (local creation,
+    /// the grace path, the evidence builder) when they are wired. Ready only:
+    /// a re-entry to collecting empties the pool and clears the flag; outside
+    /// Ready the flag is consumed without a pass.
     pub(super) fn reevaluate_if_due(&mut self) {
         if core::mem::take(&mut self.reevaluation_due) && self.is_ready() {
             self.reevaluate_deferred();
@@ -202,19 +205,20 @@ impl<
         };
         let mut copy = [0u8; MAX_TRANSACTION_SIZE];
         let mut slot = 0;
-        loop {
-            let Some((at, len, scan_pending)) =
-                self.mempool
-                    .deferred_from(slot)
-                    .and_then(|(at, tx, scan_pending)| {
-                        let bytes = tx.as_bytes();
-                        let target = copy.get_mut(..bytes.len())?;
+        while let Some((at, len, scan_pending)) =
+            self.mempool
+                .deferred_from(slot)
+                .map(|(at, tx, scan_pending)| {
+                    // An entry the buffer cannot hold (none can: the buffer
+                    // is the protocol's bound) is skipped, never the pass.
+                    let bytes = tx.as_bytes();
+                    let len = copy.get_mut(..bytes.len()).map_or(0, |target| {
                         target.copy_from_slice(bytes);
-                        Some((at, bytes.len(), scan_pending))
-                    })
-            else {
-                return;
-            };
+                        bytes.len()
+                    });
+                    (at, len, scan_pending)
+                })
+        {
             slot = at + 1;
             let Some(tx) = TransactionView::from_bytes(&copy[..len]) else {
                 continue;

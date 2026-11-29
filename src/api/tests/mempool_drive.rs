@@ -96,18 +96,19 @@ pub(super) fn n4_of(mint: &Block) -> Block {
     )
 }
 
-/// The mempool as a comparable list: each entry's bytes with its Deferred
-/// and verified flags, in slot order.
+/// The mempool as a comparable list: each entry's bytes with its Deferred,
+/// verified and scan-pending flags, in slot order.
 fn pool_snapshot<S: StorageTrait>(
     bc: &Chain16<S>,
-) -> std::vec::Vec<(std::vec::Vec<u8>, bool, bool)> {
+) -> std::vec::Vec<(std::vec::Vec<u8>, bool, bool, bool)> {
     bc.mempool
         .entries_iter()
         .map(|tx| {
             let bytes = tx.as_bytes().to_vec();
             let deferred = is_deferred(bc, &bytes);
             let verified = is_verified(bc, &bytes);
-            (bytes, deferred, verified)
+            let pending = scan_pending(bc, &bytes);
+            (bytes, deferred, verified, pending)
         })
         .collect()
 }
@@ -196,9 +197,11 @@ fn step_two_marks_a_competing_utxo_variant_deferred() {
 // --- Step (1) and the switch ------------------------------------------------------
 
 /// DEC-309 / DEC-364 / DEC-365 / DEC-367 — a switch re-adds the undone
-/// block's transaction as a Deferred, unverified entry; every verified bit
-/// clears; the surviving ordinary entries stay ordinary; no two entries
-/// share a key; and the derived state matches a node without a mempool.
+/// block's transaction as a Deferred, unverified entry, which FR15 then
+/// judges at the switch's end (still Deferred, its input spent, but its
+/// signature verified, DEC-374); every surviving entry's verified bit
+/// clears and it stays ordinary; no two entries share a key; and the
+/// derived state matches a node without a mempool.
 #[test]
 fn a_switch_re_adds_the_undone_block_and_clears_every_verified_bit() {
     let (mut bc, mint) = faulty_utxo_genesis();
@@ -581,9 +584,15 @@ fn a_head_extension_expires_what_the_next_block_cannot_include() {
         bal(2).as_bytes().to_vec(),
         utxo(2).as_bytes().to_vec(),
     ];
-    for bytes in gone.iter().chain(kept.iter()) {
+    // The expiring ones are Deferred: step (3) removes them before the FR15
+    // pass of the same call could judge them (DEC-371).
+    for bytes in &gone {
+        put(&mut bc, bytes, true, false);
+    }
+    for bytes in &kept {
         put(&mut bc, bytes, false, false);
     }
+    let passes = crate::approval::test_seams::counted(&crate::approval::test_seams::FR15_PASSES);
     // The extension drops the tail #0, node #0's seed source: a snapshot.
     let b6 = snapshot_block(&bc, 6, b5.view().hash());
     assert_eq!(receive(&mut bc, &b6), ReceiveBlockOutcome::AcceptedSilently);
@@ -591,6 +600,11 @@ fn a_head_extension_expires_what_the_next_block_cannot_include() {
     for bytes in &gone {
         assert!(!in_pool(&bc, bytes), "below the next block's window");
     }
+    assert_eq!(
+        crate::approval::test_seams::counted(&crate::approval::test_seams::FR15_PASSES) - passes,
+        1,
+        "FR15 ran after step (3)"
+    );
     for bytes in &kept {
         assert!(in_pool(&bc, bytes), "the next block can include it");
     }
@@ -662,8 +676,9 @@ fn a_block_of_verified_entries_is_derived_without_verifying_them() {
 }
 
 /// DEC-364 — the skip needs the exact bytes: a same-key transfer with a
-/// forged signature is verified and refused. A Deferred entry is verified.
-/// An entry capped to Deferred by its future anchor is not verified.
+/// forged signature is verified and refused. A Deferred entry put in without
+/// a verification is verified at derivation. An entry capped to Deferred by
+/// its future anchor was verified at intake (DEC-374), so its block skips it.
 #[test]
 fn only_verified_exact_bytes_skip_verification() {
     use crate::approval::test_seams::counted;
@@ -878,6 +893,10 @@ fn a_vote_target_registration_promotes_the_waiting_transfer() {
         !is_deferred(&bc, ordinary.as_bytes()) && !is_verified(&bc, ordinary.as_bytes()),
         "an ordinary entry is untouched"
     );
+    assert!(
+        in_pool(&bc, later_slot.as_bytes()) && !is_deferred(&bc, later_slot.as_bytes()),
+        "node 2 registered: node 3's registration has its slot now"
+    );
 }
 
 /// FR15 — a debit the balance does not cover stays Deferred, never removed,
@@ -1044,8 +1063,16 @@ fn a_scan_fault_admission_is_rescanned() {
         &b4,
         &[&transfer_by(0, 1, 1, 7, 4, TEST_TRANSFER_FEE, 1, 0)],
     );
+    let reads =
+        crate::approval::test_seams::counted(&crate::approval::test_seams::DUPLICATE_SCAN_READS);
     assert!(accepted(&receive(&mut bc, &b5)));
     assert_eq!(head_of(&bc).0, 5);
+    assert_eq!(
+        crate::approval::test_seams::counted(&crate::approval::test_seams::DUPLICATE_SCAN_READS)
+            - reads,
+        4,
+        "each rescan reads #5, then fails at #4: never deeper"
+    );
     for bytes in [included.as_bytes(), fresh.as_bytes()] {
         assert!(
             scan_pending(&bc, bytes) && is_deferred(&bc, bytes),
@@ -1066,5 +1093,134 @@ fn a_scan_fault_admission_is_rescanned() {
             && !is_deferred(&bc, fresh.as_bytes())
             && !scan_pending(&bc, fresh.as_bytes()),
         "not on the chain: judged and promoted"
+    );
+}
+
+/// DEC-374 — complex Deferred entries whose keys are known (a balance input;
+/// a UTXO input beside one — the vote target is checked under a balance
+/// input) are verified once, at intake; FR15 promotes them, when their vote
+/// target registers, without verifying them again.
+#[test]
+fn complex_deferred_entries_are_rejudged_without_verifying() {
+    use crate::approval::test_seams::counted;
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let balance = utxo_tx_vote(2, 4, &[], Some((0, 5 + CX_FEE)), &[Err((1, 5))]);
+    let spend = utxo_tx_vote(
+        2,
+        4,
+        &[(3, 1, 40 + CX_FEE)],
+        Some((0, 5 + CX_FEE)),
+        &[Ok(40), Err((1, 5))],
+    );
+    for (bytes, inputs) in [(balance.as_bytes(), 1), (spend.as_bytes(), 2)] {
+        let before = counted(&TX_SIGNATURE_VERIFICATIONS);
+        assert_eq!(submit(&mut bc, bytes), O::Deferred, "node 2 is unknown");
+        assert_eq!(
+            counted(&TX_SIGNATURE_VERIFICATIONS) - before,
+            inputs,
+            "intake still verifies a new transaction"
+        );
+        assert!(is_verified(&bc, bytes));
+    }
+    let reg = registration_tx(3, 0, 2, 0x32);
+    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
+        b.add_registration(&reg).ok().expect("registration");
+    });
+    let before = counted(&TX_SIGNATURE_VERIFICATIONS);
+    assert!(accepted(&receive(&mut bc, &b4)));
+    assert_eq!(
+        counted(&TX_SIGNATURE_VERIFICATIONS) - before,
+        1,
+        "the registration's own; FR15 verifies neither complex entry"
+    );
+    for bytes in [balance.as_bytes(), spend.as_bytes()] {
+        assert!(in_pool(&bc, bytes) && !is_deferred(&bc, bytes), "promoted");
+    }
+}
+
+/// DEC-374 — an entry spending an output that does not exist yet has no key
+/// to verify against: unverified at intake, verified once by FR15 when the
+/// block holding the output arrives, and skipped by the block including it.
+#[test]
+fn an_unresolved_utxo_is_verified_once_its_output_exists() {
+    use crate::approval::test_seams::counted;
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let maker = utxo_tx_vote(
+        1,
+        4,
+        &[],
+        Some((0, 2_000 + 2 * CX_FEE)),
+        &[Ok(2_000 + CX_FEE)],
+    );
+    let waiting = utxo_tx(5, &[(4, 0, 2_000 + CX_FEE)], None, &[Ok(2_000)]);
+    assert_eq!(submit(&mut bc, waiting.as_bytes()), O::Deferred);
+    assert!(
+        !is_verified(&bc, waiting.as_bytes()),
+        "no output, no address"
+    );
+
+    let b4 = real_on(
+        &bc,
+        &complex_tx_block(4, mint.view().hash(), 0, 0, &[&maker]),
+        0,
+        1,
+    );
+    let before = counted(&TX_SIGNATURE_VERIFICATIONS);
+    assert!(accepted(&receive(&mut bc, &b4)));
+    assert_eq!(
+        counted(&TX_SIGNATURE_VERIFICATIONS) - before,
+        2,
+        "the maker's own input, and FR15's one verification"
+    );
+    assert!(!is_deferred(&bc, waiting.as_bytes()) && is_verified(&bc, waiting.as_bytes()));
+
+    let b5 = real_on(
+        &bc,
+        &complex_tx_block(5, b4.view().hash(), 0, 0, &[&waiting]),
+        0,
+        1,
+    );
+    let before = counted(&TX_SIGNATURE_VERIFICATIONS);
+    assert!(accepted(&receive(&mut bc, &b5)));
+    assert_eq!(counted(&TX_SIGNATURE_VERIFICATIONS) - before, 0, "skipped");
+}
+
+/// AC6 (FR63) — a pool of Deferred, verified-Deferred and scan-pending
+/// entries changes no derivation: two nodes, one with the pool, derive the
+/// same state from the same blocks, FR15 passes included.
+#[test]
+fn a_deferred_pool_changes_no_derivation() {
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let (mut replica, _) = faulty_utxo_genesis();
+    let waiting = one_transfer(10, 3, TEST_TRANSFER_FEE, 2, 1);
+    let unseeded = transfer_by(2, 0x32, 0, 10, 3, TEST_TRANSFER_FEE, 0, 0);
+    assert_eq!(submit(&mut bc, waiting.as_bytes()), O::Deferred);
+    assert_eq!(submit(&mut bc, unseeded.as_bytes()), O::Deferred);
+    let pending = one_transfer(11, 3, TEST_TRANSFER_FEE, 0, 2);
+    let view = TransactionView::from_bytes(pending.as_bytes()).expect("a transaction");
+    assert!(matches!(
+        bc.mempool.try_add(view, 1, true, true, true),
+        AddResult::Admitted
+    ));
+    assert!(is_verified(&bc, waiting.as_bytes()) && scan_pending(&bc, pending.as_bytes()));
+
+    let reg = registration_tx(3, 0, 2, 0x32);
+    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
+        b.add_registration(&reg).ok().expect("registration");
+    });
+    let b5 = transfers_block(
+        5,
+        &b4,
+        &[&transfer_by(0, 1, 2, 1_000, 4, TEST_TRANSFER_FEE, 1, 0)],
+    );
+    for blk in [&b4, &b5] {
+        assert!(accepted(&receive(&mut bc, blk)));
+        assert!(accepted(&receive(&mut replica, blk)));
+    }
+    assert!(
+        bc.node_info == replica.node_info
+            && bc.vote_engine == replica.vote_engine
+            && bc.blocks == replica.blocks,
+        "the same derived state (FR63)"
     );
 }

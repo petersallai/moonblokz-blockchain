@@ -779,3 +779,17 @@ fn process_genesis_block_zero_has_the_tier1_genesis_shape() {
     }
     assert_eq!(joiner.current_active_head(), Some(0));
 }
+
+/// DEC-377 — the label constants are the pinned ones, and the salt is the
+/// first 8 bytes of the golden `support-dedupe` sub-seed (`prng.rs`).
+#[test]
+fn the_seed_labels_are_pinned() {
+    use super::super::genesis::{MEMPOOL_SEED_LABEL, REDISSEMINATION_SEED_LABEL};
+    assert_eq!(MEMPOOL_SEED_LABEL, b"mempool");
+    assert_eq!(DEDUPE_SALT_LABEL, b"support-dedupe");
+    assert_eq!(REDISSEMINATION_SEED_LABEL, b"redissemination");
+    assert_eq!(
+        dedupe_salt(&[0x5A; 32]),
+        u64::from_le_bytes([0xb2, 0xaa, 0x74, 0xd8, 0x46, 0xd7, 0x07, 0x4d])
+    );
+}

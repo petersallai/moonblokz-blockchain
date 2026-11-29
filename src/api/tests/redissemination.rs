@@ -5,6 +5,7 @@ use super::super::redissemination::Bound;
 use super::super::step::transaction_fee;
 use super::intake::transfer_by;
 use super::mempool_drive::{accepted, hash_of, in_pool, n4_of, o4_of, submit};
+use super::switch::seeding_balance_block;
 use super::*;
 
 type O = ReceiveTransactionOutcome;
@@ -70,11 +71,11 @@ fn the_size_test_is_the_greedy_turn() {
     let mid = one(2 * F, 3, 3);
     let at = fixed + len + len;
     assert!(
-        bound.qualifies(&view(&mid), u64::from(2 * F), at),
+        bound.qualifies(&view(&mid), u64::from(2 * F), at, usize::MAX),
         "== limit"
     );
     assert!(
-        !bound.qualifies(&view(&mid), u64::from(2 * F), at - 1),
+        !bound.qualifies(&view(&mid), u64::from(2 * F), at - 1, usize::MAX),
         "+1 over"
     );
     let full = block.view().serialized_bytes().len();
@@ -85,8 +86,8 @@ fn the_size_test_is_the_greedy_turn() {
     // An equal ratio counts ahead; a higher one does not.
     let equal = one(3 * F, 3, 4);
     let top = one(4 * F, 3, 5);
-    assert!(!bound.qualifies(&view(&equal), u64::from(3 * F), fixed + len));
-    assert!(bound.qualifies(&view(&top), u64::from(4 * F), fixed + len));
+    assert!(!bound.qualifies(&view(&equal), u64::from(3 * F), fixed + len, usize::MAX));
+    assert!(bound.qualifies(&view(&top), u64::from(4 * F), fixed + len, usize::MAX));
 }
 
 /// DEC-376 (1), (3) — strictly higher than the cheapest, and every
@@ -98,14 +99,14 @@ fn the_fee_and_reference_tests() {
     let bound = Bound::of(&block.view()).expect("a trigger");
     let same = one(F, 3, 2);
     assert!(
-        !bound.qualifies(&view(&same), u64::from(F), usize::MAX),
+        !bound.qualifies(&view(&same), u64::from(F), usize::MAX, usize::MAX),
         "equal"
     );
     let better = one(F + 1, 3, 3);
-    assert!(bound.qualifies(&view(&better), u64::from(F + 1), usize::MAX));
+    assert!(bound.qualifies(&view(&better), u64::from(F + 1), usize::MAX, usize::MAX));
     let at_block = one(F + 1, 4, 4);
     assert!(
-        !bound.qualifies(&view(&at_block), u64::from(F + 1), usize::MAX),
+        !bound.qualifies(&view(&at_block), u64::from(F + 1), usize::MAX, usize::MAX),
         "anchored at the block itself"
     );
 }
@@ -128,10 +129,15 @@ fn content_class_and_replay() {
     });
     let bound = Bound::of(&with_complex.view()).expect("a trigger");
     assert!(
-        !bound.qualifies(&reg_view, 10_000, usize::MAX),
+        !bound.qualifies(&reg_view, 10_000, usize::MAX, usize::MAX),
         "no registration"
     );
-    assert!(bound.qualifies(&view(&one(F + 1, 3, 2)), u64::from(F + 1), usize::MAX));
+    assert!(bound.qualifies(
+        &view(&one(F + 1, 3, 2)),
+        u64::from(F + 1),
+        usize::MAX,
+        usize::MAX
+    ));
 
     let with_registration = tx_block(4, [0; 32], 0, |b| {
         b.add_node_transfer(&lo).ok().expect("transfer");
@@ -139,7 +145,7 @@ fn content_class_and_replay() {
     });
     let bound = Bound::of(&with_registration.view()).expect("a trigger");
     assert!(
-        !bound.qualifies(&spend_view, 10_000, usize::MAX),
+        !bound.qualifies(&spend_view, 10_000, usize::MAX, usize::MAX),
         "no complex"
     );
 
@@ -155,14 +161,22 @@ fn content_class_and_replay() {
     let fixed = HEADER_SIZE + 2 + carry.as_bytes().len();
     let better = one(F + 1, 3, 3);
     assert!(
-        bound.qualifies(&view(&better), u64::from(F + 1), fixed + len),
+        bound.qualifies(&view(&better), u64::from(F + 1), fixed + len, usize::MAX),
         "the carry-forward is fixed space; its fee never sets the bound"
     );
-    assert!(!bound.qualifies(&view(&better), u64::from(F + 1), fixed + len - 1));
+    assert!(!bound.qualifies(
+        &view(&better),
+        u64::from(F + 1),
+        fixed + len - 1,
+        usize::MAX
+    ));
     assert!(
-        !bound.qualifies(&reg_view, 10_000, usize::MAX),
+        !bound.qualifies(&reg_view, 10_000, usize::MAX, usize::MAX),
         "complex-class"
     );
+    // The bound is the transfer's, not the carry-forward's zero fee: an
+    // equal-fee candidate does not qualify.
+    assert!(!bound.qualifies(&view(&one(F, 3, 5)), u64::from(F), usize::MAX, usize::MAX));
 
     let only_carry = tx_block(4, [0; 32], 0, |b| {
         b.add_complex_transaction(&carry)
@@ -323,4 +337,120 @@ fn the_choice_is_seeded_per_node() {
     let b4 = block_of(4, mint.view().hash(), &[&own(F, 3, 9)]);
     assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
     assert!(bc.redissemination == stream, "no candidate, no draw");
+}
+
+/// A registration of node `id` by node #0 at `fee` (the fixtures' carry the
+/// minimum): signed with node #0's key, its proof by `pk_byte`'s key.
+fn registration_at_fee(anchor: u32, id: u32, pk_byte: u8, fee: u64) -> Registration {
+    let init_signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("init key");
+    let new_signer = Crypto::new([pk_byte; PRIVATE_KEY_SIZE])
+        .ok()
+        .expect("new key");
+    let new_pk = *new_signer.public_key().serialize();
+    let mut pop = [0u8; SIGNATURE_SIZE];
+    pop.copy_from_slice(&new_signer.prove_possession().serialize()[..SIGNATURE_SIZE]);
+    let vote = 1;
+    let unsigned = Registration::new(
+        vote,
+        anchor,
+        0,
+        id,
+        TEST_REGISTRATION_PRICE,
+        fee,
+        &new_pk,
+        &pop,
+        &[0u8; SIGNATURE_SIZE],
+    );
+    let mut sig = [0u8; SIGNATURE_SIZE];
+    sig.copy_from_slice(&init_signer.sign(unsigned.as_bytes()).serialize()[..SIGNATURE_SIZE]);
+    Registration::new(
+        vote,
+        anchor,
+        0,
+        id,
+        TEST_REGISTRATION_PRICE,
+        fee,
+        &new_pk,
+        &pop,
+        &sig,
+    )
+}
+
+/// DEC-379 — a candidate the delivered block made invalid is not sent, and
+/// is marked Deferred: here the block registered node 2 under another key,
+/// so the pool's higher-paying registration of node 2 lost its slot.
+#[test]
+fn a_candidate_the_block_invalidated_is_not_sent() {
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let mine = registration_at_fee(3, 2, 0x32, 2 * TEST_REGISTRATION_FEE);
+    assert_eq!(submit(&mut bc, mine.as_bytes()), O::AcceptedToMempool);
+    let theirs = registration_tx(3, 0, 2, 0x52);
+    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
+        b.add_registration(&theirs).ok().expect("registration");
+    });
+    assert_eq!(
+        receive(&mut bc, &b4),
+        ReceiveBlockOutcome::AcceptedSilently,
+        "chosen, dry-run, refused: no addendum"
+    );
+    assert!(
+        in_pool(&bc, mine.as_bytes())
+            && !bc
+                .mempool
+                .eligible_iter()
+                .any(|tx| tx.as_bytes() == mine.as_bytes()),
+        "kept, marked Deferred"
+    );
+}
+
+/// DEC-380 — the per-block UTXO-output cap on the greedy turn: the
+/// carry-forwards' outputs and those of the block's transactions ranked
+/// ahead count with the candidate's own.
+#[test]
+fn the_output_cap_is_the_greedy_turn() {
+    let lo = one(F, 3, 1);
+    let spend = utxo_tx(4, &[(3, 1, 40 + CX_FEE)], None, &[Ok(40)]);
+    let block = tx_block(4, [0; 32], 0, |b| {
+        b.add_node_transfer(&lo).ok().expect("transfer");
+        b.add_complex_transaction(&spend).ok().expect("complex");
+    });
+    let bound = Bound::of(&block.view()).expect("a trigger");
+    let candidate = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Ok(30), Ok(30)]);
+    let cv = TransactionView::from_bytes(candidate.as_bytes()).expect("cx");
+    // A fee-per-byte of 2: `spend` (about 6) is ahead with its one output.
+    let fee = 2 * cv.len() as u64;
+    assert!(bound.qualifies(&cv, fee, usize::MAX, 3), "1 + 2 == cap");
+    assert!(!bound.qualifies(&cv, fee, usize::MAX, 2), "one over");
+    // Ranked above `spend`, nothing is ahead of it.
+    let top = 100 * cv.len() as u64;
+    assert!(bound.qualifies(&cv, top, usize::MAX, 2));
+
+    let carry = utxo_tx(4, &[], None, &[Ok(10), Ok(10)]);
+    let with_carry = tx_block(4, [0; 32], 0, |b| {
+        b.add_complex_transaction(&carry)
+            .ok()
+            .expect("carry-forward");
+        b.add_node_transfer(&lo).ok().expect("transfer");
+    });
+    let bound = Bound::of(&with_carry.view()).expect("a trigger");
+    assert!(
+        bound.qualifies(&cv, top, usize::MAX, 4),
+        "the carry-forward's 2 are fixed"
+    );
+    assert!(!bound.qualifies(&cv, top, usize::MAX, 3));
+}
+
+/// FR13 — the block's own transactions are gone (FR32 step (2)) and never
+/// chosen; a balance block never triggers.
+#[test]
+fn the_blocks_own_and_replay_blocks() {
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let better = one(F + 5, 3, 1);
+    assert_eq!(submit(&mut bc, better.as_bytes()), O::AcceptedToMempool);
+    let b4 = block_of(4, mint.view().hash(), &[&better, &own(F, 3, 9)]);
+    assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
+    assert!(!in_pool(&bc, better.as_bytes()));
+
+    let balance = seeding_balance_block(&bc, 5, b4.view().hash());
+    assert!(Bound::of(&balance.view()).is_none(), "replay content");
 }

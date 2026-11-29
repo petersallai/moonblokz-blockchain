@@ -412,6 +412,7 @@ pub(crate) fn support_body_tail(
 
 /// The label of the relay-dedupe salt's sub-seed (DEC-230, AR11).
 pub(crate) const DEDUPE_SALT_LABEL: &[u8] = b"support-dedupe";
+const _: () = assert!(DEDUPE_SALT_LABEL.len() <= crate::prng::MAX_LABEL);
 
 /// Length of the dedupe key's preimage: the salt, then the body tail.
 const DEDUPE_PREIMAGE_SIZE: usize = 8 + SUPPORT_BODY_SIZE - 4;
@@ -436,12 +437,14 @@ const DEDUPE_ENTRY_SIZE: usize = 12;
 /// **The key** (DEC-230, code review 2026-11-13) is the first four bytes of
 /// `SHA-256(salt ‖ tail)`: `tail` is the body after the sequence (supporter,
 /// proposer, hash, signature), so a copy with only the proposer changed is
-/// another entry, and `salt` is this node's secret, derived from its
-/// construction seed. Without the salt a 4-byte key could be ground — about
+/// another entry, and `salt` is this node's secret: the first 8 bytes of its
+/// construction seed's `support-dedupe` sub-seed, a one-way SHA-256
+/// derivation (DEC-377). Without the salt a 4-byte key could be ground — about
 /// `2³²` hashes find junk with a seen support's key — and the junk would make
 /// a node that accepts it unverified drop the real copy. With it nobody can
 /// compute this node's keys, and a collision found for one node does not
-/// carry to another. The production seed must be unpredictable (the bridge,
+/// carry to another. The production seed is secret and per node through the
+/// private key, and fresh per boot through the board's entropy (DEC-377,
 /// AR12).
 ///
 /// A never-used slot is all `0xFF` bytes. Only the junk triple `(u32::MAX,

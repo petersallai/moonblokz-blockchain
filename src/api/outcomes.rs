@@ -280,7 +280,9 @@ pub enum ReceiveBlockOutcome {
     AcceptedAndSendSupport(SupportMessage),
     /// FR13 — the block was admitted as [`Self::AcceptedSilently`] would be,
     /// joined the active chain with ordinary transactions, and left a mempool
-    /// transaction its creator would have chosen: the bridge reads its bytes
+    /// transaction its creator could have selected over its cheapest one, by
+    /// fee-per-byte, room, UTXO outputs, references and content class, and
+    /// still valid now (DEC-376, DEC-379, DEC-380): the bridge reads its bytes
     /// with [`Blockchain::mempool_transaction`] in the same task and sends it
     /// again. Carries the transaction's SHA-256 hash (DEC-316). A caller that
     /// does not re-disseminate discards it. Changes no chain state.
