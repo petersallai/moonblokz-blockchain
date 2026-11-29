@@ -1224,3 +1224,96 @@ fn a_deferred_pool_changes_no_derivation() {
         "the same derived state (FR63)"
     );
 }
+
+/// FR37 — a complex transaction spending UTXO inputs only must name an
+/// existing vote target too: at intake it waits as Deferred (its signature
+/// verified first, DEC-350 / DEC-374) and FR15 promotes it once the target
+/// registers; in a block it is invalid while the target is missing, and a
+/// known target (node #1) is valid.
+#[test]
+fn a_utxo_only_transaction_needs_an_existing_vote_target() {
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let unknown = utxo_tx_vote(2, 4, &[(3, 1, 40 + CX_FEE)], None, &[Ok(40)]);
+    assert_eq!(
+        submit(&mut bc, unknown.as_bytes()),
+        O::Deferred,
+        "node 2 is unknown"
+    );
+    assert!(is_verified(&bc, unknown.as_bytes()));
+
+    let in_block = real_on(
+        &bc,
+        &complex_tx_block(4, mint.view().hash(), 0, 0, &[&unknown]),
+        0,
+        1,
+    );
+    let _ = receive(&mut bc, &in_block);
+    assert_eq!(head_of(&bc).0, 3, "refused: the vote target does not exist");
+
+    let reg = registration_tx(3, 0, 2, 0x32);
+    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
+        b.add_registration(&reg).ok().expect("registration");
+    });
+    assert!(accepted(&receive(&mut bc, &b4)));
+    assert!(
+        in_pool(&bc, unknown.as_bytes()) && !is_deferred(&bc, unknown.as_bytes()),
+        "node 2 registered: promoted"
+    );
+
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let known = utxo_tx_vote(1, 4, &[(3, 1, 40 + CX_FEE)], None, &[Ok(40)]);
+    assert_eq!(submit(&mut bc, known.as_bytes()), O::AcceptedToMempool);
+    let b4 = real_on(
+        &bc,
+        &complex_tx_block(4, mint.view().hash(), 0, 0, &[&known]),
+        0,
+        1,
+    );
+    assert!(accepted(&receive(&mut bc, &b4)));
+    assert_eq!(head_of(&bc).0, 4, "a known target is valid");
+}
+
+/// FR37 — the UTXO-only vote check reads the watermark only where it is
+/// authoritative: a window-anchored projection before its first balance
+/// block trusts the target (its node ids are not all known yet), after it
+/// the check applies (as for a registration's watermark).
+#[test]
+fn the_utxo_only_vote_check_waits_for_an_authoritative_watermark() {
+    let (mut bc, _) = faulty_utxo_genesis();
+    let tx_bytes = utxo_tx_vote(2, 4, &[(3, 1, 40 + CX_FEE)], None, &[Ok(40)]);
+    let tx = TransactionView::from_bytes(tx_bytes.as_bytes()).expect("a transaction");
+    let head = bc.active_chain_head_idx;
+    let mut derivation = BlockDerivation {
+        chain_info_count: bc.registered_count(true),
+        total_fees: 0,
+        replay_reward: 0,
+        utxo_outputs: 0,
+        liveness: None,
+        hold_exit: None,
+        failed_utxo_ref: 0,
+        signatures_verified: false,
+    };
+    let early = Projection {
+        complete: false,
+        saw_balance_block: false,
+        ..Projection::COMPLETE
+    };
+    assert!(
+        bc.apply_transaction(&tx, NONE_REF, head, 4, &early, &mut derivation)
+            .is_ok(),
+        "not yet authoritative: trusted"
+    );
+    bc.invert_transaction(&tx, head, false);
+    let later = Projection {
+        complete: false,
+        saw_balance_block: true,
+        ..Projection::COMPLETE
+    };
+    assert!(matches!(
+        bc.apply_transaction(&tx, NONE_REF, head, 4, &later, &mut derivation),
+        Err(ProcessingError::Invalid {
+            reason: ValidationReason::VoteTargetUnknown,
+            ..
+        })
+    ));
+}

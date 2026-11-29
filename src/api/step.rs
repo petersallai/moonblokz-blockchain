@@ -1092,6 +1092,19 @@ impl<
             derivation.failed_utxo_ref = reference;
             return Err(invalid(reason));
         }
+        // FR37: the vote target of a transaction with no balance input (UTXO
+        // inputs only, or none) must exist too (a balance input's arm below checks it under its
+        // seeded initializer). Curable, so after every signature (DEC-350)
+        // and before any effect; judged by the watermark once it is
+        // authoritative — a complete projection, or a window-anchored one
+        // past its first balance block, as for a registration's watermark.
+        // Node ids are never retired, so a carry-forward's target passes too.
+        if !is_genesis_zero
+            && cx.inputs().all(|input| input.as_balance().is_none())
+            && (projection.complete || projection.saw_balance_block)
+        {
+            self.check_vote_target(vote).map_err(&invalid)?;
+        }
         // Pass 2, in order: the checks a later state can cure, then each
         // input's effect — a later input of the same initializer sees the
         // earlier debit. Pass 1 resolved every UTXO input to an available
