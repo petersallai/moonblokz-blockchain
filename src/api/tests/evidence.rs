@@ -1462,9 +1462,10 @@ fn the_window_condition_is_judged_before_d() {
 /// `p − W = a` the evidence is then checked exactly (the real one
 /// verifies, a junk claim is refused); trusted when each condition fails
 /// alone: `p − W = a − 1`, the roster unknown, node #0's source below
-/// `vote_seed_from`, and node 2 judged by its source, which is `d` itself
-/// (its balance lists node 2): seeded at `p` only, so its vote at `p − 1`
-/// is not known to be exact.
+/// `vote_seed_from`. Node 2 judged by its source, which is `d` itself (its
+/// balance lists node 2), would count as seeded at `p` only — but the base
+/// projection's `vote_seed_from` is 0 ≤ `p − W`, so FR50's window bound makes
+/// it exact anyway (Story 7.6 D5, DEC-388).
 #[test]
 fn a_window_anchored_pass_checks_its_exact_zone() {
     let (mut g, e) = w8_evidence();
@@ -1504,16 +1505,21 @@ fn a_window_anchored_pass_checks_its_exact_zone() {
             },
             "node #0 not vote-seeded",
         ),
-        (
-            Projection {
-                first_segment_registration: 3,
-                ..base()
-            },
-            "node 2 seeded at `p` only",
-        ),
     ] {
         assert_eq!(judge_on(&mut g, &junk, &projection), Ok(()), "{why}");
     }
+    // Story 7.6 D5 (DEC-388): node 2's seed source is `d` itself (its pointer
+    // at `p`), but here `p − W ≥ vote_seed_from`, so FR50 gave it a seed
+    // event in `[p − W, p − 1]` and the check stays exact.
+    let pointer_at_p = Projection {
+        first_segment_registration: 3,
+        ..base()
+    };
+    assert_eq!(
+        judge_on(&mut g, &junk, &pointer_at_p),
+        Err(Some(ValidationReason::EvidenceVoteSum)),
+        "node 2's pointer at `p`, `p − W ≥ a + H`: exact"
+    );
 }
 
 // -- AC9: the FR21 value arm --

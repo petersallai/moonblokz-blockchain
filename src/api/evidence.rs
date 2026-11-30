@@ -265,7 +265,7 @@ impl<
                 .checked_sub(w)
                 .is_none_or(|bottom| bottom < projection.anchor)
                 || !projection.roster_bounded
-                || !(0..=last_node).all(|n| self.vote_seeded_below(n, p, projection)))
+                || !(0..=last_node).all(|n| self.vote_seeded_below(n, p, w, projection)))
         {
             return Ok(());
         }
@@ -513,11 +513,19 @@ impl<
             returning_d,
             returned: &returned,
         };
-        let m = self.rank_subgroup(&a_prime, p, parent, creator_d, required_support, out);
+        let m = self.rank_subgroup(
+            &a_prime,
+            p,
+            parent,
+            creator_d,
+            required_support,
+            (tip, projection.complete),
+            out,
+        );
         if in_pass {
             self.active_set.invalidate();
         }
-        Ok(m)
+        m
     }
 
     /// AC5 step 4 (D6) — whether the aggregated signature verifies over the

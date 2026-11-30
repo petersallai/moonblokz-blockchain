@@ -467,7 +467,7 @@ fn only_the_m_smallest_node_values_endorse() {
     let x = deviation_after(&g, &blocks[5], 4, 1);
     let by_three = support_for(&mut l, &x).is_some();
     let by_zero = support_for(&mut g, &x).is_some();
-    let seed = subgroup_seed(6, CIRCULATING_CURRENCY_STUB, 4);
+    let seed = subgroup_seed(6, currency_after(&l, 5, &blocks[5].view().hash()), 4);
     let zero_is_smaller = node_value(&seed, 0) < node_value(&seed, 3);
     assert_eq!((by_zero, by_three), (zero_is_smaller, !zero_is_smaller));
     set_grace_admits(false);
@@ -811,7 +811,7 @@ fn only_a_support_from_the_m_smallest_is_accepted() {
     });
     let x = deviation_after(&g, &blocks[5], 4, 1);
     assert_eq!(receive(&mut r, &x), ReceiveBlockOutcome::AcceptedSilently);
-    let seed = subgroup_seed(6, CIRCULATING_CURRENCY_STUB, 4);
+    let seed = subgroup_seed(6, currency_after(&r, 5, &blocks[5].view().hash()), 4);
     let (inside, outside) = if node_value(&seed, 0) < node_value(&seed, 3) {
         (0, 3)
     } else {

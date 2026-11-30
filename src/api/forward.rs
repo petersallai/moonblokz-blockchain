@@ -158,6 +158,9 @@ impl<
         // replay's virtual one (Story 6.3 D3). `W` is read now (FR56), never
         // the capacity.
         let mut advance = None;
+        // Story 7.6 (DEC-384): the unspent amounts the dropped block takes out
+        // of the circulating currency, from the obligation's own read.
+        let mut dropped_unspent = 0u128;
         if let Some(w) = self.active_chain_length() {
             let (Some(tail_entry), Some(head_entry)) =
                 (self.blocks.get(tail), self.blocks.get(head))
@@ -171,9 +174,10 @@ impl<
             // be evaluated: a local failure, never trust.
             match self.dropped_by_extension(head, tail, w) {
                 Ok(Some(dropped)) => {
-                    let Ok(obligation) = self.tail_obligation(dropped, true) else {
+                    let Ok((obligation, unspent)) = self.tail_judgement(dropped, true) else {
                         return Extension::Local;
                     };
+                    dropped_unspent = unspent;
                     if tail_drop_binding(obligation, view) == TailBinding::Invalid {
                         return Extension::Invalid;
                     }
@@ -205,10 +209,13 @@ impl<
                 self.judge_evidence_step(view, idx, &projection)
                     .map(|()| derivation)
             }) {
-            Ok(derivation) => Extension::Valid {
-                advance,
-                derivation,
-            },
+            Ok(mut derivation) => {
+                derivation.currency_drop = Some(dropped_unspent);
+                Extension::Valid {
+                    advance,
+                    derivation,
+                }
+            }
             Err(err) if is_evidence(&err) => Extension::Invalid,
             Err(_) => Extension::Local,
         }

@@ -1043,6 +1043,26 @@ pub(super) fn head_of<S: StorageTrait>(bc: &Chain16<S>) -> (u32, [u8; 32]) {
     (entry.sequence(), *entry.hash())
 }
 
+/// Story 7.6: the circulating currency after the active block at `sequence`
+/// with `hash`, as a subgroup seed reads it — walked down from the head.
+pub(super) fn currency_after<S: StorageTrait>(
+    bc: &Chain16<S>,
+    sequence: u32,
+    hash: &[u8; 32],
+) -> u64 {
+    let idx = bc.blocks.find(sequence, hash).expect("an active block");
+    bc.circulating_currency_at(bc.active_chain_head_idx, idx, true)
+        .expect("readable")
+}
+
+/// Story 7.6: the currency a deviation `d_idx`'s subgroup seed reads, after
+/// its parent.
+pub(super) fn seed_currency<S: StorageTrait>(bc: &Chain16<S>, d_idx: u32) -> u64 {
+    let parent = bc.blocks.get(d_idx).expect("d").parent_ref();
+    bc.circulating_currency_at(bc.active_chain_head_idx, parent, true)
+        .expect("readable")
+}
+
 pub(super) fn receive<S: StorageTrait>(bc: &mut Chain16<S>, block: &Block) -> ReceiveBlockOutcome {
     bc.receive_block(block.view(), 0).0
 }

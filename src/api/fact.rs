@@ -302,7 +302,7 @@ impl<
                     .checked_sub(w)
                     .is_some_and(|bottom| bottom >= projection.anchor)
                     && projection.roster_bounded
-                    && (0..=last_node).all(|n| self.vote_seeded_below(n, q, projection)));
+                    && (0..=last_node).all(|n| self.vote_seeded_below(n, q, w, projection)));
             if checkable {
                 let j = (0..=last_node)
                     .filter(|&n| self.vote_engine.ranks_above(n, view.creator()))
@@ -424,6 +424,11 @@ impl<
         let (s, c) = (proof.sequence(), proof.creator());
         let parent = s.checked_sub(1).ok_or(())?;
         let p_idx = self.ancestor_at(tip, parent).ok().flatten().ok_or(())?;
+        // Story 7.6 (DEC-386): the round seed's currency after `P`, walked
+        // down from the step's tip before the pass's set is built.
+        let currency = self
+            .circulating_currency_at(tip, p_idx, projection.complete)
+            .ok_or(())?;
         let in_pass = projection.counter_tail == u32::MAX;
         if in_pass {
             self.build_active_set_over(p_idx, s.saturating_sub(w));
@@ -451,7 +456,7 @@ impl<
             }
         }
         let member = |n: u32| n != c && rest.get(n as usize).is_some_and(|&r| r > 0);
-        let seed = twin_seed(s, self.circulating_currency_at(p_idx), c, j);
+        let seed = twin_seed(s, currency, c, j);
         let mut members = [0u32; MAX_SUBGROUP];
         let m = self.rank_members(member, &seed, required_support, &mut members);
         if in_pass {

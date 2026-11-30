@@ -211,6 +211,17 @@ impl<const MAX_NODES: usize> NodeInfoState<MAX_NODES> {
     /// Read surface for the FR6 validation (Story 5.4) and FR34 queries (7.1);
     /// exercised by the Story-5.3 tests today.
     #[cfg_attr(not(test), allow(dead_code))]
+    /// Story 7.6 (DEC-385): the sum of every balance, the balance half of the
+    /// circulating currency. Every slot no node holds is 0 (`init`, `reset`,
+    /// `clear_node`), so the whole array sums. A `u128`, so it cannot overflow
+    /// (DEC-387).
+    pub(crate) fn balance_total(&self) -> u128 {
+        self.balances
+            .iter()
+            .map(|&balance| u128::from(balance))
+            .sum()
+    }
+
     pub(crate) fn balance_of(&self, node_id: u32) -> u64 {
         self.slot(node_id).map_or(0, |slot| self.balances[slot])
     }

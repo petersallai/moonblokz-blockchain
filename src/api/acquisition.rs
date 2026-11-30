@@ -760,6 +760,10 @@ impl<
         // AC5: clean working set on (re-)entry — no partial projection persists.
         self.node_info.reset();
         self.reset_vote_engine();
+        // Story 7.6 (DEC-385): a genesis-anchored pass maintains the circulating
+        // currency from block #0; a window-anchored one leaves it to the Ready
+        // entry's recount.
+        self.circulating_currency = 0;
         // Story 6.7: the pass derives the run state forward from its anchor,
         // and judges every block's signatures itself (D2: a block trusted under
         // one anchor may be exact under this one).
@@ -1012,6 +1016,9 @@ impl<
         let w = self.active_chain_length().map(|w| w as usize);
         let mut result = Ok(());
         for i in (0..count).rev() {
+            // Story 7.6 (DEC-384): the unspent amounts the block's drop takes
+            // out of the circulating currency (a complete pass only).
+            let mut dropped_unspent = 0u128;
             let idx = marked[i];
             // The exact stored length, so the byte-exact FR6 checks
             // (block-creator signature, chain-config content-identity, hash
@@ -1028,14 +1035,15 @@ impl<
                 .filter(|&d| d < count)
                 .and_then(|d| marked.get(d))
             {
-                match self.tail_obligation(*dropped, projection.complete) {
+                match self.tail_judgement(*dropped, projection.complete) {
                     // An empty slot or a failed read of the dropping block
                     // (DEC-330) is the node's own failure: local.
                     Err(_) => {
                         result = Err(ProcessingError::MissingBlock);
                         break;
                     }
-                    Ok(obligation) => {
+                    Ok((obligation, unspent)) => {
+                        dropped_unspent = unspent;
                         if tail_drop_binding(obligation, &view) == TailBinding::Invalid {
                             result = Err(ProcessingError::Invalid {
                                 block_idx: idx,
@@ -1049,6 +1057,12 @@ impl<
             let this_hash = view.hash();
             let step = self
                 .derive_block(&view, idx, prev_hash, &mut projection)
+                .map(|mut derivation| {
+                    if derivation.currency_drop.is_some() {
+                        derivation.currency_drop = Some(dropped_unspent);
+                    }
+                    derivation
+                })
                 .and_then(|derivation| {
                     self.judge_evidence_step(&view, idx, &projection)
                         .map(|()| derivation)
@@ -1091,9 +1105,21 @@ impl<
     /// Story 6.7 D5 — [`Self::vote_seeded`] at `p − 1` in a window-anchored
     /// pass standing at a later tip: a node whose latest seed source lies at
     /// or above `p` had an earlier one at `p − 1`, which the pass no longer
-    /// knows, so its vote there is not known to be exact.
-    pub(super) fn vote_seeded_below(&self, node: u32, p: u32, projection: &Projection) -> bool {
+    /// knows, so its vote there is not known to be exact — unless
+    /// `p − w ≥ a + H` (Story 7.6 D5, DEC-388): FR50 then gave every node a
+    /// seed event in `[p − w, p − 1]`, at or above `a + H`, which seeded its
+    /// vote (DEC-177) whatever the pointer says now. That is what makes
+    /// DEC-262's "always exact by `p − 1 ≥ a + H + W − 1`" hold.
+    pub(super) fn vote_seeded_below(
+        &self,
+        node: u32,
+        p: u32,
+        w: u32,
+        projection: &Projection,
+    ) -> bool {
         projection.complete
+            || p.checked_sub(w)
+                .is_some_and(|bottom| bottom >= projection.vote_seed_from)
             || node >= projection.first_segment_registration
             || self
                 .node_info
