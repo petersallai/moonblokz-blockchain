@@ -344,22 +344,12 @@ fn the_delta_of_each_block_kind() {
     let prev = [0x11; 32];
     let transfer_block = transfer(5, prev, 0, 7);
     assert_eq!(
-        currency_delta(
-            &transfer_block.view(),
-            0,
-            0,
-            !is_fr36_exempt(&transfer_block.view())
-        ),
+        currency_delta(&transfer_block.view(), 0, 0),
         Some((u128::from(transfer_block.view().mined_amount()), 0))
     );
     let registration = register(5, prev, 1, 0x31);
     assert_eq!(
-        currency_delta(
-            &registration.view(),
-            0,
-            3,
-            !is_fr36_exempt(&registration.view())
-        ),
+        currency_delta(&registration.view(), 0, 3),
         Some((
             u128::from(registration.view().mined_amount()),
             u128::from(TEST_REGISTRATION_PRICE) + 3
@@ -367,7 +357,7 @@ fn the_delta_of_each_block_kind() {
     );
     let zero = genesis_zero_block(CURRENCY);
     assert_eq!(
-        currency_delta(&zero.view(), 100, 0, !is_fr36_exempt(&zero.view())).expect("parses"),
+        currency_delta(&zero.view(), 100, 0).expect("parses"),
         (u128::from(CURRENCY), 0)
     );
     let carry = complex_tx_block(
@@ -378,7 +368,7 @@ fn the_delta_of_each_block_kind() {
         &[&utxo_tx(7, &[], None, &[Ok(30), Err((0, 12))])],
     );
     assert_eq!(
-        currency_delta(&carry.view(), 100, 9, !is_fr36_exempt(&carry.view())).expect("parses"),
+        currency_delta(&carry.view(), 100, 9).expect("parses"),
         (4 + 100 + 42, 9)
     );
     let spend = complex_tx_block(
@@ -393,19 +383,10 @@ fn the_delta_of_each_block_kind() {
             &[Ok(20), Err((0, 30))],
         )],
     );
-    assert_eq!(
-        currency_delta(&spend.view(), 0, 0, !is_fr36_exempt(&spend.view())).expect("parses"),
-        (4, 0)
-    );
-    // DEC-391: an uncredited creator (unseeded node #0) earns no credit, so
-    // the transfer's fee, debited from its initializer, leaves the total.
-    assert_eq!(
-        currency_delta(&transfer_block.view(), 0, 0, false),
-        Some((0, u128::from(TEST_TRANSFER_FEE)))
-    );
+    assert_eq!(currency_delta(&spend.view(), 0, 0).expect("parses"), (4, 0));
     let replay = balance_block_mined(6, prev, &[(0, 1, 0, 1)], 0, 2);
     assert_eq!(
-        currency_delta(&replay.view(), 100, 0, !is_fr36_exempt(&replay.view())).expect("parses"),
+        currency_delta(&replay.view(), 100, 0).expect("parses"),
         (102, 0)
     );
 }

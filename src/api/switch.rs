@@ -741,17 +741,10 @@ impl<
         let view = self.view_retained(idx, &mut buf).ok_or(())?;
         let value = block_value::<MAX_NODES>(&view);
         let remaining_value = self.active_branch_value.checked_sub(value).ok_or(())?;
-        // FR36 (DEC-391): whether the apply credited the creator — decided
-        // here, before the seed-source moves below (which can unseed an owner
-        // whose previous source is gone), on the post-commit state the undo
-        // starts from (top-down): the commit's own moves never change a
-        // node's seeding, so this is the state its credit saw, and the debit
-        // below is its exact inverse.
-        let credited = !is_fr36_exempt(&view) && self.node_info.is_seeded(view.creator());
         // Story 7.6 (DEC-384): the apply's currency delta, the same function,
         // subtracted before any effect (checked, DEC-387).
         let reward = replay_reward(&self.chain_config, &view);
-        let (added, removed) = currency_delta(&view, reward, dropped_unspent, credited).ok_or(())?;
+        let (added, removed) = currency_delta(&view, reward, dropped_unspent).ok_or(())?;
         let remaining_currency = self
             .circulating_currency
             .checked_sub(added)
@@ -788,7 +781,7 @@ impl<
         for (owner, source) in owners.iter().zip(sources) {
             self.node_info.move_seed_source(*owner, *source);
         }
-        if credited {
+        if !is_fr36_exempt(&view) && self.node_info.is_seeded(view.creator()) {
             self.node_info
                 .debit(view.creator(), view.mined_amount() as u64 + fees + reward);
         }

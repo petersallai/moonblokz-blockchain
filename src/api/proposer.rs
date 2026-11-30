@@ -776,15 +776,12 @@ impl<
 
     /// One step of [`Self::circulating_currency_at`]: the DEC-384 delta of the
     /// block at `idx`, given the unspent amounts its drop removed (read by the
-    /// caller first), from one read in this frame. The creator condition reads
-    /// the live seeding (DEC-391): exact under FR50 coverage, where seeding
-    /// only grows in Ready (Story 9.3 binds it).
+    /// caller first), from one read in this frame.
     #[inline(never)]
     fn block_currency_delta(&self, idx: u32, dropped_unspent: u128) -> Option<(u128, u128)> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let view = self.view_retained(idx, &mut buf)?;
         let reward = replay_reward(&self.chain_config, &view);
-        let credited = !is_fr36_exempt(&view) && self.node_info.is_seeded(view.creator());
-        currency_delta(&view, reward, dropped_unspent, credited)
+        currency_delta(&view, reward, dropped_unspent)
     }
 }

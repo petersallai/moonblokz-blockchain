@@ -1178,7 +1178,10 @@ fn assert_same_nodes(a: &W6Chain, b: &W6Chain) {
 fn a_switch_undoes_seed_points_as_identity() {
     let prefix = vote_seed_prefix(4);
     let b101 = &prefix[7];
+    // FR50 covers node #0 too (it signs every prefix block): the seed
+    // replays it beside nodes #3 and #4, so the segment is FR50-complete.
     let entries = [
+        (0, CURRENCY, 0, 1),
         (3, TEST_TRANSFER_FEE as u64, 1000, 0x33),
         (4, 1_000, 500, 0x34),
     ];
@@ -1272,10 +1275,6 @@ fn a_switch_undoes_seed_points_as_identity() {
         j.blocks.find(102, &seed.view().hash()).is_none(),
         "the demoted head forks at #101 = S_head − H − 1: swept at the commit"
     );
-    // The segment seeds nodes #3 and #4 only: node #0 — the seed block's
-    // creator, whose key is the FR69 anchor — stays unseeded (FR50-
-    // incomplete), so its credit at #102 was skipped, and the undo's currency
-    // delta follows the same condition (Story 7.6): the totals agree.
     assert_same_nodes(&j, &direct);
 }
 
@@ -1435,18 +1434,13 @@ fn vote_seed_prefix(max_node_id: u32) -> [Block; 8] {
 fn switch_across_a_vote_seed(now: u64) -> (W6Chain, [u8; 32]) {
     let prefix = vote_seed_prefix(3);
     let b101 = &prefix[7];
-    let seed = balance_block(
-        102,
-        b101.view().hash(),
-        &[(3, TEST_TRANSFER_FEE as u64, 1000, 0x33)],
-        3,
-    );
-    let replay = balance_block(
-        102,
-        b101.view().hash(),
-        &[(3, TEST_TRANSFER_FEE as u64, 1000, 0x33)],
-        3,
-    );
+    // FR50 covers node #0 too: the seed replays it beside node #3.
+    let entries = [
+        (0, CURRENCY, 0, 1),
+        (3, TEST_TRANSFER_FEE as u64, 1000, 0x33),
+    ];
+    let seed = balance_block(102, b101.view().hash(), &entries, 3);
+    let replay = balance_block(102, b101.view().hash(), &entries, 3);
     let f102 = resign(&replay, 3, vote_snapshot(1000), 1);
     let mut bc = new_w6_chain();
     for blk in prefix.iter().chain([&seed, &f102]) {

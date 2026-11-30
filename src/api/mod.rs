@@ -752,7 +752,7 @@ pub struct Blockchain<
     // per-block step in complete projections only — Ready, genesis, a
     // genesis-anchored FR3 pass, from 0 before block #0 (the genesis path and
     // the pass entry set it) — by one byte-level delta the commit adds and
-    // the undo subtracts (DEC-384, DEC-391); meaningless inside a
+    // the undo subtracts (DEC-384); meaningless inside a
     // window-anchored pass, whose exact seed checks recount it (DEC-385).
     // Every Ready entry recounts it in the active set's window walk, relying
     // on FR50 coverage (content-bound by Story 9.3), so no other reset site
