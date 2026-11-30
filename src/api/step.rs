@@ -112,39 +112,51 @@ pub(super) fn replay_reward<Config: ChainConfigTrait>(
         .map_or(0, |configuration| configuration.replay_block_reward())
 }
 
-/// Story 7.6 (DEC-384): the change one block makes to the circulating
-/// currency, `(added, removed)`, from its bytes alone — the one definition the
-/// commit adds, the FR23 undo subtracts and the below-head walk subtracts.
-/// - Added: `mined_amount` and the FR36 (c) `replay_reward` when `credited` —
-///   the creator credit's own condition, `!is_fr36_exempt(view) &&
-///   is_seeded(creator)`, evaluated by the caller where the credit or its
-///   debit is decided (node #0 signs with its FR69 key while unseeded on a
-///   segment that omits its FR50 entry, and its credit is then skipped);
-///   block #0's self-transfer, the FR54 (d) mint; every
-///   output of a zero-input complex transaction (an FR51 carry-forward, whose
-///   amounts are unbound until Story 9.5).
+/// Story 7.6 (DEC-384, DEC-391): the change one block makes to the
+/// circulating currency, `(added, removed)`, from its bytes alone — the one
+/// definition the commit adds, the FR23 undo subtracts and the below-head
+/// walk subtracts.
+/// - The FR36 credit — `mined_amount`, the block's fees and the FR36 (c)
+///   `replay_reward` — counts when `credited`, the credit's own condition
+///   (`!is_fr36_exempt(view) && is_seeded(creator)`), evaluated by the caller
+///   where the credit or its debit is decided (DEC-391): with the credit,
+///   `mined_amount` and the reward enter and the fees net to zero; without it
+///   the fees, debited from the initializers and credited to nobody, leave.
+///   Node #0 signs with its FR69 key while unseeded on a segment whose FR50
+///   replays omit it; its credit is then skipped.
+/// - Added: block #0's self-transfer, the FR54 (d) mint; every output of a
+///   zero-input complex transaction (an FR51 carry-forward, whose amounts are
+///   unbound until Story 9.5).
 /// - Removed: every `registration_price` (burned, credited to nobody), and
 ///   `dropped_unspent`, the available UTXO amounts of block `s − W`, which
 ///   leaves the logical window with this block (its bits are frozen from step
 ///   `s` until `s` is undone, `utxo_outside`).
 ///
-/// Transfers, complex transactions with inputs and fees move value between
-/// balances, outputs and the creator, so they net to zero. Exact in a complete
-/// projection, where every actor is seeded — the only place the total is
-/// maintained (DEC-385). `u128` throughout (DEC-387).
+/// Transfers and complex transactions with inputs move value between
+/// balances and outputs, so they net to zero. Exact where every actor is
+/// seeded — a complete projection under FR50 coverage, the only place the
+/// total is maintained (DEC-385; the other unseeded-actor gates are Story
+/// 9.3's). The sums cannot overflow a `u128` (≤ 2¹⁰², DEC-387); the callers'
+/// subtraction is the checked step. `None` when a transaction block's
+/// transactions do not parse (storage and RAM disagree: a local failure).
 pub(super) fn currency_delta(
     view: &BlockView<'_>,
     replay_reward: u64,
     dropped_unspent: u128,
     credited: bool,
-) -> (u128, u128) {
+) -> Option<(u128, u128)> {
     let mut added = 0u128;
     let mut removed = dropped_unspent;
     if credited {
         added += u128::from(view.mined_amount()) + u128::from(replay_reward);
     }
+    if view.payload_type() != PAYLOAD_TYPE_TRANSACTION {
+        return Some((added, removed));
+    }
     let is_genesis_zero = view.sequence() == 0;
-    for tx in view.transactions().iter().flat_map(|txs| txs.iter()) {
+    let mut fees = 0u128;
+    for tx in view.transactions()?.iter() {
+        fees += u128::from(transaction_fee(&tx, is_genesis_zero));
         if let Some(nt) = tx.as_node_transfer() {
             if is_genesis_zero {
                 added += u128::from(nt.amount());
@@ -170,7 +182,10 @@ pub(super) fn currency_delta(
                 .sum::<u128>();
         }
     }
-    (added, removed)
+    if !credited {
+        removed += fees;
+    }
+    Some((added, removed))
 }
 
 impl<
@@ -563,13 +578,13 @@ impl<
                 // The credit's own condition below; the vote step changes
                 // no seeding.
                 let credited = !is_fr36_exempt(view) && self.node_info.is_seeded(view.creator());
-                let (added, removed) =
-                    currency_delta(view, derivation.replay_reward, dropped, credited);
-                match self
-                    .circulating_currency
-                    .checked_add(added)
-                    .and_then(|total| total.checked_sub(removed))
-                {
+                match currency_delta(view, derivation.replay_reward, dropped, credited).and_then(
+                    |(added, removed)| {
+                        self.circulating_currency
+                            .checked_add(added)
+                            .and_then(|total| total.checked_sub(removed))
+                    },
+                ) {
                     Some(total) => Some(total),
                     None => {
                         self.invert_transactions(view, idx, usize::MAX);

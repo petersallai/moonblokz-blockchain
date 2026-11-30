@@ -750,12 +750,13 @@ pub struct Blockchain<
     // active-chain window — as an exact `u128`, exposed (subgroup seeds,
     // chain-info ID 2) as `min(total, u64::MAX)` (DEC-387). Maintained by the
     // per-block step in complete projections only — Ready, genesis, a
-    // genesis-anchored FR3 pass, from 0 before block #0 — by one byte-level
-    // delta the commit adds and the undo subtracts (DEC-384); meaningless
-    // inside a window-anchored pass, whose exact seed checks recount it
-    // (DEC-385). Every Ready entry recounts it in the active set's window walk,
-    // so no reset site needs to touch it; a failed walk leaves the active set
-    // invalid, and chain-info ID 2 then declines until the next Ready entry.
+    // genesis-anchored FR3 pass, from 0 before block #0 (the genesis path and
+    // the pass entry set it) — by one byte-level delta the commit adds and
+    // the undo subtracts (DEC-384, DEC-391); meaningless inside a
+    // window-anchored pass, whose exact seed checks recount it (DEC-385).
+    // Every Ready entry recounts it in the active set's window walk, relying
+    // on FR50 coverage (content-bound by Story 9.3), so no other reset site
+    // touches it; a failed walk escalates to the DEC-205 re-entry (DEC-390).
     circulating_currency: u128,
     // FR12 active set `A` (Story 6.4 D2, DEC-213): per node, its blocks in the
     // active window, with the tail's creator kept for the next decrement.

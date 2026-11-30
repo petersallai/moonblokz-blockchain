@@ -483,7 +483,7 @@ impl<
         let mut returned = [false; MAX_NODES];
         let in_pass = projection.counter_tail == u32::MAX;
         let (above, returning_d) = if in_pass {
-            self.build_active_set_over(parent, p.saturating_sub(w));
+            self.build_active_set_over(parent, p.saturating_sub(w), false);
             if !self.active_set.is_valid() {
                 return Err(());
             }

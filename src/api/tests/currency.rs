@@ -220,10 +220,9 @@ fn a_window_anchored_joiner_reads_the_founders_total() {
 }
 
 /// AC4 — chain-info ID 2 is served where the total is maintained and
-/// declined elsewhere: Ready at the head; never where the source declines
-/// (a window-anchored pass, side-block Tier 2); in Ready with an invalid
-/// active set (a failed Ready-entry walk) ID 2 alone declines; a
-/// Collecting node declines both.
+/// declined elsewhere: Ready at the head, whatever the active set's validity
+/// (DEC-390); never where the source declines (a window-anchored pass,
+/// side-block Tier 2); a Collecting node declines it.
 #[test]
 fn chain_info_id_2_is_served_only_where_maintained() {
     let (mut founder, _, _) = currency_chain();
@@ -236,12 +235,14 @@ fn chain_info_id_2_is_served_only_where_maintained() {
     let declined = founder.projection_chain_info(false);
     assert_eq!(declined.read(chain_info::CIRCULATING_CURRENCY, &[]), None);
     assert!(declined.declined());
+    // DEC-390: the active set's validity no longer gates ID 2 (a failed
+    // Ready-entry walk re-enters instead).
     founder.active_set.invalidate();
-    let partial = founder.chain_info_at_head();
-    assert_eq!(partial.read(chain_info::CIRCULATING_CURRENCY, &[]), None);
     assert_eq!(
-        partial.read(chain_info::REGISTERED_NODE_COUNT, &[]),
-        Some(2)
+        founder
+            .chain_info_at_head()
+            .read(chain_info::CIRCULATING_CURRENCY, &[]),
+        Some(exposed_currency(founder.circulating_currency))
     );
     let collecting = new_w6_chain();
     assert_eq!(
@@ -258,9 +259,14 @@ fn chain_info_id_2_is_served_only_where_maintained() {
 fn intake_never_moves_the_total() {
     let (mut founder, _, _) = currency_chain();
     let before = founder.circulating_currency;
-    let nt = transfer_tx(11, 1, 5);
+    let nt = transfer_tx_vote(11, 1, 5, 1);
     let tx = TransactionView::from_bytes(nt.as_bytes()).expect("a transaction");
-    let _ = founder.receive_transaction(tx, 0);
+    let (outcome, _) = founder.receive_transaction(tx, 0);
+    assert_eq!(
+        outcome,
+        ReceiveTransactionOutcome::AcceptedToMempool,
+        "the dry-run applied and inverted it"
+    );
     assert_eq!(founder.circulating_currency, before);
 }
 
@@ -278,17 +284,24 @@ fn the_total_is_exact_and_the_exposed_value_clamped() {
             .read(chain_info::CIRCULATING_CURRENCY, &[]),
         Some(u64::MAX)
     );
-    let b11 = w6_extension_of(&founder, 11, chain[10].view().hash());
+    let b11 = w6_clean_block(11, chain[10].view().hash(), 1);
     extend_active_head(&mut founder, &b11, 0);
     assert_eq!(founder.circulating_currency, past, "#11 nets zero");
-    founder.undo_active_head().expect("undoes");
-    assert_eq!(founder.circulating_currency, past);
-}
-
-/// The plain extension of a W6 founder head at `seq` (no drop owes
-/// anything at #11: #5 is a clean slot).
-fn w6_extension_of(_bc: &W6Chain, seq: u32, prev: [u8; 32]) -> Block {
-    w6_clean_block(seq, prev, 1)
+    let head = founder.active_chain_head_idx;
+    let ten = founder.blocks.get(head).expect("#11").parent_ref();
+    assert_eq!(
+        founder.circulating_currency_at(head, ten, true),
+        Some(u64::MAX),
+        "the walk below the head is clamped too"
+    );
+    for _ in 0..3 {
+        founder.undo_active_head().expect("undoes");
+    }
+    assert_eq!(
+        founder.circulating_currency,
+        past + u128::from(TEST_REGISTRATION_PRICE) + 1,
+        "#9's undo gives back the price and #3's dropped output past 2^64"
+    );
 }
 
 /// D3 — a failed read in the walk is local (`None`), never a value.
@@ -337,7 +350,7 @@ fn the_delta_of_each_block_kind() {
             0,
             !is_fr36_exempt(&transfer_block.view())
         ),
-        (u128::from(transfer_block.view().mined_amount()), 0)
+        Some((u128::from(transfer_block.view().mined_amount()), 0))
     );
     let registration = register(5, prev, 1, 0x31);
     assert_eq!(
@@ -347,14 +360,14 @@ fn the_delta_of_each_block_kind() {
             3,
             !is_fr36_exempt(&registration.view())
         ),
-        (
+        Some((
             u128::from(registration.view().mined_amount()),
             u128::from(TEST_REGISTRATION_PRICE) + 3
-        )
+        ))
     );
     let zero = genesis_zero_block(CURRENCY);
     assert_eq!(
-        currency_delta(&zero.view(), 100, 0, !is_fr36_exempt(&zero.view())),
+        currency_delta(&zero.view(), 100, 0, !is_fr36_exempt(&zero.view())).expect("parses"),
         (u128::from(CURRENCY), 0)
     );
     let carry = complex_tx_block(
@@ -365,7 +378,7 @@ fn the_delta_of_each_block_kind() {
         &[&utxo_tx(7, &[], None, &[Ok(30), Err((0, 12))])],
     );
     assert_eq!(
-        currency_delta(&carry.view(), 100, 9, !is_fr36_exempt(&carry.view())),
+        currency_delta(&carry.view(), 100, 9, !is_fr36_exempt(&carry.view())).expect("parses"),
         (4 + 100 + 42, 9)
     );
     let spend = complex_tx_block(
@@ -381,12 +394,18 @@ fn the_delta_of_each_block_kind() {
         )],
     );
     assert_eq!(
-        currency_delta(&spend.view(), 0, 0, !is_fr36_exempt(&spend.view())),
+        currency_delta(&spend.view(), 0, 0, !is_fr36_exempt(&spend.view())).expect("parses"),
         (4, 0)
+    );
+    // DEC-391: an uncredited creator (unseeded node #0) earns no credit, so
+    // the transfer's fee, debited from its initializer, leaves the total.
+    assert_eq!(
+        currency_delta(&transfer_block.view(), 0, 0, false),
+        Some((0, u128::from(TEST_TRANSFER_FEE)))
     );
     let replay = balance_block_mined(6, prev, &[(0, 1, 0, 1)], 0, 2);
     assert_eq!(
-        currency_delta(&replay.view(), 100, 0, !is_fr36_exempt(&replay.view())),
+        currency_delta(&replay.view(), 100, 0, !is_fr36_exempt(&replay.view())).expect("parses"),
         (102, 0)
     );
 }
@@ -411,5 +430,59 @@ fn an_unreadable_currency_is_local_at_the_ranking() {
     assert_eq!(
         founder.rank_subgroup(&a_prime, 11, NONE_REF, 1, 40, (head, true), &mut out),
         Err(())
+    );
+}
+
+/// RD1 (DEC-390) — a Ready entry whose window walk fails (the active set and
+/// the recount share it) asks for the DEC-205 re-entry instead of serving a
+/// stale total; a readable walk does not.
+#[test]
+fn a_failed_ready_entry_walk_asks_for_the_re_entry() {
+    let (mut bc, mint) = faulty_utxo_genesis();
+    bc.establish_snake_chain_window();
+    assert!(!bc.reentry_due, "a readable walk recounts");
+    let mint_idx = bc.blocks.find(3, &mint.view().hash()).expect("#3");
+    bc.storage.failing_read_slot = mint_idx;
+    bc.establish_snake_chain_window();
+    assert!(bc.reentry_due, "the failed walk escalates");
+}
+
+/// RD1 (DEC-390) — a restart consumes a pending re-entry at its root, as
+/// `receive_block` does: it re-enters, ends Ready again and leaves nothing
+/// pending for an unrelated later call.
+#[test]
+fn a_restart_consumes_a_pending_re_entry() {
+    let (bc, _, _) = ready_genesis(TEST_W);
+    let mut restarted = restart(bc);
+    restarted.reentry_due = true;
+    let _ = restarted.initialize_from_storage(0);
+    assert!(restarted.is_ready(), "re-entered and Ready again");
+    assert!(!restarted.reentry_due, "consumed at the root");
+}
+
+/// P12 (code review) — DEC-388's window bound holds only for a node the
+/// segment seeded: a never-seeded node (a segment whose FR50 replays omit it)
+/// stays not-known, so the check is trusted rather than judged on an unknown
+/// vote.
+#[test]
+fn the_window_bound_needs_a_seeded_node() {
+    let (founder, _, _) = currency_chain();
+    let projection = Projection {
+        complete: false,
+        roster_bounded: true,
+        saw_balance_block: true,
+        vote_seed_from: 0,
+        first_segment_registration: u32::MAX,
+        run_unknown_below: 0,
+        counter_tail: u32::MAX,
+        anchor: 0,
+    };
+    assert!(
+        founder.vote_seeded_below(0, 10, W6, &projection),
+        "seeded: the bound holds"
+    );
+    assert!(
+        !founder.vote_seeded_below(15, 10, W6, &projection),
+        "never seeded: not known"
     );
 }

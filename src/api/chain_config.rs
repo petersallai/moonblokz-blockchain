@@ -611,15 +611,13 @@ impl<
     /// check of the block reads its pre-state (Story 7.3, DEC-312).
     /// - ID 1: node ids are contiguous, so the watermark plus one.
     /// - ID 2 (Story 7.6): the circulating currency as `min(total, u64::MAX)`
-    ///   (DEC-387) — exact wherever `served`, a complete projection (DEC-385);
-    ///   in Ready it is declined while the active set is invalid, because the
-    ///   Ready-entry recount shares that set's window walk, so a failed walk
-    ///   leaves both wrong until the next Ready entry.
+    ///   (DEC-387) — exact wherever `served`, a complete projection (DEC-385):
+    ///   a Ready-entry walk that fails escalates to the DEC-205 re-entry
+    ///   (DEC-390), so no Ready node serves a stale total.
     pub(super) fn chain_info_snapshot(&self, served: bool) -> Option<ChainInfoSnapshot> {
         served.then(|| ChainInfoSnapshot {
             registered_node_count: u64::from(self.node_info.max_known_node_id()) + 1,
-            circulating_currency: (!self.is_ready() || self.active_set.is_valid())
-                .then(|| exposed_currency(self.circulating_currency)),
+            circulating_currency: exposed_currency(self.circulating_currency),
         })
     }
 }
@@ -634,9 +632,7 @@ pub(super) fn exposed_currency(total: u128) -> u64 {
 #[derive(Clone, Copy)]
 pub(super) struct ChainInfoSnapshot {
     registered_node_count: u64,
-    /// `None` where only this identifier declines (see
-    /// [`Blockchain::chain_info_snapshot`]).
-    circulating_currency: Option<u64>,
+    circulating_currency: u64,
 }
 
 /// The blockchain's chain-info source: values read once, at bind time, from the
@@ -677,7 +673,7 @@ impl ChainInfoSource for ProjectionChainInfo {
                 self.snapshot.map(|values| values.registered_node_count)
             }
             (chain_info::CIRCULATING_CURRENCY, []) => {
-                self.snapshot.and_then(|values| values.circulating_currency)
+                self.snapshot.map(|values| values.circulating_currency)
             }
             _ => None,
         };

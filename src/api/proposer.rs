@@ -1,6 +1,7 @@
 //! Proposer side of approval: the accumulator, the evidence block, the vote
-//! projection and the approval step, with the grace seam, the circulating-
-//! currency stub and the re-entry after a failed restore (Story 6.6).
+//! projection and the approval step, with the grace seam, the circulating
+//! currency below the live position (Story 7.6) and the re-entry after a
+//! failed restore (Story 6.6).
 
 use super::*;
 
@@ -763,7 +764,10 @@ impl<
             if entry.sequence() <= floor {
                 return None;
             }
-            let (added, removed) = self.block_currency_delta(cur, entry.sequence())?;
+            // The drop's sum first, in its own frame, then the block in
+            // another: never two block buffers at once (DEC-136).
+            let dropped_unspent = self.dropped_unspent_of(cur, entry.sequence()).ok()?;
+            let (added, removed) = self.block_currency_delta(cur, dropped_unspent)?;
             total = total.checked_sub(added)?.checked_add(removed)?;
             cur = entry.parent_ref();
         }
@@ -771,15 +775,16 @@ impl<
     }
 
     /// One step of [`Self::circulating_currency_at`]: the DEC-384 delta of the
-    /// block at `idx` (sequence `seq`) — its drop's amounts read first, then
-    /// the block itself, each in its own frame, never nested (DEC-136).
+    /// block at `idx`, given the unspent amounts its drop removed (read by the
+    /// caller first), from one read in this frame. The creator condition reads
+    /// the live seeding (DEC-391): exact under FR50 coverage, where seeding
+    /// only grows in Ready (Story 9.3 binds it).
     #[inline(never)]
-    fn block_currency_delta(&self, idx: u32, seq: u32) -> Option<(u128, u128)> {
-        let dropped_unspent = self.dropped_unspent_of(idx, seq).ok()?;
+    fn block_currency_delta(&self, idx: u32, dropped_unspent: u128) -> Option<(u128, u128)> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let view = self.view_retained(idx, &mut buf)?;
         let reward = replay_reward(&self.chain_config, &view);
         let credited = !is_fr36_exempt(&view) && self.node_info.is_seeded(view.creator());
-        Some(currency_delta(&view, reward, dropped_unspent, credited))
+        currency_delta(&view, reward, dropped_unspent, credited)
     }
 }

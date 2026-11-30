@@ -50,20 +50,22 @@ impl<
         dropped: u32,
         served: bool,
     ) -> Result<TailObligation, TailUnreadable> {
-        self.tail_judgement(dropped, served)
+        self.tail_judgement(dropped, served, false)
             .map(|(obligation, _)| obligation)
     }
 
     /// [`Self::tail_obligation`] together with Story 7.6's part of the drop
     /// (DEC-384): the available UTXO amounts of `dropped`, which leave the
-    /// circulating currency — summed where `served` (a complete projection,
-    /// the only place the total is maintained, DEC-385), else 0. One read
-    /// serves both: the dropping block is read when the fee comparison needs
-    /// it or when a set bit is to be summed, never twice.
+    /// circulating currency — summed when `want_sum` and `served` (a complete
+    /// projection, the only place the total is maintained, DEC-385), else 0,
+    /// by the same rule as [`Self::unspent_of`] (a set bit). One read serves
+    /// both: the dropping block is read when the fee comparison needs it or
+    /// when a set bit is to be summed, never twice.
     pub(super) fn tail_judgement(
         &self,
         dropped: u32,
         served: bool,
+        want_sum: bool,
     ) -> Result<(TailObligation, u128), TailUnreadable> {
         let class = classify_tail_drop(&self.blocks, &self.node_info, dropped)?;
         let mut fee = None;
@@ -79,9 +81,12 @@ impl<
                 fee = Some(resolved);
             }
         }
-        // Only a `Utxo`-class block holds outputs: a chain-config block, a
-        // balance block and a registration block (a seed source) carry none.
-        let sums = served && class == TailObligation::Utxo;
+        let sums = want_sum
+            && served
+            && self
+                .blocks
+                .has_available_utxo(dropped)
+                .ok_or(TailUnreadable)?;
         let (above, unspent) = if fee.is_some() || sums {
             self.scan_dropping_block(dropped, fee)?
         } else {
@@ -94,7 +99,7 @@ impl<
             TailObligation::Utxo => TailObligation::None,
             other => other,
         };
-        Ok((obligation, if served { unspent } else { 0 }))
+        Ok((obligation, if sums { unspent } else { 0 }))
     }
 
     /// Story 7.6 (DEC-384): the available UTXO amounts of the block at `idx` —
@@ -170,7 +175,8 @@ impl<
                 break;
             }
             let entry = self.blocks.get(cur)?;
-            total = total.checked_add(self.unspent_of(cur).ok()?)?;
+            // ≤ 2¹⁰², no overflow (DEC-387).
+            total += self.unspent_of(cur).ok()?;
             cur = entry.parent_ref();
         }
         Some(total)
@@ -354,17 +360,21 @@ impl<
     ///
     /// Story 7.6 (DEC-385): the same walk recounts the circulating currency —
     /// every balance plus the window's available UTXO amounts — so every Ready
-    /// entry starts from an exact total at no extra read. A failed walk leaves
-    /// the total stale with the set invalid, and chain-info ID 2 declines until
-    /// the next ready entry ([`Self::chain_info_snapshot`]).
+    /// entry starts from an exact total at no extra read. The balance half
+    /// relies on FR50 coverage, which every Ready projection assumes (content-
+    /// bound by Story 9.3). A failed walk escalates to the DEC-205 re-entry
+    /// (DEC-390, `reentry_due`, consumed at the root): the node never stays
+    /// Ready on a stale total.
     fn build_active_set(&mut self) {
         match self.blocks.get(self.snake_chain_tail_idx) {
             Some(tail) => {
                 let bottom = tail.sequence();
-                if let Some(unspent) =
-                    self.build_active_set_over(self.active_chain_head_idx, bottom)
-                {
-                    self.circulating_currency = self.node_info.balance_total() + unspent;
+                match self.build_active_set_over(self.active_chain_head_idx, bottom, true) {
+                    // ≤ 2¹⁰², no overflow (DEC-387).
+                    Some(unspent) => {
+                        self.circulating_currency = self.node_info.balance_total() + unspent
+                    }
+                    None => self.reentry_due = true,
                 }
             }
             None => self.active_set.invalidate(),
@@ -375,10 +385,15 @@ impl<
     /// by `parent_ref` (at most `W` reads, one buffer in this frame, DEC-136):
     /// the ready entry's window, or the FR3 pass's window at an evidence
     /// block's `p − 1` (Story 6.7 AC7). A failed read leaves it invalid.
-    /// Returns the walked blocks' available UTXO amounts (Story 7.6), `None`
-    /// when the walk failed.
+    /// With `sum` (the Ready entry only), it also returns the walked blocks'
+    /// available UTXO amounts (Story 7.6); `None` when the walk failed.
     #[inline(never)]
-    pub(super) fn build_active_set_over(&mut self, top: u32, bottom: u32) -> Option<u128> {
+    pub(super) fn build_active_set_over(
+        &mut self,
+        top: u32,
+        bottom: u32,
+        sum: bool,
+    ) -> Option<u128> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         self.active_set.start_build(0);
         let mut unspent = 0u128;
@@ -389,7 +404,7 @@ impl<
             };
             let creator = view.creator();
             self.active_set.add(creator);
-            if self.blocks.has_available_utxo(cur) == Some(true) {
+            if sum && self.blocks.has_available_utxo(cur) == Some(true) {
                 let Some(sum) = unspent_sum(&view, |bit| {
                     self.blocks.utxo_available(cur, bit) == Some(true)
                 }) else {

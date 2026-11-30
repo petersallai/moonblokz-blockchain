@@ -226,6 +226,13 @@ impl<
             self.delete_mismatching_chain_config_blocks();
             self.reevaluate_retained_blocks_against_lock();
         }
+        // DEC-390: a Ready entry whose window walk failed (the active set and
+        // the circulating-currency recount share it) asked for the DEC-205
+        // re-entry; a restart consumes it here, as `receive_block` does.
+        if self.reentry_due {
+            self.reentry_due = false;
+            self.reenter_after_failed_restore(now);
+        }
         // Story 6.1 AC3: side branches get their Tier 2 and their values after
         // the cleanups, so no retarget lands on a value computed before them.
         // Every head valued here went Stored → Connected, an FR22 trigger

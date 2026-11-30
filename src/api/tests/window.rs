@@ -1215,6 +1215,7 @@ fn a_switch_undoes_seed_points_as_identity() {
     assert!(j.node_info == replica.node_info);
     assert!(j.vote_engine == replica.vote_engine);
     assert_eq!(j.active_branch_value, replica.active_branch_value);
+    assert_eq!(j.circulating_currency, replica.circulating_currency);
 
     // The ground truth: a node that joins the new chain directly.
     let mut direct = new_w6_chain();

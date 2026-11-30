@@ -431,7 +431,7 @@ impl<
             .ok_or(())?;
         let in_pass = projection.counter_tail == u32::MAX;
         if in_pass {
-            self.build_active_set_over(p_idx, s.saturating_sub(w));
+            self.build_active_set_over(p_idx, s.saturating_sub(w), false);
         }
         if !self.active_set.is_valid() {
             return Err(());

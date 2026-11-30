@@ -1035,7 +1035,7 @@ impl<
                 .filter(|&d| d < count)
                 .and_then(|d| marked.get(d))
             {
-                match self.tail_judgement(*dropped, projection.complete) {
+                match self.tail_judgement(*dropped, projection.complete, true) {
                     // An empty slot or a failed read of the dropping block
                     // (DEC-330) is the node's own failure: local.
                     Err(_) => {
@@ -1109,7 +1109,11 @@ impl<
     /// `p − w ≥ a + H` (Story 7.6 D5, DEC-388): FR50 then gave every node a
     /// seed event in `[p − w, p − 1]`, at or above `a + H`, which seeded its
     /// vote (DEC-177) whatever the pointer says now. That is what makes
-    /// DEC-262's "always exact by `p − 1 ≥ a + H + W − 1`" hold.
+    /// DEC-262's "always exact by `p − 1 ≥ a + H + W − 1`" hold. A node the
+    /// segment never seeded shows that its FR50 premise failed (a segment
+    /// whose replays omit it, content-bound by Story 9.3): it stays
+    /// not-known, so the check is trusted rather than judged on an unknown
+    /// vote (code review P12).
     pub(super) fn vote_seeded_below(
         &self,
         node: u32,
@@ -1118,8 +1122,10 @@ impl<
         projection: &Projection,
     ) -> bool {
         projection.complete
-            || p.checked_sub(w)
+            || (p
+                .checked_sub(w)
                 .is_some_and(|bottom| bottom >= projection.vote_seed_from)
+                && self.node_info.is_seeded(node))
             || node >= projection.first_segment_registration
             || self
                 .node_info

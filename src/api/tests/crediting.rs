@@ -117,6 +117,49 @@ fn transfer_with_mined(seq: u32, prev: [u8; 32], mined: u32) -> Block {
 
 // --- AC4: the pre-state chain-info source ------------------------------------
 
+/// Story 7.6 (P14): a reward that reads the circulating currency —
+/// `GETCHAININFO 2, 0; PUSH_U16 1000; MOD; RET` — is judged at each block's
+/// pre-state. #2's pre-state total is the genesis amount (reward 0); #2
+/// burns the registration price, so #3's is `CURRENCY − 100` (reward 900),
+/// and #3's own 900 makes #4's `CURRENCY + 800` (reward 800). A block carrying
+/// the previous position's value is refused.
+#[test]
+fn a_currency_dependent_reward_is_judged_at_the_pre_state() {
+    let program = [
+        0x71,
+        chain_info::CIRCULATING_CURRENCY,
+        0,
+        0x11,
+        0xE8,
+        0x03,
+        0x44,
+        0x01,
+    ];
+    let mut builder = window_config_builder(TEST_W);
+    builder
+        .add_bytecode(parameter::MINING_REWARD, &program)
+        .ok()
+        .expect("the program frames");
+    let (mut g, _, b1) = genesis_with(&builder);
+    assert_eq!(CURRENCY % 1000, 0, "precondition: #2's reward is 0");
+    let b2 = registration_with_reward(2, b1.view().hash(), 1, 0);
+    assert_eq!(receive(&mut g, &b2), ReceiveBlockOutcome::AcceptedSilently);
+    let stale = transfer_with_mined(3, b2.view().hash(), 0);
+    assert_eq!(
+        step_reason(&mut g, &stale),
+        Some(ValidationReason::MinedAmountMismatch)
+    );
+    let b3 = transfer_with_mined(3, b2.view().hash(), 900);
+    assert_eq!(receive(&mut g, &b3), ReceiveBlockOutcome::AcceptedSilently);
+    let b4 = transfer_with_mined(4, b3.view().hash(), 800);
+    assert_eq!(receive(&mut g, &b4), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&g), (4, b4.view().hash()));
+    assert_eq!(
+        g.circulating_currency,
+        u128::from(CURRENCY) - 100 + 900 + 800
+    );
+}
+
 /// A size-dependent reward: the genesis node and a genesis-anchored joiner
 /// serve the count at each block's pre-state and agree; a block carrying the
 /// value of the wrong position is refused.

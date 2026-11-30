@@ -174,7 +174,7 @@ impl<
             // be evaluated: a local failure, never trust.
             match self.dropped_by_extension(head, tail, w) {
                 Ok(Some(dropped)) => {
-                    let Ok((obligation, unspent)) = self.tail_judgement(dropped, true) else {
+                    let Ok((obligation, unspent)) = self.tail_judgement(dropped, true, true) else {
                         return Extension::Local;
                     };
                     dropped_unspent = unspent;
@@ -210,7 +210,11 @@ impl<
                     .map(|()| derivation)
             }) {
             Ok(mut derivation) => {
-                derivation.currency_drop = Some(dropped_unspent);
+                // Filled where maintained, as in the FR3 pass (always here:
+                // a Ready extension is a complete projection).
+                if derivation.currency_drop.is_some() {
+                    derivation.currency_drop = Some(dropped_unspent);
+                }
                 Extension::Valid {
                     advance,
                     derivation,

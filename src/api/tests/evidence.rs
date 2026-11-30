@@ -1518,7 +1518,7 @@ fn a_window_anchored_pass_checks_its_exact_zone() {
     assert_eq!(
         judge_on(&mut g, &junk, &pointer_at_p),
         Err(Some(ValidationReason::EvidenceVoteSum)),
-        "node 2's pointer at `p`, `p − W ≥ a + H`: exact"
+        "node 2's pointer at `p`, `p − W ≥ vote_seed_from` (the fixture's `a + H`): exact"
     );
 }
 
