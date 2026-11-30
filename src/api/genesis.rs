@@ -227,6 +227,7 @@ impl<
             (&raw mut (*p).tentative_config_block_idx).write(NONE_REF);
             (&raw mut (*p).snake_chain_tail_idx).write(NONE_REF);
             (&raw mut (*p).active_branch_value).write(0);
+            (&raw mut (*p).circulating_currency).write(0);
             ActiveSetCounter::init(field_slot(&raw mut (*p).active_set));
             (&raw mut (*p).non_conflict).write(NonConflictRing::new());
             (&raw mut (*p).support_dedupe).write(SupportDedupe::new(dedupe_salt(&node_seed)));
@@ -283,6 +284,7 @@ impl<
             tentative_config_block_idx: NONE_REF,
             snake_chain_tail_idx: NONE_REF,
             active_branch_value: 0,
+            circulating_currency: 0,
             active_set: ActiveSetCounter::new(),
             non_conflict: NonConflictRing::new(),
             support_dedupe: SupportDedupe::new(dedupe_salt(&node_seed)),
@@ -475,6 +477,8 @@ impl<
         // derivation can refuse.
         self.node_info.reset();
         self.reset_vote_engine();
+        // Story 7.6 (DEC-385): block #0's delta is the mint (FR54 (d)).
+        self.circulating_currency = 0;
         let mut projection = Projection::COMPLETE;
         let derived = self
             .validate_and_derive_block(&blocks.block_zero.view(), 0, None, &mut projection)

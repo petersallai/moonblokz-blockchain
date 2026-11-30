@@ -1,6 +1,7 @@
 //! Proposer side of approval: the accumulator, the evidence block, the vote
-//! projection and the approval step, with the grace seam, the circulating-
-//! currency stub and the re-entry after a failed restore (Story 6.6).
+//! projection and the approval step, with the grace seam, the circulating
+//! currency below the live position (Story 7.6) and the re-entry after a
+//! failed restore (Story 6.6).
 
 use super::*;
 
@@ -123,14 +124,17 @@ impl<
             returning_d: returning,
             returned: &returned,
         };
-        let m = self.rank_subgroup(
-            &a_prime,
-            p,
-            parent,
-            creator_d,
-            configuration.required_support(),
-            out,
-        )?;
+        let m = self
+            .rank_subgroup(
+                &a_prime,
+                p,
+                parent,
+                creator_d,
+                configuration.required_support(),
+                (self.active_chain_head_idx, true),
+                out,
+            )
+            .ok()??;
         Some((p, hash, m))
     }
 
@@ -138,9 +142,13 @@ impl<
     /// and the evidence check (6.7 AC8): over `A'` (`a_prime`, at `p − 1`),
     /// `m = subgroup_size(required_support, |A'|)` and the `m` smallest node
     /// values under the seed of `(p, the currency after parent, proposer)`, in
-    /// rank order (ascending value) into `out`. `None` when `A'` is empty. One
-    /// pass by bounded insertion into a transient `[u64; MAX_SUBGROUP]` in its
-    /// own frame.
+    /// rank order (ascending value) into `out`. `Ok(None)` when `A'` is empty;
+    /// `Err` when the currency cannot be read (`live`: the live position and
+    /// whether the total is maintained there, see
+    /// [`Self::circulating_currency_at`]) — local, never evidence (DEC-386).
+    /// One pass by bounded insertion into a transient `[u64; MAX_SUBGROUP]` in
+    /// its own frame.
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub(super) fn rank_subgroup(
         &self,
@@ -149,15 +157,19 @@ impl<
         parent: u32,
         proposer: u32,
         required_support: u8,
+        live: (u32, bool),
         out: &mut [u32; MAX_SUBGROUP],
-    ) -> Option<usize> {
-        let seed = subgroup_seed(p, self.circulating_currency_at(parent), proposer);
-        self.rank_members(
+    ) -> Result<Option<usize>, ()> {
+        let currency = self
+            .circulating_currency_at(live.0, parent, live.1)
+            .ok_or(())?;
+        let seed = subgroup_seed(p, currency, proposer);
+        Ok(self.rank_members(
             |n| a_prime.contains(&self.active_set, n),
             &seed,
             required_support,
             out,
-        )
+        ))
     }
 
     /// The ranked subgroup core under a given `seed` over the voting set
@@ -719,12 +731,57 @@ impl<
         }
     }
 
-    /// Story 6.4 D1 — `circulating_currency` after the block at `idx`, the
-    /// subgroup seed's input (DEC-192): the fixed [`CIRCULATING_CURRENCY_STUB`]
-    /// until Story 7.6 replaces this body with the per-position projection.
-    /// The seed is grindable until then (AR-013), and the same on every node;
-    /// Story 7.6 must land before Story 8.5 enables production emission.
-    pub(super) fn circulating_currency_at(&self, _idx: u32) -> u64 {
-        CIRCULATING_CURRENCY_STUB
+    /// Story 7.6 (DEC-192, DEC-386) — the circulating currency after the
+    /// block at `idx`, the subgroup seeds' input, as `min(total, u64::MAX)`
+    /// (DEC-387). `top` is where the live projections stand — the active head
+    /// in Ready, the step's tip on the switch walk and in the FR3 pass — and
+    /// `idx` lies on its ancestry, at most `H` below in every caller (FR58).
+    /// The value is the total at `top` minus the DEC-384 delta of every block
+    /// above `idx`, walked now: nothing is carried (DEC-386). The total at
+    /// `top` is the maintained one where `maintained` (a complete projection),
+    /// else a recount — an exact seed check of a window-anchored pass, the
+    /// only incomplete caller (DEC-385); a trusted-zone check returns before
+    /// it asks (DEC-262), so no position is ever signalled unservable. `None`
+    /// on a failed read or a broken ancestry: local, never evidence.
+    pub(super) fn circulating_currency_at(
+        &self,
+        top: u32,
+        idx: u32,
+        maintained: bool,
+    ) -> Option<u64> {
+        let mut total = if maintained {
+            self.circulating_currency
+        } else {
+            self.recount_currency(top)?
+        };
+        let floor = self.blocks.get(idx)?.sequence();
+        let mut cur = top;
+        for _ in 0..MAX_BLOCKS {
+            if cur == idx {
+                return Some(exposed_currency(total));
+            }
+            let entry = self.blocks.get(cur)?;
+            if entry.sequence() <= floor {
+                return None;
+            }
+            // The drop's sum first, in its own frame, then the block in
+            // another: never two block buffers at once (DEC-136).
+            let dropped_unspent = self.dropped_unspent_of(cur, entry.sequence()).ok()?;
+            let (added, removed) = self.block_currency_delta(cur, dropped_unspent)?;
+            total = total.checked_sub(added)?.checked_add(removed)?;
+            cur = entry.parent_ref();
+        }
+        None
+    }
+
+    /// One step of [`Self::circulating_currency_at`]: the DEC-384 delta of the
+    /// block at `idx`, given the unspent amounts its drop removed (read by the
+    /// caller first), from one read in this frame.
+    #[inline(never)]
+    fn block_currency_delta(&self, idx: u32, dropped_unspent: u128) -> Option<(u128, u128)> {
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        let view = self.view_retained(idx, &mut buf)?;
+        let reward = replay_reward(&self.chain_config, &view);
+        currency_delta(&view, reward, dropped_unspent)
     }
 }

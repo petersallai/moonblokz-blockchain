@@ -112,6 +112,70 @@ pub(super) fn replay_reward<Config: ChainConfigTrait>(
         .map_or(0, |configuration| configuration.replay_block_reward())
 }
 
+/// Story 7.6 (DEC-384): the change one block makes to the circulating
+/// currency, `(added, removed)`, from its bytes alone — the one definition
+/// the commit adds, the FR23 undo subtracts and the below-head walk
+/// subtracts.
+/// - Added: `mined_amount` and the FR36 (c) `replay_reward` of a block that
+///   is not FR36-exempt; block #0's self-transfer, the FR54 (d) mint; every
+///   output of a zero-input complex transaction (an FR51 carry-forward, whose
+///   amounts are unbound until Story 9.5).
+/// - Removed: every `registration_price` (burned, credited to nobody), and
+///   `dropped_unspent`, the available UTXO amounts of block `s − W`, which
+///   leaves the logical window with this block (its bits are frozen from step
+///   `s` until `s` is undone, `utxo_outside`).
+///
+/// Transfers, complex transactions with inputs and fees move value between
+/// balances, outputs and the creator, so they net to zero. Exact in a
+/// complete projection, where every actor — every block creator included —
+/// is seeded (FR50 covers every node, node #0 too); the only place the total
+/// is maintained (DEC-385). The sums cannot overflow a `u128` (≤ 2¹⁰²,
+/// DEC-387); the callers' subtraction is the checked step. `None` when a
+/// transaction block's transactions do not parse (storage and RAM disagree:
+/// a local failure).
+pub(super) fn currency_delta(
+    view: &BlockView<'_>,
+    replay_reward: u64,
+    dropped_unspent: u128,
+) -> Option<(u128, u128)> {
+    let mut added = 0u128;
+    let mut removed = dropped_unspent;
+    if !is_fr36_exempt(view) {
+        added += u128::from(view.mined_amount()) + u128::from(replay_reward);
+    }
+    if view.payload_type() != PAYLOAD_TYPE_TRANSACTION {
+        return Some((added, removed));
+    }
+    let is_genesis_zero = view.sequence() == 0;
+    for tx in view.transactions()?.iter() {
+        if let Some(nt) = tx.as_node_transfer() {
+            if is_genesis_zero {
+                added += u128::from(nt.amount());
+            }
+        } else if let Some(reg) = tx.as_registration() {
+            if !is_genesis_zero {
+                removed += u128::from(reg.registration_price());
+            }
+        } else if let Some(cx) = tx.as_complex()
+            && cx.input_count() == 0
+        {
+            added += cx
+                .outputs()
+                .map(|output| {
+                    u128::from(
+                        output
+                            .as_utxo()
+                            .map(|uo| uo.amount())
+                            .or_else(|| output.as_balance().map(|bo| bo.amount()))
+                            .unwrap_or(0),
+                    )
+                })
+                .sum::<u128>();
+        }
+    }
+    Some((added, removed))
+}
+
 impl<
     Crypto: CryptoTrait,
     Storage: StorageTrait,
@@ -262,7 +326,8 @@ impl<
             .get(idx)
             .map_or(NONE_REF, |entry| entry.parent_ref());
         let mut derivation = BlockDerivation {
-            chain_info_count: self.registered_count(projection.complete),
+            chain_info: self.chain_info_snapshot(projection.complete),
+            currency_drop: projection.complete.then_some(0),
             failed_utxo_ref: 0,
             total_fees: 0,
             replay_reward: replay_reward(&self.chain_config, view),
@@ -491,6 +556,28 @@ impl<
         idx: u32,
         derivation: BlockDerivation,
     ) -> Result<(), ProcessingError> {
+        // Story 7.6 (DEC-384, DEC-387): the new circulating currency, before
+        // any fallible effect. It cannot overflow a `u128`, and a complete
+        // projection never removes more than it holds, so a failure is an
+        // impossible state: a local fault, never evidence.
+        let currency = match derivation.currency_drop {
+            None => None,
+            Some(dropped) => {
+                match currency_delta(view, derivation.replay_reward, dropped).and_then(
+                    |(added, removed)| {
+                        self.circulating_currency
+                            .checked_add(added)
+                            .and_then(|total| total.checked_sub(removed))
+                    },
+                ) {
+                    Some(total) => Some(total),
+                    None => {
+                        self.invert_transactions(view, idx, usize::MAX);
+                        return Err(ProcessingError::StorageRead);
+                    }
+                }
+            }
+        };
         // The FR37 step with the FR72 credit drop (Story 6.13 AC6) and the
         // late-node hold's exit (DEC-346).
         match self.run_vote_step(view, idx, false, derivation.liveness, derivation.hold_exit) {
@@ -527,6 +614,9 @@ impl<
         for bit in 0..derivation.utxo_outputs {
             self.blocks.set_utxo_available(idx, bit, true);
         }
+        if let Some(total) = currency {
+            self.circulating_currency = total;
+        }
         // Story 6.7: the block's Tier-3 signature checks are final (D2), and
         // the open deviation run moves with the head (D4).
         self.blocks.mark_signatures_accepted(idx);
@@ -553,19 +643,23 @@ impl<
     }
 
     /// FR56 (DEC-181, DEC-311): whether `tx` violates the fee policy resolved
-    /// at the block's pre-state — `count` is its registered-node count, `None`
+    /// at the block's pre-state — `snapshot` is its chain-info values, `None`
     /// where the source declines (as [`Self::mined_amount_mismatch`]); a
     /// resolution that read a declined value is no violation — the check is
     /// skipped (DEC-305, DEC-340). A zero-input carry-forward is exempt
     /// (FR51); block #0 is the caller's.
-    pub(super) fn fee_out_of_policy(&self, tx: &TransactionView<'_>, count: Option<u64>) -> bool {
+    pub(super) fn fee_out_of_policy(
+        &self,
+        tx: &TransactionView<'_>,
+        snapshot: Option<ChainInfoSnapshot>,
+    ) -> bool {
         if tx.as_complex().is_some_and(|cx| cx.input_count() == 0) {
             return false;
         }
         let Some(configuration) = self.chain_config.active_configuration() else {
             return false;
         };
-        let source = ProjectionChainInfo::at(count);
+        let source = ProjectionChainInfo::at(snapshot);
         let configuration = configuration.with_chain_info(&source);
         let (min, max) = (
             configuration.tx_fee_per_byte_min(),
@@ -575,13 +669,17 @@ impl<
     }
 
     /// DEC-312: whether a registration's carried `price` differs from
-    /// `registration_price` at the block's pre-state (`count` as in
+    /// `registration_price` at the block's pre-state (`snapshot` as in
     /// [`Self::fee_out_of_policy`]); skipped where the read declined.
-    pub(super) fn registration_price_mismatch(&self, price: u64, count: Option<u64>) -> bool {
+    pub(super) fn registration_price_mismatch(
+        &self,
+        price: u64,
+        snapshot: Option<ChainInfoSnapshot>,
+    ) -> bool {
         let Some(configuration) = self.chain_config.active_configuration() else {
             return false;
         };
-        let source = ProjectionChainInfo::at(count);
+        let source = ProjectionChainInfo::at(snapshot);
         let expected = configuration.with_chain_info(&source).registration_price();
         !source.declined() && price != expected
     }
@@ -790,7 +888,7 @@ impl<
         let vote = tx.vote();
         // The rules decidable from the transaction and the configuration.
         if !is_genesis_zero {
-            if self.fee_out_of_policy(tx, derivation.chain_info_count) {
+            if self.fee_out_of_policy(tx, derivation.chain_info) {
                 return Err(invalid(ValidationReason::FeeOutOfPolicy));
             }
             if self.node_zero_self_votes(tx, projection) {
@@ -921,10 +1019,8 @@ impl<
                 // DEC-312: the carried price equals `registration_price` at the
                 // pre-state, after the watermark (DEC-355): a registration for
                 // a later slot fails the watermark, never its future price.
-                if self.registration_price_mismatch(
-                    reg.registration_price(),
-                    derivation.chain_info_count,
-                ) {
+                if self.registration_price_mismatch(reg.registration_price(), derivation.chain_info)
+                {
                     return Err(invalid(ValidationReason::RegistrationPriceMismatch));
                 }
                 if debits {

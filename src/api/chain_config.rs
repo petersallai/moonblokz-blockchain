@@ -603,17 +603,36 @@ impl<
     /// position of a window-anchored pass and at side-block Tier 2, where every
     /// read declines (DEC-340).
     pub(super) fn projection_chain_info(&self, served: bool) -> ProjectionChainInfo {
-        ProjectionChainInfo::at(self.registered_count(served))
+        ProjectionChainInfo::at(self.chain_info_snapshot(served))
     }
 
-    /// The registered-node count a chain-info source serves, `None` where it
-    /// declines: node ids are contiguous, so the watermark plus one. The
-    /// per-block step takes it once, before the block's own registrations move
-    /// the watermark, so every check of the block reads its pre-state (Story
-    /// 7.3, DEC-312).
-    pub(super) fn registered_count(&self, served: bool) -> Option<u64> {
-        served.then(|| u64::from(self.node_info.max_known_node_id()) + 1)
+    /// The chain-info values a source serves, `None` where it declines. The
+    /// per-block step takes them once, before the block's own effects, so every
+    /// check of the block reads its pre-state (Story 7.3, DEC-312).
+    /// - ID 1: node ids are contiguous, so the watermark plus one.
+    /// - ID 2 (Story 7.6): the circulating currency as `min(total, u64::MAX)`
+    ///   (DEC-387) — exact wherever `served`, a complete projection (DEC-385):
+    ///   a Ready-entry walk that fails escalates to the DEC-205 re-entry
+    ///   (DEC-390), so no Ready node serves a stale total.
+    pub(super) fn chain_info_snapshot(&self, served: bool) -> Option<ChainInfoSnapshot> {
+        served.then(|| ChainInfoSnapshot {
+            registered_node_count: u64::from(self.node_info.max_known_node_id()) + 1,
+            circulating_currency: exposed_currency(self.circulating_currency),
+        })
     }
+}
+
+/// DEC-387: the circulating currency as every consumer sees it — the exact
+/// `u128` total clamped at `u64::MAX`, monotone and never wrapped.
+pub(super) fn exposed_currency(total: u128) -> u64 {
+    u64::try_from(total).unwrap_or(u64::MAX)
+}
+
+/// The chain-info values one source serves, read at bind time (Story 7.6).
+#[derive(Clone, Copy)]
+pub(super) struct ChainInfoSnapshot {
+    registered_node_count: u64,
+    circulating_currency: u64,
 }
 
 /// The blockchain's chain-info source: values read once, at bind time, from the
@@ -626,18 +645,17 @@ impl<
 /// the fall-through value. A nested `GETCONFIG` reads through the same source,
 /// so its declines are recorded too.
 pub(super) struct ProjectionChainInfo {
-    /// Node ids are contiguous, so the count is the node-id watermark plus one.
-    registered_node_count: Option<u64>,
+    snapshot: Option<ChainInfoSnapshot>,
     declined: core::cell::Cell<bool>,
 }
 
 impl ProjectionChainInfo {
-    /// A fresh source serving `registered_node_count` (declining where it is
+    /// A fresh source serving `snapshot` (declining everything where it is
     /// `None`): one per check, so a decline is recorded only for the check
     /// that read it.
-    pub(super) fn at(registered_node_count: Option<u64>) -> Self {
+    pub(super) fn at(snapshot: Option<ChainInfoSnapshot>) -> Self {
         Self {
-            registered_node_count,
+            snapshot,
             declined: core::cell::Cell::new(false),
         }
     }
@@ -651,7 +669,12 @@ impl ProjectionChainInfo {
 impl ChainInfoSource for ProjectionChainInfo {
     fn read(&self, id: u8, args: &[u64]) -> Option<u64> {
         let value = match (id, args) {
-            (chain_info::REGISTERED_NODE_COUNT, []) => self.registered_node_count,
+            (chain_info::REGISTERED_NODE_COUNT, []) => {
+                self.snapshot.map(|values| values.registered_node_count)
+            }
+            (chain_info::CIRCULATING_CURRENCY, []) => {
+                self.snapshot.map(|values| values.circulating_currency)
+            }
             _ => None,
         };
         if value.is_none() {

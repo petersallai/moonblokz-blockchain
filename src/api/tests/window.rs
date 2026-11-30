@@ -1124,7 +1124,8 @@ fn a_restart_equals_a_fresh_node_once_every_vote_is_seeded() {
 
 /// Compares two W6 nodes node by node (all 16) and block by block: the
 /// derived state a chain switch must leave exactly as a fresh pass does.
-/// Seed sources are compared by the block they name, not by slot.
+/// Seed sources are compared by the block they name, not by slot, and the
+/// circulating currency is compared too (Story 7.6).
 fn assert_same_nodes(a: &W6Chain, b: &W6Chain) {
     let source = |bc: &W6Chain, node: u32| match bc.node_info.seed_source_of(node) {
         Some(SEED_SOURCE_RELEASED) | None => None,
@@ -1159,6 +1160,8 @@ fn assert_same_nodes(a: &W6Chain, b: &W6Chain) {
     }
     assert_eq!(a.active_branch_value, b.active_branch_value);
     assert_eq!(a.active_snake_chain_window(), b.active_snake_chain_window());
+    // Story 7.6: a switched node and a fresh pass hold the same currency.
+    assert_eq!(a.circulating_currency, b.circulating_currency);
 }
 
 /// AC4 / AC12.4 / AC5 (DEC-211, DEC-208) — a switch on a window-anchored
@@ -1175,7 +1178,10 @@ fn assert_same_nodes(a: &W6Chain, b: &W6Chain) {
 fn a_switch_undoes_seed_points_as_identity() {
     let prefix = vote_seed_prefix(4);
     let b101 = &prefix[7];
+    // FR50 covers node #0 too (it signs every prefix block): the seed
+    // replays it beside nodes #3 and #4, so the segment is FR50-complete.
     let entries = [
+        (0, CURRENCY, 0, 1),
         (3, TEST_TRANSFER_FEE as u64, 1000, 0x33),
         (4, 1_000, 500, 0x34),
     ];
@@ -1212,6 +1218,7 @@ fn a_switch_undoes_seed_points_as_identity() {
     assert!(j.node_info == replica.node_info);
     assert!(j.vote_engine == replica.vote_engine);
     assert_eq!(j.active_branch_value, replica.active_branch_value);
+    assert_eq!(j.circulating_currency, replica.circulating_currency);
 
     // The ground truth: a node that joins the new chain directly.
     let mut direct = new_w6_chain();
@@ -1427,18 +1434,13 @@ fn vote_seed_prefix(max_node_id: u32) -> [Block; 8] {
 fn switch_across_a_vote_seed(now: u64) -> (W6Chain, [u8; 32]) {
     let prefix = vote_seed_prefix(3);
     let b101 = &prefix[7];
-    let seed = balance_block(
-        102,
-        b101.view().hash(),
-        &[(3, TEST_TRANSFER_FEE as u64, 1000, 0x33)],
-        3,
-    );
-    let replay = balance_block(
-        102,
-        b101.view().hash(),
-        &[(3, TEST_TRANSFER_FEE as u64, 1000, 0x33)],
-        3,
-    );
+    // FR50 covers node #0 too: the seed replays it beside node #3.
+    let entries = [
+        (0, CURRENCY, 0, 1),
+        (3, TEST_TRANSFER_FEE as u64, 1000, 0x33),
+    ];
+    let seed = balance_block(102, b101.view().hash(), &entries, 3);
+    let replay = balance_block(102, b101.view().hash(), &entries, 3);
     let f102 = resign(&replay, 3, vote_snapshot(1000), 1);
     let mut bc = new_w6_chain();
     for blk in prefix.iter().chain([&seed, &f102]) {

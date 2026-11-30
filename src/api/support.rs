@@ -835,13 +835,17 @@ impl<
         };
         let member = |n: &u32| a_prime.contains(&self.active_set, *n);
         let eligible = (0..=last_node).filter(member).count() as u32;
-        Some(
-            member(&node)
-                && subgroup_size(required_support, eligible).is_some_and(|m| {
-                    let seed = subgroup_seed(p, self.circulating_currency_at(parent), proposer);
-                    in_subgroup(&seed, node, (0..=last_node).filter(member), m)
-                }),
-        )
+        if !member(&node) {
+            return Some(false);
+        }
+        let Some(m) = subgroup_size(required_support, eligible) else {
+            return Some(false);
+        };
+        // Story 7.6 (DEC-386): the currency at `p − 1`, walked down from the
+        // active head; a failed read leaves the question unevaluable.
+        let currency = self.circulating_currency_at(self.active_chain_head_idx, parent, true)?;
+        let seed = subgroup_seed(p, currency, proposer);
+        Some(in_subgroup(&seed, node, (0..=last_node).filter(member), m))
     }
 
     /// The `A`-at-`p − 1` correction (6.4 D2), shared by every `A'` computation

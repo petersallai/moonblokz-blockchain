@@ -250,7 +250,8 @@ impl<
         //    signature verified, then undone exactly.
         let max_known = self.node_info.max_known_node_id();
         let mut derivation = BlockDerivation {
-            chain_info_count: self.registered_count(true),
+            chain_info: self.chain_info_snapshot(true),
+            currency_drop: None,
             total_fees: 0,
             replay_reward: 0,
             utxo_outputs: 0,

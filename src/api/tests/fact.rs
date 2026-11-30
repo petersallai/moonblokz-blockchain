@@ -865,10 +865,21 @@ fn the_round_seed_is_bound_to_the_openers_rank() {
         a5.view().consumed_votes(),
         key_of(3),
     );
+    // Story 7.6: the round seed's currency after `P` = #4.
+    let currency = currency_after(&l, 4, &a4.view().hash());
     let engine = &l.vote_engine;
     let top = engine.top_creator().expect("top");
     assert_eq!(top, 1);
-    // A retry opener: the node of rank `j`, a deviation naming the top.
+    let order = |j: u32| {
+        let seed = twin_seed(5, currency, 3, j);
+        let mut members = [0u32, 1, 4];
+        members.sort_by_key(|&n| node_value(&seed, n));
+        assert_eq!(subgroup_size(40, 3), Some(3));
+        members
+    };
+    // A retry opener: the node of rank `j`, a deviation naming the top —
+    // one whose round orders its members differently from round 0 (with
+    // three members a seed collides one time in six).
     let (opener, j) = [0u32, 2, 4, 5]
         .into_iter()
         .map(|n| {
@@ -877,16 +888,8 @@ fn the_round_seed_is_bound_to_the_openers_rank() {
                 (0..6).filter(|&m| engine.ranks_above(m, n)).count() as u32,
             )
         })
-        .find(|&(_, j)| j >= 1)
-        .expect("a lower rank");
-    let order = |j: u32| {
-        let seed = twin_seed(5, 0, 3, j);
-        let mut members = [0u32, 1, 4];
-        members.sort_by_key(|&n| node_value(&seed, n));
-        assert_eq!(subgroup_size(40, 3), Some(3));
-        members
-    };
-    assert_ne!(order(0), order(j), "precondition: the rounds differ");
+        .find(|&(_, j)| j >= 1 && order(j) != order(0))
+        .expect("a lower rank whose round differs");
     let opener_block = |first_voted: u32, carried: u32, members: [u32; 3]| {
         let signer = Crypto::new([key_of(opener); PRIVATE_KEY_SIZE])
             .ok()
@@ -1029,7 +1032,7 @@ fn the_round_excludes_the_equivocator_from_a() {
         a6.view().consumed_votes(),
         key_of(1),
     );
-    let seed = twin_seed(6, 0, 1, 0);
+    let seed = twin_seed(6, currency_after(&l, 5, &a5.view().hash()), 1, 0);
     let mut members = [0u32, 3, 4];
     members.sort_by_key(|&n| node_value(&seed, n));
     assert_eq!(subgroup_size(40, 3), Some(3));
@@ -1264,7 +1267,7 @@ fn a_node_that_entered_the_window_above_p_is_not_in_the_round() {
         a5.view().consumed_votes(),
         key_of(3),
     );
-    let seed = twin_seed(5, 0, 3, 0);
+    let seed = twin_seed(5, currency_after(&l, 4, &a4.view().hash()), 3, 0);
     let mut members = [0u32, 1, 4];
     members.sort_by_key(|&n| node_value(&seed, n));
     let e = fact_on(&l, &a7, &y, &members);

@@ -30,6 +30,7 @@ mod acquisition;
 mod admission;
 mod chain_config;
 mod crediting;
+mod currency;
 mod evidence;
 mod fact;
 mod fixtures;

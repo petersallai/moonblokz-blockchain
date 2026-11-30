@@ -623,12 +623,17 @@ impl<
         let liveness = self.liveness_candidate(idx, entry.sequence(), 0)?;
         // DEC-346: the late-node hold's exit slot the apply used (RAM).
         let hold_exit = self.hold_exit_slot(idx, entry.sequence(), 0)?;
+        // Story 7.6 (DEC-384): what the block pushed out of the logical window,
+        // block `s − W` — its bits frozen since the apply — read before the
+        // undo's own read buffer exists.
+        let dropped_unspent = self.dropped_unspent_of(idx, entry.sequence())?;
         let creator = self.undo_committed_block(
             idx,
             &owners[..count],
             &sources[..count],
             liveness,
             hold_exit,
+            dropped_unspent,
         )?;
         self.active_set.remove(creator);
         self.blocks.set_status(idx, BlockStatus::Connected);
@@ -730,11 +735,21 @@ impl<
         sources: &[u32],
         liveness: Option<u32>,
         hold_exit: Option<u32>,
+        dropped_unspent: u128,
     ) -> Result<u32, ()> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let view = self.view_retained(idx, &mut buf).ok_or(())?;
         let value = block_value::<MAX_NODES>(&view);
         let remaining_value = self.active_branch_value.checked_sub(value).ok_or(())?;
+        // Story 7.6 (DEC-384): the apply's currency delta, the same function,
+        // subtracted before any effect (checked, DEC-387).
+        let reward = replay_reward(&self.chain_config, &view);
+        let (added, removed) = currency_delta(&view, reward, dropped_unspent).ok_or(())?;
+        let remaining_currency = self
+            .circulating_currency
+            .checked_sub(added)
+            .and_then(|total| total.checked_add(removed))
+            .ok_or(())?;
         // AC2 precondition, a real check: undone top-down, the block's bits are
         // exactly its own outputs, all set (every later spend of them is undone
         // already).
@@ -767,12 +782,12 @@ impl<
             self.node_info.move_seed_source(*owner, *source);
         }
         if !is_fr36_exempt(&view) && self.node_info.is_seeded(view.creator()) {
-            let reward = replay_reward(&self.chain_config, &view);
             self.node_info
                 .debit(view.creator(), view.mined_amount() as u64 + fees + reward);
         }
         self.invert_transactions(&view, idx, usize::MAX);
         self.active_branch_value = remaining_value;
+        self.circulating_currency = remaining_currency;
         self.active_open_run = run_before(self.active_open_run, &view);
         // FR32 step (1) (Story 7.4, DEC-365): the infallible tail, with the
         // view in scope.

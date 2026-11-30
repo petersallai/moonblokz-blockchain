@@ -110,7 +110,7 @@ fn an_inverted_range_admits_no_fee_and_a_declined_read_skips_it() {
     let nt = transfer_with(1, 5, size, 0, 0);
     let tx = view_of(nt.as_bytes());
     assert!(
-        bc.fee_out_of_policy(&tx, bc.registered_count(true)),
+        bc.fee_out_of_policy(&tx, bc.chain_info_snapshot(true)),
         "served: inverted"
     );
     assert!(!bc.fee_out_of_policy(&tx, None), "declined: skipped");

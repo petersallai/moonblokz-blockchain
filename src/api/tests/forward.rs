@@ -27,6 +27,11 @@ pub(super) fn assert_same_state<S: StorageTrait, T: StorageTrait>(
         "{what}: tail"
     );
     assert_eq!(a.lifecycle_phase, b.lifecycle_phase, "{what}: phase");
+    // Story 7.6: the circulating currency is bit-identical across paths.
+    assert_eq!(
+        a.circulating_currency, b.circulating_currency,
+        "{what}: circulating currency"
+    );
 }
 
 /// The durable slot `idx` holds the same bytes on both nodes.

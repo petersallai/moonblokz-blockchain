@@ -1296,7 +1296,8 @@ fn the_utxo_only_vote_check_waits_for_an_authoritative_watermark() {
     let tx = TransactionView::from_bytes(tx_bytes.as_bytes()).expect("a transaction");
     let head = bc.active_chain_head_idx;
     let mut derivation = BlockDerivation {
-        chain_info_count: bc.registered_count(true),
+        chain_info: bc.chain_info_snapshot(true),
+        currency_drop: None,
         total_fees: 0,
         replay_reward: 0,
         utxo_outputs: 0,

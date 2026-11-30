@@ -50,51 +50,136 @@ impl<
         dropped: u32,
         served: bool,
     ) -> Result<TailObligation, TailUnreadable> {
-        let obligation = classify_tail_drop(&self.blocks, &self.node_info, dropped)?;
-        if obligation != TailObligation::Utxo {
-            return Ok(obligation);
-        }
-        let source = self.projection_chain_info(served);
-        let fee = self
-            .chain_config
-            .active_configuration()
-            .ok_or(TailUnreadable)?
-            .with_chain_info(&source)
-            .custodian_fee();
-        if source.declined() {
-            return Ok(TailObligation::None);
-        }
-        if self.dropping_block_carries_output_above(dropped, fee)? {
-            Ok(TailObligation::Utxo)
-        } else {
-            Ok(TailObligation::None)
-        }
+        self.tail_judgement(dropped, served, false)
+            .map(|(obligation, _)| obligation)
     }
 
-    /// The read half of [`Self::tail_obligation`]: one read of the dropping
-    /// block through [`Self::read_retained`], into its own buffer (DEC-136). A
-    /// failed read or bytes that no longer parse are local. An
-    /// `IntegrityFailure` is matched apart from other read errors, because a
-    /// slot that fails its own hash is permanently unusable and is DEC-320's to
-    /// release and re-fetch (Epic 9); until then both are local failures.
+    /// [`Self::tail_obligation`] together with Story 7.6's part of the drop
+    /// (DEC-384): the available UTXO amounts of `dropped`, which leave the
+    /// circulating currency — summed when `want_sum` and `served` (a complete
+    /// projection, the only place the total is maintained, DEC-385), else 0,
+    /// by the same rule as [`Self::unspent_of`] (a set bit). One read serves
+    /// both: the dropping block is read when the fee comparison needs it or
+    /// when a set bit is to be summed, never twice.
+    pub(super) fn tail_judgement(
+        &self,
+        dropped: u32,
+        served: bool,
+        want_sum: bool,
+    ) -> Result<(TailObligation, u128), TailUnreadable> {
+        let class = classify_tail_drop(&self.blocks, &self.node_info, dropped)?;
+        let mut fee = None;
+        if class == TailObligation::Utxo {
+            let source = self.projection_chain_info(served);
+            let resolved = self
+                .chain_config
+                .active_configuration()
+                .ok_or(TailUnreadable)?
+                .with_chain_info(&source)
+                .custodian_fee();
+            if !source.declined() {
+                fee = Some(resolved);
+            }
+        }
+        let sums = want_sum
+            && served
+            && self
+                .blocks
+                .has_available_utxo(dropped)
+                .ok_or(TailUnreadable)?;
+        let (above, unspent) = if fee.is_some() || sums {
+            self.scan_dropping_block(dropped, fee)?
+        } else {
+            (false, 0)
+        };
+        // A `Utxo` class whose fee read declined is not judged: the tail drops
+        // as the chain carries it (DEC-330, DEC-340).
+        let obligation = match class {
+            TailObligation::Utxo if fee.is_some() && above => TailObligation::Utxo,
+            TailObligation::Utxo => TailObligation::None,
+            other => other,
+        };
+        Ok((obligation, if sums { unspent } else { 0 }))
+    }
+
+    /// Story 7.6 (DEC-384): the available UTXO amounts of the block at `idx` —
+    /// 0 without a read when no bit is set, else one read in its own frame.
+    pub(super) fn unspent_of(&self, idx: u32) -> Result<u128, TailUnreadable> {
+        if !self.blocks.has_available_utxo(idx).ok_or(TailUnreadable)? {
+            return Ok(0);
+        }
+        self.scan_dropping_block(idx, None)
+            .map(|(_, unspent)| unspent)
+    }
+
+    /// Story 7.6: what the block at sequence `seq` on the ancestry of `idx`
+    /// (itself included) pushes out of the logical window: the available UTXO
+    /// amounts of block `seq − W` ([`Self::unspent_of`]), 0 while `seq < W`
+    /// — the same block `dropped_by_extension` and the FR3 pass judge. The
+    /// undo and the below-head walk read it here; a missing ancestor or a
+    /// failed read is local.
+    pub(super) fn dropped_unspent_of(&self, idx: u32, seq: u32) -> Result<u128, ()> {
+        let Some(w) = self.active_chain_length() else {
+            return Err(());
+        };
+        let Some(target) = seq.checked_sub(w) else {
+            return Ok(0);
+        };
+        let dropped = self.ancestor_at(idx, target).ok().flatten().ok_or(())?;
+        self.unspent_of(dropped).map_err(|_| ())
+    }
+
+    /// The read half of [`Self::tail_judgement`]: one read of the block at
+    /// `idx` through [`Self::read_retained`], into its own buffer (DEC-136):
+    /// whether an available output exceeds `fee` (DEC-330; `false` without a
+    /// fee) and the available amounts' sum (DEC-384). A failed read or bytes
+    /// that no longer parse are local. An `IntegrityFailure` is matched apart
+    /// from other read errors, because a slot that fails its own hash is
+    /// permanently unusable and is DEC-320's to release and re-fetch (Epic 9);
+    /// until then both are local failures.
     #[inline(never)]
-    fn dropping_block_carries_output_above(
+    fn scan_dropping_block(
         &self,
         idx: u32,
-        fee: u64,
-    ) -> Result<bool, TailUnreadable> {
+        fee: Option<u64>,
+    ) -> Result<(bool, u128), TailUnreadable> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let view = match self.read_retained(idx, &mut buf) {
             Ok(view) => view.ok_or(TailUnreadable)?,
             Err(StorageError::IntegrityFailure) => return Err(TailUnreadable),
             Err(_) => return Err(TailUnreadable),
         };
-        carries_output_above(
-            &view,
-            |bit| self.blocks.utxo_available(idx, bit) == Some(true),
-            fee,
-        )
-        .ok_or(TailUnreadable)
+        let available = |bit| self.blocks.utxo_available(idx, bit) == Some(true);
+        let above = match fee {
+            Some(fee) => carries_output_above(&view, available, fee).ok_or(TailUnreadable)?,
+            None => false,
+        };
+        let unspent = unspent_sum(&view, available).ok_or(TailUnreadable)?;
+        Ok((above, unspent))
+    }
+
+    /// Story 7.6 (DEC-385): the circulating currency recounted at `top` —
+    /// every balance plus the available UTXO amounts of the `W` blocks ending
+    /// at `top` — for an exact seed check inside a window-anchored FR3 pass,
+    /// which does not maintain the total. Exact there: the check runs only at
+    /// `top ≥ a + W`, where FR50 has seeded every balance and the whole window
+    /// lies in the segment (DEC-262, DEC-388). Reads only the blocks with a
+    /// set bit, each in its own frame; `None` on a failed read or a broken
+    /// ancestry (local).
+    pub(super) fn recount_currency(&self, top: u32) -> Option<u128> {
+        let w = self.active_chain_length()?;
+        let mut total = self.node_info.balance_total();
+        let mut cur = top;
+        for _ in 0..w {
+            if cur == NONE_REF {
+                break;
+            }
+            let entry = self.blocks.get(cur)?;
+            // ≤ 2¹⁰², no overflow (DEC-387).
+            total += self.unspent_of(cur).ok()?;
+            cur = entry.parent_ref();
+        }
+        Some(total)
     }
 
     /// The [`TailStep`] of the block that becomes `S_tail` when the window
@@ -211,8 +296,8 @@ impl<
     ///
     /// **Cost.** The tail is found by walking to the root and then advancing,
     /// not by a `W − 1`-step walk, so the trim is literally the steady-state
-    /// step. Each block the window passes costs one storage read (transaction
-    /// blocks only) and one O(`MAX_BLOCKS`) child scan; each release another
+    /// step. Each block the window passes costs one O(`MAX_BLOCKS`) child scan
+    /// and no read (the classification is RAM only); each release another
     /// scan. The reclamation costs one `delete_subtree_with_followup` per fork
     /// and per fragment, each O(`MAX_BLOCKS`²) through `mark_subtree`. The
     /// common case — a live join of exactly `W + H` blocks — releases nothing
@@ -272,11 +357,25 @@ impl<
     /// Story 6.4 D2: builds the active set by one walk over the window, head
     /// to tail (at most `W` reads, one buffer in this frame, DEC-136). A failed
     /// read leaves it invalid: no support until the next ready entry.
+    ///
+    /// Story 7.6 (DEC-385): the same walk recounts the circulating currency —
+    /// every balance plus the window's available UTXO amounts — so every Ready
+    /// entry starts from an exact total at no extra read. The balance half
+    /// relies on FR50 coverage, which every Ready projection assumes (content-
+    /// bound by Story 9.3). A failed walk escalates to the DEC-205 re-entry
+    /// (DEC-390, `reentry_due`, consumed at the root): the node never stays
+    /// Ready on a stale total.
     fn build_active_set(&mut self) {
         match self.blocks.get(self.snake_chain_tail_idx) {
             Some(tail) => {
                 let bottom = tail.sequence();
-                self.build_active_set_over(self.active_chain_head_idx, bottom);
+                match self.build_active_set_over(self.active_chain_head_idx, bottom, true) {
+                    // ≤ 2¹⁰², no overflow (DEC-387).
+                    Some(unspent) => {
+                        self.circulating_currency = self.node_info.balance_total() + unspent
+                    }
+                    None => self.reentry_due = true,
+                }
             }
             None => self.active_set.invalidate(),
         }
@@ -286,10 +385,18 @@ impl<
     /// by `parent_ref` (at most `W` reads, one buffer in this frame, DEC-136):
     /// the ready entry's window, or the FR3 pass's window at an evidence
     /// block's `p − 1` (Story 6.7 AC7). A failed read leaves it invalid.
+    /// With `sum` (the Ready entry only), it also returns the walked blocks'
+    /// available UTXO amounts (Story 7.6); `None` when the walk failed.
     #[inline(never)]
-    pub(super) fn build_active_set_over(&mut self, top: u32, bottom: u32) {
+    pub(super) fn build_active_set_over(
+        &mut self,
+        top: u32,
+        bottom: u32,
+        sum: bool,
+    ) -> Option<u128> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         self.active_set.start_build(0);
+        let mut unspent = 0u128;
         let mut cur = top;
         for _ in 0..MAX_BLOCKS {
             let Some(view) = self.view_retained(cur, &mut buf) else {
@@ -297,9 +404,17 @@ impl<
             };
             let creator = view.creator();
             self.active_set.add(creator);
+            if sum && self.blocks.has_available_utxo(cur) == Some(true) {
+                let Some(sum) = unspent_sum(&view, |bit| {
+                    self.blocks.utxo_available(cur, bit) == Some(true)
+                }) else {
+                    break;
+                };
+                unspent += sum;
+            }
             if view.sequence() <= bottom {
                 self.active_set.set_tail_creator(creator);
-                return;
+                return Some(unspent);
             }
             match self.blocks.get(cur) {
                 Some(entry) if entry.parent_ref() != NONE_REF => cur = entry.parent_ref(),
@@ -307,6 +422,7 @@ impl<
             }
         }
         self.active_set.invalidate();
+        None
     }
 
     /// FR58 reclamation (DEC-159, DEC-208): deletes, whole, everything whose

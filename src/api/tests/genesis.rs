@@ -74,6 +74,7 @@ fn init_sets_expected_defaults() {
         tentative_config_block_idx,
         snake_chain_tail_idx,
         active_branch_value,
+        circulating_currency,
         active_set,
         non_conflict,
         support_dedupe,
@@ -106,6 +107,7 @@ fn init_sets_expected_defaults() {
     assert_eq!(*tentative_config_block_idx, NONE_REF);
     assert_eq!(*snake_chain_tail_idx, NONE_REF);
     assert_eq!(*active_branch_value, 0);
+    assert_eq!(*circulating_currency, 0);
     // Story 6.4: no window yet, so no active set; an empty ring, `F = 0`.
     assert!(!active_set.is_valid());
     assert!((0..16).all(|node| active_set.count(node) == 0));
@@ -216,6 +218,7 @@ fn init_is_equivalent_to_new() {
         tentative_config_block_idx,
         snake_chain_tail_idx,
         active_branch_value,
+        circulating_currency,
         active_set,
         non_conflict,
         support_dedupe,
@@ -243,6 +246,7 @@ fn init_is_equivalent_to_new() {
         tentative_config_block_idx: spec_tentative_config_block_idx,
         snake_chain_tail_idx: spec_snake_chain_tail_idx,
         active_branch_value: spec_active_branch_value,
+        circulating_currency: spec_circulating_currency,
         active_set: spec_active_set,
         non_conflict: spec_non_conflict,
         support_dedupe: spec_support_dedupe,
@@ -270,6 +274,7 @@ fn init_is_equivalent_to_new() {
     assert_eq!(tentative_config_block_idx, spec_tentative_config_block_idx);
     assert_eq!(snake_chain_tail_idx, spec_snake_chain_tail_idx);
     assert_eq!(active_branch_value, spec_active_branch_value);
+    assert_eq!(circulating_currency, spec_circulating_currency);
     assert!(active_set == spec_active_set);
     assert!(non_conflict == spec_non_conflict);
     assert!(support_dedupe == spec_support_dedupe);

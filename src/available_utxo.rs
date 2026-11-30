@@ -10,8 +10,10 @@
 //! such output, and on every block outside the derived chain. The FR6 pass
 //! sets an output's bit when it derives the block and clears it on the spend.
 //! Because a set bit implies the output exists, the resolver rejects a missing
-//! or spent output from RAM, and the FR51 tail-drop obligation is "any bit
-//! set" — neither needs a storage read.
+//! or spent output from RAM, and a block with no bit set owes no FR51
+//! carry-forward without a read; a set bit costs one read of the dropping
+//! block, to compare the amounts with the custodian fee (DEC-330) and to sum
+//! what leaves the circulating currency (Story 7.6, DEC-384).
 //!
 //! **The ADR-016 reference model.** A UTXO input names the output it spends
 //! as `(block_sequence, output_index)`. `block_sequence` selects the
@@ -23,10 +25,10 @@
 //! the in-memory ancestry to the referenced block, checks the bit, and reads
 //! that one block for the output's amount and address ([`utxo_output_at`]).
 //!
-//! The FR34 UTXO cache that would make the amount lookup O(1) without the
-//! read is Story 7.1; the carry-forward driver is Story 9.5.
+//! No per-output amount cache exists (DEC-304): every amount comes from the
+//! block's bytes. The carry-forward driver is Story 9.5.
 
-use moonblokz_chain_types::BlockView;
+use moonblokz_chain_types::{BlockView, PAYLOAD_TYPE_TRANSACTION};
 use moonblokz_crypto::PUBLIC_KEY_SIZE;
 
 /// Returns the `output_index`-th output of `view`'s UTXO-output stream as
@@ -43,6 +45,29 @@ pub(crate) fn utxo_output_at(
         .filter_map(|output| output.as_utxo())
         .nth(output_index as usize)
         .and_then(|utxo| Some((utxo.address().try_into().ok()?, utxo.amount())))
+}
+
+/// Story 7.6 (DEC-384): the sum of the amounts of the block's available UTXO
+/// outputs — `available(i)` is its bit `i` — the part of the circulating
+/// currency the block holds. A block that is not a transaction block holds
+/// no output, so 0; `None` when a transaction block's transactions do not
+/// parse (storage and RAM disagree: the caller's local failure). A `u128`,
+/// so the outputs of a block cannot overflow it (DEC-387).
+pub(crate) fn unspent_sum(view: &BlockView, available: impl Fn(usize) -> bool) -> Option<u128> {
+    if view.payload_type() != PAYLOAD_TYPE_TRANSACTION {
+        return Some(0);
+    }
+    Some(
+        view.transactions()?
+            .iter()
+            .filter_map(|tx| tx.as_complex())
+            .flat_map(|cx| cx.outputs())
+            .filter_map(|output| output.as_utxo())
+            .enumerate()
+            .filter(|(i, _)| available(*i))
+            .map(|(_, utxo)| u128::from(utxo.amount()))
+            .sum(),
+    )
 }
 
 /// DEC-330: whether a block still holds an unspent UTXO output whose amount

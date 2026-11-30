@@ -44,18 +44,6 @@ pub struct SupportMessage {
     pub support_signature: [u8; MULTI_SIGNATURE_SIZE],
 }
 
-/// The circulating currency every subgroup seed uses until Story 7.6 (D1,
-/// DEC-212).
-///
-/// DEC-192 seeds the subgroup with `circulating_currency(p − 1)` — every balance
-/// plus every unspent UTXO amount — which no projection holds yet. Until Story
-/// 7.6 builds it, the seed takes this fixed value at every position, the same on
-/// every node, so the subgroup and its tests run. The seed then varies only
-/// with `p` and the proposer and is grindable (AR-013's pre-DEC-192 state);
-/// nothing is exposed, because production emits no support before Story 8.5,
-/// and Story 7.6 must land before it.
-pub(crate) const CIRCULATING_CURRENCY_STUB: u64 = 0;
-
 /// Length of the subgroup seed preimage (D7): `"MBSEED"` ‖ `p` u32 ‖ currency
 /// u64 ‖ proposer u32.
 const SEED_PREIMAGE_SIZE: usize = 6 + 4 + 8 + 4;

@@ -6,12 +6,17 @@ use super::*;
 
 /// ADR-015 recomputed by hand: `a_prime` sorted by node value under the
 /// seed of `proposer`'s deviation at 6, the first `m` of them.
-fn expected_members(proposer: u32, a_prime: &[u32]) -> std::vec::Vec<u32> {
-    expected_members_at(6, proposer, a_prime)
+fn expected_members(proposer: u32, a_prime: &[u32], currency: u64) -> std::vec::Vec<u32> {
+    expected_members_at(6, proposer, a_prime, currency)
 }
 
-fn expected_members_at(p: u32, proposer: u32, a_prime: &[u32]) -> std::vec::Vec<u32> {
-    let seed = subgroup_seed(p, CIRCULATING_CURRENCY_STUB, proposer);
+fn expected_members_at(
+    p: u32,
+    proposer: u32,
+    a_prime: &[u32],
+    currency: u64,
+) -> std::vec::Vec<u32> {
+    let seed = subgroup_seed(p, currency, proposer);
     let mut ids: std::vec::Vec<u32> = a_prime.to_vec();
     ids.sort_by_key(|&n| node_value(&seed, n));
     let r = a_prime.len() / 2 + 1;
@@ -79,12 +84,20 @@ fn node_four_evidence() -> Block {
 fn open_ranks_the_subgroup_in_every_case() {
     let (_, mut l, _, _, d_idx) = proposer_chain(5);
     assert!(l.open_approval(d_idx));
-    assert_eq!(l.approval.members(), &expected_members(5, &[0, 3, 4])[..]);
+    let currency = seed_currency(&l, d_idx);
+    assert_eq!(
+        l.approval.members(),
+        &expected_members(5, &[0, 3, 4], currency)[..]
+    );
     assert_eq!(l.approval.counts(), (3, 2, 0));
 
     let (_, mut l, _, _, d_idx, _) = sibling_proposer();
     assert!(l.open_approval(d_idx));
-    assert_eq!(l.approval.members(), &expected_members(2, &[0, 3, 4])[..]);
+    let currency = seed_currency(&l, d_idx);
+    assert_eq!(
+        l.approval.members(),
+        &expected_members(2, &[0, 3, 4], currency)[..]
+    );
     let (_, mut direct, _, _, direct_idx) = proposer_chain(2);
     assert!(direct.open_approval(direct_idx));
     assert_eq!(l.approval.members(), direct.approval.members());
@@ -565,7 +578,10 @@ fn the_evidence_block_carries_the_approval() {
     assert!(l.open_approval(d_idx));
     let h = d.view().hash();
     let members: std::vec::Vec<u32> = l.approval.members().to_vec();
-    assert_eq!(members, expected_members_at(7, 2, &[0, 3, 4]));
+    assert_eq!(
+        members,
+        expected_members_at(7, 2, &[0, 3, 4], seed_currency(&l, d_idx))
+    );
     for &n in &[members[2], members[0]] {
         assert_eq!(
             intake(&mut l, &support_by(n, 2, 7, h)),
@@ -1190,8 +1206,14 @@ fn evidence_naming_seven() -> Block {
 }
 
 /// ADR-015 with a `required_support`: the `m` smallest node values.
-fn expected_members_rs(p: u32, proposer: u32, a_prime: &[u32], rs: u8) -> std::vec::Vec<u32> {
-    let seed = subgroup_seed(p, CIRCULATING_CURRENCY_STUB, proposer);
+fn expected_members_rs(
+    p: u32,
+    proposer: u32,
+    a_prime: &[u32],
+    rs: u8,
+    currency: u64,
+) -> std::vec::Vec<u32> {
+    let seed = subgroup_seed(p, currency, proposer);
     let mut ids: std::vec::Vec<u32> = a_prime.to_vec();
     ids.sort_by_key(|&n| node_value(&seed, n));
     let m = subgroup_size(rs, a_prime.len() as u32).expect("A' not empty") as usize;
@@ -1240,7 +1262,7 @@ fn the_subgroup_keeps_the_m_smallest_node_values() {
     assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
     let d_idx = l.blocks.find(6, &d.view().hash()).expect("d");
     assert!(l.open_approval(d_idx));
-    let expected = expected_members_rs(6, 5, &[0, 3, 4], 1);
+    let expected = expected_members_rs(6, 5, &[0, 3, 4], 1, seed_currency(&l, d_idx));
     assert_eq!(expected.len(), 1);
     assert_eq!(l.approval.members(), &expected[..]);
     assert_eq!(l.approval.counts(), (1, 1, 0));

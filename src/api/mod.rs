@@ -40,12 +40,12 @@ use moonblokz_storage::{StorageError, StorageTrait};
 use moonblokz_vote::{VoteEngine, VoteEngineError};
 
 use crate::approval::{
-    ActiveSetCounter, ApprovalAccumulator, ApprovalStep, CIRCULATING_CURRENCY_STUB,
-    DEDUPE_SALT_LABEL, MAX_SUBGROUP, NonConflictRing, RING_KIND_SUPPORT, RingCheck,
-    SUPPORT_MESSAGE_SIZE, SupportDedupe, SupportMessage, SupportView, in_subgroup, node_value,
-    required_signers, subgroup_seed, subgroup_size, support_body_tail, support_message_bytes,
+    ActiveSetCounter, ApprovalAccumulator, ApprovalStep, DEDUPE_SALT_LABEL, MAX_SUBGROUP,
+    NonConflictRing, RING_KIND_SUPPORT, RingCheck, SUPPORT_MESSAGE_SIZE, SupportDedupe,
+    SupportMessage, SupportView, in_subgroup, node_value, required_signers, subgroup_seed,
+    subgroup_size, support_body_tail, support_message_bytes,
 };
-use crate::available_utxo::{carries_output_above, utxo_output_at};
+use crate::available_utxo::{carries_output_above, unspent_sum, utxo_output_at};
 use crate::blocks::{BlockEntry, BlockTable, NONE_REF};
 use crate::branch_value::{Rank, block_value, value_cap};
 use crate::chain_heads::ChainHeadsTable;
@@ -73,6 +73,7 @@ mod acquisition;
 mod admission;
 mod calls;
 mod chain_config;
+use chain_config::{ChainInfoSnapshot, exposed_currency};
 mod duplicate;
 mod evidence;
 mod fact;
@@ -96,7 +97,7 @@ pub use outcomes::{
     ReceiveSupportOutcome, ReceiveTransactionOutcome, RejectReason, RestartRejectReason,
     TickOutcome, TransactionState, TxStateQueryError,
 };
-use step::{VoteRun, fees_and_utxo_outputs, is_fr36_exempt, replay_reward};
+use step::{VoteRun, currency_delta, fees_and_utxo_outputs, is_fr36_exempt, replay_reward};
 
 /// Why the active-chain snake-chain window is unavailable — the `Err` side of
 /// [`Blockchain::active_snake_chain_window`]. A `Result` rather than `Option`
@@ -571,10 +572,16 @@ struct BlockDerivation {
     /// DEC-346: the slot of block `s − L` when it is an approval evidence
     /// block whose late-node hold ends with this block; the commit reads it.
     hold_exit: Option<u32>,
-    /// The registered-node count at the block's pre-state, `None` where the
-    /// chain-info source declines: what the fee policy and the registration
-    /// price resolve against for every transaction of the block (DEC-312).
-    chain_info_count: Option<u64>,
+    /// The chain-info values at the block's pre-state, `None` where the source
+    /// declines: what the fee policy and the registration price resolve
+    /// against for every transaction of the block (DEC-312).
+    chain_info: Option<ChainInfoSnapshot>,
+    /// Story 7.6 (DEC-384, DEC-385): `Some(dropped)` when the circulating
+    /// currency is maintained for this block — a complete projection — with
+    /// `dropped` the unspent amounts of block `s − W`, the block it pushes out
+    /// of the logical window (0 when none); `None` inside a window-anchored
+    /// FR3 pass. The caller that judged the drop fills it in.
+    currency_drop: Option<u128>,
     /// The `block_sequence` of the UTXO input a failure names (amount,
     /// signature, resolution): what intake's outcome reads (RD1, RD4.3).
     failed_utxo_ref: u32,
@@ -738,6 +745,19 @@ pub struct Blockchain<
     // value — grown on every head extension, reduced by the new `S_tail`
     // block's value on every tail advance (D1), 0 without a window.
     active_branch_value: u64,
+    // Story 7.6 (DEC-192, DEC-304): the circulating currency at the live
+    // position — every balance plus every available UTXO amount inside the
+    // active-chain window — as an exact `u128`, exposed (subgroup seeds,
+    // chain-info ID 2) as `min(total, u64::MAX)` (DEC-387). Maintained by the
+    // per-block step in complete projections only — Ready, genesis, a
+    // genesis-anchored FR3 pass, from 0 before block #0 (the genesis path and
+    // the pass entry set it) — by one byte-level delta the commit adds and
+    // the undo subtracts (DEC-384); meaningless inside a
+    // window-anchored pass, whose exact seed checks recount it (DEC-385).
+    // Every Ready entry recounts it in the active set's window walk, relying
+    // on FR50 coverage (content-bound by Story 9.3), so no other reset site
+    // touches it; a failed walk escalates to the DEC-205 re-entry (DEC-390).
+    circulating_currency: u128,
     // FR12 active set `A` (Story 6.4 D2, DEC-213): per node, its blocks in the
     // active window, with the tail's creator kept for the next decrement.
     // Maintained at the ready-state window events from reads they already do;
