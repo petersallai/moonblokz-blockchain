@@ -500,7 +500,9 @@ fn an_arrival_the_eviction_draw_picks_is_rejected() {
 /// DEC-383 (Story 7.8): a flood of free Deferred junk — an unknown
 /// initializer, no key to verify (DEC-350) — never displaces an ordinary
 /// entry; it draws only against other non-own Deferred entries, and a valid
-/// arrival still gets in.
+/// arrival still gets in. The local node is #3: node #0's ordinary
+/// transfers and node #9's junk are both non-own here, so the uniform
+/// pre-7.8 draw would have displaced ordinary entries.
 #[test]
 fn a_junk_flood_never_displaces_an_ordinary_entry() {
     let (_, mut l, _) = support_chain(3);
@@ -523,9 +525,13 @@ fn a_junk_flood_never_displaces_an_ordinary_entry() {
             "no ordinary entry displaced"
         );
     }
-    assert!(deferred > half && rejected > 0, "junk displaces only junk");
-    // The pool is full (by slots, or by bytes where a transfer is larger);
-    // the valid arrival takes one junk entry's place.
+    assert!(
+        deferred > half && rejected > 0,
+        "the junk filled the free room, then drew against itself"
+    );
+    // The pool is full — by slots, or by bytes under `bls-min-pk`, whose
+    // 133 B transfers fill the 2 016 B test pool at 15; the valid arrival
+    // (a transfer, the junk's size) takes one junk entry's place.
     let full = l.mempool.entry_count();
     let t = zero_transfer(5, 1, 999);
     assert_eq!(submit(&mut l, t.as_bytes()), O::AcceptedToMempool);

@@ -386,7 +386,9 @@ fn txs_of(block: &Block) -> std::vec::Vec<std::vec::Vec<u8>> {
 /// re-applies `z3` (removing its transfer again). The filler the walk
 /// evicted stays evicted: nothing is journaled. Half the fillers are
 /// non-own Deferred, so `x3`'s non-own re-add has entries to draw against
-/// (DEC-383).
+/// (DEC-383); `z3`'s own re-add takes one of them first. Storing `x5` /
+/// `x4` runs no step (3), so FR15 does not touch the fillers before the
+/// switch.
 #[test]
 fn a_restore_runs_through_the_step_pair_without_a_journal() {
     let (mut bc, _, a2, z3) = zero_tip_chain();
@@ -434,7 +436,8 @@ fn a_restore_runs_through_the_step_pair_without_a_journal() {
 /// fillers only: `x3`'s re-add is a non-own Deferred arrival with no non-own
 /// Deferred entry to displace, so it is refused and every ordinary filler
 /// the walk left stays. `z3`'s re-apply then frees its own entry's slot, and
-/// the refused re-add is not retried.
+/// the refused re-add is not retried. Every filler and both re-adds are
+/// transfers of one size, so `z3`'s re-add takes exactly one filler.
 #[test]
 fn a_restore_readd_never_displaces_an_ordinary_entry() {
     let (mut bc, _, a2, z3) = zero_tip_chain();
@@ -849,7 +852,8 @@ fn the_drive_is_deterministic() {
     let restore = || {
         let (mut bc, _, a2, _) = zero_tip_chain();
         let (x3, x4, x5) = failed_switch_blocks(&a2);
-        let _ = fill_pool(&mut bc, 0);
+        // Deferred fillers, so `x3`'s non-own re-add draws (DEC-383).
+        let _ = fill_pool(&mut bc, TEST_MEMPOOL_ENTRIES / 2);
         for blk in [&x5, &x4, &x3] {
             assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
         }
