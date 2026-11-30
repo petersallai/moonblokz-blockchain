@@ -779,6 +779,7 @@ impl<
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let view = self.view_retained(idx, &mut buf)?;
         let reward = replay_reward(&self.chain_config, &view);
-        Some(currency_delta(&view, reward, dropped_unspent))
+        let credited = !is_fr36_exempt(&view) && self.node_info.is_seeded(view.creator());
+        Some(currency_delta(&view, reward, dropped_unspent, credited))
     }
 }

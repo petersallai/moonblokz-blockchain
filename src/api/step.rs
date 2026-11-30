@@ -115,8 +115,12 @@ pub(super) fn replay_reward<Config: ChainConfigTrait>(
 /// Story 7.6 (DEC-384): the change one block makes to the circulating
 /// currency, `(added, removed)`, from its bytes alone — the one definition the
 /// commit adds, the FR23 undo subtracts and the below-head walk subtracts.
-/// - Added: `mined_amount` and the FR36 (c) `replay_reward` of a block that is
-///   not FR36-exempt; block #0's self-transfer, the FR54 (d) mint; every
+/// - Added: `mined_amount` and the FR36 (c) `replay_reward` when `credited` —
+///   the creator credit's own condition, `!is_fr36_exempt(view) &&
+///   is_seeded(creator)`, evaluated by the caller where the credit or its
+///   debit is decided (node #0 signs with its FR69 key while unseeded on a
+///   segment that omits its FR50 entry, and its credit is then skipped);
+///   block #0's self-transfer, the FR54 (d) mint; every
 ///   output of a zero-input complex transaction (an FR51 carry-forward, whose
 ///   amounts are unbound until Story 9.5).
 /// - Removed: every `registration_price` (burned, credited to nobody), and
@@ -132,10 +136,11 @@ pub(super) fn currency_delta(
     view: &BlockView<'_>,
     replay_reward: u64,
     dropped_unspent: u128,
+    credited: bool,
 ) -> (u128, u128) {
     let mut added = 0u128;
     let mut removed = dropped_unspent;
-    if !is_fr36_exempt(view) {
+    if credited {
         added += u128::from(view.mined_amount()) + u128::from(replay_reward);
     }
     let is_genesis_zero = view.sequence() == 0;
@@ -555,7 +560,11 @@ impl<
         let currency = match derivation.currency_drop {
             None => None,
             Some(dropped) => {
-                let (added, removed) = currency_delta(view, derivation.replay_reward, dropped);
+                // The credit's own condition below; the vote step changes
+                // no seeding.
+                let credited = !is_fr36_exempt(view) && self.node_info.is_seeded(view.creator());
+                let (added, removed) =
+                    currency_delta(view, derivation.replay_reward, dropped, credited);
                 match self
                     .circulating_currency
                     .checked_add(added)

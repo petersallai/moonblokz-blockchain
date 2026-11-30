@@ -1124,7 +1124,8 @@ fn a_restart_equals_a_fresh_node_once_every_vote_is_seeded() {
 
 /// Compares two W6 nodes node by node (all 16) and block by block: the
 /// derived state a chain switch must leave exactly as a fresh pass does.
-/// Seed sources are compared by the block they name, not by slot.
+/// Seed sources are compared by the block they name, not by slot, and the
+/// circulating currency is compared too (Story 7.6).
 fn assert_same_nodes(a: &W6Chain, b: &W6Chain) {
     let source = |bc: &W6Chain, node: u32| match bc.node_info.seed_source_of(node) {
         Some(SEED_SOURCE_RELEASED) | None => None,
@@ -1159,6 +1160,8 @@ fn assert_same_nodes(a: &W6Chain, b: &W6Chain) {
     }
     assert_eq!(a.active_branch_value, b.active_branch_value);
     assert_eq!(a.active_snake_chain_window(), b.active_snake_chain_window());
+    // Story 7.6: a switched node and a fresh pass hold the same currency.
+    assert_eq!(a.circulating_currency, b.circulating_currency);
 }
 
 /// AC4 / AC12.4 / AC5 (DEC-211, DEC-208) — a switch on a window-anchored
@@ -1268,6 +1271,10 @@ fn a_switch_undoes_seed_points_as_identity() {
         j.blocks.find(102, &seed.view().hash()).is_none(),
         "the demoted head forks at #101 = S_head − H − 1: swept at the commit"
     );
+    // The segment seeds nodes #3 and #4 only: node #0 — the seed block's
+    // creator, whose key is the FR69 anchor — stays unseeded (FR50-
+    // incomplete), so its credit at #102 was skipped, and the undo's currency
+    // delta follows the same condition (Story 7.6): the totals agree.
     assert_same_nodes(&j, &direct);
 }
 
