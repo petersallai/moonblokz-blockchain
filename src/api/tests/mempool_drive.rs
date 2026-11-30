@@ -356,15 +356,27 @@ fn failed_switch_blocks(a2: &Block) -> (Block, Block, Block) {
     (x3, x4, x5)
 }
 
-/// A full pool of node #1's transfers (not own for node #0).
-fn fill_pool<S: StorageTrait>(bc: &mut Chain16<S>) -> std::vec::Vec<NodeTransfer> {
+/// A full pool of node #1's transfers (not own for node #0), the first
+/// `deferred` of them Deferred.
+fn fill_pool<S: StorageTrait>(bc: &mut Chain16<S>, deferred: usize) -> std::vec::Vec<NodeTransfer> {
     let fillers: std::vec::Vec<NodeTransfer> = (0..TEST_MEMPOOL_ENTRIES as u64)
         .map(|i| transfer_by(1, NODE_ONE_KEY, 2, 100 + i, 1, TEST_TRANSFER_FEE, 0, 0))
         .collect();
-    for filler in &fillers {
-        put(bc, filler.as_bytes(), false, false);
+    for (i, filler) in fillers.iter().enumerate() {
+        put(bc, filler.as_bytes(), i < deferred, false);
     }
     fillers
+}
+
+/// The transactions of `block`, as bytes.
+fn txs_of(block: &Block) -> std::vec::Vec<std::vec::Vec<u8>> {
+    block
+        .view()
+        .transactions()
+        .expect("transactions")
+        .iter()
+        .map(|tx| tx.as_bytes().to_vec())
+        .collect()
 }
 
 /// DEC-365 — a failed switch restores through the same step pair: the
@@ -372,26 +384,19 @@ fn fill_pool<S: StorageTrait>(bc: &mut Chain16<S>) -> std::vec::Vec<NodeTransfer
 /// draw makes room for), applies `x3`, fails at `x4`'s forged vote header,
 /// and the restore undoes `x3` (re-adding its transfer as Deferred) and
 /// re-applies `z3` (removing its transfer again). The filler the walk
-/// evicted stays evicted: nothing is journaled.
+/// evicted stays evicted: nothing is journaled. Half the fillers are
+/// non-own Deferred, so `x3`'s non-own re-add has entries to draw against
+/// (DEC-383).
 #[test]
 fn a_restore_runs_through_the_step_pair_without_a_journal() {
     let (mut bc, _, a2, z3) = zero_tip_chain();
     let (x3, x4, x5) = failed_switch_blocks(&a2);
-    let fillers = fill_pool(&mut bc);
+    let fillers = fill_pool(&mut bc, TEST_MEMPOOL_ENTRIES / 2);
     for blk in [&x5, &x4, &x3] {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
     assert_eq!(head_of(&bc), (3, z3.view().hash()), "restored");
     assert_eq!(status_of(&bc, &x4), None, "the offender is deleted");
-    let txs_of = |block: &Block| -> std::vec::Vec<std::vec::Vec<u8>> {
-        block
-            .view()
-            .transactions()
-            .expect("transactions")
-            .iter()
-            .map(|tx| tx.as_bytes().to_vec())
-            .collect()
-    };
     for bytes in txs_of(&z3) {
         assert!(!in_pool(&bc, &bytes), "re-applied: left again");
     }
@@ -422,6 +427,40 @@ fn a_restore_runs_through_the_step_pair_without_a_journal() {
     assert!(
         kept < fillers.len(),
         "z3's own re-add evicted a filler, and the restore does not bring it back"
+    );
+}
+
+/// DEC-383 (story 7.8 D2) — the same restore into a pool of ordinary
+/// fillers only: `x3`'s re-add is a non-own Deferred arrival with no non-own
+/// Deferred entry to displace, so it is refused and every ordinary filler
+/// the walk left stays. `z3`'s re-apply then frees its own entry's slot, and
+/// the refused re-add is not retried.
+#[test]
+fn a_restore_readd_never_displaces_an_ordinary_entry() {
+    let (mut bc, _, a2, z3) = zero_tip_chain();
+    let (x3, x4, x5) = failed_switch_blocks(&a2);
+    let fillers = fill_pool(&mut bc, 0);
+    let held = |bc: &TestChain| {
+        fillers
+            .iter()
+            .filter(|filler| in_pool(bc, filler.as_bytes()))
+            .count()
+    };
+    // Where a transfer is larger the pool fills by bytes, one filler short.
+    let before = held(&bc);
+    for blk in [&x5, &x4, &x3] {
+        assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
+    }
+    assert_eq!(head_of(&bc), (3, z3.view().hash()), "restored");
+    for bytes in txs_of(&x3).iter().chain(txs_of(&z3).iter()) {
+        assert!(!in_pool(&bc, bytes), "x3's re-add refused, z3's left again");
+    }
+    let kept = held(&bc);
+    assert_eq!(kept, before - 1, "only z3's own re-add took a filler");
+    assert_eq!(
+        usize::from(bc.mempool.entry_count()),
+        kept,
+        "a slot left free"
     );
 }
 
@@ -810,7 +849,7 @@ fn the_drive_is_deterministic() {
     let restore = || {
         let (mut bc, _, a2, _) = zero_tip_chain();
         let (x3, x4, x5) = failed_switch_blocks(&a2);
-        let _ = fill_pool(&mut bc);
+        let _ = fill_pool(&mut bc, 0);
         for blk in [&x5, &x4, &x3] {
             assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
         }

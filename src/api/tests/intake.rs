@@ -497,6 +497,42 @@ fn an_arrival_the_eviction_draw_picks_is_rejected() {
     assert!(rejected > 0, "the draw refused some arrival");
 }
 
+/// DEC-383 (Story 7.8): a flood of free Deferred junk — an unknown
+/// initializer, no key to verify (DEC-350) — never displaces an ordinary
+/// entry; it draws only against other non-own Deferred entries, and a valid
+/// arrival still gets in.
+#[test]
+fn a_junk_flood_never_displaces_an_ordinary_entry() {
+    let (_, mut l, _) = support_chain(3);
+    let half = TEST_MEMPOOL_ENTRIES / 2;
+    for comment in 0..half as u64 {
+        let t = zero_transfer(5, 1, comment);
+        assert_eq!(submit(&mut l, t.as_bytes()), O::AcceptedToMempool);
+    }
+    let (mut deferred, mut rejected) = (0, 0);
+    for comment in 0..64u64 {
+        let junk = transfer_by(9, 0x39, 0, 5, 5, TEST_TRANSFER_FEE, 0, comment);
+        match submit(&mut l, junk.as_bytes()) {
+            O::Deferred => deferred += 1,
+            O::Rejected => rejected += 1,
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            l.mempool.eligible_iter().count(),
+            half,
+            "no ordinary entry displaced"
+        );
+    }
+    assert!(deferred > half && rejected > 0, "junk displaces only junk");
+    // The pool is full (by slots, or by bytes where a transfer is larger);
+    // the valid arrival takes one junk entry's place.
+    let full = l.mempool.entry_count();
+    let t = zero_transfer(5, 1, 999);
+    assert_eq!(submit(&mut l, t.as_bytes()), O::AcceptedToMempool);
+    assert_eq!(l.mempool.eligible_iter().count(), half + 1);
+    assert_eq!(l.mempool.entry_count(), full);
+}
+
 /// AC11 (FR14, FR63): the same submissions against the same state give the
 /// same outcomes and the same mempool, whatever the clock reads.
 #[test]
