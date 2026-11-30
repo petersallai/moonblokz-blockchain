@@ -44,7 +44,9 @@ fn oracle(bc: &W6Chain, w: u32) -> u128 {
 ///   (+ the replay reward each, 100 by default);
 /// - #9 registers node 1 (− the price, 100) and drops #3, whose output 0
 ///   (1, at most the custodian fee, so no carry-forward is owed) leaves the
-///   window (− 1).
+///   window (− 1);
+/// - #10 mints 1 and 5 from node #0's balance (net 0), unspent in the window
+///   a joiner's Ready entry recounts.
 ///
 /// Returns the founder, the blocks #0..=#10, and the total held at each
 /// head.
@@ -72,6 +74,11 @@ fn currency_chain() -> (W6Chain, std::vec::Vec<Block>, std::vec::Vec<u128>) {
             6 => w6_balance_block(Some(&founder), seq, prev),
             7 => w6_config_anchor_block(seq, prev),
             9 => register(seq, prev, 1, 0x31),
+            10 => {
+                // DEC-190: node 1 is registered, so node #0 votes for it.
+                let tx = utxo_tx_vote(1, 10, &[], Some((0, 1 + 5 + CX_FEE)), &[Ok(1), Ok(5)]);
+                complex_tx_block(10, prev, 0, 0, &[&tx])
+            }
             // DEC-190: once node 1 is registered, node #0 votes for it.
             _ => w6_clean_block(seq, prev, u32::from(seq > 9)),
         };
@@ -106,7 +113,10 @@ fn the_total_follows_each_block_and_its_drop() {
         base + 2 * reward - u128::from(TEST_REGISTRATION_PRICE) - 1,
         "#9: the price burned, #3's unspent output left the window"
     );
-    assert_eq!(totals[10], totals[9], "#10 drops #4, which holds no output");
+    assert_eq!(
+        totals[10], totals[9],
+        "#10 mints from a balance and drops #4, which holds no output"
+    );
     assert_eq!(
         founder.recount_currency(founder.active_chain_head_idx),
         Some(founder.circulating_currency),
@@ -172,6 +182,8 @@ fn a_window_anchored_joiner_reads_the_founders_total() {
             .expect("admitted");
     }
     let t = tip(&pass);
+    // A stale value from an earlier life: the pass starts the total at 0.
+    pass.circulating_currency = 777;
     pass.run_processing_pass(t).expect("the pass");
     assert_eq!(
         pass.circulating_currency, founder.circulating_currency,
@@ -186,6 +198,15 @@ fn a_window_anchored_joiner_reads_the_founders_total() {
     }
     joiner.drive_dominant_chain_acquisition();
     assert!(joiner.is_ready(), "the segment validated");
+    let ten = joiner
+        .blocks
+        .find(10, &chain[10].view().hash())
+        .expect("#10");
+    assert_eq!(
+        joiner.blocks.has_available_utxo(ten),
+        Some(true),
+        "precondition: the recounted window holds unspent outputs"
+    );
     assert_eq!(joiner.circulating_currency, founder.circulating_currency);
     let id2 = |bc: &W6Chain| {
         bc.chain_info_at_head()
@@ -367,5 +388,28 @@ fn the_delta_of_each_block_kind() {
     assert_eq!(
         currency_delta(&replay.view(), 100, 0, !is_fr36_exempt(&replay.view())),
         (102, 0)
+    );
+}
+
+/// D3 (DEC-386) — an unreadable position is local at the ranking: the
+/// evidence check maps `Err` to its local fault, never to
+/// `EvidenceSubgroup`, which an empty `A'` (`Ok(None)`) would be.
+#[test]
+fn an_unreadable_currency_is_local_at_the_ranking() {
+    let (founder, _, _) = currency_chain();
+    let returned = [false; 16];
+    let a_prime = APrime {
+        proposer: 1,
+        u: 0,
+        creator_d: 1,
+        above: 0,
+        returning_d: 0,
+        returned: &returned,
+    };
+    let head = founder.active_chain_head_idx;
+    let mut out = [0u32; MAX_SUBGROUP];
+    assert_eq!(
+        founder.rank_subgroup(&a_prime, 11, NONE_REF, 1, 40, (head, true), &mut out),
+        Err(())
     );
 }

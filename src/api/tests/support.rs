@@ -1322,6 +1322,9 @@ fn the_subgroup_helper_refuses_an_out_of_range_id_itself() {
             Some(false)
         );
     }
+    // Story 7.6 (DEC-386): a position the currency walk cannot reach is not
+    // evaluable — `None`, never a membership answer.
+    assert_eq!(r.in_subgroup_at(3, 6, NONE_REF, 4, 1, 4, 1, 16, 40), None);
     assert_eq!(head_of(&r), (6, x.view().hash()));
 }
 
