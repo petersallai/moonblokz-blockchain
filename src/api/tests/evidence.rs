@@ -1950,7 +1950,7 @@ fn the_pointer_fallback_alone_still_judges_the_aggregate() {
 /// [`w8_long_evidence`]'s `g` carried to #16: `e`, `b15` (node 3, a clean
 /// slot) and `r16` (node #0's balance replay of #8, its seed source, which
 /// #16 drops). Returns `g` there and the blocks `#0..=#16`.
-fn w8_long_segment() -> (SupportChain, std::vec::Vec<Block>) {
+pub(super) fn w8_long_segment() -> (SupportChain, std::vec::Vec<Block>) {
     let (mut g, e, mut blocks) = w8_long_evidence();
     assert_eq!(receive(&mut g, &e), ReceiveBlockOutcome::AcceptedSilently);
     blocks.push(e);
