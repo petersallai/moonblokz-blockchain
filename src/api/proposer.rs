@@ -102,7 +102,7 @@ impl<
                 }
                 c_y
             };
-            if self.active_above(a_idx, above, Some(creator_above)) != AboveP::Clean {
+            if self.active_above(a_idx, above) != AboveP::Clean {
                 return None;
             }
             creator_above
