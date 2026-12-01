@@ -55,6 +55,31 @@ fn fact_round(
     j: u32,
     members: &[u32],
 ) -> Block {
+    fact_form(
+        seq,
+        prev,
+        (creator, key, consumed),
+        (creator, 0),
+        proof,
+        snapshot,
+        j,
+        members,
+    )
+}
+
+/// [`fact_round`] under a header with `first_voted` and its recorded vote:
+/// a retry opener (deviation form) when `first_voted` is not the creator.
+#[allow(clippy::too_many_arguments)]
+fn fact_form(
+    seq: u32,
+    prev: [u8; 32],
+    (creator, key, consumed): (u32, u8, u32),
+    (first_voted, recorded): (u32, u32),
+    proof: &Block,
+    snapshot: u32,
+    j: u32,
+    members: &[u32],
+) -> Block {
     let signer = Crypto::new([key; PRIVATE_KEY_SIZE]).ok().expect("test key");
     let mut builder = BlockBuilder::new().header(BlockHeader {
         version: 1,
@@ -63,8 +88,8 @@ fn fact_round(
         mined_amount: 0,
         payload_type: 0,
         consumed_votes: consumed,
-        first_voted_node: creator,
-        consumed_votes_from_first_voted_node: 0,
+        first_voted_node: first_voted,
+        consumed_votes_from_first_voted_node: recorded,
         previous_hash: prev,
         signature: [0u8; SIGNATURE_SIZE],
     });
@@ -1378,7 +1403,44 @@ fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
     let other_round = (1..8)
         .find(|&j| order(j) != order(0))
         .expect("a round ordered differently");
+    // A normal-form opener claiming another round, and round 0 carrying
+    // another round's subgroup.
     let wrong_round = opener(other_round, &order(other_round));
+    let round_zero_other_members = opener(0, &order(other_round));
+    // A retry by a node below the top (deviation form, naming the top).
+    let retrier = [0u32, 2, 3, 5]
+        .into_iter()
+        .find(|&n| n != top)
+        .expect("a node below the top");
+    let retry = |j: u32, members: &[u32]| {
+        let engine = &g.vote_engine;
+        fact_form(
+            13,
+            b12.view().hash(),
+            (
+                retrier,
+                key_of(retrier),
+                vote_snapshot(engine.accumulated_vote_of(retrier)),
+            ),
+            (top, vote_snapshot(engine.accumulated_vote_of(top))),
+            &y12,
+            vote_snapshot(engine.accumulated_vote_of(4)),
+            j,
+            members,
+        )
+    };
+    let last_node = g.node_info.max_known_node_id();
+    let beyond = last_node + 1;
+    // The retrier's true rank at `q − 1`, and a possible round that is not it.
+    let rank = (0..=last_node)
+        .filter(|&n| g.vote_engine.ranks_above(n, retrier))
+        .count() as u32;
+    let possible = (1..=last_node)
+        .find(|&j| j != rank && order(j) != order(rank))
+        .expect("a possible round other than the rank");
+    let retry_zero = retry(0, &order(0));
+    let retry_beyond = retry(beyond, &order(beyond));
+    let retry_possible = retry(possible, &order(possible));
 
     assert_eq!(judge(&mut g, &right, &ready), None, "the exact control");
     assert_eq!(
@@ -1387,15 +1449,47 @@ fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
         "Ready judges the rank"
     );
     assert_eq!(judge(&mut g, &right, &vote_trusted), None);
-    assert_eq!(
-        judge(&mut g, &wrong_member, &vote_trusted),
-        Some(ValidationReason::TwinFactSubgroup),
-        "the subgroup is judged"
-    );
+    for (block, why) in [
+        (&wrong_member, "a non-member"),
+        (
+            &round_zero_other_members,
+            "another round's subgroup under round 0",
+        ),
+    ] {
+        assert_eq!(
+            judge(&mut g, block, &vote_trusted),
+            Some(ValidationReason::TwinFactSubgroup),
+            "{why}: the subgroup is judged for the carried round"
+        );
+    }
+    // DEC-398: the opener's form binds the carried round, the watermark
+    // bounds it.
     assert_eq!(
         judge(&mut g, &wrong_round, &vote_trusted),
+        Some(ValidationReason::TwinFactSubgroup),
+        "a normal-form opener carries round 0"
+    );
+    assert_eq!(
+        judge(&mut g, &retry_zero, &vote_trusted),
+        Some(ValidationReason::TwinFactSubgroup),
+        "a retry carries a round of at least 1"
+    );
+    assert_eq!(
+        judge(&mut g, &retry_beyond, &vote_trusted),
+        Some(ValidationReason::TwinFactSubgroup),
+        "a round above the watermark"
+    );
+    // DEC-396's residual: a retry's wrong but possible round, with that
+    // round's subgroup, passes (its true rank needs every vote).
+    assert_eq!(
+        judge(&mut g, &retry_possible, &vote_trusted),
         None,
-        "the carried round is trusted (DEC-396's residual)"
+        "the carried round is trusted within its bounds"
+    );
+    assert_eq!(
+        judge(&mut g, &retry_possible, &ready),
+        Some(ValidationReason::TwinFactSubgroup),
+        "Ready judges the retry's rank"
     );
     assert_eq!(
         judge(&mut g, &wrong_member, &window_anchored(5)),

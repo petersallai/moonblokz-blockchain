@@ -221,9 +221,12 @@ impl<
     ///
     /// In a window-anchored FR3 pass with earliest block `a` a rule is checked
     /// only where its inputs lie in the segment (rule 1 at `s ≥ a`, 3 with `c`
-    /// seeded, 6 at `P − W + 1 ≥ a` with the roster and every vote known, 7
-    /// with `c`'s vote seeded); elsewhere it is trusted, as DEC-262 trusts an
-    /// evidence block. Rule 4a and 5 are arithmetic, always exact; rule 4b
+    /// seeded, 6 at `P − W + 1 ≥ a` with the roster known, 7 with `c`'s vote
+    /// seeded); elsewhere it is trusted, as DEC-262 trusts an evidence block.
+    /// Rule 6's rank `j` needs every vote at `q − 1`; until then the subgroup
+    /// is judged for the carried `j`, which the opener's form still binds (a
+    /// normal-form opener carries 0, a retry at least 1) and the watermark
+    /// bounds (DEC-396, DEC-398). Rule 4a and 5 are arithmetic, always exact; rule 4b
     /// walks the held part of the window, so its part below `a` is trusted. A
     /// local fault is never evidence.
     ///
@@ -323,10 +326,21 @@ impl<
                     j
                 } else {
                     // The rank needs every vote: the subgroup is checked for
-                    // the carried round (rule 5 made `m ≥ 1`, so it is carried).
-                    proof
+                    // the carried round (rule 5 made `m ≥ 1`, so it is carried),
+                    // which the opener's form and the watermark still bind
+                    // (DEC-398): no grinding over 2^32 round seeds.
+                    let j = proof
                         .round()
-                        .ok_or(invalid(ValidationReason::TwinFactSubgroup))?
+                        .ok_or(invalid(ValidationReason::TwinFactSubgroup))?;
+                    // The exact branch refuses either mismatch as a wrong
+                    // round, so the same block gets the same verdict here.
+                    if (view.creator() == view.first_voted_node()) != (j == 0) {
+                        return Err(invalid(ValidationReason::TwinFactSubgroup));
+                    }
+                    if j > last_node {
+                        return Err(invalid(ValidationReason::TwinFactSubgroup));
+                    }
+                    j
                 };
                 match self.fact_subgroup_holds(tip, &proof, j, w, required_support, projection) {
                     Ok(true) => {}

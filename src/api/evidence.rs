@@ -229,17 +229,21 @@ impl<
     /// every node's vote is seeded at `p − 1` (DEC-177's predicate; a vote
     /// whose latest seed source lies at or above `p` was not seeded at `p − 1`
     /// as far as the pass can tell, unless DEC-388's window bound holds).
-    /// Before that, step 3 is trusted apart from each late entry the pass can
-    /// judge (DEC-397): an id above the watermark names no node, and the value
-    /// of a node whose vote the pass knows at the tip, where the engine stands,
-    /// must match, as `check_header` judges a known node's snapshot. A signer
-    /// without a seeded key (only on a segment that breaks FR50) still leaves
-    /// the content trusted. The votes cannot be checked later instead: a
+    /// Before that, step 3 is trusted apart from the late list's shape
+    /// (DEC-398: within its room, never the proposer, no id twice, a deviation
+    /// run's list opening with `u`) and each late entry the pass can judge
+    /// (DEC-397): an id above the watermark names no node, and the value of a
+    /// node whose vote the pass knows at the tip, where the engine stands, must
+    /// match, as `check_header` judges a known node's snapshot. These need no
+    /// key, so they run before the key fallback: a signer without a seeded key
+    /// (only on a segment that breaks FR50) leaves the aggregate, and the vote
+    /// projection, unchecked. The votes cannot be checked later instead: a
     /// rewind through this block would restore its listed nodes from its own
-    /// list (the engine undoes an FR37 reset from the block's snapshot). A local fault (a failed
-    /// read, a refused rewind or engine step, the guard that `u` heads the
-    /// order at `p − 1`, which `d`'s accepted header implies) is never
-    /// evidence; outside the pass a failed restore also marks the re-entry due
+    /// list (the engine undoes an FR37 reset from the block's snapshot).
+    ///
+    /// A local fault (a failed read, a refused rewind or engine step, the
+    /// guard that `u` heads the order at `p − 1`, which `d`'s accepted header
+    /// implies) is never evidence; outside the pass a failed restore also marks the re-entry due
     /// at the root (`reentry_due`; the pass's own local failure resets it).
     #[inline(never)]
     pub(super) fn judge_evidence(
@@ -355,6 +359,45 @@ impl<
                 count += 1;
             }
         }
+        let room = (limit as usize)
+            .saturating_sub(HEADER_SIZE)
+            .min(MAX_PAYLOAD_SIZE);
+        let late_room = late_room(room, m, n).unwrap_or(0);
+        let late_count = usize::from(evidence.late_count());
+        // While a vote is unknown at `p − 1`, the late list as far as it can be
+        // judged without the order, before the key fallback (none of it needs a
+        // key): its shape (DEC-398) — no longer than its room, never the
+        // proposer, no id twice, and a deviation run's list opens with `u` (the
+        // originally-top node, DEC-344; configuration check 20 leaves it room) —
+        // and each entry the pass can judge (DEC-397): an id above the
+        // watermark names no node, and the value of a node whose vote the pass
+        // knows at the tip, where the engine stands, must match.
+        if !votes_known {
+            if late_count > late_room || (!twin && late_count == 0) {
+                return Err(invalid(ValidationReason::EvidenceLateList));
+            }
+            for i in 0..late_count {
+                let Some((id, vote)) = evidence.late_entry(i) else {
+                    return Err(ProcessingError::StorageRead);
+                };
+                if id > last_node
+                    || id == creator_d
+                    || (i == 0 && !twin && id != u)
+                    || (0..i).any(|k| evidence.late_entry(k).is_some_and(|(seen, _)| seen == id))
+                {
+                    return Err(invalid(ValidationReason::EvidenceLateList));
+                }
+                if self.vote_seeded(id, projection) {
+                    let grown = self
+                        .vote_engine
+                        .grown(self.vote_engine.accumulated_vote_of(id))
+                        .map_err(|_| ProcessingError::StorageRead)?;
+                    if grown != vote {
+                        return Err(invalid(ValidationReason::EvidenceLateList));
+                    }
+                }
+            }
+        }
         if trusted_zone
             && signers[..count]
                 .iter()
@@ -363,15 +406,9 @@ impl<
             return Ok(());
         }
 
-        // 3. The vote projection; while a vote is unknown at `p − 1`, only the
-        // late entries the pass can judge (DEC-397).
+        // 3. The vote projection, once every vote is known at `p − 1`.
         if votes_known {
-            let room = (limit as usize)
-                .saturating_sub(HEADER_SIZE)
-                .min(MAX_PAYLOAD_SIZE);
-            let late_room = late_room(room, m, n).unwrap_or(0);
             let claimed = evidence.supporter_vote_sum();
-            let late_count = usize::from(evidence.late_count());
             let mut verdict = None;
             let projected = self.vote_projection(d_idx, tip, creator_d, true, |bc, at_tip| {
                 let engine = &bc.vote_engine;
@@ -459,24 +496,6 @@ impl<
             }
             if let Some(reason) = verdict {
                 return Err(invalid(reason));
-            }
-        } else {
-            for i in 0..usize::from(evidence.late_count()) {
-                let Some((id, vote)) = evidence.late_entry(i) else {
-                    return Err(ProcessingError::StorageRead);
-                };
-                if id > last_node {
-                    return Err(invalid(ValidationReason::EvidenceLateList));
-                }
-                if self.vote_seeded(id, projection) {
-                    let grown = self
-                        .vote_engine
-                        .grown(self.vote_engine.accumulated_vote_of(id))
-                        .map_err(|_| ProcessingError::StorageRead)?;
-                    if grown != vote {
-                        return Err(invalid(ValidationReason::EvidenceLateList));
-                    }
-                }
             }
         }
 

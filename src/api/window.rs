@@ -164,9 +164,9 @@ impl<
     /// which does not maintain the total. Exact there: the check runs only at
     /// `top ≥ a + W`, where FR50 has seeded every balance and the whole window
     /// lies in the segment (DEC-262, DEC-388) — every seed check whose window
-    /// lies in the segment, the vote-trusted ones included (DEC-396). Reads only the blocks with a
-    /// set bit, each in its own frame; `None` on a failed read or a broken
-    /// ancestry (local).
+    /// lies in the segment, the vote-trusted ones included (DEC-396). Reads
+    /// only the blocks with a set bit, each in its own frame; `None` on a
+    /// failed read or a broken ancestry (local).
     pub(super) fn recount_currency(&self, top: u32) -> Option<u128> {
         let w = self.active_chain_length()?;
         let mut total = self.node_info.balance_total();
