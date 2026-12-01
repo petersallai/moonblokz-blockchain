@@ -618,7 +618,7 @@ fn long_support_chain_on<S: StorageTrait>(
 
 /// A normal-form block by `creator` on `prev` (the active head of `g`),
 /// one credit for `target`.
-fn normal_votes(g: &SupportChain, prev: &Block, creator: u32, target: u32) -> Block {
+pub(super) fn normal_votes(g: &SupportChain, prev: &Block, creator: u32, target: u32) -> Block {
     let seq = prev.view().sequence() + 1;
     let template = tx_block(
         seq,

@@ -1415,6 +1415,13 @@ fn a_window_anchored_pass_trusts_an_evidence_without_its_window() {
 /// Returns node #0 at `d` and node 5's evidence (built, never admitted: its
 /// own drop of #1 would need a chain-config replay).
 fn w8_evidence() -> (SupportChain, Block) {
+    let (g, e, _) = w8_chain();
+    (g, e)
+}
+
+/// [`w8_evidence`] with the blocks above `a5` that `g` holds — `x6`, `x7`,
+/// `d` — for a second observer of the same chain.
+fn w8_chain() -> (SupportChain, Block, [Block; 3]) {
     let (mut g, mut l, blocks) = support_chain_on(5, local_storage(5), 8, |_| {});
     let x6 = normal_after(&g, &blocks[5], 2, 61);
     for node in [&mut g, &mut l] {
@@ -1435,7 +1442,7 @@ fn w8_evidence() -> (SupportChain, Block) {
     let d_idx = l.active_chain_head_idx;
     accumulate(&mut l, &d, d_idx, 3);
     let e = l.build_evidence_block(d_idx, 0).expect("evidence");
-    (g, e)
+    (g, e, [x6, x7, d])
 }
 
 /// Review (D5) — the window condition is judged before `d` is resolved:
@@ -1506,7 +1513,16 @@ fn a_window_anchored_pass_checks_its_exact_zone() {
             "node #0 not vote-seeded",
         ),
     ] {
+        // Story 7.9 (DEC-396): without its window or roster nothing is
+        // verified; with only a vote unknown the aggregate still is.
+        let verified = counted(&AGGREGATE_VERIFICATIONS);
         assert_eq!(judge_on(&mut g, &junk, &projection), Ok(()), "{why}");
+        let expected = u32::from(projection.anchor == 0 && projection.roster_bounded);
+        assert_eq!(
+            counted(&AGGREGATE_VERIFICATIONS) - verified,
+            expected,
+            "{why}: aggregate verifications"
+        );
     }
     // Story 7.6 D5 (DEC-388): node 2's seed source is `d` itself (its pointer
     // at `p`), but here `p − W ≥ vote_seed_from`, so FR50 gave it a seed
@@ -1520,6 +1536,361 @@ fn a_window_anchored_pass_checks_its_exact_zone() {
         Err(Some(ValidationReason::EvidenceVoteSum)),
         "node 2's pointer at `p`, `p − W ≥ vote_seed_from` (the fixture's `a + H`): exact"
     );
+}
+
+// -- Story 7.9: the vote-independent half in a window-anchored pass (DEC-396, DEC-397) --
+
+/// The vote-trusted zone on the w8 chain: the window at `p − 1` lies in the
+/// segment (`p − W = a = 0`) and the roster is known, but node #0's vote is
+/// not seeded (its source #0 lies below `vote_seed_from`); nodes from #2 on
+/// count as registered inside the segment, node #1 is seeded through #2.
+fn vote_trusted() -> Projection {
+    Projection {
+        first_segment_registration: 2,
+        vote_seed_from: 1,
+        ..window_anchored(0)
+    }
+}
+
+/// No node's vote known at all (no segment registration, every source
+/// below `vote_seed_from`), the window and the roster still in hand.
+fn no_vote_known() -> Projection {
+    Projection {
+        first_segment_registration: u32::MAX,
+        vote_seed_from: 100,
+        ..window_anchored(0)
+    }
+}
+
+/// AC1 / AC6.1 (DEC-396) — in the vote-trusted zone the subgroup, the
+/// signers and the aggregate are judged exactly: the real evidence passes
+/// with one aggregate verification, a junk aggregate or subgroup is refused.
+/// The vote projection is trusted: a junk `supporter_vote_sum` passes, its
+/// aggregate verified (the residual DEC-396 records).
+#[test]
+fn a_vote_trusted_evidence_checks_its_subgroup_and_aggregate() {
+    let (mut g, e) = w8_evidence();
+    let projection = vote_trusted();
+    assert!(
+        !(0..=5).all(|n| g.vote_seeded_below(n, 8, 8, &projection)),
+        "precondition: a vote unknown at `p − 1`"
+    );
+    let verified = counted(&AGGREGATE_VERIFICATIONS);
+    assert_eq!(judge_on(&mut g, &e, &projection), Ok(()));
+    assert_eq!(counted(&AGGREGATE_VERIFICATIONS) - verified, 1, "verified");
+
+    let junk_aggregate = evidence_with(&e, 3, |ev| {
+        let last = ev.aggregate.len() - 1;
+        ev.aggregate[last] ^= 1;
+    });
+    assert_eq!(
+        judge_on(&mut g, &junk_aggregate, &projection),
+        Err(Some(ValidationReason::EvidenceAggregate))
+    );
+    let wrong_m = evidence_with(&e, 3, |ev| ev.m += 1);
+    assert_eq!(
+        judge_on(&mut g, &wrong_m, &projection),
+        Err(Some(ValidationReason::EvidenceSubgroup))
+    );
+    // Ranks 0, 1 and 4 of `m = 4`: the third signer names no member.
+    let off_subgroup = evidence_with(&e, 3, |ev| ev.bitmap = std::vec![0b1_0011]);
+    assert_eq!(
+        judge_on(&mut g, &off_subgroup, &projection),
+        Err(Some(ValidationReason::EvidenceSubgroup))
+    );
+
+    let junk_sum = evidence_with(&e, 3, |ev| ev.supporter_vote_sum += 1);
+    let verified = counted(&AGGREGATE_VERIFICATIONS);
+    assert_eq!(judge_on(&mut g, &junk_sum, &projection), Ok(()), "trusted");
+    assert_eq!(
+        counted(&AGGREGATE_VERIFICATIONS) - verified,
+        1,
+        "the sum trusted, the aggregate verified"
+    );
+}
+
+/// AC3 / AC6.2 (DEC-397) — where the vote projection is trusted, each late
+/// entry the pass can judge still is: a junk value of a node whose vote the
+/// pass knows at the tip is refused, the same value of an unknown node is
+/// trusted, and a listed id above the watermark is refused either way.
+#[test]
+fn a_vote_trusted_evidence_checks_the_late_values_it_knows() {
+    let (mut g, e) = w8_evidence();
+    let late = evidence_of(&e, 3).late;
+    let known = late
+        .iter()
+        .position(|&(id, _)| id != 0)
+        .expect("a listed node other than #0");
+    let id = late[known].0;
+    assert!(g.vote_seeded(id, &vote_trusted()), "precondition: known");
+    assert!(
+        !g.vote_seeded(id, &no_vote_known()),
+        "precondition: unknown"
+    );
+
+    let junk_value = evidence_with(&e, 3, |ev| ev.late[known].1 += 1);
+    assert_eq!(
+        judge_on(&mut g, &junk_value, &vote_trusted()),
+        Err(Some(ValidationReason::EvidenceLateList))
+    );
+    assert_eq!(
+        judge_on(&mut g, &junk_value, &no_vote_known()),
+        Ok(()),
+        "an unknown node's value is trusted"
+    );
+    let beyond = evidence_with(&e, 3, |ev| ev.late[known].0 = 99);
+    for projection in [vote_trusted(), no_vote_known()] {
+        assert_eq!(
+            judge_on(&mut g, &beyond, &projection),
+            Err(Some(ValidationReason::EvidenceLateList)),
+            "an id above the watermark"
+        );
+    }
+    assert_eq!(
+        judge_on(&mut g, &e, &no_vote_known()),
+        Ok(()),
+        "the control"
+    );
+}
+
+/// AC6.7 — a failed read while `A'` is built in the vote-trusted zone is
+/// the node's own fault: no verdict, no aggregate verification.
+#[test]
+fn a_read_fault_in_the_vote_trusted_zone_is_local() {
+    let (_, e, [x6, x7, d]) = w8_chain();
+    let observer = || {
+        let (_, mut o, _) = support_chain_on(3, failing_storage(3), 8, |_| {});
+        for block in [&x6, &x7, &d] {
+            assert_eq!(
+                receive(&mut o, block),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+        }
+        o
+    };
+    let mut o = observer();
+    assert_eq!(judge_on(&mut o, &e, &vote_trusted()), Ok(()), "the control");
+    let mut o = observer();
+    o.storage.failing_slot = o
+        .ancestor_at(o.active_chain_head_idx, 3)
+        .ok()
+        .flatten()
+        .expect("#3 in the window");
+    let verified = counted(&AGGREGATE_VERIFICATIONS);
+    assert_eq!(judge_on(&mut o, &e, &vote_trusted()), Err(None));
+    assert!(o.storage.attempts.get() > 0, "the window read was hit");
+    assert_eq!(counted(&AGGREGATE_VERIFICATIONS), verified);
+}
+
+/// Story 7.9's world: Story 6.4's chain on `W = 8` (`H = 4`) carried past
+/// genesis as `support.rs`'s `long_support_chain` is — `a6` (node 2), `a7`
+/// (node 5), `r8` (node #0's balance replay of node #0), `r9` (node 3's
+/// chain-config replay), `r10` (node #0's balance replay of nodes 1..=5),
+/// `a11` (node 3) — then `b12` (node 4) and node 5's deviation `d@13`, a
+/// balance block listing node 2 (so node 2's seed pointer lies at `p`).
+/// Node #0's entries are #0 and #8, nodes 1..=5's #2 and #10. A segment
+/// from `a = 5` puts `p − W = a`, and below `a + H = 9` node #0 has no vote
+/// seed until #16. Returns `g` at `d`, node 5's evidence `e@14` (three of
+/// `m = 4` signers), and the blocks `#0..=#13`.
+fn w8_long_evidence() -> (SupportChain, Block, std::vec::Vec<Block>) {
+    let (mut g, mut l, mut blocks, _) = w8_long_chain();
+    let head = blocks.last().expect("b12").view().hash();
+    let top = g.vote_engine.top_creator().expect("a top");
+    let snapshot = |n| vote_snapshot(g.vote_engine.accumulated_vote_of(n));
+    let template = balance_snapshot(&g, 13, head, &[2]);
+    let d = reheader(&template, 5, snapshot(5), top, snapshot(top), key_of(5));
+    for node in [&mut g, &mut l] {
+        assert_eq!(receive(node, &d), ReceiveBlockOutcome::AcceptedSilently);
+    }
+    blocks.push(d);
+    let d_idx = l.active_chain_head_idx;
+    accumulate(&mut l, blocks.last().expect("d"), d_idx, 3);
+    let e = l.build_evidence_block(d_idx, 0).expect("evidence");
+    assert_eq!(e.view().sequence(), 14);
+    (g, e, blocks)
+}
+
+/// [`w8_long_evidence`]'s chain up to `b12` (node 4, one credit for node 3):
+/// `g`, node 5 (`l`), the blocks `#0..=#12`, and `y12`, node 4's twin of
+/// `b12` (one credit for node 1 instead), built on the same state.
+pub(super) fn w8_long_chain() -> (SupportChain, SupportChain, std::vec::Vec<Block>, Block) {
+    use super::support::normal_votes;
+    let (mut g, mut l, base) = support_chain_on(5, local_storage(5), 8, |_| {});
+    let mut blocks: std::vec::Vec<Block> = base.into_iter().collect();
+    let extend = |g: &mut SupportChain,
+                  l: &mut SupportChain,
+                  blocks: &mut std::vec::Vec<Block>,
+                  b: Block| {
+        assert_eq!(receive(g, &b), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(receive(l, &b), ReceiveBlockOutcome::AcceptedSilently);
+        blocks.push(b);
+    };
+    let head = |blocks: &std::vec::Vec<Block>| blocks.last().expect("a head").view().hash();
+    let a6 = normal_votes(&g, blocks.last().expect("a5"), 2, 3);
+    extend(&mut g, &mut l, &mut blocks, a6);
+    let a7 = normal_votes(&g, blocks.last().expect("a6"), 5, 2);
+    extend(&mut g, &mut l, &mut blocks, a7);
+    let r8 = real_on(
+        &g,
+        &balance_snapshot(&g, 8, head(&blocks), &[0]),
+        0,
+        key_of(0),
+    );
+    extend(&mut g, &mut l, &mut blocks, r8);
+    let template = chain_config_block_from(9, head(&blocks), &mut window_config_builder(8));
+    let r9 = real_on(&g, &template, 3, key_of(3));
+    extend(&mut g, &mut l, &mut blocks, r9);
+    let replay = balance_snapshot(&g, 10, head(&blocks), &[1, 2, 3, 4, 5]);
+    let r10 = real_on(&g, &replay, 0, key_of(0));
+    extend(&mut g, &mut l, &mut blocks, r10);
+    let a11 = normal_votes(&g, blocks.last().expect("r10"), 3, 1);
+    extend(&mut g, &mut l, &mut blocks, a11);
+    let b12 = normal_votes(&g, blocks.last().expect("a11"), 4, 3);
+    let y12 = normal_votes(&g, blocks.last().expect("a11"), 4, 1);
+    extend(&mut g, &mut l, &mut blocks, b12);
+    (g, l, blocks, y12)
+}
+
+/// AC6.4 (the 7.6 code review's deferred item) — the pointer-based fallback
+/// alone: every node vote-seeded by a source in `[vote_seed_from, p)` but
+/// node 2, whose pointer is `d` itself (`p`), with `p − W < vote_seed_from`
+/// (DEC-388's bound off). The vote projection is skipped (a junk sum
+/// passes), the aggregate is judged (a junk one is refused).
+#[test]
+fn the_pointer_fallback_alone_still_judges_the_aggregate() {
+    let (mut g, e, _) = w8_long_evidence();
+    let projection = Projection {
+        first_segment_registration: u32::MAX,
+        vote_seed_from: 8,
+        ..window_anchored(5)
+    };
+    let unknown: std::vec::Vec<u32> = (0..=5)
+        .filter(|&n| !g.vote_seeded_below(n, 13, 8, &projection))
+        .collect();
+    assert_eq!(
+        unknown,
+        [2],
+        "precondition: only node 2, by its pointer at `p`"
+    );
+    let junk_sum = evidence_with(&e, 3, |ev| ev.supporter_vote_sum += 1);
+    let verified = counted(&AGGREGATE_VERIFICATIONS);
+    assert_eq!(judge_on(&mut g, &junk_sum, &projection), Ok(()), "trusted");
+    assert_eq!(counted(&AGGREGATE_VERIFICATIONS) - verified, 1, "verified");
+    let junk_aggregate = evidence_with(&e, 3, |ev| {
+        let last = ev.aggregate.len() - 1;
+        ev.aggregate[last] ^= 1;
+    });
+    assert_eq!(
+        judge_on(&mut g, &junk_aggregate, &projection),
+        Err(Some(ValidationReason::EvidenceAggregate))
+    );
+    // With node 2 registered inside the segment every vote is known: exact.
+    let exact = Projection {
+        first_segment_registration: 2,
+        ..projection
+    };
+    assert_eq!(
+        judge_on(&mut g, &junk_sum, &exact),
+        Err(Some(ValidationReason::EvidenceVoteSum))
+    );
+}
+
+/// [`w8_long_evidence`]'s `g` carried to #16: `e`, `b15` (node 3, a clean
+/// slot) and `r16` (node #0's balance replay of #8, its seed source, which
+/// #16 drops). Returns `g` there and the blocks `#0..=#16`.
+fn w8_long_segment() -> (SupportChain, std::vec::Vec<Block>) {
+    let (mut g, e, mut blocks) = w8_long_evidence();
+    assert_eq!(receive(&mut g, &e), ReceiveBlockOutcome::AcceptedSilently);
+    blocks.push(e);
+    let b15 = super::support::normal_votes(&g, blocks.last().expect("e"), 3, 4);
+    assert_eq!(receive(&mut g, &b15), ReceiveBlockOutcome::AcceptedSilently);
+    blocks.push(b15);
+    let head = blocks.last().expect("b15").view().hash();
+    let r16 = real_on(&g, &balance_snapshot(&g, 16, head, &[0]), 0, key_of(0));
+    assert_eq!(receive(&mut g, &r16), ReceiveBlockOutcome::AcceptedSilently);
+    blocks.push(r16);
+    assert_eq!(head_of(&g), (16, blocks[16].view().hash()));
+    (g, blocks)
+}
+
+/// AC6.6 (DEC-396) end to end: a restart over `g`'s storage holds `#5..=#16`,
+/// a minimal window-anchored segment (`a = 5`, `a + H = 9`, `top = 16`).
+/// Node #0's entries #0 and #8 lie below `a + H`, so its vote is unknown at
+/// `p − 1 = 12` and the pass cannot judge `e`'s vote projection. The real
+/// evidence still has its aggregate verified in the pass, gets bits 5 and 6,
+/// and the restart reaches the founder's projections.
+#[test]
+fn a_restart_judges_the_aggregate_of_its_vote_trusted_evidence() {
+    let (g, blocks) = w8_long_segment();
+    let (founder, _) = w8_long_segment();
+    let mut restarted = local_node(0, g.storage);
+    let verified = counted(&AGGREGATE_VERIFICATIONS);
+    let (outcome, _) = restarted.initialize_from_storage(500);
+    assert_eq!(outcome, InitOutcome::ResumedReady);
+    assert!(
+        (0..5u32).all(|s| entry_of(&restarted, &blocks[s as usize]).is_none()),
+        "precondition: a window-anchored segment from #5"
+    );
+    assert_eq!(head_of(&restarted), (16, blocks[16].view().hash()));
+    assert_eq!(
+        counted(&AGGREGATE_VERIFICATIONS) - verified,
+        1,
+        "the aggregate verified in the pass"
+    );
+    let (_, _, accepted, verified_creator) = entry_of(&restarted, &blocks[14]).expect("e held");
+    assert!(accepted && verified_creator, "bits 6 and 5");
+    assert!(restarted.node_info == founder.node_info, "node_info");
+    assert!(restarted.vote_engine == founder.vote_engine, "votes");
+    assert_eq!(restarted.circulating_currency, founder.circulating_currency);
+}
+
+/// AC6.6 (DEC-396) — the same restart with `e`'s aggregate corrupted (and
+/// `b15`, `r16` rebuilt on it): the pass refuses `e` at its own step and
+/// FR5 deletes it and its descendants; the shorter segment is not Ready.
+#[test]
+fn a_restart_refuses_a_junk_aggregate_in_its_vote_trusted_zone() {
+    let (mut g, blocks) = w8_long_segment();
+    let junk = evidence_with(&blocks[14], 3, |ev| {
+        let last = ev.aggregate.len() - 1;
+        ev.aggregate[last] ^= 1;
+    });
+    // `b15` and `r16` on the junk evidence: the same vote effects, so the
+    // headers come from a node holding the real ones.
+    let (mut at_e, _) = {
+        let (mut h, e, blocks) = w8_long_evidence();
+        assert_eq!(receive(&mut h, &e), ReceiveBlockOutcome::AcceptedSilently);
+        (h, blocks)
+    };
+    let b15 = super::support::normal_votes(&at_e, &junk, 3, 4);
+    assert_eq!(
+        receive(&mut at_e, &blocks[15]),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    let r16 = real_on(
+        &at_e,
+        &balance_snapshot(&at_e, 16, b15.view().hash(), &[0]),
+        0,
+        key_of(0),
+    );
+    for (real, junk_block) in [
+        (&blocks[14], &junk),
+        (&blocks[15], &b15),
+        (&blocks[16], &r16),
+    ] {
+        let view = real.view();
+        let idx = g.blocks.find(view.sequence(), &view.hash()).expect("held");
+        g.storage
+            .save_block(idx, junk_block)
+            .ok()
+            .expect("overwrite");
+    }
+    let mut restarted = local_node(0, g.storage);
+    restarted.initialize_from_storage(500);
+    assert!(!restarted.is_ready(), "the shorter segment is not Ready");
+    for block in [&junk, &b15, &r16] {
+        assert_eq!(entry_of(&restarted, block), None, "deleted by FR5");
+    }
+    assert!(entry_of(&restarted, &blocks[13]).is_some(), "d stays");
 }
 
 // -- AC9: the FR21 value arm --

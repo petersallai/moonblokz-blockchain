@@ -221,12 +221,22 @@ impl<
     /// 4. the aggregated signature over the support content, keys in rank
     ///    order.
     ///
-    /// In a window-anchored FR3 pass the check is exact only when the window at
-    /// `p − 1` lies in the segment (`p − W ≥ a`, judged first, before `d` is
-    /// resolved) and the roster, every node's vote and every signer's key are
-    /// seeded at `p − 1` (D5, DEC-177's predicate; a vote whose latest seed
-    /// source lies at or above `p` was not seeded at `p − 1` as far as the pass
-    /// can tell); otherwise the content is trusted. A local fault (a failed
+    /// In a window-anchored FR3 pass (DEC-262, split by Story 7.9, DEC-396)
+    /// the content is trusted unless the window at `p − 1` lies in the segment
+    /// (`p − W ≥ a`, judged first, before `d` is resolved) and the roster is
+    /// known. Then steps 1, 2 and 4 — `A'`, the subgroup, the signers' keys
+    /// and the aggregate — read no vote and are exact; only step 3 waits until
+    /// every node's vote is seeded at `p − 1` (DEC-177's predicate; a vote
+    /// whose latest seed source lies at or above `p` was not seeded at `p − 1`
+    /// as far as the pass can tell, unless DEC-388's window bound holds).
+    /// Before that, step 3 is trusted apart from each late entry the pass can
+    /// judge (DEC-397): an id above the watermark names no node, and the value
+    /// of a node whose vote the pass knows at the tip, where the engine stands,
+    /// must match, as `check_header` judges a known node's snapshot. A signer
+    /// without a seeded key (only on a segment that breaks FR50) still leaves
+    /// the content trusted. The votes cannot be checked later instead: a
+    /// rewind through this block would restore its listed nodes from its own
+    /// list (the engine undoes an FR37 reset from the block's snapshot). A local fault (a failed
     /// read, a refused rewind or engine step, the guard that `u` heads the
     /// order at `p − 1`, which `d`'s accepted header implies) is never
     /// evidence; outside the pass a failed restore also marks the re-entry due
@@ -264,11 +274,13 @@ impl<
             && (p
                 .checked_sub(w)
                 .is_none_or(|bottom| bottom < projection.anchor)
-                || !projection.roster_bounded
-                || !(0..=last_node).all(|n| self.vote_seeded_below(n, p, w, projection)))
+                || !projection.roster_bounded)
         {
             return Ok(());
         }
+        // DEC-396: the vote condition gates step 3 only.
+        let votes_known =
+            !trusted_zone || (0..=last_node).all(|n| self.vote_seeded_below(n, p, w, projection));
         let tip = self
             .blocks
             .get(idx)
@@ -351,98 +363,121 @@ impl<
             return Ok(());
         }
 
-        // 3. The vote projection.
-        let room = (limit as usize)
-            .saturating_sub(HEADER_SIZE)
-            .min(MAX_PAYLOAD_SIZE);
-        let late_room = late_room(room, m, n).unwrap_or(0);
-        let claimed = evidence.supporter_vote_sum();
-        let late_count = usize::from(evidence.late_count());
-        let mut verdict = None;
-        let projected = self.vote_projection(d_idx, tip, creator_d, true, |bc, at_tip| {
-            let engine = &bc.vote_engine;
-            if at_tip {
-                // A verdict at `p − 1` already stands: nothing more to read.
-                if verdict.is_some() {
+        // 3. The vote projection; while a vote is unknown at `p − 1`, only the
+        // late entries the pass can judge (DEC-397).
+        if votes_known {
+            let room = (limit as usize)
+                .saturating_sub(HEADER_SIZE)
+                .min(MAX_PAYLOAD_SIZE);
+            let late_room = late_room(room, m, n).unwrap_or(0);
+            let claimed = evidence.supporter_vote_sum();
+            let late_count = usize::from(evidence.late_count());
+            let mut verdict = None;
+            let projected = self.vote_projection(d_idx, tip, creator_d, true, |bc, at_tip| {
+                let engine = &bc.vote_engine;
+                if at_tip {
+                    // A verdict at `p − 1` already stands: nothing more to read.
+                    if verdict.is_some() {
+                        return true;
+                    }
+                    // DEC-184: each listed vote after the evidence's interest step.
+                    for i in 0..late_count {
+                        let Some((id, vote)) = evidence.late_entry(i) else {
+                            return false;
+                        };
+                        let Ok(grown) = engine.grown(engine.accumulated_vote_of(id)) else {
+                            return false;
+                        };
+                        if grown != vote && verdict.is_none() {
+                            verdict = Some(ValidationReason::EvidenceLateList);
+                        }
+                    }
                     return true;
                 }
-                // DEC-184: each listed vote after the evidence's interest step.
-                for i in 0..late_count {
-                    let Some((id, vote)) = evidence.late_entry(i) else {
-                        return false;
-                    };
-                    let Ok(grown) = engine.grown(engine.accumulated_vote_of(id)) else {
-                        return false;
-                    };
-                    if grown != vote && verdict.is_none() {
-                        verdict = Some(ValidationReason::EvidenceLateList);
-                    }
+                if engine.top_creator() != Some(u) {
+                    return false;
                 }
-                return true;
-            }
-            if engine.top_creator() != Some(u) {
-                return false;
-            }
-            let (sum, k) = match deviation_sum(
-                engine,
-                last_node,
-                creator_d,
-                vote_scale,
-                r_eff as u64,
-                cv_d,
-                twin,
-            ) {
-                Ok(Some(value)) => value,
-                Ok(None) => {
+                let (sum, k) = match deviation_sum(
+                    engine,
+                    last_node,
+                    creator_d,
+                    vote_scale,
+                    r_eff as u64,
+                    cv_d,
+                    twin,
+                ) {
+                    Ok(Some(value)) => value,
+                    Ok(None) => {
+                        verdict = Some(ValidationReason::EvidenceVoteSum);
+                        return true;
+                    }
+                    Err(()) => return false,
+                };
+                if sum != claimed {
                     verdict = Some(ValidationReason::EvidenceVoteSum);
                     return true;
                 }
-                Err(()) => return false,
-            };
-            if sum != claimed {
-                verdict = Some(ValidationReason::EvidenceVoteSum);
-                return true;
+                // The late list: the prefix of the late nodes in creator order
+                // that fits, `u` first (DEC-344: all `k` ranks above the
+                // proposer). Every listed id a late node, strictly descending in
+                // the order (so distinct), and exactly `late_count − 1` late nodes
+                // above the last one — no scratch list, the same predicates as the
+                // builder.
+                let expected = (k as usize).min(late_room);
+                let mut previous = None;
+                let listed_ok = late_count == expected
+                    && (0..late_count).all(|i| {
+                        let Some((id, _)) = evidence.late_entry(i) else {
+                            return false;
+                        };
+                        let ok = id <= last_node
+                            && is_late(engine, id, creator_d)
+                            && previous.is_none_or(|q| engine.ranks_above(q, id));
+                        previous = Some(id);
+                        ok
+                    })
+                    && previous.is_none_or(|last| {
+                        (0..=last_node)
+                            .filter(|&n| {
+                                is_late(engine, n, creator_d) && engine.ranks_above(n, last)
+                            })
+                            .count()
+                            == late_count - 1
+                    });
+                if !listed_ok {
+                    verdict = Some(ValidationReason::EvidenceLateList);
+                }
+                true
+            });
+            match projected {
+                Projected::Done => {}
+                Projected::Refused => return Err(ProcessingError::StorageRead),
+                Projected::RestoreFailed => {
+                    self.reentry_due |= !in_pass;
+                    return Err(ProcessingError::StorageRead);
+                }
             }
-            // The late list: the prefix of the late nodes in creator order
-            // that fits, `u` first (DEC-344: all `k` ranks above the
-            // proposer). Every listed id a late node, strictly descending in
-            // the order (so distinct), and exactly `late_count − 1` late nodes
-            // above the last one — no scratch list, the same predicates as the
-            // builder.
-            let expected = (k as usize).min(late_room);
-            let mut previous = None;
-            let listed_ok = late_count == expected
-                && (0..late_count).all(|i| {
-                    let Some((id, _)) = evidence.late_entry(i) else {
-                        return false;
-                    };
-                    let ok = id <= last_node
-                        && is_late(engine, id, creator_d)
-                        && previous.is_none_or(|q| engine.ranks_above(q, id));
-                    previous = Some(id);
-                    ok
-                })
-                && previous.is_none_or(|last| {
-                    (0..=last_node)
-                        .filter(|&n| is_late(engine, n, creator_d) && engine.ranks_above(n, last))
-                        .count()
-                        == late_count - 1
-                });
-            if !listed_ok {
-                verdict = Some(ValidationReason::EvidenceLateList);
+            if let Some(reason) = verdict {
+                return Err(invalid(reason));
             }
-            true
-        });
-        match projected {
-            Projected::Done => {}
-            Projected::Refused => return Err(ProcessingError::StorageRead),
-            Projected::RestoreFailed => {
-                self.reentry_due |= !in_pass;
-                return Err(ProcessingError::StorageRead);
+        } else {
+            for i in 0..usize::from(evidence.late_count()) {
+                let Some((id, vote)) = evidence.late_entry(i) else {
+                    return Err(ProcessingError::StorageRead);
+                };
+                if id > last_node {
+                    return Err(invalid(ValidationReason::EvidenceLateList));
+                }
+                if self.vote_seeded(id, projection) {
+                    let grown = self
+                        .vote_engine
+                        .grown(self.vote_engine.accumulated_vote_of(id))
+                        .map_err(|_| ProcessingError::StorageRead)?;
+                    if grown != vote {
+                        return Err(invalid(ValidationReason::EvidenceLateList));
+                    }
+                }
             }
-        }
-        if let Some(reason) = verdict {
-            return Err(invalid(reason));
         }
 
         // 4. The aggregate, in its own frame (D6).

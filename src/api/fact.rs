@@ -297,25 +297,37 @@ impl<
         // 6. The round's subgroup.
         if opens_round {
             let last_node = self.node_info.max_known_node_id().min(MAX_NODES as u32 - 1);
-            let checkable = !trusted_zone
+            // DEC-396: the window condition gates the subgroup, the vote
+            // condition only the opener's rank.
+            let window = !trusted_zone
                 || (s
                     .checked_sub(w)
                     .is_some_and(|bottom| bottom >= projection.anchor)
-                    && projection.roster_bounded
-                    && (0..=last_node).all(|n| self.vote_seeded_below(n, q, w, projection)));
-            if checkable {
-                let j = (0..=last_node)
-                    .filter(|&n| self.vote_engine.ranks_above(n, view.creator()))
-                    .count() as u32;
-                // A normal-form opener is the entitled creator (round 0); a
-                // retry is a deviation, whose header I-09 binds to the top
-                // (code review P2). The carried `j` is the opener's rank (DN1).
-                if view.creator() == view.first_voted_node() && j != 0 {
-                    return Err(invalid(ValidationReason::TwinFactKind));
-                }
-                if proof.round() != Some(j) {
-                    return Err(invalid(ValidationReason::TwinFactSubgroup));
-                }
+                    && projection.roster_bounded);
+            if window {
+                let votes_known = !trusted_zone
+                    || (0..=last_node).all(|n| self.vote_seeded_below(n, q, w, projection));
+                let j = if votes_known {
+                    let j = (0..=last_node)
+                        .filter(|&n| self.vote_engine.ranks_above(n, view.creator()))
+                        .count() as u32;
+                    // A normal-form opener is the entitled creator (round 0); a
+                    // retry is a deviation, whose header I-09 binds to the top
+                    // (code review P2). The carried `j` is the opener's rank (DN1).
+                    if view.creator() == view.first_voted_node() && j != 0 {
+                        return Err(invalid(ValidationReason::TwinFactKind));
+                    }
+                    if proof.round() != Some(j) {
+                        return Err(invalid(ValidationReason::TwinFactSubgroup));
+                    }
+                    j
+                } else {
+                    // The rank needs every vote: the subgroup is checked for
+                    // the carried round (rule 5 made `m ≥ 1`, so it is carried).
+                    proof
+                        .round()
+                        .ok_or(invalid(ValidationReason::TwinFactSubgroup))?
+                };
                 match self.fact_subgroup_holds(tip, &proof, j, w, required_support, projection) {
                     Ok(true) => {}
                     Ok(false) => return Err(invalid(ValidationReason::TwinFactSubgroup)),
