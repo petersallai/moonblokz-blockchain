@@ -9,10 +9,10 @@ use moonblokz_chain_types::calculate_hash;
 struct TwinRound {
     c: u32,
     s: u32,
-    /// The round's index `j`, carried by its opener (code review DN1): the
+    /// The round's index `k`, carried by its opener (DEC-283): the
     /// ring key, the same on both sides of a split in one round and distinct
     /// across rounds.
-    j: u32,
+    k: u32,
     parent_hash: [u8; HASH_SIZE],
     local_member: bool,
 }
@@ -205,26 +205,26 @@ impl<
     /// Story 6.13 AC3 (FR71 I-43; DEC-277, DEC-278, DEC-279) — the Tier-3 check
     /// of the twin fact block `view` at `idx`, whose parent (the tip) is the
     /// block the vote engine stands at. With `s` and `c` the proof header's
-    /// sequence and creator, `P` the twins' parent and `q` the block's own
+    /// sequence and creator, `P` the twins' parent and `f` the block's own
     /// sequence:
     ///
-    /// 1. the branch's block `x` at `s` has creator `c` and parent `P`;
-    /// 2. the proof differs from `x` (header bytes or payload hash);
+    /// 1. the branch's own twin at `s` has creator `c` and parent `P`;
+    /// 2. the proof differs from that twin (header bytes or payload hash);
     /// 3. the proof's FR70 signature verifies under `c`'s key;
     /// 4. `s ≥ S_tail` at the block, and no other fact block for `(c, s)` lies
     ///    in the parent's window;
-    /// 5. the block opens a round (`m ≥ 1`) exactly when `q ≤ s + H − 1`;
+    /// 5. the block opens a round (`m ≥ 1`) exactly when `f ≤ s + H − 1`;
     /// 6. a round's carried subgroup is the twin round's: `A` at `P` without
-    ///    `c`, the seed of `(s, currency(P), c, j)` with `j` the creator's rank
-    ///    at `q − 1` (D11: computed here, where `A` at `P` is retained);
+    ///    `c`, the seed of `(s, currency(P), c, k)` with `k` the creator's rank
+    ///    at `f − 1` (DEC-278: computed here, where `A` at `P` is retained);
     /// 7. the snapshot is `c`'s vote after the block's interest step.
     ///
     /// In a window-anchored FR3 pass with earliest block `a` a rule is checked
     /// only where its inputs lie in the segment (rule 1 at `s ≥ a`, 3 with `c`
     /// seeded, 6 at `P − W + 1 ≥ a` with the roster known, 7 with `c`'s vote
-    /// seeded); elsewhere it is trusted, as DEC-262 trusts an evidence block.
-    /// Rule 6's rank `j` needs every vote at `q − 1`; until then the subgroup
-    /// is judged for the carried `j`, which the opener's form still binds (a
+    /// seeded); elsewhere it is trusted, as DEC-262 trusts an approval evidence block.
+    /// Rule 6's rank `k` needs every vote at `f − 1`; until then the subgroup
+    /// is judged for the carried `k`, which the opener's form still binds (a
     /// normal-form opener carries 0, a retry at least 1) and the watermark
     /// bounds (DEC-396, DEC-398). Rule 4a and 5 are arithmetic, always exact; rule 4b
     /// walks the held part of the window, so its part below `a` is trusted. A
@@ -255,7 +255,7 @@ impl<
             configuration.verification_horizon(),
             configuration.required_support(),
         );
-        let (q, s, c) = (view.sequence(), proof.sequence(), proof.creator());
+        let (f, s, c) = (view.sequence(), proof.sequence(), proof.creator());
         let trusted_zone = projection.counter_tail == u32::MAX && !projection.complete;
         let tip = self
             .blocks
@@ -263,10 +263,10 @@ impl<
             .map_or(NONE_REF, |entry| entry.parent_ref());
 
         // 4a, 5. Pure arithmetic first.
-        if u64::from(s) + u64::from(w) <= u64::from(q) {
+        if u64::from(s) + u64::from(w) <= u64::from(f) {
             return Err(invalid(ValidationReason::TwinFactWindow));
         }
-        let opens_round = u64::from(q) < u64::from(s) + u64::from(h);
+        let opens_round = u64::from(f) < u64::from(s) + u64::from(h);
         if opens_round != (proof.m() > 0) {
             return Err(invalid(ValidationReason::TwinFactKind));
         }
@@ -309,40 +309,40 @@ impl<
                     && projection.roster_bounded);
             if window {
                 let votes_known = !trusted_zone
-                    || (0..=last_node).all(|n| self.vote_seeded_below(n, q, w, projection));
-                let j = if votes_known {
-                    let j = (0..=last_node)
+                    || (0..=last_node).all(|n| self.vote_seeded_below(n, f, w, projection));
+                let k = if votes_known {
+                    let k = (0..=last_node)
                         .filter(|&n| self.vote_engine.ranks_above(n, view.creator()))
                         .count() as u32;
                     // A normal-form opener is the entitled creator (round 0); a
                     // retry is a deviation, whose header I-09 binds to the top
-                    // (code review P2). The carried `j` is the opener's rank (DN1).
-                    if view.creator() == view.first_voted_node() && j != 0 {
+                    // (I-09). The carried `k` is the opener's rank (DEC-283).
+                    if view.creator() == view.first_voted_node() && k != 0 {
                         return Err(invalid(ValidationReason::TwinFactKind));
                     }
-                    if proof.round() != Some(j) {
+                    if proof.round() != Some(k) {
                         return Err(invalid(ValidationReason::TwinFactSubgroup));
                     }
-                    j
+                    k
                 } else {
                     // The rank needs every vote: the subgroup is checked for
                     // the carried round (rule 5 made `m ≥ 1`, so it is carried),
                     // which the opener's form and the watermark still bind
                     // (DEC-398): no grinding over 2^32 round seeds.
-                    let j = proof
+                    let k = proof
                         .round()
                         .ok_or(invalid(ValidationReason::TwinFactSubgroup))?;
                     // The exact branch refuses either mismatch as a wrong
                     // round, so the same block gets the same verdict here.
-                    if (view.creator() == view.first_voted_node()) != (j == 0) {
+                    if (view.creator() == view.first_voted_node()) != (k == 0) {
                         return Err(invalid(ValidationReason::TwinFactSubgroup));
                     }
-                    if j > last_node {
+                    if k > last_node {
                         return Err(invalid(ValidationReason::TwinFactSubgroup));
                     }
-                    j
+                    k
                 };
-                match self.fact_subgroup_holds(tip, &proof, j, w, required_support, projection) {
+                match self.fact_subgroup_holds(tip, &proof, k, w, required_support, projection) {
                     Ok(true) => {}
                     Ok(false) => return Err(invalid(ValidationReason::TwinFactSubgroup)),
                     Err(()) => return Err(ProcessingError::StorageRead),
@@ -421,28 +421,28 @@ impl<
     }
 
     /// I-43 rule 6 (DEC-277, DEC-278): whether the proof's carried subgroup is
-    /// round `j`'s — `A` at `P` without `c`, ranked under the twin seed. In
+    /// round `k`'s — `A` at `P` without `c`, ranked under the twin seed. In
     /// Ready and on the walk `A` at `P` is the counter corrected exactly, per
-    /// node: `rest(n) = count(n)`, minus each active block of `n` in `[s, q −
+    /// node: `rest(n) = count(n)`, minus each active block of `n` in `[s, f −
     /// 1]` (they leave), plus each block of `n` in `[s − W, tail − 1]` (they
     /// left the counter since `P` and return); `n` is in `A` at `P` iff
-    /// `rest(n) > 0`. At most `2(H − 1)` header reads, all retained (`q ≤ s +
+    /// `rest(n) > 0`. At most `2(H − 1)` header reads, all retained (`f ≤ s +
     /// H − 1`). The FR3 pass has no counter, so it builds one over the window
     /// at `P` and leaves it invalid again. Its own frame: the per-node `rest`
     /// and the ranked list.
     ///
     /// This is the general form of the correction; the deviation's
     /// (`parent_set_correction`, Story 6.7) is its special case, where every
-    /// leaving block is one creator's, so it needs no per-node array (code
-    /// review DN2: kept separate, since the array on the deviation paths
-    /// would pass `bls-min-sig`'s Core 1 reservation).
+    /// leaving block is one creator's, so it needs no per-node array (kept
+    /// separate, since the array on the deviation paths would pass
+    /// `bls-min-sig`'s Core 1 reservation).
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn fact_subgroup_holds(
         &mut self,
         tip: u32,
         proof: &TwinFactView<'_>,
-        j: u32,
+        k: u32,
         w: u32,
         required_support: u8,
         projection: &Projection,
@@ -482,7 +482,7 @@ impl<
             }
         }
         let member = |n: u32| n != c && rest.get(n as usize).is_some_and(|&r| r > 0);
-        let seed = twin_seed(s, currency, c, j);
+        let seed = twin_seed(s, currency, c, k);
         let mut members = [0u32; MAX_SUBGROUP];
         let m = self.rank_members(member, &seed, required_support, &mut members);
         if in_pass {
@@ -504,83 +504,83 @@ impl<
     }
 
     /// Story 6.13 AC5 (FR12, DEC-277) — the twin round's support for the
-    /// admitted block `x`, a round-opening twin fact block: its parent on the
+    /// admitted round-opening twin fact block at `fact_idx`: its parent on the
     /// local active chain (so a late twin's side, which no majority stands on,
     /// gathers nothing), its creator signature verified, above the support
     /// floor, its carried subgroup holding the local node. A retry (a
     /// deviation-form fact block, a sibling of the first opener) needs grace
-    /// admission, as any deviation (code review P3). One support per round:
-    /// the ring entry `(c, s, j)` (DN1). No support once an active approval
-    /// closes a round of the same `(c, s, P)` (P4). The signed content is the
-    /// deviation's, with `x`'s creator as proposer.
+    /// admission, as any deviation. One support per round:
+    /// the ring entry `(c, s, k)` (DEC-283). No support once an active approval
+    /// closes a round of the same `(c, s, P)`. The signed content is the
+    /// deviation's, with the fact block's creator as proposer.
     pub(super) fn evaluate_twin_support(
         &mut self,
-        x_idx: u32,
-        x_creator: u32,
-        x_first_voted: u32,
+        fact_idx: u32,
+        fact_creator: u32,
+        fact_first_voted: u32,
     ) -> Option<SupportMessage> {
-        let x = self.blocks.get(x_idx)?;
-        if !x.is_signature_verified() {
+        let fact = self.blocks.get(fact_idx)?;
+        if !fact.is_signature_verified() {
             return None;
         }
-        let (q, x_hash, x_parent) = (x.sequence(), *x.hash(), x.parent_ref());
-        let parent = self.blocks.get(x_parent)?;
-        if !parent.is_on_active_chain() || parent.sequence().checked_add(1) != Some(q) {
+        let (f, fact_hash, fact_parent) = (fact.sequence(), *fact.hash(), fact.parent_ref());
+        let parent = self.blocks.get(fact_parent)?;
+        if !parent.is_on_active_chain() || parent.sequence().checked_add(1) != Some(f) {
             return None;
         }
-        if x_creator != x_first_voted && !self.grace_admits(x_creator) {
+        if fact_creator != fact_first_voted && !self.grace_admits(fact_creator) {
             return None;
         }
-        let round = self.twin_round_of(x_idx)?;
+        let round = self.twin_round_of(fact_idx)?;
         if round.s <= self.non_conflict.floor()
             || !round.local_member
             || self
                 .non_conflict
-                .holds(RING_KIND_TWIN, round.c, round.s, round.j)
+                .holds(RING_KIND_TWIN, round.c, round.s, round.k)
             || self.holds_twin_approval(round.c, round.s, &round.parent_hash) != Some(false)
             || !self
                 .non_conflict
-                .insert(RING_KIND_TWIN, round.c, round.s, round.j)
+                .insert(RING_KIND_TWIN, round.c, round.s, round.k)
         {
             return None;
         }
-        let bytes = support_message_bytes(x_creator, q, &x_hash);
+        let bytes = support_message_bytes(fact_creator, f, &fact_hash);
         let support_signature = self.sign_support(&bytes);
         let local = self.local_node_id;
         let dedupe_key = self.support_dedupe.key(&support_body_tail(
             local,
-            x_creator,
-            &x_hash,
+            fact_creator,
+            &fact_hash,
             &support_signature,
         ));
-        if !self.support_dedupe.contains(q, dedupe_key, local) {
-            self.support_dedupe.insert(q, dedupe_key, local);
+        if !self.support_dedupe.contains(f, dedupe_key, local) {
+            self.support_dedupe.insert(f, dedupe_key, local);
         }
         Some(SupportMessage {
             supporter_node_id: local,
-            proposer_node_id: x_creator,
-            deviation_sequence: q,
-            deviation_block_hash: x_hash,
+            proposer_node_id: fact_creator,
+            deviation_sequence: f,
+            deviation_block_hash: fact_hash,
             support_signature,
         })
     }
 
     /// The round a round-opening twin fact block at `idx` opens: its `c`, `s`,
-    /// `j` and parent hash, and whether the local node is a member. `None` for
+    /// `k` and parent hash, and whether the local node is a member. `None` for
     /// a penalty-only block or a failed read. Its own frame.
     #[inline(never)]
     fn twin_round_of(&self, idx: u32) -> Option<TwinRound> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let view = self.view_retained(idx, &mut buf)?;
         let proof = TwinFactView::from_payload(view.payload())?;
-        let j = proof.round()?;
+        let k = proof.round()?;
         let local = self.local_node_id;
         let mut parent_hash = [0u8; HASH_SIZE];
         parent_hash.copy_from_slice(proof.parent_hash());
         Some(TwinRound {
             c: proof.creator(),
             s: proof.sequence(),
-            j,
+            k,
             parent_hash,
             local_member: (0..usize::from(proof.m())).any(|i| proof.member(i) == Some(local)),
         })
@@ -649,7 +649,7 @@ impl<
                 continue;
             }
             let opener = match self.evidence_deviation(idx) {
-                Some(Some(q)) => self.ancestor_at(idx, q).ok().flatten(),
+                Some(Some(f)) => self.ancestor_at(idx, f).ok().flatten(),
                 Some(None) => None,
                 None => {
                     failed = true;
@@ -694,21 +694,21 @@ impl<
     }
 
     /// Story 6.13 AC7 (DEC-276): whether the candidate segment above
-    /// `x_sequence`, from `head` down, carries an approval evidence that
+    /// `twin_sequence`, from `head` down, carries an approval evidence that
     /// closes a run opened by a twin fact block whose proof is the active twin
     /// `y`. A RAM walk over the cached payload type; reads only for approval
     /// entries. A failed read is no approval, so the hold stays. No approval
     /// state is kept: the candidate's own blocks say it.
-    pub(super) fn approved_against(&self, head: u32, x_sequence: u32, y: u32) -> bool {
+    pub(super) fn approved_against(&self, head: u32, twin_sequence: u32, y: u32) -> bool {
         let mut cur = head;
         while let Some(entry) = self.blocks.get(cur) {
-            if entry.sequence() <= x_sequence {
+            if entry.sequence() <= twin_sequence {
                 break;
             }
             if entry.payload_type() == PAYLOAD_TYPE_APPROVAL
-                && let Some(Some(q)) = self.evidence_deviation(cur)
-                && q > x_sequence
-                && let Ok(Some(opener)) = self.ancestor_at(cur, q)
+                && let Some(Some(f)) = self.evidence_deviation(cur)
+                && f > twin_sequence
+                && let Ok(Some(opener)) = self.ancestor_at(cur, f)
                 && self
                     .blocks
                     .get(opener)

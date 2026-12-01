@@ -41,7 +41,7 @@ fn fact_with(
     )
 }
 
-/// [`fact_with`] carrying round `j` (written only when `members` is not
+/// [`fact_with`] carrying round `k` (written only when `members` is not
 /// empty, as the layout has it).
 #[allow(clippy::too_many_arguments)]
 fn fact_round(
@@ -52,7 +52,7 @@ fn fact_round(
     consumed: u32,
     proof: &Block,
     snapshot: u32,
-    j: u32,
+    k: u32,
     members: &[u32],
 ) -> Block {
     fact_form(
@@ -62,7 +62,7 @@ fn fact_round(
         (creator, 0),
         proof,
         snapshot,
-        j,
+        k,
         members,
     )
 }
@@ -77,7 +77,7 @@ fn fact_form(
     (first_voted, recorded): (u32, u32),
     proof: &Block,
     snapshot: u32,
-    j: u32,
+    k: u32,
     members: &[u32],
 ) -> Block {
     let signer = Crypto::new([key; PRIVATE_KEY_SIZE]).ok().expect("test key");
@@ -103,7 +103,7 @@ fn fact_form(
     payload[HEADER_SIZE + 32..HEADER_SIZE + 36].copy_from_slice(&snapshot.to_le_bytes());
     payload[HEADER_SIZE + 36] = u8::try_from(members.len()).expect("m");
     if !members.is_empty() {
-        payload[HEADER_SIZE + 37..HEADER_SIZE + 41].copy_from_slice(&j.to_le_bytes());
+        payload[HEADER_SIZE + 37..HEADER_SIZE + 41].copy_from_slice(&k.to_le_bytes());
     }
     for (i, member) in members.iter().enumerate() {
         let at = HEADER_SIZE + 41 + 4 * i;
@@ -617,7 +617,7 @@ fn a_twin_round_is_supported_once_per_round_and_keyed_by_its_index() {
     let idx = slot(&bc, &e);
     assert!(
         bc.non_conflict.holds(RING_KIND_TWIN, 1, 3, 0),
-        "the round's entry is (c, s, j)"
+        "the round's entry is (c, s, k)"
     );
     assert!(
         bc.evaluate_twin_support(idx, 0, 0).is_none(),
@@ -876,11 +876,11 @@ fn approval_and_penalty_streams_are_replay_deterministic() {
     assert_eq!(penalty(), penalty());
 }
 
-/// T4 (c): the round's seed is bound to the opener's rank `j`. On the Story
+/// T4 (c): the round's seed is bound to the opener's rank `k`. On the Story
 /// 6.4 chain (`a3` node 1, `a4` node 4, `a5` node 3; node 1 on top) node #3
 /// twins `a5` on `a4`. `A` at `a4` without node 3 is `{0, 1, 4}` (`m = 3`), so
-/// the members' order depends on the seed. A retry by a node of rank `j ≥ 1`
-/// must carry round `j`'s order, not round 0's.
+/// the members' order depends on the seed. A retry by a node of rank `k ≥ 1`
+/// must carry round `k`'s order, not round 0's.
 #[test]
 fn the_round_seed_is_bound_to_the_openers_rank() {
     let (_, mut l, [_, _, _, _, a4, a5]) = support_chain(0);
@@ -895,17 +895,17 @@ fn the_round_seed_is_bound_to_the_openers_rank() {
     let engine = &l.vote_engine;
     let top = engine.top_creator().expect("top");
     assert_eq!(top, 1);
-    let order = |j: u32| {
-        let seed = twin_seed(5, currency, 3, j);
+    let order = |k: u32| {
+        let seed = twin_seed(5, currency, 3, k);
         let mut members = [0u32, 1, 4];
         members.sort_by_key(|&n| node_value(&seed, n));
         assert_eq!(subgroup_size(40, 3), Some(3));
         members
     };
-    // A retry opener: the node of rank `j`, a deviation naming the top —
+    // A retry opener: the node of rank `k`, a deviation naming the top —
     // one whose round orders its members differently from round 0 (with
     // three members a seed collides one time in six).
-    let (opener, j) = [0u32, 2, 4, 5]
+    let (opener, k) = [0u32, 2, 4, 5]
         .into_iter()
         .map(|n| {
             (
@@ -913,7 +913,7 @@ fn the_round_seed_is_bound_to_the_openers_rank() {
                 (0..6).filter(|&m| engine.ranks_above(m, n)).count() as u32,
             )
         })
-        .find(|&(_, j)| j >= 1 && order(j) != order(0))
+        .find(|&(_, k)| k >= 1 && order(k) != order(0))
         .expect("a lower rank whose round differs");
     let opener_block = |first_voted: u32, carried: u32, members: [u32; 3]| {
         let signer = Crypto::new([key_of(opener); PRIVATE_KEY_SIZE])
@@ -958,12 +958,12 @@ fn the_round_seed_is_bound_to_the_openers_rank() {
         builder.build_signed(&signer).ok().expect("signs")
     };
     let retry = |carried: u32, members: [u32; 3]| opener_block(top, carried, members);
-    let right = retry(j, order(j));
+    let right = retry(k, order(k));
     // Round 0's order under the right index, and round 0 claimed whole: the
-    // carried `j` is the opener's rank (DN1), and the order is round `j`'s.
-    let wrong = [(j, order(0)), (0, order(0)), (0, order(j))].map(|(c, m)| retry(c, m));
+    // carried `k` is the opener's rank (DN1), and the order is round `k`'s.
+    let wrong = [(k, order(0)), (0, order(0)), (0, order(k))].map(|(c, m)| retry(c, m));
     // P2: the same round in normal form, by a node that is not the top.
-    let normal = opener_block(opener, j, order(j));
+    let normal = opener_block(opener, k, order(k));
     assert_eq!(fact_reason(&mut l, &right), None);
     assert_eq!(
         fact_reason(&mut l, &normal),
@@ -1345,8 +1345,8 @@ fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
         .expect("a configuration")
         .required_support();
     let size = subgroup_size(required, 4).expect("a subgroup") as usize;
-    let order = |j: u32| {
-        let seed = twin_seed(12, currency, 4, j);
+    let order = |k: u32| {
+        let seed = twin_seed(12, currency, 4, k);
         let mut members = std::vec![0u32, 2, 3, 5];
         members.sort_by_key(|&n| node_value(&seed, n));
         members.truncate(size);
@@ -1382,7 +1382,7 @@ fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
         ..Projection::COMPLETE
     };
     let top = g.vote_engine.top_creator().expect("a top");
-    let opener = |j: u32, members: &[u32]| {
+    let opener = |k: u32, members: &[u32]| {
         let engine = &g.vote_engine;
         fact_round(
             13,
@@ -1392,7 +1392,7 @@ fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
             vote_snapshot(engine.accumulated_vote_of(top)),
             &y12,
             vote_snapshot(engine.accumulated_vote_of(4)),
-            j,
+            k,
             members,
         )
     };
@@ -1401,7 +1401,7 @@ fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
     *other_member.last_mut().expect("a member") = 4;
     let wrong_member = opener(0, &other_member);
     let other_round = (1..8)
-        .find(|&j| order(j) != order(0))
+        .find(|&k| order(k) != order(0))
         .expect("a round ordered differently");
     // A normal-form opener claiming another round, and round 0 carrying
     // another round's subgroup.
@@ -1412,7 +1412,7 @@ fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
         .into_iter()
         .find(|&n| n != top)
         .expect("a node below the top");
-    let retry = |j: u32, members: &[u32]| {
+    let retry = |k: u32, members: &[u32]| {
         let engine = &g.vote_engine;
         fact_form(
             13,
@@ -1425,7 +1425,7 @@ fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
             (top, vote_snapshot(engine.accumulated_vote_of(top))),
             &y12,
             vote_snapshot(engine.accumulated_vote_of(4)),
-            j,
+            k,
             members,
         )
     };
@@ -1436,7 +1436,7 @@ fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
         .filter(|&n| g.vote_engine.ranks_above(n, retrier))
         .count() as u32;
     let possible = (1..=last_node)
-        .find(|&j| j != rank && order(j) != order(rank))
+        .find(|&k| k != rank && order(k) != order(rank))
         .expect("a possible round other than the rank");
     let retry_zero = retry(0, &order(0));
     let retry_beyond = retry(beyond, &order(beyond));
