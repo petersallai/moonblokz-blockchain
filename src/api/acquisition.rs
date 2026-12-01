@@ -1113,7 +1113,9 @@ impl<
     /// segment never seeded shows that its FR50 premise failed (a segment
     /// whose replays omit it, content-bound by Story 9.3): it stays
     /// not-known, so the check is trusted rather than judged on an unknown
-    /// vote (code review P12).
+    /// vote (code review P12). It gates only the vote-dependent parts of an
+    /// evidence or twin-fact check (Story 7.9, DEC-396): the subgroup and the
+    /// aggregate are judged wherever their window lies in the segment.
     pub(super) fn vote_seeded_below(
         &self,
         node: u32,

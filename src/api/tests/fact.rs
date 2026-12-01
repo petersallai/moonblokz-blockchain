@@ -55,6 +55,31 @@ fn fact_round(
     j: u32,
     members: &[u32],
 ) -> Block {
+    fact_form(
+        seq,
+        prev,
+        (creator, key, consumed),
+        (creator, 0),
+        proof,
+        snapshot,
+        j,
+        members,
+    )
+}
+
+/// [`fact_round`] under a header with `first_voted` and its recorded vote:
+/// a retry opener (deviation form) when `first_voted` is not the creator.
+#[allow(clippy::too_many_arguments)]
+fn fact_form(
+    seq: u32,
+    prev: [u8; 32],
+    (creator, key, consumed): (u32, u8, u32),
+    (first_voted, recorded): (u32, u32),
+    proof: &Block,
+    snapshot: u32,
+    j: u32,
+    members: &[u32],
+) -> Block {
     let signer = Crypto::new([key; PRIVATE_KEY_SIZE]).ok().expect("test key");
     let mut builder = BlockBuilder::new().header(BlockHeader {
         version: 1,
@@ -63,8 +88,8 @@ fn fact_round(
         mined_amount: 0,
         payload_type: 0,
         consumed_votes: consumed,
-        first_voted_node: creator,
-        consumed_votes_from_first_voted_node: 0,
+        first_voted_node: first_voted,
+        consumed_votes_from_first_voted_node: recorded,
         previous_hash: prev,
         signature: [0u8; SIGNATURE_SIZE],
     });
@@ -1298,4 +1323,186 @@ fn an_unverified_opener_gets_no_support() {
     assert!(bc.evaluate_twin_support(idx, 0, 0).is_none(), "unverified");
     assert!(bc.blocks.mark_signature_verified(idx));
     assert!(bc.evaluate_twin_support(idx, 0, 0).is_some(), "verified");
+}
+
+// --- Story 7.9: rule 6 in a window-anchored pass (DEC-396) -----------------
+
+/// Story 7.9 (DEC-396): I-43 rule 6 in the vote-trusted zone, on
+/// `evidence.rs`'s long W8 chain at `b12`: `y12` is node 4's twin of `b12`
+/// (`s = 12`, `P = #11`), and the top opens round 0 at `q = 13`. With
+/// `s − W = 4 ≥ a` the window at `P` lies in the segment; with no vote known
+/// at `q − 1` the opener's rank cannot be judged, so the carried subgroup is
+/// recomputed for the carried round. The oracle: `A` at `P` over `[4, 11]`
+/// is `{0, 2, 3, 4, 5}` (the creators of `a4..=a11`), without `c = 4`.
+#[test]
+fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
+    let (mut g, _, blocks, y12) = super::evidence::w8_long_chain();
+    let b12 = &blocks[12];
+    let currency = currency_after(&g, 11, &blocks[11].view().hash());
+    let required = g
+        .chain_config
+        .active_configuration()
+        .expect("a configuration")
+        .required_support();
+    let size = subgroup_size(required, 4).expect("a subgroup") as usize;
+    let order = |j: u32| {
+        let seed = twin_seed(12, currency, 4, j);
+        let mut members = std::vec![0u32, 2, 3, 5];
+        members.sort_by_key(|&n| node_value(&seed, n));
+        members.truncate(size);
+        members
+    };
+    let judge = |bc: &mut SupportChain, block: &Block, projection: &Projection| {
+        let view = block.view();
+        let idx = bc.blocks.next_free_index().expect("a free slot");
+        let mut entry = BlockEntry::new(view.hash(), slot(bc, b12), 13);
+        entry.set_payload(&view);
+        bc.blocks.insert_at(idx, entry);
+        let verdict = bc.judge_twin_fact(&view, idx, projection);
+        bc.blocks.delete(idx);
+        match verdict {
+            Ok(()) => None,
+            Err(ProcessingError::Invalid { reason, .. }) => Some(reason),
+            Err(other) => panic!("not a verdict: {other:?}"),
+        }
+    };
+    let window_anchored = |anchor: u32| Projection {
+        complete: false,
+        roster_bounded: true,
+        saw_balance_block: true,
+        vote_seed_from: 100,
+        first_segment_registration: u32::MAX,
+        run_unknown_below: 0,
+        counter_tail: u32::MAX,
+        anchor,
+    };
+    let vote_trusted = window_anchored(4);
+    let ready = Projection {
+        counter_tail: g.physical_counter_tail(),
+        ..Projection::COMPLETE
+    };
+    let top = g.vote_engine.top_creator().expect("a top");
+    let opener = |j: u32, members: &[u32]| {
+        let engine = &g.vote_engine;
+        fact_round(
+            13,
+            b12.view().hash(),
+            top,
+            key_of(top),
+            vote_snapshot(engine.accumulated_vote_of(top)),
+            &y12,
+            vote_snapshot(engine.accumulated_vote_of(4)),
+            j,
+            members,
+        )
+    };
+    let right = opener(0, &order(0));
+    let mut other_member = order(0);
+    *other_member.last_mut().expect("a member") = 4;
+    let wrong_member = opener(0, &other_member);
+    let other_round = (1..8)
+        .find(|&j| order(j) != order(0))
+        .expect("a round ordered differently");
+    // A normal-form opener claiming another round, and round 0 carrying
+    // another round's subgroup.
+    let wrong_round = opener(other_round, &order(other_round));
+    let round_zero_other_members = opener(0, &order(other_round));
+    // A retry by a node below the top (deviation form, naming the top).
+    let retrier = [0u32, 2, 3, 5]
+        .into_iter()
+        .find(|&n| n != top)
+        .expect("a node below the top");
+    let retry = |j: u32, members: &[u32]| {
+        let engine = &g.vote_engine;
+        fact_form(
+            13,
+            b12.view().hash(),
+            (
+                retrier,
+                key_of(retrier),
+                vote_snapshot(engine.accumulated_vote_of(retrier)),
+            ),
+            (top, vote_snapshot(engine.accumulated_vote_of(top))),
+            &y12,
+            vote_snapshot(engine.accumulated_vote_of(4)),
+            j,
+            members,
+        )
+    };
+    let last_node = g.node_info.max_known_node_id();
+    let beyond = last_node + 1;
+    // The retrier's true rank at `q − 1`, and a possible round that is not it.
+    let rank = (0..=last_node)
+        .filter(|&n| g.vote_engine.ranks_above(n, retrier))
+        .count() as u32;
+    let possible = (1..=last_node)
+        .find(|&j| j != rank && order(j) != order(rank))
+        .expect("a possible round other than the rank");
+    let retry_zero = retry(0, &order(0));
+    let retry_beyond = retry(beyond, &order(beyond));
+    let retry_possible = retry(possible, &order(possible));
+
+    assert_eq!(judge(&mut g, &right, &ready), None, "the exact control");
+    assert_eq!(
+        judge(&mut g, &wrong_round, &ready),
+        Some(ValidationReason::TwinFactSubgroup),
+        "Ready judges the rank"
+    );
+    assert_eq!(judge(&mut g, &right, &vote_trusted), None);
+    for (block, why) in [
+        (&wrong_member, "a non-member"),
+        (
+            &round_zero_other_members,
+            "another round's subgroup under round 0",
+        ),
+    ] {
+        assert_eq!(
+            judge(&mut g, block, &vote_trusted),
+            Some(ValidationReason::TwinFactSubgroup),
+            "{why}: the subgroup is judged for the carried round"
+        );
+    }
+    // DEC-398: the opener's form binds the carried round, the watermark
+    // bounds it.
+    assert_eq!(
+        judge(&mut g, &wrong_round, &vote_trusted),
+        Some(ValidationReason::TwinFactSubgroup),
+        "a normal-form opener carries round 0"
+    );
+    assert_eq!(
+        judge(&mut g, &retry_zero, &vote_trusted),
+        Some(ValidationReason::TwinFactSubgroup),
+        "a retry carries a round of at least 1"
+    );
+    assert_eq!(
+        judge(&mut g, &retry_beyond, &vote_trusted),
+        Some(ValidationReason::TwinFactSubgroup),
+        "a round above the watermark"
+    );
+    // DEC-396's residual: a retry's wrong but possible round, with that
+    // round's subgroup, passes (its true rank needs every vote).
+    assert_eq!(
+        judge(&mut g, &retry_possible, &vote_trusted),
+        None,
+        "the carried round is trusted within its bounds"
+    );
+    assert_eq!(
+        judge(&mut g, &retry_possible, &ready),
+        Some(ValidationReason::TwinFactSubgroup),
+        "Ready judges the retry's rank"
+    );
+    assert_eq!(
+        judge(&mut g, &wrong_member, &window_anchored(5)),
+        None,
+        "s − W < a: the window-trusted zone skips rule 6"
+    );
+    let no_roster = Projection {
+        roster_bounded: false,
+        ..window_anchored(4)
+    };
+    assert_eq!(
+        judge(&mut g, &wrong_member, &no_roster),
+        None,
+        "the roster unknown: rule 6 is skipped"
+    );
 }

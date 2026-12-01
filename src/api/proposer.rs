@@ -740,8 +740,9 @@ impl<
     /// above `idx`, walked now: nothing is carried (DEC-386). The total at
     /// `top` is the maintained one where `maintained` (a complete projection),
     /// else a recount — an exact seed check of a window-anchored pass, the
-    /// only incomplete caller (DEC-385); a trusted-zone check returns before
-    /// it asks (DEC-262), so no position is ever signalled unservable. `None`
+    /// only incomplete caller (DEC-385); a window-trusted check returns before
+    /// it asks (DEC-262), and a vote-trusted one asks at its own tip `≥ a + W`
+    /// (DEC-396), so no position is ever signalled unservable. `None`
     /// on a failed read or a broken ancestry: local, never evidence.
     pub(super) fn circulating_currency_at(
         &self,
