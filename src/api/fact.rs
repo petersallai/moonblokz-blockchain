@@ -605,7 +605,7 @@ impl<
         else {
             return true;
         };
-        if self.active_above(e_idx, s_head - p + 1, None) == AboveP::Evidence {
+        if self.active_above(e_idx, s_head - p + 1) == AboveP::Evidence {
             return false;
         }
         self.twin_member(e_idx, supporter, proposer).unwrap_or(true)

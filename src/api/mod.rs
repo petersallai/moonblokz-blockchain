@@ -141,17 +141,17 @@ pub(crate) enum AdmitError {
 }
 
 /// What lies on the active chain above a deviation `d` at `p`, from the head
-/// down (FR27: until its evidence, only `d`'s creator extends `d`). Shared by
-/// FR12 emission (6.4) and FR26 intake (6.5).
+/// down. Shared by FR12 emission (6.4) and FR26 intake (6.5). There is no
+/// "another creator" case (DEC-325): `d` opens a run, and every active block
+/// above it passed the FR27 run rules, so until its evidence only `d`'s
+/// creator extends it (`RunCreator`).
 #[derive(PartialEq, Eq)]
 enum AboveP {
-    /// Only `d`'s creator, no approval block.
+    /// No approval block: only `d`'s creator.
     Clean,
     /// An approval block (`payload_type = 4`): `d`'s evidence.
     Evidence,
-    /// Another creator, and no approval block.
-    Foreign,
-    /// A failed read, or a walk that does not reach `d`: local, not evaluable.
+    /// A walk that does not reach `d`: local, not evaluable.
     Unreadable,
 }
 

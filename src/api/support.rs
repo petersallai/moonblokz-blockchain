@@ -355,8 +355,9 @@ impl<
         };
         let above = s_head - p + 1;
         // (iv-a), RAM only and so first: an approval block above `d` is its
-        // evidence (FR27).
-        if self.active_above(d_idx, above, None) == AboveP::Evidence {
+        // evidence (FR27). The walk's result also answers (iv-b) below.
+        let above_d = self.active_above(d_idx, above);
+        if above_d == AboveP::Evidence {
             return false;
         }
         // (iii): the signed proposer is `d`'s creator, and `d` deviates. A
@@ -376,23 +377,21 @@ impl<
         if self.creator_block_at(parent, p, u, [d_idx, d_idx], true) == Some(true) {
             return false;
         }
-        // (iv-b): within `p + H > S_head` (the `p − 1` correction's dropped
-        // blocks are still in the horizon), only `d`'s creator above it, a
-        // valid counter and a configuration; deferred otherwise.
+        // (iv-b): a valid counter and a configuration; deferred otherwise.
+        // No evidence above `d` (iv-a) means `p + H > S_head` (the run bound,
+        // `ValidationReason::RunBound`: the active block at `p + H` would be
+        // `d`'s evidence), so the `p − 1` correction's dropped blocks are still
+        // in the horizon, and only `d`'s creator is above it (DEC-325).
         if own {
             return true;
         }
-        let (Some(w), Some(h), Some(configuration)) = (
+        let (Some(w), Some(configuration)) = (
             self.active_chain_length(),
-            self.verification_horizon(),
             self.chain_config.active_configuration(),
         ) else {
             return true;
         };
-        if !self.active_set.is_valid()
-            || s_head - p >= h
-            || self.active_above(d_idx, above, Some(creator_d)) != AboveP::Clean
-        {
+        if !self.active_set.is_valid() || above_d != AboveP::Clean {
             return true;
         }
         self.in_subgroup_at(
@@ -438,7 +437,7 @@ impl<
                 ) else {
                     return false;
                 };
-                if self.active_above(a_idx, s_head - p + 1, None) != AboveP::Clean {
+                if self.active_above(a_idx, s_head - p + 1) != AboveP::Clean {
                     return false;
                 }
                 a_idx
@@ -619,10 +618,10 @@ impl<
         if x_creator == u {
             return None;
         }
-        // Above `p`: only `d`'s creator, no approval evidence (FR27). At most
-        // `H − 1` blocks, since `p + H > S_head`.
+        // Above `p`: no approval evidence, so only `d`'s creator (FR27 run
+        // rules, DEC-325). At most `H − 1` blocks, since `p + H > S_head`.
         let above = s_head - p + 1;
-        if self.active_above(d_idx, above, Some(creator_d)) != AboveP::Clean {
+        if self.active_above(d_idx, above) != AboveP::Clean {
             return None;
         }
         // (6) Resolution stop (DEC-183): a validated evidence block for any
@@ -699,11 +698,16 @@ impl<
     }
 
     /// The active blocks above `d_idx`, the active block at `p`, walked down from
-    /// the head: `above − 1` of them, with `above = S_head − p + 1`. The approval
-    /// check reads the payload-type flags only (RAM) and covers all of them
-    /// first; then, given `creator`, one header read each checks that `creator`
-    /// made them all (FR27). Shared by FR12 emission (6.4) and FR26 intake (6.5).
-    pub(super) fn active_above(&self, d_idx: u32, above: u32, creator: Option<u32>) -> AboveP {
+    /// the head: `above − 1` of them, with `above = S_head − p + 1`. RAM only:
+    /// the payload-type flags. Shared by FR12 emission (6.4) and FR26 intake
+    /// (6.5).
+    ///
+    /// No creator check (DEC-325): a deviation-form `d` opens a run, and every
+    /// active block above it passed the FR27 run rules in the per-block step
+    /// (`check_run_rules`; in a window-anchored pass `d` itself settles the
+    /// run state), so until an approval block every one of them is `d`'s
+    /// creator's (`ValidationReason::RunCreator`).
+    pub(super) fn active_above(&self, d_idx: u32, above: u32) -> AboveP {
         let head = self.active_chain_head_idx;
         let mut cur = head;
         for _ in 1..above {
@@ -717,21 +721,6 @@ impl<
         }
         if cur != d_idx {
             return AboveP::Unreadable;
-        }
-        let Some(creator) = creator else {
-            return AboveP::Clean;
-        };
-        let mut cur = head;
-        for _ in 1..above {
-            match self.header_at(cur) {
-                None => return AboveP::Unreadable,
-                Some((c, _)) if c != creator => return AboveP::Foreign,
-                Some(_) => {}
-            }
-            let Some(entry) = self.blocks.get(cur) else {
-                return AboveP::Unreadable;
-            };
-            cur = entry.parent_ref();
         }
         AboveP::Clean
     }
