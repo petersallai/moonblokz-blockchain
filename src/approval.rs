@@ -68,7 +68,7 @@ pub(crate) fn subgroup_seed(sequence: u32, currency: u64, proposer: u32) -> [u8;
 /// (c)): `"twin" ‖ s u32 ‖ currency u64 ‖ c u32 ‖ k u32`.
 const TWIN_SEED_PREIMAGE_SIZE: usize = 4 + 4 + 8 + 4 + 4;
 
-/// Story 6.13 T4 (c) (DEC-192 as amended by DEC-277) — the seed of round `k` of
+/// DEC-192 as amended by DEC-277 (c) — the seed of round `k` of
 /// the twin conflict of creator `c` at sequence `s`, whose parent's circulating
 /// currency is `currency`. Bound to the conflict and the round, not to the
 /// fact block, so both sides of a split draw one subgroup per round.
@@ -156,9 +156,9 @@ pub(crate) fn support_message_bytes(
 /// The `kind` of a ring entry that records an FR12 support. The twin round's
 /// support shares the ring as [`RING_KIND_TWIN`] (DEC-198).
 pub(crate) const RING_KIND_SUPPORT: u8 = 0;
-/// The `kind` byte of a twin-round support (Story 6.13 T4 (c), DEC-277): the
-/// entry is `(c, s, k)`, `k` the round index the opener carries (code review
-/// DN1), so a node supports one side per round and each round anew.
+/// The `kind` byte of a twin-round support (DEC-277 (c)): the
+/// entry is `(c, s, k)`, `k` the round index the opener carries
+/// (DEC-283), so a node supports one side per round and each round anew.
 pub(crate) const RING_KIND_TWIN: u8 = 1;
 /// The `kind` byte of a never-used slot.
 const RING_KIND_EMPTY: u8 = 0xFF;
@@ -252,8 +252,8 @@ impl NonConflictRing {
             if self.is_free(entry) {
                 continue;
             }
-            let (k, p, s, stored) = Self::decode(entry);
-            if (k, p, s) == (kind, proposer, sequence) {
+            let (entry_kind, p, s, stored) = Self::decode(entry);
+            if (entry_kind, p, s) == (kind, proposer, sequence) {
                 return if stored == key {
                     RingCheck::SameBlock
                 } else {
@@ -653,14 +653,14 @@ pub(crate) const MAX_SUBGROUP: usize = moonblokz_chain_types::APPROVAL_MAX_SUBGR
 const NONE_SEQ: u32 = u32::MAX;
 
 /// FR27 / DEC-236 — the proposer-side accumulator: the subgroup's supports for
-/// the local node's own deviation `d` at `p`, until the evidence block can be
-/// built (Story 6.6 D2).
+/// the local node's own deviation `d` at `p`, until the approval evidence block
+/// can be built.
 ///
 /// The subgroup is computed once, at open: its `m` member ids in rank order
 /// (ascending `node_value`, ADR-015), so a support's rank is a lookup.
 /// Exactly `r_eff` supports are kept, one per rank, the first arrival wins;
 /// each signature in its serialized wire form, aggregated only when the
-/// evidence block is built. About 3.7 KB with Schnorr (`MULTI_SIGNATURE_SIZE`
+/// approval evidence block is built. About 3.7 KB with Schnorr (`MULTI_SIGNATURE_SIZE`
 /// × 50 of it), 2.9 KB `bls-min-sig`, 5.3 KB `bls-min-pk`.
 ///
 /// One at a time: a new deviation replaces it. Non-durable (FR59): a restart
@@ -794,7 +794,7 @@ impl ApprovalAccumulator {
 #[cfg_attr(not(test), allow(dead_code))]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) enum ApprovalStep {
-    /// Emit the evidence block now: it is never delayed by the pacing (FR29)
+    /// Emit the approval evidence block now: it is never delayed by the pacing (FR29)
     /// nor gated by FR45's fill threshold or timer (FR27).
     Evidence,
     /// Emit the due replay block now.
