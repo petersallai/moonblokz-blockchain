@@ -65,20 +65,20 @@ pub(crate) fn subgroup_seed(sequence: u32, currency: u64, proposer: u32) -> [u8;
 }
 
 /// Byte length of the twin-round seed preimage (DEC-218 rules, Story 6.13 T4
-/// (c)): `"twin" ‖ s u32 ‖ currency u64 ‖ c u32 ‖ j u32`.
+/// (c)): `"twin" ‖ s u32 ‖ currency u64 ‖ c u32 ‖ k u32`.
 const TWIN_SEED_PREIMAGE_SIZE: usize = 4 + 4 + 8 + 4 + 4;
 
-/// Story 6.13 T4 (c) (DEC-192 as amended by DEC-277) — the seed of round `j` of
+/// Story 6.13 T4 (c) (DEC-192 as amended by DEC-277) — the seed of round `k` of
 /// the twin conflict of creator `c` at sequence `s`, whose parent's circulating
 /// currency is `currency`. Bound to the conflict and the round, not to the
 /// fact block, so both sides of a split draw one subgroup per round.
-pub(crate) fn twin_seed(s: u32, currency: u64, c: u32, j: u32) -> [u8; HASH_SIZE] {
+pub(crate) fn twin_seed(s: u32, currency: u64, c: u32, k: u32) -> [u8; HASH_SIZE] {
     let mut preimage = [0u8; TWIN_SEED_PREIMAGE_SIZE];
     preimage[..4].copy_from_slice(b"twin");
     preimage[4..8].copy_from_slice(&s.to_le_bytes());
     preimage[8..16].copy_from_slice(&currency.to_le_bytes());
     preimage[16..20].copy_from_slice(&c.to_le_bytes());
-    preimage[20..].copy_from_slice(&j.to_le_bytes());
+    preimage[20..].copy_from_slice(&k.to_le_bytes());
     calculate_hash(&preimage)
 }
 
@@ -157,7 +157,7 @@ pub(crate) fn support_message_bytes(
 /// support shares the ring as [`RING_KIND_TWIN`] (DEC-198).
 pub(crate) const RING_KIND_SUPPORT: u8 = 0;
 /// The `kind` byte of a twin-round support (Story 6.13 T4 (c), DEC-277): the
-/// entry is `(c, s, j)`, `j` the round index the opener carries (code review
+/// entry is `(c, s, k)`, `k` the round index the opener carries (code review
 /// DN1), so a node supports one side per round and each round anew.
 pub(crate) const RING_KIND_TWIN: u8 = 1;
 /// The `kind` byte of a never-used slot.
