@@ -1,10 +1,13 @@
 //! Story 12.3 (AC2, DEC-414, DEC-415) — the RP2040 timing bench's inputs.
 //!
 //! An `#[ignore]` generator: built from the existing fixtures with the
-//! build's real signature scheme, it writes `inputs.bin` and `node-zero.pk`
+//! build's real signature scheme, it writes `inputs.bin`, `node-zero.pk`
 //! (node #0's raw public key, the bench build's
-//! `MOONBLOKZ_NODE_ZERO_PUBLIC_KEY`) to `$MOONBLOKZ_BENCH_INPUTS/<scheme>/`.
-//! Test keys only; the output is never committed. Run per scheme `S`:
+//! `MOONBLOKZ_NODE_ZERO_PUBLIC_KEY`) and `counts.tsv` to
+//! `$MOONBLOKZ_BENCH_INPUTS/<scheme>/`, and the approval-evidence variant (an
+//! evidence at 3 signers and one at 4, each received alone by a Ready node)
+//! the same three files to `<scheme>/evidence/`. Test keys only; the output is
+//! never committed. Run per scheme `S`:
 //!
 //! ```text
 //! MOONBLOKZ_BENCH_INPUTS=/some/dir cargo test --lib --no-default-features \
@@ -20,8 +23,9 @@
 //! (`receive_transaction`), `0x12` SUPPORT (`receive_support`, the bytes
 //! `SupportView::from_bytes` parses), `0x20` RESTART (a fresh `Blockchain`
 //! over the current storage, then `initialize_from_storage`), `0x21` ERASE
-//! (`storage.init` with the identity, then a fresh `Blockchain`, which starts
-//! Collecting). Outcome codes: block 1 `DuplicateKnown`, 2
+//! (`storage.init` with the identity, a fresh `Blockchain`, then
+//! `initialize_from_storage`, which starts Collecting; the bench times it
+//! under the ERASE record). Outcome codes: block 1 `DuplicateKnown`, 2
 //! `AcceptedSilently`, 3 `AcceptedAndSendSupport`, 4
 //! `AcceptedAndSendReDisseminatedTx`, 5 / 6 / 7 `Rejected(OutOfWindow /
 //! InvalidEvidence / Unstorable)`; transaction 1 `NotReady`, 2
@@ -33,16 +37,27 @@
 //! **Self-check.** Before writing, the records are replayed through a host
 //! node with the bench's semantics and a profile as close to production as
 //! the generic parameters allow (mempool 20 160 B / 128 entries, 40
-//! branches); every non-zero code must match, and every scan block must cost
-//! the window duplicate scan the reads its label states. No outcome depends on
-//! `MAX_NODES`, `SNAKE_CHAIN_LENGTH_MAX` or `MAX_BLOCKS` beyond capacity (the
-//! chains declare at most 16 nodes, `W ≤ 16` and keep at most `W + H = 24`
-//! blocks), nor on the node's seed: the self-check node runs on another seed
-//! than the builders, and no record fills the mempool past its capacity (the
-//! FR33 eviction draw) — FR13's draw picks *which* entry, never *whether*.
+//! branches); every non-zero code must match, and every scan block's window
+//! duplicate scan must make exactly the reads its label states. No outcome
+//! depends on `MAX_NODES`, `SNAKE_CHAIN_LENGTH_MAX` or `MAX_BLOCKS` beyond
+//! capacity (the chains declare at most 16 nodes, `W ≤ 16` and keep at most
+//! `W + H = 24` blocks), nor on the node's seed: the self-check node runs on
+//! another seed than the builders, and no record fills the mempool past its
+//! capacity (the FR33 eviction draw) — FR13's draw picks *which* entry, never
+//! *whether*.
+//!
+//! **`counts.tsv`.** The replay also records, per record the bench times (one
+//! row per `R` line: every record after IDENTITY but the MARKs; `idx` is the
+//! record's position in the file, IDENTITY = 0, as the bench numbers it), the
+//! deltas of the test-seam counters: block-creator and transaction signature
+//! checks, approval aggregates, window duplicate-scan reads. The signature
+//! counters count calls of the check, including those that end before the
+//! verification because the signer's key is not yet derivable. The counters
+//! are thread-local, so tests running beside the generator cannot perturb
+//! them.
 
 use super::*;
-use moonblokz_chain_types::{NodeTransfer, TransactionView};
+use moonblokz_chain_types::{ApprovalView, NodeTransfer, TransactionView};
 use std::string::String;
 use std::vec::Vec;
 
@@ -273,36 +288,40 @@ fn owed_replay<S: StorageTrait>(g: &mut Chain16<S>) -> Option<Block> {
     Some(accept(g, &template, creator))
 }
 
-/// The rotating creator of a free slot `s`: nodes 1..=5.
-fn creator_at(s: u32) -> u32 {
-    1 + s % 5
+/// The registered nodes whose blocks fill the free slots of every chain but
+/// the evidence variant's second one.
+const CREATORS: u32 = 5;
+
+/// The rotating creator of a free slot `s`: nodes `1..=creators`.
+fn creator_at(s: u32, creators: u32) -> u32 {
+    1 + s % creators
 }
 
-/// A node other than `creator` among 1..=5, the vote target of its block's
-/// node-#0 transfers (node #0 never votes for itself, DEC-190).
-fn target_for(creator: u32) -> u32 {
-    creator % 5 + 1
+/// A node other than `creator` among `1..=creators`, the vote target of its
+/// block's node-#0 transfers (node #0 never votes for itself, DEC-190).
+fn target_for(creator: u32, creators: u32) -> u32 {
+    creator % creators + 1
 }
 
 /// A free slot's block: one node-#0 vote for another node (the
 /// `normal_votes` shape).
-fn filler<S: StorageTrait>(g: &mut Chain16<S>) -> Block {
+fn filler<S: StorageTrait>(g: &mut Chain16<S>, creators: u32) -> Block {
     let (s, prev) = next_slot(g);
-    let creator = creator_at(s);
+    let creator = creator_at(s, creators);
     let template = tx_block(
         s,
         prev,
         0,
-        votes_for(s, target_for(creator), 1, 100 * u64::from(s)),
+        votes_for(s, target_for(creator, creators), 1, 100 * u64::from(s)),
     );
     accept(g, &template, creator)
 }
 
 /// The owed replay, or a filler.
-fn extend<S: StorageTrait>(g: &mut Chain16<S>) -> Block {
+fn extend<S: StorageTrait>(g: &mut Chain16<S>, creators: u32) -> Block {
     match owed_replay(g) {
         Some(replay) => replay,
-        None => filler(g),
+        None => filler(g, creators),
     }
 }
 
@@ -334,7 +353,7 @@ fn block_of<S: StorageTrait>(g: &mut Chain16<S>, txs: &[&NodeTransfer]) -> Block
             b.add_node_transfer(nt).ok().expect("the transfer fits");
         }
     });
-    accept(g, &template, creator_at(s))
+    accept(g, &template, creator_at(s, CREATORS))
 }
 
 /// The DEC-349 scan series on `g`'s head: per `(n, depth)`, the owed replays
@@ -355,7 +374,8 @@ fn scan_series<S: StorageTrait>(
             inputs.marked_block(phase, &replay, &what, BLOCK_SILENT);
         }
         let (s, _) = next_slot(g);
-        let txs = transfers(s, n, depth, target_for(creator_at(s)), amounts);
+        let target = target_for(creator_at(s, CREATORS), CREATORS);
+        let txs = transfers(s, n, depth, target, amounts);
         let before = counted(&crate::approval::test_seams::DUPLICATE_SCAN_READS);
         let block = block_of(g, &txs.iter().collect::<Vec<_>>());
         let reads = counted(&crate::approval::test_seams::DUPLICATE_SCAN_READS) - before;
@@ -375,19 +395,20 @@ fn w8_supports(blocks: &[Block]) -> (Vec<SupportMessage>, SupportMessage) {
     let mut proposer = local_node(5, local_storage(5));
     for block in [&blocks[1], &blocks[0]]
         .into_iter()
-        .chain(blocks[2..=13].iter())
+        .chain(blocks[2..=W8_DEVIATION].iter())
     {
         assert_eq!(
             receive(&mut proposer, block),
             ReceiveBlockOutcome::AcceptedSilently
         );
     }
-    let d = &blocks[13];
+    let d = &blocks[W8_DEVIATION];
     let d_idx = proposer.active_chain_head_idx;
     assert!(proposer.open_approval(d_idx), "node 5's accumulator opens");
     let members = proposer.approval.members().to_vec();
     let r_eff = crate::approval::required_signers(members.len());
     let (p, hash) = (d.view().sequence(), d.view().hash());
+    assert_eq!(p, W8_DEVIATION as u32);
     let supports = members[..r_eff]
         .iter()
         .map(|&m| support_by(m, 5, p, hash))
@@ -398,18 +419,49 @@ fn w8_supports(blocks: &[Block]) -> (Vec<SupportMessage>, SupportMessage) {
     (supports, support_by(outsider, 5, p, hash))
 }
 
+/// The W8 chain's deviation `d`'s sequence (and index in its blocks).
+const W8_DEVIATION: usize = 13;
+
+/// A genesis-anchored chain's blocks as a fresh node takes them: `#1` first
+/// (Collecting), then `#0` (the genesis pass), then the rest in order.
+fn genesis_order(blocks: &[Block]) -> impl Iterator<Item = &Block> {
+    [&blocks[1], &blocks[0]]
+        .into_iter()
+        .chain(blocks[2..].iter())
+}
+
+/// A genesis-anchored chain's block label, its deviation at `p`.
+fn what_of(block: &Block, p: u32) -> &'static str {
+    match block.view().sequence() {
+        0 => "genesis pass",
+        1 => "collecting",
+        s if s == p => "deviation",
+        _ => kind_of(block),
+    }
+}
+
+/// Feeds `blocks` (a genesis-anchored chain from #0, its deviation at `p`)
+/// in [`genesis_order`], each under its own MARK.
+fn feed_from_genesis(inputs: &mut Inputs, phase: &str, blocks: &[Block], p: u32) {
+    for block in genesis_order(blocks) {
+        inputs.marked_block(phase, block, what_of(block, p), BLOCK_SILENT);
+    }
+}
+
 fn phase_a(inputs: &mut Inputs, blocks: &[Block]) {
     let (supports, outsider) = w8_supports(blocks);
+    let p = W8_DEVIATION as u32;
     inputs.erase("A erase");
-    inputs.marked_block("A", &blocks[1], "collecting", BLOCK_SILENT);
-    inputs.marked_block("A", &blocks[0], "genesis pass", BLOCK_SILENT);
-    for block in &blocks[2..=11] {
-        inputs.marked_block("A", block, kind_of(block), BLOCK_SILENT);
-    }
     // #0..=#11 are all retained (`W + H = 12`): a genesis-anchored store.
-    inputs.restart("A restart genesis-anchored 12");
-    inputs.marked_block("A", &blocks[12], "tx", BLOCK_SILENT);
-    inputs.marked_block("A", &blocks[13], "deviation", BLOCK_SILENT);
+    let retained = &blocks[..=11];
+    feed_from_genesis(inputs, "A", retained, p);
+    inputs.restart(&std::format!(
+        "A restart genesis-anchored {}",
+        retained.len()
+    ));
+    for block in &blocks[retained.len()..=W8_DEVIATION] {
+        inputs.marked_block("A", block, what_of(block, p), BLOCK_SILENT);
+    }
     inputs.mark(&std::format!("A support member x{}", supports.len()));
     for support in &supports {
         inputs.support(support, SUPPORT_ACCEPTED);
@@ -504,25 +556,31 @@ fn phase_m<S: StorageTrait>(
     let vote_unknown: Vec<NodeTransfer> = (0..DEFER_EACH)
         .map(|_| transfer_by(0, 0, next(), s - 1, 9, min_fee))
         .collect();
-    for (label, txs, expect) in [
-        ("M tx accept anchor h x80", &recent, TX_ACCEPTED),
-        ("M tx accept anchor h+1-W x8", &deep, TX_ACCEPTED),
-        ("M tx accept high fee x4", &high, TX_ACCEPTED),
-        ("M tx defer unknown node x12", &unknown, TX_DEFERRED),
-        ("M tx defer short balance x12", &short, TX_DEFERRED),
-        ("M tx defer vote target x12", &vote_unknown, TX_DEFERRED),
+    for (what, txs, expect) in [
+        ("accept anchor h", &recent, TX_ACCEPTED),
+        ("accept anchor h+1-W", &deep, TX_ACCEPTED),
+        ("accept high fee", &high, TX_ACCEPTED),
+        ("defer unknown node", &unknown, TX_DEFERRED),
+        ("defer short balance", &short, TX_DEFERRED),
+        ("defer vote target", &vote_unknown, TX_DEFERRED),
     ] {
-        inputs.mark(label);
+        inputs.mark(&std::format!("M tx {what} x{}", txs.len()));
         for tx in txs {
             inputs.tx(tx.as_bytes(), expect);
         }
     }
-    // The pool is full (128 entries); none of these is admitted.
-    inputs.mark("M tx duplicate in mempool x2");
-    inputs.tx(recent[0].as_bytes(), TX_DUPLICATE);
+    // The pool is full (128 entries); none of these is admitted: the same
+    // bytes, and the same key under another vote.
     let revoted = transfer_by(0, 0, recent_amounts[1], s - 1, 3, min_fee);
     assert_ne!(revoted.as_bytes(), recent[1].as_bytes());
-    inputs.tx(revoted.as_bytes(), TX_DUPLICATE);
+    let duplicates = [&recent[0], &revoted];
+    inputs.mark(&std::format!(
+        "M tx duplicate in mempool x{}",
+        duplicates.len()
+    ));
+    for tx in duplicates {
+        inputs.tx(tx.as_bytes(), TX_DUPLICATE);
+    }
     inputs.mark("M tx reject bad signature");
     let forged = NodeTransfer::new_signed(1, s - 1, 0, 0, next(), min_fee, 0, &other_key());
     inputs.tx(forged.as_bytes(), TX_REJECTED);
@@ -546,15 +604,17 @@ fn phase_m<S: StorageTrait>(
     let included: Vec<&NodeTransfer> = recent[..9].iter().chain(high.iter()).collect();
     assert_eq!(next_slot(g).0, s, "no replay between intake and the block");
     let m1 = block_of(g, &included);
-    inputs.marked_block("M", &m1, "pool block 13 tx", BLOCK_SILENT);
+    let what = std::format!("pool block {} tx", included.len());
+    inputs.marked_block("M", &m1, &what, BLOCK_SILENT);
 
     while let Some(replay) = owed_replay(g) {
         let what = std::format!("{} replay", kind_of(&replay));
         inputs.marked_block("M", &replay, &what, BLOCK_SILENT);
     }
     let (s2, _) = next_slot(g);
-    inputs.mark("M tx accept high fee x3");
-    for _ in 0..3 {
+    const LATE_HIGH: usize = 3;
+    inputs.mark(&std::format!("M tx accept high fee x{LATE_HIGH}"));
+    for _ in 0..LATE_HIGH {
         let tx = transfer_by(0, 0, next(), s2 - 1, 4, 3 * min_fee);
         inputs.tx(tx.as_bytes(), TX_ACCEPTED);
     }
@@ -564,13 +624,20 @@ fn phase_m<S: StorageTrait>(
     inputs.marked_block("M", &m2, "pool block FR13", BLOCK_REDISSEMINATE);
 }
 
-// -- Phase C: a W16 chain carried past genesis, with an approval run --
+// -- Phase C (and the evidence variant's second chain): a chain with an
+// approval run --
 
-/// A `W = 16`, `H = 8` chain (Story 6.4's opening on `TEST_W`, then fillers
-/// and the FR48 replays), with a deviation `d@p` by `proposer` and its
-/// evidence at `p + 1` once the head reaches `p_min − 1`, carried to
-/// `top`. Returns node #0's replica at `top`, every block from #0 and `p`.
-fn w16_chain(p_min: u32, top: u32) -> (Chain16<W16Storage>, Vec<Block>, u32) {
+/// A chain on the window `w` (Story 6.4's opening, registering nodes
+/// `1..=creators`, then fillers rotating over them and the FR48 replays),
+/// with a deviation `d@p` by `proposer` and its evidence at `p + 1` once the
+/// head reaches `p_min − 1`, carried to `top`. Returns node #0's replica at
+/// `top`, every block from #0 and `p`.
+fn approval_chain(
+    w: u32,
+    creators: u32,
+    p_min: u32,
+    top: u32,
+) -> (Chain16<W16Storage>, Vec<Block>, u32) {
     let storage = |node: u32| {
         let mut storage = W16Storage::new();
         storage
@@ -585,14 +652,14 @@ fn w16_chain(p_min: u32, top: u32) -> (Chain16<W16Storage>, Vec<Block>, u32) {
     };
     let mut g = local_node(0, storage(0));
     let genesis = g
-        .process_genesis(CURRENCY, window_config_builder(TEST_W).content())
+        .process_genesis(CURRENCY, window_config_builder(w).content())
         .ok()
         .expect("genesis");
     let mut blocks = std::vec![genesis.block_zero, genesis.block_one];
     let (s, prev) = next_slot(&g);
     let funding = transfer_tx(s, 1, NODE_ONE_FUNDS);
     let regs = tx_block(s, prev, 0, |b| {
-        for n in 1..=5 {
+        for n in 1..=creators.min(CREATORS) {
             b.add_registration(&registration_tx(s - 1, 0, n, key_of(n)))
                 .ok()
                 .expect("add registration");
@@ -600,12 +667,29 @@ fn w16_chain(p_min: u32, top: u32) -> (Chain16<W16Storage>, Vec<Block>, u32) {
         b.add_node_transfer(&funding).ok().expect("add funding");
     });
     blocks.push(accept(&mut g, &regs, 0));
+    // Further registrations in a block of their own (seven do not fit one
+    // block under `bls-min-pk`), off the FR48 clean slots `s ≡ H − 1 (mod H)`.
+    if creators > CREATORS {
+        let h = test_horizon(w);
+        while next_slot(&g).0 % h == h - 1 {
+            blocks.push(extend(&mut g, CREATORS));
+        }
+        let (s, prev) = next_slot(&g);
+        let regs = tx_block(s, prev, 0, |b| {
+            for n in CREATORS + 1..=creators {
+                b.add_registration(&registration_tx(s - 1, 0, n, key_of(n)))
+                    .ok()
+                    .expect("add registration");
+            }
+        });
+        blocks.push(accept(&mut g, &regs, creator_at(s, CREATORS)));
+    }
     // The deviation needs two free slots in a row (`d` and its evidence).
     let p = loop {
         let (s, _) = next_slot(&g);
         if s >= p_min && owed(&g) == TailObligation::None {
             let after = g
-                .ancestor_at(g.active_chain_head_idx, s + 1 - TEST_W)
+                .ancestor_at(g.active_chain_head_idx, s + 1 - w)
                 .ok()
                 .flatten()
                 .expect("the block the evidence drops");
@@ -613,7 +697,7 @@ fn w16_chain(p_min: u32, top: u32) -> (Chain16<W16Storage>, Vec<Block>, u32) {
                 break s;
             }
         }
-        blocks.push(extend(&mut g));
+        blocks.push(extend(&mut g, creators));
     };
     let u = g.vote_engine.top_creator().expect("a top");
     let proposer = if u == 5 { 4 } else { 5 };
@@ -650,7 +734,7 @@ fn w16_chain(p_min: u32, top: u32) -> (Chain16<W16Storage>, Vec<Block>, u32) {
     assert_eq!(receive(&mut g, &e), ReceiveBlockOutcome::AcceptedSilently);
     blocks.push(e);
     while head_of(&g).0 < top {
-        blocks.push(extend(&mut g));
+        blocks.push(extend(&mut g, creators));
     }
     (g, blocks, p)
 }
@@ -693,7 +777,7 @@ fn generate() -> Inputs {
 
     // M — the full production mempool on S's head.
     phase_m(&mut inputs, &mut g, &last[0], &mut amounts);
-    inputs.restart("M restart window-anchored W8");
+    inputs.restart(&std::format!("M restart window-anchored W{w8}"));
 
     // B — the minimal window-anchored W8 segment #5..=#16 (the store
     // `a_restart_judges_the_aggregate_of_its_vote_trusted_evidence`
@@ -702,13 +786,13 @@ fn generate() -> Inputs {
     for block in &blocks[5..=16] {
         inputs.marked_block("B", block, kind_of(block), BLOCK_SILENT);
     }
-    inputs.restart("B restart window-anchored W8");
+    inputs.restart(&std::format!("B restart window-anchored W{w8}"));
 
     // C — the W16 segment: the last `W + H = 24` blocks of a W16 chain
     // whose approval run lies in the top `H`.
     let w = TEST_W;
     let segment = (w + TEST_H) as usize;
-    let (mut g16, chain, p) = w16_chain(2 * w - 2, 2 * w - 2 + 3);
+    let (mut g16, chain, p) = approval_chain(w, CREATORS, 2 * w - 2, 2 * w - 2 + 3);
     let top = chain.len() - 1;
     assert!(top + 1 > segment, "the segment lies past genesis");
     assert!(
@@ -723,13 +807,55 @@ fn generate() -> Inputs {
         };
         inputs.marked_block("C", block, what, BLOCK_SILENT);
     }
-    inputs.restart("C restart window-anchored W16");
+    inputs.restart(&std::format!("C restart window-anchored W{w}"));
 
     // T — the scan series at `W = 16` on C's restarted head (the linearity
     // point beside S's `W = 8`).
     let specs16 = [(1, w), (max, w), (1, w / 2), (1, w), (max, w)];
     scan_series(&mut inputs, &mut g16, "T", &specs16, &mut amounts);
     inputs
+}
+
+/// The registered nodes of the evidence variant's second chain: the fewest
+/// that give a W8 chain's deviation the largest `A'` a W8 window holds
+/// (`|A'| = 6`, so `m = 6`), whose evidence carries `r_eff = 4` signers. The approval check takes exactly `r_eff` signers
+/// (DEC-347) and `r_eff` follows from the subgroup, so no evidence for the
+/// W8 chain's `d@13` (`m = 4`) can carry another count than 3.
+const E4_CREATORS: u32 = 7;
+
+/// Story 12.3 D9 — the approval-evidence check alone on a Ready node at two
+/// signer counts: per session an ERASE, a genesis-anchored W8 chain from #0
+/// through its deviation `d@p`, then `d`'s evidence under a MARK stating its
+/// signer count. E3: phase A's chain and its evidence `e@14` (3 of `m = 4`);
+/// E4: a W8 chain over [`E4_CREATORS`] nodes with its deviation at the same
+/// sequence where the slots allow.
+fn generate_evidence() -> Inputs {
+    let mut inputs = Inputs::default();
+    inputs.identity();
+    let (_, blocks) = super::evidence::w8_long_segment();
+    let p = W8_DEVIATION as u32;
+    evidence_session(&mut inputs, "E3", &blocks[..=W8_DEVIATION + 1], p);
+    let (_, chain, p) = approval_chain(8, E4_CREATORS, p, 0);
+    evidence_session(&mut inputs, "E4", &chain[..=p as usize + 1], p);
+    inputs
+}
+
+/// One evidence session: `blocks` is a chain from #0 whose last block is the
+/// evidence for its deviation at `p`.
+fn evidence_session(inputs: &mut Inputs, phase: &str, blocks: &[Block], p: u32) {
+    let (evidence, chain) = blocks.split_last().expect("blocks");
+    let view = evidence.view();
+    assert_eq!(view.sequence(), p + 1);
+    let signers = ApprovalView::from_payload(view.payload())
+        .expect("an approval evidence")
+        .signer_count();
+    inputs.erase(&std::format!("{phase} erase"));
+    feed_from_genesis(inputs, phase, chain, p);
+    inputs.mark(&std::format!(
+        "{phase} #{} evidence signers={signers}",
+        p + 1
+    ));
+    inputs.block(evidence, BLOCK_SILENT);
 }
 
 // -- The self-check: the bench's semantics on the host --
@@ -784,23 +910,37 @@ fn restart_code(outcome: &InitOutcome) -> u8 {
     }
 }
 
-/// Replays `inputs` as the bench does and checks every expected code.
-fn self_check(inputs: &Inputs) {
+/// The verification counters `counts.tsv` reports, in its column order.
+fn verification_counts() -> [u32; 4] {
+    use crate::approval::test_seams::DUPLICATE_SCAN_READS;
+    [
+        counted(&BLOCK_SIGNATURE_VERIFICATIONS),
+        counted(&TX_SIGNATURE_VERIFICATIONS),
+        counted(&AGGREGATE_VERIFICATIONS),
+        counted(&DUPLICATE_SCAN_READS),
+    ]
+}
+
+/// Replays `inputs` as the bench does, checks every expected code and
+/// returns `counts.tsv`.
+fn self_check(inputs: &Inputs) -> String {
     let mut node: Option<BenchChain> = None;
     let mut identity: Option<(u32, [u8; PRIVATE_KEY_SIZE])> = None;
     let mut label = String::new();
+    let mut tsv = String::from("idx\tkind\tlabel\tblock_sigs\ttx_sigs\taggregates\tscan_reads\n");
     for (i, record) in inputs.records.iter().enumerate() {
         let payload = record.payload.as_slice();
+        let before = verification_counts();
         let code = match record.kind {
             KIND_IDENTITY => {
                 assert_eq!(i, 0, "IDENTITY is the first record");
                 let id = u32::from_le_bytes(payload[..4].try_into().expect("4"));
                 identity = Some((id, payload[4..].try_into().expect("a private key")));
-                0
+                continue;
             }
             KIND_MARK => {
                 label = String::from(core::str::from_utf8(payload).expect("ASCII"));
-                0
+                continue;
             }
             KIND_ERASE => {
                 let (id, key) = identity.expect("IDENTITY first");
@@ -809,8 +949,14 @@ fn self_check(inputs: &Inputs) {
                     .init(key, id, [0u8; INIT_PARAMS_SIZE])
                     .ok()
                     .expect("storage initializes");
-                node = Some(bench_node(storage));
-                0
+                let mut fresh = bench_node(storage);
+                let code = restart_code(&fresh.initialize_from_storage(0).0);
+                assert_eq!(
+                    code, 1,
+                    "record {i} ({label}): an erased store starts Collecting"
+                );
+                node = Some(fresh);
+                code
             }
             KIND_RESTART => {
                 let old = node.take().expect("a node to restart");
@@ -821,14 +967,7 @@ fn self_check(inputs: &Inputs) {
             }
             KIND_BLOCK => {
                 let view = BlockView::from_bytes(payload).ok().expect("a block");
-                let before = counted(&crate::approval::test_seams::DUPLICATE_SCAN_READS);
-                let outcome = node.as_mut().expect("ERASE first").receive_block(view, 0).0;
-                if let Some(reads) = record.scan_reads {
-                    let actual =
-                        counted(&crate::approval::test_seams::DUPLICATE_SCAN_READS) - before;
-                    assert_eq!(actual, reads, "record {i} ({label}): scan reads");
-                }
-                block_code(&outcome)
+                block_code(&node.as_mut().expect("ERASE first").receive_block(view, 0).0)
             }
             KIND_TX => {
                 let view = TransactionView::from_bytes(payload).expect("a transaction");
@@ -857,7 +996,26 @@ fn self_check(inputs: &Inputs) {
         if record.expect != 0 {
             assert_eq!(code, record.expect, "record {i} ({label}): outcome code");
         }
+        let after = verification_counts();
+        let [block_sigs, tx_sigs, aggregates, scan_reads] =
+            core::array::from_fn(|c| after[c] - before[c]);
+        if let Some(reads) = record.scan_reads {
+            assert_eq!(scan_reads, reads, "record {i} ({label}): scan reads");
+        }
+        tsv.push_str(&std::format!(
+            "{i}\t{}\t{label}\t{block_sigs}\t{tx_sigs}\t{aggregates}\t{scan_reads}\n",
+            record.kind
+        ));
     }
+    tsv
+}
+
+/// Writes `inputs.bin`, `node-zero.pk` and `counts.tsv` into `dir`.
+fn write_inputs(dir: &std::path::Path, inputs: &Inputs, counts: &str) {
+    std::fs::create_dir_all(dir).expect("the output directory");
+    std::fs::write(dir.join("inputs.bin"), inputs.bytes()).expect("inputs.bin");
+    std::fs::write(dir.join("node-zero.pk"), node_zero_key()).expect("node-zero.pk");
+    std::fs::write(dir.join("counts.tsv"), counts).expect("counts.tsv");
 }
 
 /// Story 12.3 AC2: writes this scheme's bench inputs after the self-check.
@@ -868,18 +1026,18 @@ fn writes_the_bench_inputs() {
         .expect("set MOONBLOKZ_BENCH_INPUTS to the bench-input directory");
     // The builders hold several chains; a roomy stack keeps them off the
     // default test thread's.
-    let inputs = std::thread::Builder::new()
+    let [(main, main_counts), (evidence, evidence_counts)] = std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(|| {
-            let inputs = generate();
-            self_check(&inputs);
-            inputs
+            [generate(), generate_evidence()].map(|inputs| {
+                let counts = self_check(&inputs);
+                (inputs, counts)
+            })
         })
         .expect("a generator thread")
         .join()
         .expect("the inputs generate and self-check");
     let dir = std::path::Path::new(&root).join(scheme_name());
-    std::fs::create_dir_all(&dir).expect("the output directory");
-    std::fs::write(dir.join("inputs.bin"), inputs.bytes()).expect("inputs.bin");
-    std::fs::write(dir.join("node-zero.pk"), node_zero_key()).expect("node-zero.pk");
+    write_inputs(&dir, &main, &main_counts);
+    write_inputs(&dir.join("evidence"), &evidence, &evidence_counts);
 }
