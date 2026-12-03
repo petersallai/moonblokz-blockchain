@@ -145,7 +145,7 @@ impl<
     ) -> Result<(bool, u128), TailUnreadable> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let view = match self.read_retained(idx, &mut buf) {
-            Ok(view) => view.ok_or(TailUnreadable)?,
+            Ok((view, _)) => view.ok_or(TailUnreadable)?,
             Err(StorageError::IntegrityFailure) => return Err(TailUnreadable),
             Err(_) => return Err(TailUnreadable),
         };

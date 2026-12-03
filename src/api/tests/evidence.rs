@@ -17,7 +17,7 @@ fn evidence_by(proposer: u32) -> (Block, Block, std::vec::Vec<u32>) {
 /// Story 6.4's builder `g` (node #0, Ready) at `proposer`'s deviation
 /// `d@6`, and the evidence `proposer` built for it: a second node about to
 /// judge it as a direct extension.
-fn evidence_observer(proposer: u32) -> (SupportChain, Block, Block) {
+pub(super) fn evidence_observer(proposer: u32) -> (SupportChain, Block, Block) {
     let (mut g, mut l, _, d, d_idx) = proposer_chain(proposer);
     accumulate(&mut l, &d, d_idx, 2);
     let e = l.build_evidence_block(d_idx, 0).expect("evidence");
@@ -178,7 +178,7 @@ fn window_value<S: StorageTrait>(bc: &Chain16<S>) -> u64 {
 
 /// A held block's `(status, on the active chain, signatures accepted
 /// (bit 6), creator signature verified (bit 5))`.
-fn entry_of<S: StorageTrait>(
+pub(super) fn entry_of<S: StorageTrait>(
     bc: &Chain16<S>,
     block: &Block,
 ) -> Option<(BlockStatus, bool, bool, bool)> {
@@ -309,7 +309,10 @@ fn the_run_rules_hold_in_the_pass() {
     assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
     let foreign = normal_after(&g, &d, 3, 2);
     let idx = g.blocks.next_free_index().expect("a free slot");
-    g.storage.save_block(idx, &foreign).ok().expect("save");
+    g.storage
+        .save_block(idx, &foreign, false)
+        .ok()
+        .expect("save");
     let mut restarted = local_node(0, g.storage);
     restarted.initialize_from_storage(500);
     assert!(restarted.is_ready());
@@ -1317,6 +1320,9 @@ fn a_local_fault_leaves_the_evidence_unjudged() {
     assert_eq!(head_of(&l), (7, e.view().hash()), "the stored child");
     assert_eq!(counted(&AGGREGATE_VERIFICATIONS) - verified, 1);
     assert!(entry_of(&l, &e).expect("held").2);
+    // Story 12.4 (DEC-420): stored on `Extension::Local`, the evidence is
+    // written clear and stays clear after the continuation accepts it.
+    assert!(!slot_flag(&l, &e), "no verdict at the write");
 }
 
 /// AC5 step 1 / AC6 (review): the evidence check's own read of `d`'s
@@ -1345,11 +1351,14 @@ fn an_unreadable_deviation_header_in_the_evidence_check_is_local() {
 }
 
 /// AC6: after a restart (FR59) the genesis-anchored pass judges the
-/// evidence again — one verification — and accepts it.
+/// evidence again — one verification — and accepts it. On a joiner's store
+/// (Story 12.4: slot flags clear); a flagged evidence is not judged again
+/// (`slot_flag::a_restart_verifies_no_signature_of_a_flagged_block`).
 #[test]
 fn a_restart_judges_the_evidence_again() {
     let (mut g, _, e) = evidence_observer(4);
     assert_eq!(receive(&mut g, &e), ReceiveBlockOutcome::AcceptedSilently);
+    clear_slot_flags(&mut g.storage);
     let mut restarted = local_node(0, g.storage);
     let verified = counted(&AGGREGATE_VERIFICATIONS);
     let (outcome, _) = restarted.initialize_from_storage(500);
@@ -1370,7 +1379,7 @@ fn a_genesis_anchored_pass_refuses_an_invalid_evidence() {
     let (mut g, d, e) = evidence_observer(4);
     let junk = evidence_with(&e, 2, |ev| ev.supporter_vote_sum += 1);
     let idx = g.blocks.next_free_index().expect("a free slot");
-    g.storage.save_block(idx, &junk).ok().expect("save");
+    g.storage.save_block(idx, &junk, false).ok().expect("save");
     let mut restarted = local_node(0, g.storage);
     restarted.initialize_from_storage(500);
     assert!(restarted.is_ready());
@@ -1974,10 +1983,12 @@ pub(super) fn w8_long_segment() -> (SupportChain, std::vec::Vec<Block>) {
 /// votes, the currency; the block tables differ in slots and bits, so
 /// `assert_same_state` does not apply). That the pass took the vote-trusted
 /// branch shows in the mutation log: the pre-7.9 early return (M5) fails
-/// this test and the next one.
+/// this test and the next one. On a joiner's store (Story 12.4: slot flags
+/// clear), so the pass judges `e` itself.
 #[test]
 fn a_restart_judges_the_aggregate_of_its_vote_trusted_evidence() {
-    let (g, blocks) = w8_long_segment();
+    let (mut g, blocks) = w8_long_segment();
+    clear_slot_flags(&mut g.storage);
     let (founder, _) = w8_long_segment();
     let mut restarted = local_node(0, g.storage);
     let verified = counted(&AGGREGATE_VERIFICATIONS);
@@ -2036,7 +2047,7 @@ fn a_restart_refuses_a_junk_aggregate_in_its_vote_trusted_zone() {
         let view = real.view();
         let idx = g.blocks.find(view.sequence(), &view.hash()).expect("held");
         g.storage
-            .save_block(idx, junk_block)
+            .save_block(idx, junk_block, false)
             .ok()
             .expect("overwrite");
     }

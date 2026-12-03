@@ -46,7 +46,7 @@ fn fr59_a_short_block_survives_the_storage_round_trip() {
         exact.len() < MAX_BLOCK_SIZE,
         "precondition: shorter than a slot"
     );
-    storage.save_block(0, &block).ok().expect("save");
+    storage.save_block(0, &block, false).ok().expect("save");
 
     let read_back = storage.read_block(0).ok().expect("read");
     assert_eq!(
@@ -182,8 +182,8 @@ fn fr59_restart_scan_does_not_stop_at_the_first_empty_slot() {
     let genesis = genesis_zero_block(1_000);
     let cfg = chain_config_anchor_block(1, genesis.view().hash());
     // Deliberately leaving slot 0 empty and scattering the blocks.
-    storage.save_block(1, &genesis).ok().expect("save");
-    storage.save_block(3, &cfg).ok().expect("save");
+    storage.save_block(1, &genesis, false).ok().expect("save");
+    storage.save_block(3, &cfg, false).ok().expect("save");
 
     let crypto = Crypto::new([1u8; PRIVATE_KEY_SIZE])
         .ok()
@@ -214,8 +214,8 @@ fn fr59_restart_links_parents_stored_after_their_children() {
     let genesis = genesis_zero_block(1_000);
     let child = chain_config_anchor_block(1, genesis.view().hash());
     // Child first, parent second — the order a one-pass rebuild would break on.
-    storage.save_block(0, &child).ok().expect("save");
-    storage.save_block(1, &genesis).ok().expect("save");
+    storage.save_block(0, &child, false).ok().expect("save");
+    storage.save_block(1, &genesis, false).ok().expect("save");
 
     let crypto = Crypto::new([1u8; PRIVATE_KEY_SIZE])
         .ok()
@@ -313,7 +313,10 @@ fn fr59_restart_resurrects_a_deleted_block_and_still_converges() {
     // behind, because `StorageTrait` has no delete and the slot is only
     // reclaimed when a later `save_block` overwrites it.
     let orphaned = linked_transfer_block(5, [0x77; 32]);
-    bc.storage.save_block(6, &orphaned).ok().expect("save");
+    bc.storage
+        .save_block(6, &orphaned, false)
+        .ok()
+        .expect("save");
     assert!(
         bc.blocks.find(5, &orphaned.view().hash()).is_none(),
         "precondition: the block is durable but not in the pre-restart tree"
@@ -357,7 +360,7 @@ fn payload_late_count(raw: &mut [u8], fixed: usize, late_count: u16) {
 fn fr59_restart_skips_a_slot_whose_length_cannot_be_recovered() {
     let (_, mut storage, _) = test_backends();
     let genesis = genesis_zero_block(1_000);
-    storage.save_block(0, &genesis).ok().expect("save");
+    storage.save_block(0, &genesis, false).ok().expect("save");
 
     const FIXED: usize = moonblokz_chain_types::approval_fixed_size(1, 1);
     let fixed = FIXED;
@@ -384,7 +387,10 @@ fn fr59_restart_skips_a_slot_whose_length_cannot_be_recovered() {
         None,
         "the late count overruns it"
     );
-    storage.save_block(1, &undecodable).ok().expect("save");
+    storage
+        .save_block(1, &undecodable, false)
+        .ok()
+        .expect("save");
 
     let crypto = Crypto::new([1u8; PRIVATE_KEY_SIZE])
         .ok()
@@ -414,7 +420,7 @@ fn fr59_restart_rejects_a_populated_store_with_an_unreadable_control_plane() {
     // writes into the slot region, so blocks are readable.
     let mut storage = MemoryBackend::<{ 8 * MAX_BLOCK_SIZE + 8000 }>::new();
     let genesis = genesis_zero_block(1_000);
-    storage.save_block(0, &genesis).ok().expect("save");
+    storage.save_block(0, &genesis, false).ok().expect("save");
 
     let crypto = Crypto::new([1u8; PRIVATE_KEY_SIZE])
         .ok()
@@ -581,8 +587,8 @@ fn fr59_restart_admits_at_most_one_genesis() {
         genesis_b.view().hash(),
         "precondition: two distinct sequence-0 blocks"
     );
-    storage.save_block(0, &genesis_a).ok().expect("save");
-    storage.save_block(1, &genesis_b).ok().expect("save");
+    storage.save_block(0, &genesis_a, false).ok().expect("save");
+    storage.save_block(1, &genesis_b, false).ok().expect("save");
 
     let crypto = Crypto::new([1u8; PRIVATE_KEY_SIZE])
         .ok()
@@ -716,7 +722,7 @@ fn fr59_a_control_plane_config_failing_fr7_is_refused() {
         .ok()
         .expect("control plane accepts it - storage does not verify signatures");
     let genesis = genesis_zero_block(1_000);
-    storage.save_block(0, &genesis).ok().expect("save");
+    storage.save_block(0, &genesis, false).ok().expect("save");
 
     let crypto = Crypto::new([1u8; PRIVATE_KEY_SIZE])
         .ok()
@@ -757,7 +763,10 @@ fn fr59_restart_cleans_up_an_off_chain_mismatching_config_block() {
         "precondition: the live path refuses a post-lock mismatching config"
     );
     // Plant it directly in a durable slot, as a pre-lock session would have.
-    bc.storage.save_block(6, &mismatching).ok().expect("save");
+    bc.storage
+        .save_block(6, &mismatching, false)
+        .ok()
+        .expect("save");
 
     let mut restarted = restart(bc);
     let (outcome, _) = restarted.initialize_from_storage(500);
@@ -800,7 +809,7 @@ fn a_refused_restart_stops_accepting_blocks_instead_of_overwriting_the_chain() {
         .expect("the control plane does not verify signatures");
     let genesis = genesis_zero_block(1_000);
     let durable_hash = genesis.view().hash();
-    storage.save_block(0, &genesis).ok().expect("save");
+    storage.save_block(0, &genesis, false).ok().expect("save");
 
     let crypto = Crypto::new([1u8; PRIVATE_KEY_SIZE])
         .ok()

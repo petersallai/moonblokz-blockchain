@@ -805,11 +805,11 @@ impl<
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let exit = match hold_exit.map(|slot| self.read_retained(slot, &mut buf)) {
             None => None,
-            Some(Ok(Some(exit))) => Some(exit),
+            Some(Ok((Some(exit), _))) => Some(exit),
             // An `IntegrityFailure` is matched apart (DEC-320), a local fault
             // like the rest until O-026's release path exists.
             Some(Err(StorageError::IntegrityFailure)) => return VoteRun::Unread,
-            Some(Ok(None) | Err(_)) => return VoteRun::Unread,
+            Some(Ok((None, _)) | Err(_)) => return VoteRun::Unread,
         };
         let drop = fact::credit_drop::<_, MAX_BLOCKS, MAX_NODES, AVAILABLE_UTXO_BYTES>(
             &self.blocks,
@@ -845,8 +845,8 @@ impl<
     fn creator_of_retained(&self, idx: u32) -> Result<u32, ()> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         match self.read_retained(idx, &mut buf) {
-            Ok(Some(view)) => Ok(view.creator()),
-            Ok(None) => Err(()),
+            Ok((Some(view), _)) => Ok(view.creator()),
+            Ok((None, _)) => Err(()),
             Err(StorageError::IntegrityFailure) => Err(()),
             Err(_) => Err(()),
         }

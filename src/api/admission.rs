@@ -319,7 +319,11 @@ impl<
             }
         }
 
-        if self.persist(idx, block).is_err() {
+        // The signatures-accepted flag goes into the block's own write, and only
+        // with a known verdict (DEC-420): set exactly for a Ready direct extension
+        // judged `Extension::Valid`; a Collecting, orphan, `Local` or side block
+        // is stored clear and is verified in full by the next FR3 pass.
+        if self.persist(idx, block, extension.is_some()).is_err() {
             // The durable write is the one step after the load that can still
             // fail. Undo the load rather than keep a configuration whose block
             // was never persisted: on the next boot the block is not there, so a
@@ -412,10 +416,18 @@ impl<
     /// [`Block`]. The copy lives only in this frame, never alongside the
     /// per-block step (stack budget, DEC-136). A view that does not convert
     /// cannot occur — it parsed at intake — and is reported as a failed save.
+    /// `signatures_accepted` is the slot flag written with the block (DEC-420).
     #[inline(never)]
-    fn persist(&mut self, idx: u32, block: &BlockView) -> Result<(), ()> {
+    fn persist(
+        &mut self,
+        idx: u32,
+        block: &BlockView,
+        signatures_accepted: bool,
+    ) -> Result<(), ()> {
         let owned = Block::from_bytes(block.serialized_bytes()).map_err(|_| ())?;
-        self.storage.save_block(idx, &owned).map_err(|_| ())
+        self.storage
+            .save_block(idx, &owned, signatures_accepted)
+            .map_err(|_| ())
     }
 
     /// FR10 block-intake surface (Story 4.3). Classifies a submitted block into

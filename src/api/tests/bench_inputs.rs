@@ -11,7 +11,7 @@
 //!
 //! ```text
 //! MOONBLOKZ_BENCH_INPUTS=/some/dir cargo test --lib --no-default-features \
-//!     --features S,block-size-2016 bench_inputs -- --ignored
+//!     --features S,block-size-2015 bench_inputs -- --ignored
 //! ```
 //!
 //! **Format (the generator ↔ bench contract).** `inputs.bin` is a sequence of

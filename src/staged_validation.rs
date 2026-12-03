@@ -761,7 +761,7 @@ mod tests {
 
     /// Block-size limit used by the "normal" Tier 1 tests (the chain-config
     /// stub's `block_size_limit()`).
-    const NORMAL_LIMIT: u32 = 2016;
+    const NORMAL_LIMIT: u32 = 2015;
     const UTXO_LIMIT: u16 = 256;
     const DUMMY_SIG: [u8; SIGNATURE_SIZE] = [0u8; SIGNATURE_SIZE];
 
@@ -807,7 +807,7 @@ mod tests {
     }
 
     /// Raw header-only block bytes for header-level malformation tests
-    /// (`BlockView::from_bytes` only checks `len ∈ [122,2016]` and `version != 0`).
+    /// (`BlockView::from_bytes` only checks `len ∈ [122, MAX_BLOCK_SIZE]` and `version != 0`).
     fn raw_block(version: u8, sequence: u32, payload_type: u8) -> [u8; HEADER_SIZE] {
         let mut b = [0u8; HEADER_SIZE];
         b[0] = version;

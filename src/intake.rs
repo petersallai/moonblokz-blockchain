@@ -437,7 +437,7 @@ mod tests {
     /// `chain_config_content_matches` itself relies on. `from_bytes` infers the
     /// payload as everything after `HEADER_SIZE`. The block signature is
     /// irrelevant — the FR17 discard fires before any signature check, and
-    /// `from_bytes` validates only `len ∈ [122, 2016]` and `version != 0`.
+    /// `from_bytes` validates only `len ∈ [122, MAX_BLOCK_SIZE]` and `version != 0`.
     /// Creator stays 0 (only read by the deferred FR64 log).
     // Fixed buffer + used length (const-generic `HEADER_SIZE + P` array sizing
     // would need the unstable `generic_const_exprs`). Callers parse `&buf[..len]`.

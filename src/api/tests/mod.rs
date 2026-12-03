@@ -44,6 +44,7 @@ mod proposer;
 mod redissemination;
 mod restart;
 mod rules;
+mod slot_flag;
 mod support;
 mod switch;
 mod twin;
@@ -267,7 +268,7 @@ impl StorageTrait for CorruptSlotsStorage {
         Ok(())
     }
 
-    fn save_block(&mut self, _idx: u32, _block: &Block) -> Result<(), StorageError> {
+    fn save_block(&mut self, _idx: u32, _block: &Block, _flag: bool) -> Result<(), StorageError> {
         Ok(())
     }
 
@@ -275,7 +276,7 @@ impl StorageTrait for CorruptSlotsStorage {
         &self,
         idx: u32,
         _out: &mut [u8; MAX_BLOCK_SIZE],
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         // Two slots are occupied-but-corrupt; the rest are genuinely empty.
         if idx < 2 {
             Err(StorageError::IntegrityFailure)
@@ -313,7 +314,12 @@ impl StorageTrait for BlockWriteFailsStorage {
         Ok(())
     }
 
-    fn save_block(&mut self, _storage_index: u32, _block: &Block) -> Result<(), StorageError> {
+    fn save_block(
+        &mut self,
+        _storage_index: u32,
+        _block: &Block,
+        _flag: bool,
+    ) -> Result<(), StorageError> {
         Err(StorageError::InvalidIndex)
     }
 
@@ -321,7 +327,7 @@ impl StorageTrait for BlockWriteFailsStorage {
         &self,
         _storage_index: u32,
         _out: &mut [u8; MAX_BLOCK_SIZE],
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         Err(StorageError::BlockAbsent)
     }
 
