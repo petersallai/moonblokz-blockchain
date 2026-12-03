@@ -28,6 +28,7 @@ use crate::approval::test_seams::{AGGREGATE_VERIFICATIONS, TX_SIGNATURE_VERIFICA
 
 mod acquisition;
 mod admission;
+mod bench_inputs;
 mod chain_config;
 mod crediting;
 mod currency;
