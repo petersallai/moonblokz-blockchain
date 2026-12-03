@@ -154,7 +154,7 @@ impl<
         let Some(h) = self.blocks.get(head).map(|entry| entry.sequence()) else {
             return Err(ReceiveTransactionOutcome::Deferred);
         };
-        match h.checked_add(1).filter(|s| *s != u32::MAX) {
+        match crate::snake_chain::next_sequence(h) {
             Some(s) => Ok((head, h, s)),
             None => Err(ReceiveTransactionOutcome::Rejected),
         }

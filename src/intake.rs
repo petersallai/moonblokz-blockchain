@@ -49,8 +49,8 @@ pub(crate) enum WindowVerdict {
 /// chain-configured `snake_chain` window length `W` — never the build's
 /// capacity — and `h` the chain-configured verification horizon `H`. The sums
 /// are widened to `u64` so a head sequence near the FR53 `u32::MAX` ceiling
-/// cannot wrap (FR53's `u32::MAX` refusal is Epic 8; this function must be
-/// correct without relying on it).
+/// cannot wrap: the function is correct for any input, without relying on
+/// FR53's refusal of a `u32::MAX` block.
 pub(crate) fn snake_chain_window_verdict(s_new: u32, s_head: u32, w: u32, h: u32) -> WindowVerdict {
     if u64::from(s_new) >= u64::from(s_head) + u64::from(w) {
         WindowVerdict::TooFarAhead

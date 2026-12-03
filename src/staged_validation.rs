@@ -40,6 +40,8 @@ use moonblokz_crypto::{
     CryptoTrait, PUBLIC_KEY_SIZE, PublicKey, PublicKeyTrait, Signature, SignatureTrait,
 };
 
+use crate::snake_chain::SEQUENCE_CEILING;
+
 /// The only block header `version` the MVP supports (FR9 Tier 1). chain-types
 /// already rejects `version == 0` at parse; Tier 1 restricts to the supported
 /// set, currently `{1}`.
@@ -118,7 +120,7 @@ pub(crate) enum Tier1Failure {
     /// intake — `BlockView::from_bytes` refuses it — so it is a local refusal,
     /// never this (DEC-225).
     BlockTooLarge,
-    /// `sequence == u32::MAX` — FR53 (ii): the reserved ceiling sentinel is
+    /// `sequence == SEQUENCE_CEILING` (`u32::MAX`) — FR53 (ii): the reserved ceiling sentinel is
     /// exact evidence of invalidity and is rejected at intake regardless of
     /// linkage.
     SequenceCeiling,
@@ -303,7 +305,7 @@ pub(crate) fn tier1_gate<C: CryptoTrait>(
     if block.version() != SUPPORTED_VERSION {
         return Err(Tier1Failure::UnsupportedVersion);
     }
-    if block.sequence() == u32::MAX {
+    if block.sequence() == SEQUENCE_CEILING {
         return Err(Tier1Failure::SequenceCeiling); // FR53 (ii)
     }
     if block.len() > block_size_limit as usize {

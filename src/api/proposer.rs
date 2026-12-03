@@ -431,8 +431,9 @@ impl<
     /// = 0`); the rest per FR45. `mined_amount` is FR45's `mining_reward` (ID 5)
     /// at the block's pre-state — the active head's post-state, bound through
     /// [`Self::chain_info_at_head`] (DEC-197), so it is the value the validator
-    /// resolves (Story 7.2). `payload_type` is the payload setter's. `None` at
-    /// `u32::MAX`.
+    /// resolves (Story 7.2). `payload_type` is the payload setter's. The
+    /// sequence is FR53's next after `tip_seq` (DEC-433): `None` at a tip of
+    /// `u32::MAX − 1`, where no block may be created.
     pub(super) fn post_deviation_header(
         &self,
         tip_seq: u32,
@@ -447,7 +448,7 @@ impl<
             });
         Some(BlockHeader {
             version: SUPPORTED_VERSION,
-            sequence: tip_seq.checked_add(1)?,
+            sequence: crate::snake_chain::next_sequence(tip_seq)?,
             creator: self.local_node_id,
             mined_amount,
             payload_type: 0,

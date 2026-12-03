@@ -15,8 +15,9 @@
 //! `H` blocks below `S_tail`, still linked and flagged (Story 6.14, DEC-206) —
 //! and the block that leaves the horizon is released. This module holds the pure parts
 //! of the FR48 tail drop: the classification of the dropping block and the
-//! preservation-binding decision on a head extension. The `u32::MAX` refusal
-//! rule is Story 8.1; the replay generators are Stories 9.2–9.5.
+//! preservation-binding decision on a head extension — and FR53's sequence
+//! ceiling, which every creation path takes its sequence from
+//! ([`next_sequence`]). The replay generators are Stories 9.2–9.5.
 
 use moonblokz_chain_types::{
     BlockView, PAYLOAD_TYPE_BALANCE, PAYLOAD_TYPE_CHAIN_CONFIG, PAYLOAD_TYPE_TRANSACTION,
@@ -24,6 +25,23 @@ use moonblokz_chain_types::{
 
 use crate::blocks::BlockTable;
 use crate::node_info::NodeInfoState;
+
+/// FR53 — the reserved sequence no block may carry: Tier 1 refuses a block at
+/// it (`staged_validation.rs` `tier1_gate`, FR53 (ii)) and [`next_sequence`]
+/// never yields it (FR53 (i)). The highest legitimate sequence is one below.
+pub(crate) const SEQUENCE_CEILING: u32 = u32::MAX;
+
+/// FR53 (i), DEC-433 — the sequence of a block created on top of `tip`: `tip +
+/// 1`, or `None` when that would reach [`SEQUENCE_CEILING`] (a tip at
+/// `u32::MAX − 1`; at the ceiling head-advance is suspended). Every path that
+/// creates a block takes its sequence from here and from nothing else: the
+/// FR14 judgment's next block (`next_block`), the header on the proposer's own
+/// deviation branch (`post_deviation_header`), and each builder Epic 8 and
+/// Epic 9 add (the ordinary header, the FR71 fact block, the replay blocks).
+/// A creation trigger is not due while this is `None` (DEC-435).
+pub(crate) fn next_sequence(tip: u32) -> Option<u32> {
+    tip.checked_add(1).filter(|&next| next != SEQUENCE_CEILING)
+}
 
 /// FR48 essential-state obligation of the block about to drop off the tail.
 /// At most one applies to a block (single-block conservation: a chain-config
@@ -158,6 +176,16 @@ mod tests {
     use moonblokz_crypto::{
         Crypto, CryptoTrait, PRIVATE_KEY_SIZE, PUBLIC_KEY_SIZE, SIGNATURE_SIZE,
     };
+
+    /// FR53 (i), Story 8.1 AC1: the next sequence below the ceiling, none at a
+    /// tip of `u32::MAX − 1` or `u32::MAX`.
+    #[test]
+    fn next_sequence_stops_below_the_ceiling() {
+        assert_eq!(next_sequence(0), Some(1));
+        assert_eq!(next_sequence(u32::MAX - 2), Some(u32::MAX - 1));
+        assert_eq!(next_sequence(u32::MAX - 1), None);
+        assert_eq!(next_sequence(u32::MAX), None);
+    }
 
     fn signer() -> Crypto {
         Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("test key")
