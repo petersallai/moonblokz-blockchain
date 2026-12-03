@@ -506,9 +506,12 @@ impl<
         // never parent-recovery-scheduled, so the timestamp is unused. Both are
         // Active: the step above validated them (D7).
 
+        // Both genesis blocks are written with the signatures-accepted flag set:
+        // the step above judged them (DEC-420).
+
         // Block #0 — active-chain anchor (no parent).
         self.storage
-            .save_block(0, &blocks.block_zero)
+            .save_block(0, &blocks.block_zero, true)
             .map_err(|_| self.abandon_genesis(GenesisRejectReason::StorageSaveFailed))?;
         let mut entry_0 = BlockEntry::new(blocks.block_zero.hash(), NONE_REF, 0);
         entry_0.set_status(BlockStatus::Active);
@@ -523,7 +526,7 @@ impl<
 
         // Block #1 — chain-config, chained to Block #0; becomes the active tip.
         self.storage
-            .save_block(1, &blocks.block_one)
+            .save_block(1, &blocks.block_one, true)
             .map_err(|_| self.abandon_genesis(GenesisRejectReason::StorageSaveFailed))?;
         // The durable chain-configuration seam (FR54): the blockchain owns the
         // storage handle, so the durable commit is made here rather than by the

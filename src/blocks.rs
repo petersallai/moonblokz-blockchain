@@ -65,7 +65,8 @@ pub(crate) const NONE_REF: u32 = u32::MAX;
 /// bits 3-4 carry the block's `payload_type` (Story 5.4 review, see
 /// [`FLAG_PAYLOAD_TYPE_MASK`]); bit 5 marks a verified creator signature
 /// ([`FLAG_SIGNATURE_VERIFIED`]); bit 6 marks the block's Tier-3 signature
-/// checks final ([`FLAG_SIGNATURES_ACCEPTED`]); bit 7 is unused.
+/// checks final ([`FLAG_SIGNATURES_ACCEPTED`]); bit 7 is the payload type's
+/// high bit ([`FLAG_PAYLOAD_TYPE_HIGH`]).
 const FLAG_ON_ACTIVE_CHAIN: u8 = 0b0000_0001;
 
 /// FR9 status bits (bits 1-2 of `flags`). Story 4.1 reserved these; Story 4.2
@@ -101,8 +102,9 @@ const FLAG_PAYLOAD_TYPE_HIGH: u8 = 0b1000_0000;
 /// verified against the key derived along the block's own ancestry, so the
 /// per-block step never verifies it again (a chain-switch replay or restore,
 /// the continuation). A block's ancestry never changes, so the verdict holds
-/// for the block's lifetime. RAM-only: a new entry starts with `flags == 0`,
-/// and nothing persists it.
+/// for the block's lifetime. RAM-only: a new entry starts with `flags == 0`;
+/// the FR3 pass sets it again, with bit 6, for a block whose storage slot
+/// carries the signatures-accepted flag (DEC-420).
 const FLAG_SIGNATURE_VERIFIED: u8 = 0b0010_0000;
 
 /// Bit 6 of `flags` (Story 6.7 D2): the block's Tier-3 signature checks are
@@ -114,9 +116,12 @@ const FLAG_SIGNATURE_VERIFIED: u8 = 0b0010_0000;
 /// marker, [`BlockTable::mark_signatures_accepted`], sets both. Bit 5 stays
 /// separate because Tier 1 and the switch prepass verify a creator signature
 /// before any Tier-3 check is possible. The verdicts rest on the block's own
-/// ancestry, which never changes. RAM-only; every FR3 pass clears it first, so
-/// a pass judges each block itself (a block trusted by one pass's anchor may be
-/// exact under the next one's).
+/// ancestry, which never changes. Every FR3 pass clears it first, so a pass
+/// judges each block itself (a block trusted by one pass's anchor may be exact
+/// under the next one's) — except a block whose storage slot carries the
+/// signatures-accepted flag: the pass marks it again at its read (DEC-420,
+/// DEC-428). That flag is written only with the block, only for a Ready direct
+/// extension judged valid and for genesis; this bit is never persisted.
 const FLAG_SIGNATURES_ACCEPTED: u8 = 0b0100_0000;
 
 /// Per-block ancestry and status metadata (FR18).

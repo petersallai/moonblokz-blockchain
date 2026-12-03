@@ -1023,10 +1023,19 @@ impl<
             // The exact stored length, so the byte-exact FR6 checks
             // (block-creator signature, chain-config content-identity, hash
             // linkage) see the bytes originally signed (Story 5.4).
-            let Some(view) = self.view_retained(idx, &mut buf) else {
+            let Ok((Some(view), signatures_accepted)) = self.read_retained(idx, &mut buf) else {
                 result = Err(ProcessingError::StorageRead);
                 break;
             };
+            // DEC-420 / DEC-428: a block stored with its signatures-accepted
+            // flag was judged a valid Ready extension by this node, so the pass
+            // skips exactly what bit 6 skips — the transaction and UTXO input
+            // signatures, the approval evidence and twin-fact checks (DEC-259)
+            // — and bit 5, the creator signature; every other check runs. An
+            // unflagged block is verified in full.
+            if signatures_accepted {
+                self.blocks.mark_signatures_accepted(idx);
+            }
             // Before the step: it clears the bits this block spends from the
             // dropped block, and its commit moves seed pointers — the
             // classification must see the pre-state a head extension sees.

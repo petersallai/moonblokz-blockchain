@@ -166,6 +166,13 @@ fn forward_extension_continues_over_a_stored_orphan() {
     );
     assert!(!bc.chain_heads.has_stored_head());
     assert_eq!(bc.chain_heads.count(), 1, "no zombie entry for A");
+    // Story 12.4 (DEC-420): A, judged at its intake, is written flagged; B,
+    // stored as an orphan and accepted later by the continuation, stays clear.
+    assert!(slot_flag(&bc, &a), "the direct extension");
+    assert!(
+        !slot_flag(&bc, &b),
+        "the orphan connected by the continuation"
+    );
 }
 
 // --- AC10.3: sibling choice (D5) ----------------------------------------
@@ -1385,6 +1392,12 @@ fn side_blocks_are_judged_before_their_write_and_valued() {
         "side blocks leave the active value"
     );
     assert_eq!(head_of(&bc), (3, a3.view().hash()));
+    // Story 12.4 (DEC-420): a side block judged before its write is written
+    // clear; only a direct extension of the active head is flagged.
+    for side in [&f3, &f4, &g4] {
+        assert!(!slot_flag(&bc, side), "a side block");
+    }
+    assert!(slot_flag(&bc, &a3), "the direct extension");
 }
 
 /// AC10.7 / AC10.12 — a side block failing Tier 2 at intake is refused and

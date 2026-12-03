@@ -906,23 +906,25 @@ impl<
         idx: u32,
         buf: &'b mut [u8; MAX_BLOCK_SIZE],
     ) -> Option<BlockView<'b>> {
-        self.read_retained(idx, buf).ok().flatten()
+        self.read_retained(idx, buf).ok().and_then(|(view, _)| view)
     }
 
-    /// [`Self::view_retained`] keeping the storage error: `Err` on a failed
-    /// read, `Ok(None)` on bytes that no longer parse. For a read site that
-    /// must keep `IntegrityFailure` apart from other errors (DEC-320).
+    /// [`Self::view_retained`] keeping the storage error and the slot's
+    /// signatures-accepted flag (DEC-420): `Err` on a failed read, `Ok((None,
+    /// _))` on bytes that no longer parse. For a read site that must keep
+    /// `IntegrityFailure` apart from other errors (DEC-320), and for the FR3
+    /// pass, the one reader of the flag (DEC-428).
     fn read_retained<'b>(
         &self,
         idx: u32,
         buf: &'b mut [u8; MAX_BLOCK_SIZE],
-    ) -> Result<Option<BlockView<'b>>, StorageError> {
-        self.storage.read_block_into(idx, buf)?;
+    ) -> Result<(Option<BlockView<'b>>, bool), StorageError> {
+        let signatures_accepted = self.storage.read_block_into(idx, buf)?;
         let n = match self.blocks.get(idx).map(|entry| entry.len() as usize) {
             Some(len) if len > 0 && len <= MAX_BLOCK_SIZE => len,
             _ => MAX_BLOCK_SIZE,
         };
-        Ok(BlockView::from_bytes(&buf[..n]).ok())
+        Ok((BlockView::from_bytes(&buf[..n]).ok(), signatures_accepted))
     }
 
     /// Deletes `target` and its whole descendant subtree, with the FR19

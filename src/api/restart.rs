@@ -343,7 +343,7 @@ impl<
             // field: surfacing it would mean carrying a counter no caller reads
             // until Epic 11 builds the log sink. Emission point marked here.
             match self.storage.read_block_into(idx, &mut buf) {
-                Ok(()) => {}
+                Ok(_) => {}
                 // An empty slot is not damage; anything else is.
                 Err(StorageError::BlockAbsent) => continue,
                 Err(_) => {

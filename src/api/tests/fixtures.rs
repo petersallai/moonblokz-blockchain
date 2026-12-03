@@ -944,15 +944,15 @@ impl<const N: usize> StorageTrait for FailingReadStorage<N> {
         self.inner.init(private_key, own_node_id, init_params)
     }
 
-    fn save_block(&mut self, idx: u32, block: &Block) -> Result<(), StorageError> {
-        self.inner.save_block(idx, block)
+    fn save_block(&mut self, idx: u32, block: &Block, flag: bool) -> Result<(), StorageError> {
+        self.inner.save_block(idx, block, flag)
     }
 
     fn read_block_into(
         &self,
         idx: u32,
         out: &mut [u8; MAX_BLOCK_SIZE],
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         self.reads.set(self.reads.get() + 1);
         if idx == self.failing_slot {
             self.attempts.set(self.attempts.get() + 1);
@@ -1273,18 +1273,18 @@ impl StorageTrait for FaultyStorage {
         self.inner.init(private_key, own_node_id, init_params)
     }
 
-    fn save_block(&mut self, idx: u32, block: &Block) -> Result<(), StorageError> {
+    fn save_block(&mut self, idx: u32, block: &Block, flag: bool) -> Result<(), StorageError> {
         if self.fail_saves {
             return Err(StorageError::BackendIo { code: 7 });
         }
-        self.inner.save_block(idx, block)
+        self.inner.save_block(idx, block, flag)
     }
 
     fn read_block_into(
         &self,
         idx: u32,
         out: &mut [u8; MAX_BLOCK_SIZE],
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         if idx == self.failing_read_slot {
             return Err(StorageError::BackendIo { code: 9 });
         }
@@ -2294,7 +2294,44 @@ pub(super) fn plant<S: StorageTrait>(
     }
     let idx = bc.blocks.insert(entry).expect("a free slot");
     if stored {
-        bc.storage.save_block(idx, block).ok().expect("save");
+        bc.storage.save_block(idx, block, false).ok().expect("save");
+    }
+}
+
+/// The signatures-accepted flag stored with the held `block` (DEC-420), read
+/// back through storage at the block's slot.
+pub(super) fn slot_flag<S: StorageTrait>(bc: &Chain16<S>, block: &Block) -> bool {
+    let view = block.view();
+    let idx = bc.blocks.find(view.sequence(), &view.hash()).expect("held");
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    bc.storage
+        .read_block_into(idx, &mut buf)
+        .ok()
+        .expect("readable")
+}
+
+/// Every slot of `storage` as it reads back — its bytes and flag, `None`
+/// when it does not read — to show that a path writes nothing.
+pub(super) fn slots_of<S: StorageTrait>(
+    storage: &S,
+) -> std::vec::Vec<Option<(std::vec::Vec<u8>, bool)>> {
+    (0..storage.capacity())
+        .map(|idx| {
+            let mut buf = [0u8; MAX_BLOCK_SIZE];
+            let flag = storage.read_block_into(idx, &mut buf).ok()?;
+            Some((buf.to_vec(), flag))
+        })
+        .collect()
+}
+
+/// A joiner's store (DEC-420): every retained block rewritten with its
+/// signatures-accepted flag clear, as a node that stored it while Collecting
+/// holds it. Test-only — the node never writes a slot a second time.
+pub(super) fn clear_slot_flags<S: StorageTrait>(storage: &mut S) {
+    for idx in 0..storage.capacity() {
+        if let Ok(block) = storage.read_block(idx) {
+            storage.save_block(idx, &block, false).ok().expect("save");
+        }
     }
 }
 
@@ -2328,7 +2365,7 @@ pub(super) fn plant_child<S: StorageTrait>(
     }
     let idx = bc.blocks.insert(entry).expect("a free slot");
     if stored {
-        bc.storage.save_block(idx, block).ok().expect("save");
+        bc.storage.save_block(idx, block, false).ok().expect("save");
     }
 }
 

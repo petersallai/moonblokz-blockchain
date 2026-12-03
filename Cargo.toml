@@ -37,13 +37,13 @@ moonblokz-storage = { path = "../moonblokz-storage", default-features = false, f
 # chain-types, crypto, storage). The features name the scheme (DEC-246); choose
 # exactly one, the default is `schnorr` (BIP-340). Storage's `backend-memory`
 # storage backend stays enabled directly — it is orthogonal to this choice.
-default = ["schnorr", "block-size-2016"]
-block-size-2016 = [
-    "moonblokz-mempool/block-size-2016",
-    "moonblokz-vote/block-size-2016",
-    "moonblokz-configuration/block-size-2016",
-    "moonblokz-chain-types/block-size-2016",
-    "moonblokz-storage/block-size-2016",
+default = ["schnorr", "block-size-2015"]
+block-size-2015 = [
+    "moonblokz-mempool/block-size-2015",
+    "moonblokz-vote/block-size-2015",
+    "moonblokz-configuration/block-size-2015",
+    "moonblokz-chain-types/block-size-2015",
+    "moonblokz-storage/block-size-2015",
 ]
 block-size-65536 = [
     "moonblokz-mempool/block-size-65536",
