@@ -137,6 +137,28 @@ fn a_restart_verifies_no_signature_of_a_flagged_block() {
     assert_same_state(&flagged, &joiner, "restart ≡ join");
 }
 
+/// AC6 on a window-anchored store (`#5..=#16` of Story 7.9's W8 segment, the
+/// bench's M restart): the flagged store verifies no signature, the same
+/// store with every flag clear verifies them, and the two restarts reach the
+/// same state (restart ≡ join, FR59).
+#[test]
+fn a_window_anchored_restart_is_the_same_with_or_without_flags() {
+    let (w, _) = w8_long_segment();
+    let (flagged, outcome, counts) = restart(0, w.storage);
+    assert_eq!(outcome, InitOutcome::ResumedReady);
+    assert_eq!(counts, [0, 0, 0], "nothing verified");
+
+    let (mut w, _) = w8_long_segment();
+    clear_slot_flags(&mut w.storage);
+    let (joiner, joiner_outcome, counts) = restart(0, w.storage);
+    assert_eq!(joiner_outcome, outcome);
+    assert!(
+        counts[0] > 0 && counts[1] > 0,
+        "the signatures verified: {counts:?}"
+    );
+    assert_same_state(&flagged, &joiner, "restart ≡ join");
+}
+
 /// AC6: a mixed store — the blocks a joiner stored while Collecting (clear)
 /// and its Ready extensions (set) — verifies exactly the unflagged blocks'
 /// signatures: as many as a restart over those blocks alone.
@@ -198,9 +220,11 @@ fn an_in_session_pass_honours_the_flag() {
     assert_eq!(after[2] - before[2], 1, "the aggregate verified");
 }
 
-/// AC6: the flag skips only signature checks. A block written directly with
-/// its flag set that overspends its creator's balance is still refused at
-/// the pass (FR5 deletes it) and the restart stays on block #1.
+/// AC6: the flag skips only the checks bit 6 covers (DEC-259: the
+/// transaction and UTXO input signatures, the approval evidence and twin-fact
+/// checks). A block written directly with its flag set that overspends its
+/// creator's balance is still refused at the pass (FR5 deletes it) and the
+/// restart stays on block #1.
 #[test]
 fn a_flagged_block_still_fails_a_non_signature_check() {
     let (mut bc, _, b1) = ready_genesis(16);

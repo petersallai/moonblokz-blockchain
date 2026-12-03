@@ -1029,8 +1029,10 @@ impl<
             };
             // DEC-420 / DEC-428: a block stored with its signatures-accepted
             // flag was judged a valid Ready extension by this node, so the pass
-            // skips exactly what bit 6 skips (and bit 5, the creator signature)
-            // and runs every other check. An unflagged block is verified in full.
+            // skips exactly what bit 6 skips — the transaction and UTXO input
+            // signatures, the approval evidence and twin-fact checks (DEC-259)
+            // — and bit 5, the creator signature; every other check runs. An
+            // unflagged block is verified in full.
             if signatures_accepted {
                 self.blocks.mark_signatures_accepted(idx);
             }
