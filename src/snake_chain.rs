@@ -31,9 +31,15 @@ use crate::node_info::NodeInfoState;
 /// never yields it (FR53 (i)). The highest legitimate sequence is one below.
 pub(crate) const SEQUENCE_CEILING: u32 = u32::MAX;
 
+// The block table's empty-slot sentinel is the same value: no stored entry
+// carries it, so a stored sequence `+ 1` never overflows (DEC-434,
+// `BlockTable::insert_at`).
+const _: () = assert!(SEQUENCE_CEILING == crate::blocks::NONE_REF);
+
 /// FR53 (i), DEC-433 — the sequence of a block created on top of `tip`: `tip +
-/// 1`, or `None` when that would reach [`SEQUENCE_CEILING`] (a tip at
-/// `u32::MAX − 1`; at the ceiling head-advance is suspended). Every path that
+/// 1`, or `None` when that would reach [`SEQUENCE_CEILING`] or overflow (a tip
+/// at `u32::MAX − 1` or `u32::MAX`; at the ceiling head-advance is
+/// suspended). Every path that
 /// creates a block takes its sequence from here and from nothing else: the
 /// FR14 judgment's next block (`next_block`), the header on the proposer's own
 /// deviation branch (`post_deviation_header`), and each builder Epic 8 and

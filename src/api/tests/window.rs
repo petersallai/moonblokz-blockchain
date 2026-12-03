@@ -100,8 +100,8 @@ fn w6_ready_on_segment_at(base: u32, last: u32) -> (W6Chain, [[u8; 32]; 8]) {
     bc.tier1_admit(&anchor.view(), &hashes[0], 0)
         .expect("anchor admitted");
     for seq in base + 1..=last {
-        // #106 drops the chain-config block #100, so it is its replay
-        // (FR49): the FR3 pass binds it (Story 6.14 AC9).
+        // `base + 6` drops the chain-config block at `base`, so it is its
+        // replay (FR49): the FR3 pass binds it (Story 6.14 AC9).
         let prev = hashes[(seq - base - 1) as usize];
         let blk = match seq - base {
             2 => w6_balance_block(None, seq, prev),
@@ -1611,11 +1611,23 @@ fn ceiling_transfer(anchor: u32, fee: u32) -> NodeTransfer {
 }
 
 /// Story 8.1 AC4 (DEC-436): the window-anchored join and its extensions reach
-/// `u32::MAX − 1` with no overflow anywhere in the FR2 / FR3 / FR4 / FR48 /
-/// FR60 arithmetic (the fixture asserts the window at every step), and the
-/// proposer's header for the next position is refused (AC2, DEC-433).
+/// `u32::MAX − 1` under the test build's overflow checks (the fixture asserts
+/// the window at every step). What runs near the ceiling: Tier 1 and the FR3
+/// pass over the join (`tier1_admit`, `drive_dominant_chain_acquisition`),
+/// and `receive_block`'s intake, forward extension and FR48 tail drop for the
+/// five extensions. Not reached: a chain switch, support evaluation, the
+/// evidence builder, the restart rebuild, orphan resolution — their stored
+/// `sequence + 1`s rest on the `insert_at` invariant (DEC-434), not on this
+/// run. The proposer's header is a block one below the ceiling at a head of
+/// `u32::MAX − 2` and none at `u32::MAX − 1` (AC2, DEC-433).
 #[test]
 fn the_ceiling_chain_reaches_the_last_sequence() {
+    let (below, below_head) = w6_extended_to(u32::MAX - 2);
+    let header = below
+        .post_deviation_header(u32::MAX - 2, below_head.view().hash())
+        .expect("a header one below the ceiling");
+    assert_eq!(header.sequence, u32::MAX - 1);
+
     let (bc, head) = w6_extended_to(u32::MAX - 1);
     assert!(bc.is_ready());
     let head_idx = bc.active_chain_head_idx;
@@ -1655,7 +1667,7 @@ fn fr14_rejects_every_transaction_at_the_sequence_ceiling() {
 /// not run at it, so the entry stays Deferred.
 #[test]
 fn fr15_judges_nothing_at_the_sequence_ceiling() {
-    for (head, stays_deferred) in [(u32::MAX - 2, false), (u32::MAX - 1, true)] {
+    for (head, judged) in [(u32::MAX - 2, true), (u32::MAX - 1, false)] {
         let (mut bc, _) = w6_extended_to(head);
         let nt = ceiling_transfer(head, TEST_TRANSFER_FEE);
         let tx = TransactionView::from_bytes(nt.as_bytes()).expect("a transaction");
@@ -1666,11 +1678,16 @@ fn fr15_judges_nothing_at_the_sequence_ceiling() {
         ));
         bc.reevaluation_due = true;
         bc.reevaluate_if_due();
+        // Promoted below (held, no longer Deferred); untouched at the ceiling.
         assert_eq!(
-            bc.mempool.deferred_from(0).is_some(),
-            stays_deferred,
-            "head {head}"
+            bc.mempool.entry_count(),
+            1,
+            "head {head}: the entry is held"
         );
+        assert_eq!(bc.mempool.deferred_from(0).is_none(), judged, "head {head}");
+        // The due flag is consumed either way: no repeated pass (no FR15
+        // busy loop at the ceiling).
+        assert!(!bc.reevaluation_due, "head {head}: flag consumed");
     }
 }
 
@@ -1711,6 +1728,18 @@ fn a_linked_block_at_the_sequence_ceiling_is_refused_unstored() {
         outcome,
         ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
     );
+    // The reason is the ceiling, not another Tier 1 rule.
+    assert_eq!(
+        tier1_gate(
+            &child.view(),
+            &bc.node_zero_public_key,
+            bc.enforceable_block_size_limit(),
+            bc.enforceable_max_utxo_outputs(),
+            bc.enforceable_active_chain_length(),
+            &bc.crypto,
+        ),
+        Err(Tier1Failure::SequenceCeiling)
+    );
     assert!(slot_of(&bc, u32::MAX, &child.view().hash()).is_none());
     assert!(slots_of(&bc.storage) == before, "no slot written");
     assert!(bc.blocks == twin.blocks, "block table");
@@ -1719,4 +1748,6 @@ fn a_linked_block_at_the_sequence_ceiling_is_refused_unstored() {
     assert!(bc.vote_engine == twin.vote_engine, "votes");
     assert_eq!(bc.active_chain_head_idx, twin.active_chain_head_idx);
     assert_eq!(bc.snake_chain_tail_idx, twin.snake_chain_tail_idx);
+    assert_eq!(bc.active_branch_value, twin.active_branch_value);
+    assert_eq!(bc.circulating_currency, twin.circulating_currency);
 }

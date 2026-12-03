@@ -120,9 +120,9 @@ pub(crate) enum Tier1Failure {
     /// intake — `BlockView::from_bytes` refuses it — so it is a local refusal,
     /// never this (DEC-225).
     BlockTooLarge,
-    /// `sequence == SEQUENCE_CEILING` (`u32::MAX`) — FR53 (ii): the reserved ceiling sentinel is
-    /// exact evidence of invalidity and is rejected at intake regardless of
-    /// linkage.
+    /// `sequence == SEQUENCE_CEILING` (`u32::MAX`) — FR53 (ii): the reserved
+    /// ceiling sentinel is exact evidence of invalidity and is rejected at
+    /// intake regardless of linkage.
     SequenceCeiling,
     /// FR6: a `payload_type=1` block contains both ≥1 registration (`type=2`)
     /// and ≥1 complex (`type=3`) transaction.
