@@ -1834,7 +1834,7 @@ pub(super) fn verified<S: StorageTrait>(bc: &Chain16<S>, block: &Block) -> Optio
         .map(|entry| entry.is_signature_verified())
 }
 
-/// `block`'s transaction or balance payload under a new header:
+/// `block`'s payload under a new header:
 /// `creator`, signed with `[key; 32]`, with the given vote fields (the
 /// deviation form of [`resign`]).
 pub(super) fn reheader(
@@ -1878,6 +1878,11 @@ pub(super) fn reheader(
             .set_max_node_id(payload.max_node_id())
             .ok()
             .expect("set max node id");
+    } else {
+        builder
+            .set_chain_config_payload(view.payload())
+            .ok()
+            .expect("chain-config payload");
     }
     builder.build_signed(&signer).ok().expect("build signed")
 }

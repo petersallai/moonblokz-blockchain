@@ -2047,6 +2047,176 @@ fn a_restart_refuses_a_junk_aggregate_in_its_vote_trusted_zone() {
     assert!(entry_of(&restarted, &blocks[13]).is_some(), "d stays");
 }
 
+// -- Story 8.2 AC2 (D2, DEC-438): where a window-anchored pass judges a top --
+
+/// A registered node other than the top of `state`'s creator order and
+/// than `avoid`.
+fn non_top(state: &SupportChain, avoid: &[u32]) -> u32 {
+    let top = state.vote_engine.top_creator().expect("a top creator");
+    (1..=5u32)
+        .find(|&n| n != top && !avoid.contains(&n))
+        .expect("a non-top node")
+}
+
+/// A restart over [`w8_long_segment`]'s store (its pass anchors at
+/// `a = 4`, `a + H = 8`: the candidate is the `W + H + 1` blocks
+/// `#4..=#16`; roster-bounded by the balance blocks `r8`, `r10`) with
+/// each of `writes` saved over the slot of the segment's block at its
+/// sequence, or (`None`) into a free slot, on a joiner's store (slot flags
+/// clear): the outcome, the restarted node's head and whether it holds
+/// `probe`.
+fn restart_with(
+    writes: &[(Option<usize>, &Block)],
+    probe: &Block,
+) -> (InitOutcome, (u32, [u8; 32]), bool) {
+    let (mut g, blocks) = w8_long_segment();
+    for (over, block) in writes {
+        let idx = match over {
+            Some(s) => {
+                let view = blocks[*s].view();
+                g.blocks.find(view.sequence(), &view.hash()).expect("held")
+            }
+            None => g.blocks.next_free_index().expect("a free slot"),
+        };
+        g.storage.save_block(idx, block, false).ok().expect("saved");
+    }
+    clear_slot_flags(&mut g.storage);
+    let mut restarted = local_node(0, g.storage);
+    let (outcome, _) = restarted.initialize_from_storage(500);
+    (
+        outcome,
+        head_of(&restarted),
+        entry_of(&restarted, probe).is_some(),
+    )
+}
+
+/// AC2 (D2, DEC-438) — before every registered vote is known at `p − 1` the
+/// window-anchored pass trusts the top. A joiner given [`w8_long_segment`]'s
+/// `#5..=#16` passes them as a window-anchored segment (`a = 5`,
+/// `a + H = 9`): node #0's seed sources #0 and #8 lie below `a + H` and
+/// `b15` (its own block, the creator reset) is its next, so at `p − 1 = 14`
+/// its vote is unknown. `bad15` — `b15`'s place taken by a non-top node `x`
+/// in normal form (node #1 credits node #4, so node #0's balance and vote
+/// stay as at #14) — is refused in Ready for `CreatorNotTop`; with `r16`
+/// rebuilt on it (node #0's replay, by `x` at its reset vote 0, node #0
+/// still unknown at #15) the joiner's pass applies both and is Ready on
+/// them.
+#[test]
+fn a_window_anchored_pass_trusts_the_top_before_every_vote_is_known() {
+    let (blocks, bad15, r16) = {
+        let (mut at14, e, mut blocks) = w8_long_evidence();
+        assert_eq!(
+            receive(&mut at14, &e),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        let e = {
+            blocks.push(e);
+            blocks[14].view().hash()
+        };
+        // Not node 2, `#11`'s creator, whose liveness credit `#15` pays,
+        // nor node 4, `bad15`'s credit target.
+        let x = non_top(&at14, &[2, 4]);
+        let template = tx_block(15, e, 0, votes_by(15, 1, 4, 1, 1500));
+        let bad15 = real_on(&at14, &template, x, key_of(x));
+        assert_eq!(
+            step_reason(&mut at14, &bad15),
+            Some(ValidationReason::CreatorNotTop),
+            "refused in Ready"
+        );
+        let replay = balance_snapshot(&at14, 16, bad15.view().hash(), &[0]);
+        let r16 = resign(&replay, x, vote_snapshot(0), key_of(x));
+        (blocks, bad15, r16)
+    };
+    let mut joiner = local_node(5, local_storage(5));
+    for block in blocks[5..=14].iter().chain([&bad15, &r16]) {
+        assert_eq!(
+            receive(&mut joiner, block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    assert!(joiner.is_ready(), "trusted in the pass");
+    assert!(
+        entry_of(&joiner, &blocks[4]).is_none(),
+        "precondition: a window-anchored segment from #5"
+    );
+    assert_eq!(head_of(&joiner), (16, r16.view().hash()));
+    assert!(entry_of(&joiner, &bad15).is_some());
+}
+
+/// AC2 (D2, DEC-438) — once every registered vote is known at `p − 1` the
+/// window-anchored pass judges the top: at #16 node #0 is seeded (`b15`,
+/// `r16`), nodes #1..#5 by `r10`. At #17, which drops `r9`, a chain-config
+/// replay by a non-top node in normal form (`CreatorNotTop` in Ready) and
+/// one as a deviation naming a non-top `first_voted_node`
+/// (`VoteHeaderMismatch`) are refused there and FR5 deletes them, the
+/// restart Ready on `r16`; the top's own replay at #17 is applied (the
+/// refusal is the creator's).
+#[test]
+fn a_window_anchored_pass_judges_the_top_once_every_vote_is_known() {
+    let (r16, good, refused) = {
+        let (mut g, blocks) = w8_long_segment();
+        let r16 = blocks[16].view().hash();
+        let replay = chain_config_block_from(17, r16, &mut window_config_builder(8));
+        let good = by_top(&g, &replay);
+        assert_eq!(step_reason(&mut g, &good), None, "the top's replay");
+        let x = non_top(&g, &[]);
+        let normal = real_on(&g, &replay, x, key_of(x));
+        let first = non_top(&g, &[x]);
+        let snapshot = |n| vote_snapshot(g.vote_engine.accumulated_vote_of(n));
+        let deviation = reheader(&replay, x, snapshot(x), first, snapshot(first), key_of(x));
+        let mut refused = std::vec::Vec::new();
+        for (bad, reason) in [
+            (normal, ValidationReason::CreatorNotTop),
+            (deviation, ValidationReason::VoteHeaderMismatch),
+        ] {
+            assert_eq!(step_reason(&mut g, &bad), Some(reason), "in Ready");
+            refused.push((bad, reason));
+        }
+        (r16, good, refused)
+    };
+    let (outcome, head, _) = restart_with(&[(None, &good)], &good);
+    assert_eq!(outcome, InitOutcome::ResumedReady);
+    assert_eq!(head, (17, good.view().hash()), "the top's replay applied");
+    for (bad, reason) in &refused {
+        let (outcome, head, held) = restart_with(&[(None, bad)], bad);
+        assert_eq!(outcome, InitOutcome::ResumedReady, "{reason:?}");
+        assert_eq!(head, (16, r16), "{reason:?}");
+        assert!(!held, "{reason:?}: deleted by FR5");
+    }
+}
+
+/// Story 8.2 AC3 (D3, DEC-439) — in a roster-bounded window-anchored pass
+/// a creator id that names no node is refused, where it was trusted before
+/// (no key, no vote to judge it by): the #17 chain-config replay by
+/// `max_known_node_id + 1` (`NodeIdOutOfRange`) and by `max_node_count`
+/// (`NodeCountExceeded`) is refused at its step, before its signature, and
+/// FR5 deletes it, the restart Ready on `r16`.
+#[test]
+fn a_window_anchored_pass_refuses_a_creator_id_that_names_no_node() {
+    let (r16, refused) = {
+        let (mut g, blocks) = w8_long_segment();
+        let r16 = blocks[16].view().hash();
+        let replay = chain_config_block_from(17, r16, &mut window_config_builder(8));
+        let w = g.node_info.max_known_node_id();
+        let mut refused = std::vec::Vec::new();
+        for (creator, reason) in [
+            (w + 1, ValidationReason::NodeIdOutOfRange),
+            (16, ValidationReason::NodeCountExceeded),
+        ] {
+            let bad = resign(&replay, creator, 0, 0x60);
+            assert_eq!(step_reason(&mut g, &bad), Some(reason), "in Ready");
+            refused.push((bad, reason));
+        }
+        (r16, refused)
+    };
+    for (bad, reason) in &refused {
+        let (outcome, head, held) = restart_with(&[(None, bad)], bad);
+        assert_eq!(outcome, InitOutcome::ResumedReady, "{reason:?}");
+        assert_eq!(head, (16, r16), "{reason:?}");
+        assert!(!held, "{reason:?}: deleted by FR5");
+    }
+}
+
 // -- AC9: the FR21 value arm --
 
 /// AC9 (D7): an evidence block counts its claimed `supporter_vote_sum`,
