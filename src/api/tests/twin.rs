@@ -23,9 +23,11 @@ fn twin_of_a3(a2: &Block, salt: u64) -> Block {
 }
 
 /// Node #0's block on `a2` worth 0 (node #0 created `a2` and holds no
-/// vote): the lower-valued block of an honest fork against `a3`.
+/// vote): the lower-valued block of an honest fork against `a3`. Node #1
+/// tops the order at `a2`, so node #0's block there is its deviation
+/// (I-10, Story 8.2).
 fn node_zero_on_a2(a2: &Block, salt: u64) -> Block {
-    alt(3, a2.view().hash(), 0, 0, 1, salt, false)
+    zero_deviation(&alt(3, a2.view().hash(), 0, 0, 1, salt, false))
 }
 
 /// AC3 — a twin of the active block that outranks it is held: no switch,
@@ -142,21 +144,35 @@ fn a_held_twin_yields_to_the_next_ranked_candidate() {
 }
 
 /// FR70: blocks of one creator at one sequence on different parents are no
-/// twins. A regression guard against a check that matches any same-creator
-/// block at the sequence: the comparison sees only the first divergent pair. Node #0's `h4` sits on node #0's `h3`, an honest fork of `a3`, and
-/// shares creator and sequence with the active `a4`: the comparison is not
-/// held, so the forged branch is attempted and the replay deletes it.
+/// twins. Node #0's `h4` sits on node #0's `h3`, an honest fork of `a3`, and
+/// shares creator and sequence with the active `a4`. Converted by Story 8.2
+/// (AC7): node #1 tops the order at `a2`, so `h3` is node #0's deviation
+/// (I-10) and `h4` a replay of its run, where a forged value is refused at
+/// admission (Story 6.7 rule 1, `RunHeader`) — before any FR22 comparison.
+/// The comparison this guarded (a forged same-creator winner past the first
+/// divergent pair) needs a block past the run's bound `p + H` (#11), beyond
+/// this harness's storage; the run's valid replay at the same place is
+/// admitted beside `a4` and not held.
 #[test]
 fn same_creator_blocks_on_different_parents_are_not_held() {
     let (mut bc, _, a2, a3) = two_creator_chain();
     let a4 = alt(4, a3.view().hash(), 0, 0, 1, 9, false);
     assert_eq!(receive(&mut bc, &a4), ReceiveBlockOutcome::AcceptedSilently);
     let h3 = node_zero_on_a2(&a2, 60);
-    let h4 = revalue(&alt(4, h3.view().hash(), 0, 0, 1, 61, false), 5000);
     assert_eq!(receive(&mut bc, &h3), ReceiveBlockOutcome::AcceptedSilently);
+    let template = tx_block(4, h3.view().hash(), 0, votes_for(4, 1, 1, 61));
+    let forged = revalue(&template, 5000);
+    assert_eq!(forged.view().creator(), a4.view().creator(), "precondition");
+    assert_eq!(
+        receive(&mut bc, &forged),
+        ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence),
+        "a forged value inside the run"
+    );
+    assert_eq!(status_of(&bc, &forged), None);
+    let h4 = revalue(&template, 0);
     assert_eq!(receive(&mut bc, &h4), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(status_of(&bc, &h4), Some(BlockStatus::Connected));
     assert_eq!(head_of(&bc), (4, a4.view().hash()));
-    assert!(attempted(&bc, &h4), "compared, switched toward, refused");
 }
 
 /// AC2 — the check itself. An honest pair costs no verification (the

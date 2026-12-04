@@ -1111,6 +1111,22 @@ impl<
                 .is_some_and(|source| source.sequence() >= projection.vote_seed_from)
     }
 
+    /// DEC-438 (Story 8.2): whether the creator-order top of the state the
+    /// engine holds is known — always in a complete projection; in a
+    /// window-anchored FR3 pass once the watermark is authoritative and every
+    /// registered node (`0..=max_known_node_id`) is [`Self::vote_seeded`]. An
+    /// unseeded node's vote in the pass is only what the segment credited it
+    /// (never more than its true vote), so it could hide the true top. The
+    /// predicate is per node, not FR50's positional bound (DEC-388), so a
+    /// segment that breaks FR50 is trusted, never falsely refused. Callers
+    /// evaluate it last, only when a top comparison would refuse.
+    pub(super) fn top_known(&self, projection: &Projection) -> bool {
+        projection.complete
+            || (projection.roster_bounded
+                && (0..=self.node_info.max_known_node_id().min(MAX_NODES as u32 - 1))
+                    .all(|node| self.vote_seeded(node, projection)))
+    }
+
     /// Story 6.7 D5 — [`Self::vote_seeded`] at `p − 1` in a window-anchored
     /// pass standing at a later tip: a node whose latest seed source lies at
     /// or above `p` had an earlier one at `p − 1`, which the pass no longer

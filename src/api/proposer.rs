@@ -635,7 +635,12 @@ impl<
         // its vote header must match the engine's state (I-09; a Ready
         // projection is complete), or `undo_block`, which restores the creator
         // from that header, would not be its exact inverse.
-        if check && self.vote_engine.check_header(&view, true, |_| true) != Ok(true) {
+        if check
+            && self
+                .vote_engine
+                .check_header(&view, true, |_| true, || true)
+                != Ok(true)
+        {
             return false;
         }
         // The FR72 credit drop (Story 6.13 AC6) and the late-node hold's exit

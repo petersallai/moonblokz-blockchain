@@ -79,8 +79,7 @@ fn currency_chain() -> (W6Chain, std::vec::Vec<Block>, std::vec::Vec<u128>) {
                 let tx = utxo_tx_vote(1, 10, &[], Some((0, 1 + 5 + CX_FEE)), &[Ok(1), Ok(5)]);
                 complex_tx_block(10, prev, 0, 0, &[&tx])
             }
-            // DEC-190: once node 1 is registered, node #0 votes for it.
-            _ => w6_clean_block(seq, prev, u32::from(seq > 9)),
+            _ => w6_clean_block(seq, prev, 0),
         };
         extend_active_head(&mut founder, &block, 0);
         assert_eq!(
@@ -284,7 +283,14 @@ fn the_total_is_exact_and_the_exposed_value_clamped() {
             .read(chain_info::CIRCULATING_CURRENCY, &[]),
         Some(u64::MAX)
     );
-    let b11 = w6_clean_block(11, chain[10].view().hash(), 1);
+    // #10 credited node 1, the top at #11 (I-10): node #0's transfer of
+    // nothing votes for it, the creator, so it moves no vote.
+    let nothing = tx_block(11, chain[10].view().hash(), 0, |b| {
+        b.add_node_transfer(&transfer_tx_vote(11, 0, 0, 1))
+            .ok()
+            .expect("add transfer");
+    });
+    let b11 = real_on(&founder, &nothing, 1, key_of(1));
     extend_active_head(&mut founder, &b11, 0);
     assert_eq!(founder.circulating_currency, past, "#11 nets zero");
     let head = founder.active_chain_head_idx;

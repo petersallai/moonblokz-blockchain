@@ -678,6 +678,15 @@ impl<
     /// slot rule always applies. A failed read of the deviation's header is a
     /// local fault, never evidence and never acceptance: the step gives no
     /// verdict (`StorageRead`), so the block is not applied.
+    ///
+    /// I-10 (FR44, Story 8.2, DEC-437): with no open run at the parent, a
+    /// normal-form block is valid only from the FR38 top of the parent's vote
+    /// state, which the engine holds at every Tier 3 site and in the FR3 pass.
+    /// Inside a run the rules above admit only its proposer, in normal form
+    /// (I-11); where the run state is unknown the check is trusted with them.
+    /// It runs before the creator signature: nothing can cure it, the parent
+    /// being fixed. The top is judged only where it is known (DEC-438), and
+    /// that is evaluated only when the comparison would refuse.
     pub(super) fn check_run_rules(
         &self,
         view: &BlockView<'_>,
@@ -713,7 +722,15 @@ impl<
                 Some((p, creator_d))
             }
         };
-        run_rules(view, run, h).map_err(invalid)
+        run_rules(view, run, h).map_err(invalid)?;
+        if run.is_none()
+            && view.first_voted_node() == view.creator()
+            && self.vote_engine.top_creator() != Some(view.creator())
+            && self.top_known(projection)
+        {
+            return Err(invalid(ValidationReason::CreatorNotTop));
+        }
+        Ok(())
     }
 
     /// Story 6.7 AC5 / AC6 (D6) — the evidence's Tier 3, after every cheap

@@ -564,13 +564,14 @@ fn support_is_replay_deterministic_in_the_other_order() {
 }
 
 /// The Story 6.4 chain on `W = 8` (`H = 4`) carried past genesis, so its
-/// tail has advanced: [`support_chain_on`]'s `b0..=a5`, then `a6` (node 2,
-/// one credit for node 3), `a7` (node 5, one for node 2), `r8` (node #0's
+/// tail has advanced: [`support_chain_on`]'s `b0..=a5`, then, each block by
+/// the top of its parent (I-10, Story 8.2), `a6` (node 1, one credit each
+/// for nodes 0 and 3), `a7` (node 5, one each for nodes 0..=3), `r8` (node #0's
 /// balance replay of node #0, dropping #0), `r9` (node 3's chain-config
-/// replay, dropping #1), `r10` (node #0's balance replay of nodes 1..=5,
-/// dropping #2) and `a11` (node 3, one credit for node 1). The window at
+/// replay, dropping #1), `r10` (node 1's balance replay of nodes 1..=5,
+/// dropping #2) and `a11` (node 2, one credit for node 1). The window at
 /// #11 is `[4, 11]`, and node 4's only block in it is `a4`: an extension at
-/// 12 drops `a4`, which then lies in the horizon. `u` stays node 1.
+/// 12 drops `a4`, which then lies in the horizon. `u` is node 1.
 fn long_support_chain(local: u32) -> (SupportChain, SupportChain, [Block; 6]) {
     long_support_chain_on(local, local_storage(local))
 }
@@ -585,35 +586,46 @@ fn long_support_chain_on<S: StorageTrait>(
         assert_eq!(receive(g, block), ReceiveBlockOutcome::AcceptedSilently);
         assert_eq!(receive(l, block), ReceiveBlockOutcome::AcceptedSilently);
     };
-    let a6 = normal_votes(&g, &base[5], 2, 3);
-    both(&mut g, &mut l, &a6);
-    let a7 = normal_votes(&g, &a6, 5, 2);
-    both(&mut g, &mut l, &a7);
-    let r8 = real_on(
-        &g,
-        &balance_snapshot(&g, 8, a7.view().hash(), &[0]),
-        0,
-        key_of(0),
-    );
-    both(&mut g, &mut l, &r8);
-    let template = chain_config_block_from(9, r8.view().hash(), &mut window_config_builder(8));
-    let r9 = real_on(&g, &template, 3, key_of(3));
-    both(&mut g, &mut l, &r9);
-    let r10 = real_on(
-        &g,
-        &balance_snapshot(&g, 10, r9.view().hash(), &[1, 2, 3, 4, 5]),
-        0,
-        key_of(0),
-    );
-    both(&mut g, &mut l, &r10);
-    let a11 = normal_votes(&g, &r10, 3, 1);
-    both(&mut g, &mut l, &a11);
+    let [a6, a7, r8, r9, r10, a11] = long_tail(&mut g, &base[5], |g, b| both(g, &mut l, b));
     assert_eq!(head_of(&l).0, 11);
     assert_eq!(l.active_snake_chain_window(), Ok((4, 11)));
     assert_eq!(g.vote_engine.top_creator(), Some(1), "precondition: u = 1");
     assert_active_set_matches(&l, "past genesis");
+    let _ = r9;
     let [_, _, _, _, a4, _] = base;
     (g, l, [a4, a6, a7, r8, r10, a11])
+}
+
+/// The blocks `a6..=a11` of [`long_support_chain`] on `a5`, each built on
+/// `g` and handed to `admit` (which must extend `g`'s head with it).
+pub(super) fn long_tail(
+    g: &mut SupportChain,
+    a5: &Block,
+    mut admit: impl FnMut(&mut SupportChain, &Block),
+) -> [Block; 6] {
+    // At #5 nodes 1 and 5 hold 1000 (`u = 1`): node 1 creates `a6`, node 5
+    // (1100) `a7`; the credits of `a6` and `a7` order the replays'
+    // creators #0, 3, 1 (node 1 above node 2 by its liveness credit), and node 2's `a11`
+    // makes node 1 the top again.
+    let a6 = top_credits(g, a5, &[0, 3], 600);
+    admit(g, &a6);
+    let a7 = top_credits(g, &a6, &[0, 1, 2, 3], 700);
+    admit(g, &a7);
+    let r8 = by_top(g, &balance_snapshot(g, 8, a7.view().hash(), &[0]));
+    admit(g, &r8);
+    let template = chain_config_block_from(9, r8.view().hash(), &mut window_config_builder(8));
+    let r9 = by_top(g, &template);
+    admit(g, &r9);
+    let r10 = by_top(
+        g,
+        &balance_snapshot(g, 10, r9.view().hash(), &[1, 2, 3, 4, 5]),
+    );
+    admit(g, &r10);
+    let a11 = top_credits(g, &r10, &[1], 1100);
+    admit(g, &a11);
+    let creators = [&a6, &a7, &r8, &r9, &r10, &a11].map(|b| b.view().creator());
+    assert_eq!(creators, [1, 5, 0, 3, 1, 2], "precondition: the creators");
+    [a6, a7, r8, r9, r10, a11]
 }
 
 /// A normal-form block by `creator` on `prev` (the active head of `g`),

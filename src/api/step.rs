@@ -269,9 +269,16 @@ impl<
         {
             return Err(invalid(ValidationReason::PreviousHashMismatch));
         }
+        // (b1) I-10 (DEC-439): the creator names a node — exact wherever the
+        //      watermark is authoritative, and before any signature work.
+        if projection.roster_bounded {
+            self.check_node_id_in_range(view.creator())
+                .map_err(&invalid)?;
+        }
         // (b2) Story 6.7 AC4: the FR27 rules of a deviation-bearing branch and
         //      the FR48 clean slot, against the run state below this block
-        //      (`active_open_run`, the parent's): RAM unless a run is open.
+        //      (`active_open_run`, the parent's): RAM unless a run is open;
+        //      with no run, I-10's creator-order top (DEC-437).
         self.check_run_rules(view, idx, projection)?;
         // (c) block-creator signature. Skipped when the creator's key is not
         //     yet derivable (pre-seed zone → trusted); node #0 always resolves
@@ -494,9 +501,11 @@ impl<
         // so a floor-seeded creator is judged. Genesis #0 holds as built: I(0) = 0.
         // A deviation's first-voted node must exist, as every node id a
         // transaction names must (FR6): a partial projection cannot judge its
-        // snapshot, but it can bound the id.
+        // snapshot, but it can bound the id wherever the watermark is
+        // authoritative (DEC-439).
         let first_voted = view.first_voted_node();
         if first_voted != view.creator()
+            && projection.roster_bounded
             && let Err(reason) = self.check_node_id_in_range(first_voted)
         {
             self.invert_transactions(view, idx, applied);
@@ -511,11 +520,12 @@ impl<
                     .balances()
                     .is_some_and(|payload| payload.iter().any(|info| info.owner() == node))
         };
-        let header = self
-            .vote_engine
-            .check_header(view, projection.complete, |node| {
-                self.vote_seeded(node, projection) || seeds_here(node)
-            });
+        let header = self.vote_engine.check_header(
+            view,
+            projection.complete,
+            |node| self.vote_seeded(node, projection) || seeds_here(node),
+            || self.top_known(projection),
+        );
         if header != Ok(true) {
             self.invert_transactions(view, idx, applied);
             return Err(match header {

@@ -43,17 +43,35 @@ pub(super) fn w6_founder() -> (W6Chain, Block, Block) {
     (founder, genesis.block_zero, genesis.block_one)
 }
 
-/// The W6 segment's balance block at `seq`, repeating node #0's entry as
-/// `bc` holds it (the first, #102, seeds it with nothing).
+/// The W6 segment's balance block at `seq`, repeating the entries of nodes
+/// #0 and #1 (where seeded) as `bc` holds them (the first, #102, seeds node
+/// #0 with nothing and node #1 with [`NODE_ONE_FUNDS`], so node #1 can
+/// initiate the [`w6_clean_block`]s that keep node #0 the top, DEC-190).
 pub(super) fn w6_balance_block(bc: Option<&W6Chain>, seq: u32, prev: [u8; 32]) -> Block {
-    let (balance, vote, max) = bc.map_or((0, 0, 9), |bc| {
-        (
-            bc.node_info.balance_of(0),
-            bc.vote_engine.accumulated_vote_of(0),
-            bc.node_info.max_known_node_id(),
-        )
-    });
-    balance_block(seq, prev, &[(0, balance, vote, 1)], max)
+    let entry = |node: u32, seeded: u64, key: u8| {
+        bc.map_or((node, seeded, 0, key), |bc| {
+            (
+                node,
+                bc.node_info.balance_of(node),
+                bc.vote_engine.accumulated_vote_of(node),
+                key,
+            )
+        })
+    };
+    let max = bc.map_or(9, |bc| bc.node_info.max_known_node_id());
+    let both = [entry(0, 0, 1), entry(1, NODE_ONE_FUNDS, 0x31)];
+    let seeded = if bc.is_none_or(|bc| bc.node_info.is_seeded(1)) {
+        2
+    } else {
+        1
+    };
+    balance_block(seq, prev, &both[..seeded], max)
+}
+
+/// The FR38 top of `bc`'s vote state: the only node whose normal-form block
+/// extends its head (I-10, Story 8.2).
+pub(super) fn top_of(bc: &W6Chain) -> u32 {
+    bc.vote_engine.top_creator().expect("a top")
 }
 
 /// The block that extends a Ready W6 head at `seq` (on `prev`, the head):
@@ -299,7 +317,7 @@ fn snake_released_seed_source_does_not_follow_the_slot() {
     let slot_99 = slot_of(&bc, 99, &w6_horizon_block().view().hash()).expect("#99");
     let slot_100 = slot_of(&bc, 100, &h[0]).expect("#100");
     let key = *bc.crypto.public_key().serialize();
-    bc.node_info.seed_node(1, &key, 0, slot_100);
+    bc.node_info.seed_node(2, &key, 0, slot_100);
     let mut prev = h[5];
     let mut head = [0u8; 32];
     for seq in 106..=109 {
@@ -316,7 +334,7 @@ fn snake_released_seed_source_does_not_follow_the_slot() {
         }
     }
     assert!(slot_of(&bc, 100, &h[0]).is_none(), "#100 left the horizon");
-    assert!(bc.node_info.is_seeded(1), "the node stays seeded");
+    assert!(bc.node_info.is_seeded(2), "the node stays seeded");
     assert!(bc.node_info.key_is_registered(&key));
     assert!(!bc.node_info.is_seed_source(slot_100));
     // #109 took #99's freed slot; the next admission reuses #100's.
@@ -1085,7 +1103,8 @@ fn a_restart_equals_a_fresh_node_once_every_vote_is_seeded() {
         .expect("anchor");
     for seq in 101..=105 {
         let blk = if seq == 102 {
-            balance_block(seq, prev.view().hash(), &[(0, 0, 0, 1), (3, 0, 0, 1)], 9)
+            let seeded = [(0, 0, 0, 1), (1, NODE_ONE_FUNDS, 0, 0x31), (3, 0, 0, 1)];
+            balance_block(seq, prev.view().hash(), &seeded, 9)
         } else {
             linked_transfer_block(seq, prev.view().hash())
         };
@@ -1245,10 +1264,12 @@ fn a_switch_undoes_seed_points_as_identity() {
     // #103 replays the chain-config block #97 it drops; #104 is a clean
     // slot (Story 6.7 D8): node #4, seeded by #102 with 1 000, transfers
     // nothing to itself; #105 is any block.
+    // Each block is by the FR38 top of its parent (I-10); every seeded node
+    // here signs with the universal key (`balance_block`).
     let f103 = real_on(
         &direct,
         &w6_config_anchor_block(103, f102.view().hash()),
-        0,
+        top_of(&direct),
         1,
     );
     extend_active_head(&mut direct, &f103, 0);
@@ -1259,14 +1280,14 @@ fn a_switch_undoes_seed_points_as_identity() {
         &tx_block(104, f103.view().hash(), 0, |b| {
             b.add_node_transfer(&idle).ok().expect("add transfer");
         }),
-        0,
+        top_of(&direct),
         1,
     );
     extend_active_head(&mut direct, &f104, 0);
     let f105 = real_on(
         &direct,
         &w6_config_anchor_block(105, f104.view().hash()),
-        0,
+        top_of(&direct),
         1,
     );
     extend_active_head(&mut direct, &f105, 0);
@@ -1410,8 +1431,10 @@ fn a_young_chain_reclaims_a_fragment_below_its_tail() {
 }
 
 /// The window-anchored W6 prefix `#94..=#101` below a vote seed at #102:
-/// node-#0 self-transfers voting for node #0 at #94, #95, #98 and #99
-/// (clean, so #95 and #98 may be slots, Story 6.7 D8), the floor #96 (a
+/// node-#0 self-transfers voting for node #3 at #94, #95, #98 and #99
+/// (clean, so #95 and #98 may be slots, Story 6.7 D8; node #0 may not vote
+/// for itself, DEC-190, and the seed #102 re-seeds node #3's vote, so the
+/// unseeded nodes keep 0 and none of them is the top, I-10), the floor #96 (a
 /// balance block floor-seeding node #3, `max_node_id` given, whose drop
 /// the #102 balance block replays), the chain-config block #97 (the window
 /// tail at #102), node #3's forged-vote header `early` at #100, and #101
@@ -1419,14 +1442,14 @@ fn a_young_chain_reclaims_a_fragment_below_its_tail() {
 /// `a = 94`, so node #3's vote is seeded at its first entry at or after
 /// `a + H = 97`.
 fn vote_seed_prefix(max_node_id: u32) -> [Block; 8] {
-    // Node #0's votes name node #1, which the floor's watermark makes known:
+    // Node #0's votes name node #3, which the floor's watermark makes known:
     // node #0 may not vote for itself (DEC-190).
-    let p94 = tx_block(94, [0xAB; 32], 0, votes_for(94, 1, 1, 50));
-    let p95 = tx_block(95, p94.view().hash(), 0, votes_for(95, 1, 1, 51));
+    let p94 = tx_block(94, [0xAB; 32], 0, votes_for(94, 3, 1, 50));
+    let p95 = tx_block(95, p94.view().hash(), 0, votes_for(95, 3, 1, 51));
     let floor = balance_block(96, p95.view().hash(), &[(3, 0, 0, 0x33)], max_node_id);
     let cfg = w6_config_anchor_block(97, floor.view().hash());
-    let p98 = tx_block(98, cfg.view().hash(), 0, votes_for(98, 1, 1, 52));
-    let p99 = tx_block(99, p98.view().hash(), 0, votes_for(99, 1, 1, 53));
+    let p98 = tx_block(98, cfg.view().hash(), 0, votes_for(98, 3, 1, 52));
+    let p99 = tx_block(99, p98.view().hash(), 0, votes_for(99, 3, 1, 53));
     let early = headed(
         100,
         p99.view().hash(),
@@ -1462,7 +1485,8 @@ fn switch_across_a_vote_seed(now: u64) -> (W6Chain, [u8; 32]) {
             ReceiveBlockOutcome::AcceptedSilently
         );
     }
-    let cfg103 = real_on(&bc, &w6_config_anchor_block(103, f102.view().hash()), 0, 1);
+    let cfg103 = w6_config_anchor_block(103, f102.view().hash());
+    let cfg103 = real_on(&bc, &cfg103, top_of(&bc), 1);
     extend_active_head(&mut bc, &cfg103, now);
     (bc, f102.view().hash())
 }

@@ -8,14 +8,28 @@ use crate::api::chain_config::late_hold_length_of;
 /// A transaction block by `creator` on `prev` (the head of `g`) whose
 /// node-#0 transfers vote once for each of `targets`, worth its real value.
 fn votes_after(g: &SupportChain, prev: &Block, creator: u32, targets: &[u32], salt: u64) -> Block {
+    real_on(
+        g,
+        &votes_template(prev, targets, salt),
+        creator,
+        key_of(creator),
+    )
+}
+
+/// [`votes_after`] by the top of `g`'s creator order (I-10, Story 8.2).
+fn top_votes(g: &SupportChain, prev: &Block, targets: &[u32], salt: u64) -> Block {
+    by_top(g, &votes_template(prev, targets, salt))
+}
+
+/// The payload of [`votes_after`] under node #0's placeholder header.
+fn votes_template(prev: &Block, targets: &[u32], salt: u64) -> Block {
     let seq = prev.view().sequence() + 1;
     let targets = targets.to_vec();
-    let template = tx_block(seq, prev.view().hash(), 0, move |b| {
+    tx_block(seq, prev.view().hash(), 0, move |b| {
         for (i, &target) in targets.iter().enumerate() {
             votes_to(seq, target, 1, salt + 1000 * i as u64)(b);
         }
-    });
-    real_on(g, &template, creator, key_of(creator))
+    })
 }
 
 fn vote_of(bc: &SupportChain, node: u32) -> u32 {
@@ -86,9 +100,11 @@ fn the_evidence_resets_u_with_its_run_credit_and_the_undo_restores_it() {
 }
 
 /// AC5 / AC9 (DEC-337, DEC-346): the listed nodes, `u` included, get no
-/// credit at `e + 1 … e + L` (9–12) and one at `e + L + 1`; an unlisted
-/// node is credited throughout. A second node that took the same blocks
-/// agrees on every vote and hold.
+/// credit at `e + 1 … e + L` (9–12) and one at `e + L + 1`; the unlisted
+/// nodes 3 and 4 are credited throughout — each block's creator is the top
+/// of its parent (I-10, Story 8.2), which alternates between them, so the
+/// one that did not create it is the control. A second node that took the
+/// same blocks agrees on every vote and hold.
 #[test]
 fn the_listed_nodes_are_held_for_l_blocks_after_the_evidence() {
     let (mut g, mut l, _, _, e) = run_with_replay();
@@ -97,15 +113,19 @@ fn the_listed_nodes_are_held_for_l_blocks_after_the_evidence() {
     }
     let mut prev = e;
     for seq in 9..=13u32 {
-        let block = votes_after(&g, &prev, 3, &[1, 5, 4], u64::from(seq));
-        let control = vote_of(&g, 4);
+        let block = top_votes(&g, &prev, &[1, 5, 3, 4], u64::from(seq));
+        let unlisted = if block.view().creator() == 3 { 4 } else { 3 };
+        let control = vote_of(&g, unlisted);
         for node in [&mut g, &mut l] {
             assert_eq!(receive(node, &block), ReceiveBlockOutcome::AcceptedSilently);
         }
         let expected = if seq <= 12 { 0 } else { 1000 };
         assert_eq!(vote_of(&g, 1), expected, "u at {seq}");
         assert_eq!(vote_of(&g, 5), expected, "node 5 at {seq}");
-        assert!(vote_of(&g, 4) > control, "the unlisted node at {seq}");
+        assert!(
+            vote_of(&g, unlisted) > control,
+            "the unlisted node {unlisted} at {seq}"
+        );
         prev = block;
     }
     assert!(g.vote_engine == l.vote_engine);
@@ -123,7 +143,7 @@ fn undoing_the_exit_block_restores_the_hold() {
     }
     let mut blocks: std::vec::Vec<Block> = std::vec::Vec::new();
     for seq in 9..=12u32 {
-        let block = votes_after(&g, blocks.last().unwrap_or(&e), 3, &[5], u64::from(seq));
+        let block = top_votes(&g, blocks.last().unwrap_or(&e), &[5], u64::from(seq));
         assert_eq!(
             receive(&mut g, &block),
             ReceiveBlockOutcome::AcceptedSilently
@@ -165,17 +185,18 @@ fn a_rewind_across_the_exit_block_reproduces_the_live_engine() {
     for node in [&mut g, &mut l] {
         assert_eq!(receive(node, &e), ReceiveBlockOutcome::AcceptedSilently);
     }
-    // The proposer creates 9 and 10 itself: reset at 10, it ranks below the
-    // held nodes 0 and 1 (all at 0, lower ids), so its next late list names
-    // them.
+    // 9 (by the top) votes for the proposer, which then tops the order and
+    // creates 10 (I-10, Story 8.2): reset at 10, it ranks below the held
+    // nodes 0 and 1 (all at 0, lower ids), so its next late list names them.
     let mut prev = e;
-    for seq in 9..=10u32 {
-        let block = votes_after(&g, &prev, 2, &[4], u64::from(seq));
+    for (seq, target) in [(9u32, 2), (10, 4)] {
+        let block = top_votes(&g, &prev, &[target], u64::from(seq));
         for node in [&mut g, &mut l] {
             assert_eq!(receive(node, &block), ReceiveBlockOutcome::AcceptedSilently);
         }
         prev = block;
     }
+    assert_eq!(prev.view().creator(), 2, "precondition: the proposer at 10");
     let d2 = deviation_after(&g, &prev, 2, 90);
     assert_eq!(d2.view().sequence(), 11);
     for node in [&mut g, &mut l] {
@@ -245,7 +266,7 @@ fn the_exit_is_the_evidence_block_l_blocks_back() {
     let e_idx = g.active_chain_head_idx;
     let mut prev = e;
     for seq in 9..=12u32 {
-        let block = votes_after(&g, &prev, 3, &[4], u64::from(seq));
+        let block = top_votes(&g, &prev, &[4], u64::from(seq));
         assert_eq!(
             receive(&mut g, &block),
             ReceiveBlockOutcome::AcceptedSilently
