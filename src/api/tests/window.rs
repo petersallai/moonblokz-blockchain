@@ -61,7 +61,12 @@ pub(super) fn w6_balance_block(bc: Option<&W6Chain>, seq: u32, prev: [u8; 32]) -
 /// (FR49), node #0's balance for #102, #108, … (FR50) — and otherwise a
 /// [`w6_clean_block`], which also fills the clean slots `≡ 2 (mod 3)`.
 fn w6_extension(bc: &W6Chain, seq: u32, prev: [u8; 32]) -> Block {
-    match (seq - 100) % 6 {
+    w6_extension_at(100, bc, seq, prev)
+}
+
+/// [`w6_extension`] on a segment anchored at `base` instead of #100.
+fn w6_extension_at(base: u32, bc: &W6Chain, seq: u32, prev: [u8; 32]) -> Block {
+    match (seq - base) % 6 {
         0 => w6_config_anchor_block(seq, prev),
         2 => w6_balance_block(Some(bc), seq, prev),
         _ => w6_clean_block(seq, prev, 1),
@@ -75,28 +80,36 @@ fn w6_extension(bc: &W6Chain, seq: u32, prev: [u8; 32]) -> Block {
 /// ([`w6_extension`]); the others are plain transfers. Returns the node
 /// and the hash of each block, indexed by `seq - 100`.
 fn w6_ready_on_segment(last: u32) -> (W6Chain, [[u8; 32]; 8]) {
+    w6_ready_on_segment_at(100, last)
+}
+
+/// [`w6_ready_on_segment`] with the segment anchored at `base` instead of
+/// #100 (`base − 3 ..= last`, `last ≤ base + 7`); the hashes are indexed by
+/// `seq − base`. A `base ≡ 100 (mod 6)` keeps every residue mod `W` and `H`
+/// (Story 8.1's ceiling chain, DEC-436).
+fn w6_ready_on_segment_at(base: u32, last: u32) -> (W6Chain, [[u8; 32]; 8]) {
     let mut bc = new_w6_chain();
     let mut hashes = [[0u8; 32]; 8];
-    for below in w6_below() {
-        bc.tier1_admit(&below.view(), &below.view().hash(), 0)
+    let below = w6_below_under(base);
+    for block in &below {
+        bc.tier1_admit(&block.view(), &block.view().hash(), 0)
             .expect("the blocks below the window admitted");
     }
-    let below = w6_horizon_block();
-    let anchor = w6_config_anchor_block(100, below.view().hash());
+    let anchor = w6_config_anchor_block(base, below[2].view().hash());
     hashes[0] = anchor.view().hash();
     bc.tier1_admit(&anchor.view(), &hashes[0], 0)
         .expect("anchor admitted");
-    for seq in 101..=last {
-        // #106 drops the chain-config block #100, so it is its replay
-        // (FR49): the FR3 pass binds it (Story 6.14 AC9).
-        let prev = hashes[(seq - 101) as usize];
-        let blk = match seq {
-            102 => w6_balance_block(None, seq, prev),
-            106 => w6_config_anchor_block(seq, prev),
-            107 => w6_clean_block(seq, prev, 1),
+    for seq in base + 1..=last {
+        // `base + 6` drops the chain-config block at `base`, so it is its
+        // replay (FR49): the FR3 pass binds it (Story 6.14 AC9).
+        let prev = hashes[(seq - base - 1) as usize];
+        let blk = match seq - base {
+            2 => w6_balance_block(None, seq, prev),
+            6 => w6_config_anchor_block(seq, prev),
+            7 => w6_clean_block(seq, prev, 1),
             _ => linked_transfer_block(seq, prev),
         };
-        hashes[(seq - 100) as usize] = blk.view().hash();
+        hashes[(seq - base) as usize] = blk.view().hash();
         bc.tier1_admit(&blk.view(), &blk.view().hash(), 0)
             .expect("block admitted");
     }
@@ -1557,4 +1570,184 @@ fn a_tail_whose_outputs_are_all_at_most_the_fee_drops_without_a_carry_forward() 
             assert!(verdict.is_ok(), "{verdict:?}");
         }
     }
+}
+
+// ===================================================================
+// Story 8.1 — the FR53 sequence ceiling on a real Ready chain (DEC-436)
+// ===================================================================
+
+/// The anchor of the ceiling segment. `u32::MAX ≡ 3 (mod 6)`, so this is
+/// `≡ 4 ≡ 100 (mod 6)`: the segment and its extensions keep every residue
+/// mod `W = 6` and `H = 3` of the #100 segment (clean slots, replay
+/// positions), and the fifth extension past the nine-block join is
+/// `u32::MAX − 1`, the last sequence FR53 allows.
+const CEILING_BASE: u32 = u32::MAX - 11;
+
+/// A W6 node Ready on the window-anchored segment `CEILING_BASE − 3 ..=
+/// CEILING_BASE + 5`, then extended through `receive_block` (each with its
+/// FR48 replay, [`w6_extension_at`], and a tail drop) to the head `head`.
+/// Every step runs under the test build's overflow checks. `head` is at
+/// least `CEILING_BASE + 6`; returns the node and the head block.
+fn w6_extended_to(head: u32) -> (W6Chain, Block) {
+    let (mut bc, h) = w6_ready_on_segment_at(CEILING_BASE, CEILING_BASE + 5);
+    let mut prev = h[5];
+    let mut top = None;
+    for seq in CEILING_BASE + 6..=head {
+        let blk = w6_extension_at(CEILING_BASE, &bc, seq, prev);
+        extend_active_head(&mut bc, &blk, 0);
+        prev = blk.view().hash();
+        assert_eq!(bc.active_snake_chain_window(), Ok((seq - 5, seq)));
+        top = Some(blk);
+    }
+    (bc, top.expect("at least one extension"))
+}
+
+/// Node #0's self-transfer of nothing voting for node #1, anchored at
+/// `anchor` at `fee`: evaluable on the ceiling chain's post-state (node #0 is
+/// seeded and pays it), so whatever stops it below is the ceiling.
+fn ceiling_transfer(anchor: u32, fee: u32) -> NodeTransfer {
+    let signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("test key");
+    NodeTransfer::new_signed(1, anchor, 0, 0, 0, fee, 0, &signer)
+}
+
+/// Story 8.1 AC4 (DEC-436): the window-anchored join and its extensions reach
+/// `u32::MAX − 1` under the test build's overflow checks (the fixture asserts
+/// the window at every step). What runs near the ceiling: Tier 1 and the FR3
+/// pass over the join (`tier1_admit`, `drive_dominant_chain_acquisition`),
+/// and `receive_block`'s intake, forward extension and FR48 tail drop for the
+/// five extensions. Not reached: a chain switch, support evaluation, the
+/// evidence builder, the restart rebuild, orphan resolution — their stored
+/// `sequence + 1`s rest on the `insert_at` invariant (DEC-434), not on this
+/// run. The proposer's header is a block one below the ceiling at a head of
+/// `u32::MAX − 2` and none at `u32::MAX − 1` (AC2, DEC-433).
+#[test]
+fn the_ceiling_chain_reaches_the_last_sequence() {
+    let (below, below_head) = w6_extended_to(u32::MAX - 2);
+    let header = below
+        .post_deviation_header(u32::MAX - 2, below_head.view().hash())
+        .expect("a header one below the ceiling");
+    assert_eq!(header.sequence, u32::MAX - 1);
+
+    let (bc, head) = w6_extended_to(u32::MAX - 1);
+    assert!(bc.is_ready());
+    let head_idx = bc.active_chain_head_idx;
+    assert_eq!(
+        slot_of(&bc, u32::MAX - 1, &head.view().hash()),
+        Some(head_idx)
+    );
+    assert_eq!(
+        bc.active_snake_chain_window(),
+        Ok((u32::MAX - 6, u32::MAX - 1))
+    );
+    assert!(
+        bc.post_deviation_header(u32::MAX - 1, head.view().hash())
+            .is_none(),
+        "no header above the last sequence"
+    );
+}
+
+/// Story 8.1 AC4 — FR14 (`next_block`): the same evaluable transfer is
+/// accepted one block below the ceiling and rejected at it, where no block can
+/// ever include it.
+#[test]
+fn fr14_rejects_every_transaction_at_the_sequence_ceiling() {
+    for (head, expected) in [
+        (u32::MAX - 2, ReceiveTransactionOutcome::AcceptedToMempool),
+        (u32::MAX - 1, ReceiveTransactionOutcome::Rejected),
+    ] {
+        let (mut bc, _) = w6_extended_to(head);
+        let nt = ceiling_transfer(head, TEST_TRANSFER_FEE);
+        let tx = TransactionView::from_bytes(nt.as_bytes()).expect("a transaction");
+        assert_eq!(bc.receive_transaction(tx, 0).0, expected, "head {head}");
+    }
+}
+
+/// Story 8.1 AC4 — FR15 (`next_block` in `reevaluate_deferred`): a due pass
+/// promotes an evaluable Deferred entry one block below the ceiling and does
+/// not run at it, so the entry stays Deferred.
+#[test]
+fn fr15_judges_nothing_at_the_sequence_ceiling() {
+    for (head, judged) in [(u32::MAX - 2, true), (u32::MAX - 1, false)] {
+        let (mut bc, _) = w6_extended_to(head);
+        let nt = ceiling_transfer(head, TEST_TRANSFER_FEE);
+        let tx = TransactionView::from_bytes(nt.as_bytes()).expect("a transaction");
+        let fee = u64::from(TEST_TRANSFER_FEE);
+        assert!(matches!(
+            bc.mempool.try_add(tx, fee, true, false, false),
+            moonblokz_mempool::AddResult::Admitted
+        ));
+        bc.reevaluation_due = true;
+        bc.reevaluate_if_due();
+        // Promoted below (held, no longer Deferred); untouched at the ceiling.
+        assert_eq!(
+            bc.mempool.entry_count(),
+            1,
+            "head {head}: the entry is held"
+        );
+        assert_eq!(bc.mempool.deferred_from(0).is_none(), judged, "head {head}");
+        // The due flag is consumed either way: no repeated pass (no FR15
+        // busy loop at the ceiling).
+        assert!(!bc.reevaluation_due, "head {head}: flag consumed");
+    }
+}
+
+/// Story 8.1 AC4 — FR13 (`next_block` in `choose_redissemination`): a better
+/// candidate the head block left out is chosen one block below the ceiling,
+/// and nothing is chosen at it, where no next block exists to carry it.
+#[test]
+fn fr13_chooses_nothing_at_the_sequence_ceiling() {
+    for (head, chosen) in [(u32::MAX - 2, true), (u32::MAX - 1, false)] {
+        let (mut bc, block) = w6_extended_to(head);
+        // Twice the head block's fee per byte, anchored below it.
+        let fee = 2 * TEST_TRANSFER_FEE;
+        let nt = ceiling_transfer(head - 1, fee);
+        let tx = TransactionView::from_bytes(nt.as_bytes()).expect("a transaction");
+        assert!(matches!(
+            bc.mempool.try_add(tx, u64::from(fee), false, false, false),
+            moonblokz_mempool::AddResult::Admitted
+        ));
+        assert_eq!(
+            bc.choose_redissemination(&block.view()).is_some(),
+            chosen,
+            "head {head}"
+        );
+    }
+}
+
+/// Story 8.1 AC4 — FR53 (ii) at the real ceiling: a correctly linked and
+/// signed child of the head at `u32::MAX` is exact evidence, never stored,
+/// and changes nothing (the state equals an identical node that never saw it).
+#[test]
+fn a_linked_block_at_the_sequence_ceiling_is_refused_unstored() {
+    let (mut bc, head) = w6_extended_to(u32::MAX - 1);
+    let (twin, _) = w6_extended_to(u32::MAX - 1);
+    let before = slots_of(&bc.storage);
+    let child = w6_clean_block(u32::MAX, head.view().hash(), 1);
+    let (outcome, _) = bc.receive_block(child.view(), 0);
+    assert_eq!(
+        outcome,
+        ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
+    );
+    // The reason is the ceiling, not another Tier 1 rule.
+    assert_eq!(
+        tier1_gate(
+            &child.view(),
+            &bc.node_zero_public_key,
+            bc.enforceable_block_size_limit(),
+            bc.enforceable_max_utxo_outputs(),
+            bc.enforceable_active_chain_length(),
+            &bc.crypto,
+        ),
+        Err(Tier1Failure::SequenceCeiling)
+    );
+    assert!(slot_of(&bc, u32::MAX, &child.view().hash()).is_none());
+    assert!(slots_of(&bc.storage) == before, "no slot written");
+    assert!(bc.blocks == twin.blocks, "block table");
+    assert!(bc.chain_heads == twin.chain_heads, "chain_heads");
+    assert!(bc.node_info == twin.node_info, "node_info");
+    assert!(bc.vote_engine == twin.vote_engine, "votes");
+    assert_eq!(bc.active_chain_head_idx, twin.active_chain_head_idx);
+    assert_eq!(bc.snake_chain_tail_idx, twin.snake_chain_tail_idx);
+    assert_eq!(bc.active_branch_value, twin.active_branch_value);
+    assert_eq!(bc.circulating_currency, twin.circulating_currency);
 }

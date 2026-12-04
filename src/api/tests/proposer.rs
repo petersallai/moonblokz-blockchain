@@ -1508,3 +1508,23 @@ fn a_missing_block_above_the_parent_refuses_up_front() {
     assert_eq!(engine_votes(&l), before);
     assert_eq!(l.storage.reads.get() - reads, 1, "the header read only");
 }
+
+// ---- Story 8.1: the FR53 ceiling on the proposer's header ----
+
+/// Story 8.1 AC2 (DEC-403, DEC-433): the header on the proposer's own
+/// deviation branch takes FR53's next sequence — one below the ceiling at a
+/// tip of `u32::MAX − 2`, none at `u32::MAX − 1`, where the block it would
+/// head is one its own Tier 1 refuses.
+#[test]
+fn the_post_deviation_header_stops_below_the_sequence_ceiling() {
+    let (bc, _, b1) = ready_genesis(TEST_W);
+    let tip_hash = b1.view().hash();
+    let header = bc
+        .post_deviation_header(u32::MAX - 2, tip_hash)
+        .expect("a header below the ceiling");
+    assert_eq!(header.sequence, u32::MAX - 1);
+    assert!(
+        bc.post_deviation_header(u32::MAX - 1, tip_hash).is_none(),
+        "no header at the ceiling"
+    );
+}

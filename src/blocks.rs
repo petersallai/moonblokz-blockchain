@@ -404,11 +404,11 @@ pub(crate) enum BlockTableError {
     /// Inserting such an entry would make an *occupied* slot indistinguishable
     /// from an empty one: `get`/`find` would treat it as absent (data
     /// becomes unreadable) and a later `insert` could silently overwrite it
-    /// (data loss) — violating FR20's no-silent-collapse guarantee. FR53
-    /// ("rejects u32::MAX-based chain extension in MVP", architecture §6.2)
-    /// is expected to keep a real sequence from ever reaching `u32::MAX`
-    /// before it gets this far; `insert` still checks it at runtime because it
-    /// protects the table's empty-slot *representation*, not business logic.
+    /// (data loss) — violating FR20's no-silent-collapse guarantee. FR53 keeps
+    /// a real sequence from ever reaching `u32::MAX`: Tier 1 refuses such a
+    /// block (`SequenceCeiling`), and [`BlockTable::insert_at`]'s callers
+    /// exclude it; `insert` still checks it at runtime because it protects the
+    /// table's empty-slot *representation*, not business logic.
     /// (FR11 de-duplication, by contrast, is now the caller's job — a
     /// debug-only assertion, not a runtime `BlockTableError`.)
     ReservedSequence,
@@ -533,6 +533,14 @@ impl<const MAX_BLOCKS: usize, const AVAILABLE_UTXO_BYTES: usize>
     /// duplicate reaching here is a caller bug — asserted in debug, not
     /// re-checked in release (embedded thrift: the public `receive_block`
     /// path establishes the not-a-duplicate invariant exactly once).
+    ///
+    /// **The caller also keeps `entry.sequence` at most `u32::MAX − 1`**
+    /// (FR53, DEC-434), asserted in debug. Every production entry enters here,
+    /// from three sites that each exclude `u32::MAX`: `tier1_admit` (after
+    /// Tier 1's `SequenceCeiling`), genesis (sequences 0 and 1) and the
+    /// restart rebuild (which skips `NONE_REF`). So no entry's `sequence + 1`
+    /// overflows, and the code that relates a stored block to its child adds 1
+    /// unchecked.
     pub(crate) fn insert_at(&mut self, idx: u32, entry: BlockEntry<AVAILABLE_UTXO_BYTES>) {
         debug_assert!(
             entry.sequence != NONE_REF,

@@ -714,10 +714,16 @@ pub(super) fn restart(bc: TestChain) -> TestChain {
 /// it reaches the projection a node fed only the retained blocks does
 /// (AC12.6, [`the_horizon_holds_only_the_active_path`]).
 pub(super) fn w6_below() -> [Block; 3] {
-    let b97 = salted_linked_block(97, [0xAB; 32], 0);
-    let b98 = salted_linked_block(98, b97.view().hash(), 0);
-    let b99 = salted_linked_block(99, b98.view().hash(), 0);
-    [b97, b98, b99]
+    w6_below_under(100)
+}
+
+/// [`w6_below`] under a segment that starts at `base` instead of #100:
+/// `base − 3 ..= base − 1` (Story 8.1's ceiling chain, DEC-436).
+pub(super) fn w6_below_under(base: u32) -> [Block; 3] {
+    let lowest = salted_linked_block(base - 3, [0xAB; 32], 0);
+    let middle = salted_linked_block(base - 2, lowest.view().hash(), 0);
+    let top = salted_linked_block(base - 1, middle.view().hash(), 0);
+    [lowest, middle, top]
 }
 
 /// The top block below the window, #99 (see [`w6_below`]).
