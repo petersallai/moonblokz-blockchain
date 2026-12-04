@@ -240,10 +240,11 @@ fn next_slot<S: StorageTrait>(g: &Chain16<S>) -> (u32, [u8; 32]) {
     (h + 1, hash)
 }
 
-/// `template` as `creator`'s block with its real header on `g`, received by
-/// `g` (it must accept it silently).
-fn accept<S: StorageTrait>(g: &mut Chain16<S>, template: &Block, creator: u32) -> Block {
-    let block = real_on(g, template, creator, key_of(creator));
+/// `template` as the block of the FR38 top of `g` (the only node whose
+/// normal-form block extends its head, I-10, Story 8.2) with its real
+/// header, received by `g` (it must accept it silently).
+fn accept<S: StorageTrait>(g: &mut Chain16<S>, template: &Block) -> Block {
+    let block = by_top(g, template);
     assert_eq!(
         receive(g, &block),
         ReceiveBlockOutcome::AcceptedSilently,
@@ -265,56 +266,62 @@ fn owed<S: StorageTrait>(g: &Chain16<S>) -> TailObligation {
         .expect("the tail classifies")
 }
 
-/// The replay `g`'s next extension owes (FR49: the configuration, by node 3;
-/// FR50: every node's balance, by node #0, so one later replay preserves them
-/// all), or `None`.
+/// The replay `g`'s next extension owes (FR49: the configuration; FR50:
+/// every node's balance, so one later replay preserves them all), by the
+/// top, or `None`.
 fn owed_replay<S: StorageTrait>(g: &mut Chain16<S>) -> Option<Block> {
     let (s, prev) = next_slot(g);
-    let (template, creator) = match owed(g) {
+    let template = match owed(g) {
         TailObligation::None => return None,
         TailObligation::ChainConfig => {
             let w = g.active_chain_length().expect("configured");
-            (
-                chain_config_block_from(s, prev, &mut window_config_builder(w)),
-                3,
-            )
+            chain_config_block_from(s, prev, &mut window_config_builder(w))
         }
         TailObligation::SeedSource => {
             let nodes: Vec<u32> = (0..=g.node_info.max_known_node_id()).collect();
-            (balance_snapshot(g, s, prev, &nodes), 0)
+            balance_snapshot(g, s, prev, &nodes)
         }
         TailObligation::Utxo => panic!("no fixture block carries a UTXO output"),
     };
-    Some(accept(g, &template, creator))
+    Some(accept(g, &template))
 }
 
 /// The registered nodes whose blocks fill the free slots of every chain but
 /// the evidence variant's second one.
 const CREATORS: u32 = 5;
 
-/// The rotating creator of a free slot `s`: nodes `1..=creators`.
-fn creator_at(s: u32, creators: u32) -> u32 {
-    1 + s % creators
-}
-
-/// A node other than `creator` among `1..=creators`, the vote target of its
-/// block's node-#0 transfers (node #0 never votes for itself, DEC-190).
-fn target_for(creator: u32, creators: u32) -> u32 {
-    creator % creators + 1
+/// The vote target of the next block's node-#0 transfers: of `1..=creators`
+/// but the next block's creator (`g`'s top), the one whose last block on
+/// `g`'s active chain is the oldest (never created first, ties by lower id).
+/// Never node #0, which never votes for itself (DEC-190). The credit makes
+/// it the top of the following block, so the creators rotate over
+/// `1..=creators` (I-10, Story 8.2); a replay carries no credit and its
+/// successor's creator is whoever then leads.
+fn next_target<S: StorageTrait>(g: &Chain16<S>, creators: u32) -> u32 {
+    let top = g.vote_engine.top_creator().expect("a top");
+    let (head, _) = head_of(g);
+    let last = |n: u32| {
+        (0..=head).rev().find(|&s| {
+            g.ancestor_at(g.active_chain_head_idx, s)
+                .ok()
+                .flatten()
+                .and_then(|idx| g.header_votes_at(idx))
+                .is_some_and(|(creator, _, _)| creator == n)
+        })
+    };
+    (1..=creators)
+        .filter(|&n| n != top)
+        .min_by_key(|&n| (last(n), n))
+        .expect("another node")
 }
 
 /// A free slot's block: one node-#0 vote for another node (the
 /// `normal_votes` shape).
 fn filler<S: StorageTrait>(g: &mut Chain16<S>, creators: u32) -> Block {
     let (s, prev) = next_slot(g);
-    let creator = creator_at(s, creators);
-    let template = tx_block(
-        s,
-        prev,
-        0,
-        votes_for(s, target_for(creator, creators), 1, 100 * u64::from(s)),
-    );
-    accept(g, &template, creator)
+    let target = next_target(g, creators);
+    let template = tx_block(s, prev, 0, votes_for(s, target, 1, 100 * u64::from(s)));
+    accept(g, &template)
 }
 
 /// The owed replay, or a filler.
@@ -353,7 +360,7 @@ fn block_of<S: StorageTrait>(g: &mut Chain16<S>, txs: &[&NodeTransfer]) -> Block
             b.add_node_transfer(nt).ok().expect("the transfer fits");
         }
     });
-    accept(g, &template, creator_at(s, CREATORS))
+    accept(g, &template)
 }
 
 /// The DEC-349 scan series on `g`'s head: per `(n, depth)`, the owed replays
@@ -374,7 +381,7 @@ fn scan_series<S: StorageTrait>(
             inputs.marked_block(phase, &replay, &what, BLOCK_SILENT);
         }
         let (s, _) = next_slot(g);
-        let target = target_for(creator_at(s, CREATORS), CREATORS);
+        let target = next_target(g, CREATORS);
         let txs = transfers(s, n, depth, target, amounts);
         let before = counted(&crate::approval::test_seams::DUPLICATE_SCAN_READS);
         let block = block_of(g, &txs.iter().collect::<Vec<_>>());
@@ -666,7 +673,7 @@ fn approval_chain(
         }
         b.add_node_transfer(&funding).ok().expect("add funding");
     });
-    blocks.push(accept(&mut g, &regs, 0));
+    blocks.push(accept(&mut g, &regs));
     // Further registrations in a block of their own (seven do not fit one
     // block under `bls-min-pk`), off the FR48 clean slots `s ≡ H − 1 (mod H)`.
     if creators > CREATORS {
@@ -682,7 +689,7 @@ fn approval_chain(
                     .expect("add registration");
             }
         });
-        blocks.push(accept(&mut g, &regs, creator_at(s, CREATORS)));
+        blocks.push(accept(&mut g, &regs));
     }
     // The deviation needs two free slots in a row (`d` and its evidence).
     let p = loop {
