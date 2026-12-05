@@ -83,6 +83,20 @@ fn fits_class(builder: &BlockBuilder, tx: &TransactionView<'_>) -> bool {
     })
 }
 
+/// The block [`Blockchain::create_block`] signs into: a header-only block,
+/// out of line so it is built in the caller's slot — the one block-sized
+/// value the creation path holds (`assemble` writes the signed block over it,
+/// `build_signed_into`; the admission reads it in place).
+#[inline(never)]
+fn unbuilt_block() -> Block {
+    let mut header = [0u8; HEADER_SIZE];
+    header[0] = SUPPORTED_VERSION;
+    match Block::from_bytes(&header) {
+        Ok(block) => block,
+        Err(_) => unreachable!("a version-1 header is a valid block"),
+    }
+}
+
 impl<
     Crypto: CryptoTrait,
     Storage: StorageTrait,
@@ -293,7 +307,8 @@ impl<
     #[inline(never)]
     pub(super) fn create_block(&mut self, now: u64) -> Result<CreatedBlock, Creation> {
         let (head, s) = self.creation_gate().ok_or(Creation::Open)?;
-        let block = self.assemble(head, s, now)?;
+        let mut block = unbuilt_block();
+        self.assemble(head, s, now, &mut block)?;
         let view = block.view();
         let hash = view.hash();
         match self.admit_created(&view, &hash) {
@@ -324,10 +339,10 @@ impl<
     /// signatures, DEC-374, and a verification sets it). (1)–(5) skip; a
     /// failing (6) is marked Deferred (DEC-382). Every applied transaction
     /// is then inverted, newest first, so the state is as before the fill.
-    /// The block is signed only when trigger (a) or (b) holds; it never has
-    /// no transaction (deferred-work 49).
+    /// The block is signed into `out` only when trigger (a) or (b) holds; it
+    /// never has no transaction (deferred-work 49).
     #[inline(never)]
-    fn assemble(&mut self, head: u32, s: u32, now: u64) -> Result<Block, Creation> {
+    fn assemble(&mut self, head: u32, s: u32, now: u64, out: &mut Block) -> Result<(), Creation> {
         let local = self.local_node_id;
         let (Some(head_hash), Some(w), Some((percent, interval, reward))) = (
             self.blocks.get(head).map(|entry| *entry.hash()),
@@ -428,7 +443,7 @@ impl<
             return Err(Creation::FillShort);
         }
         builder
-            .build_signed(&self.crypto)
+            .build_signed_into(&self.crypto, out)
             .map_err(|_| Creation::Refused)
     }
 }
