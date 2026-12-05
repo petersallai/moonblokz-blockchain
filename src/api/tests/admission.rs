@@ -10,7 +10,7 @@ fn tier1_admit_inserts_at_stored() {
     let mut bc = new_test_chain();
     let block = node_transfer_block(5, 3, 4, 7);
     let idx = bc
-        .tier1_admit(&block.view(), &block.view().hash(), 1_000)
+        .tier1_admit(&block.view(), &block.view().hash())
         .expect("well-formed block is admitted");
     assert_eq!(bc.blocks.len(), 1);
     assert_eq!(
@@ -28,7 +28,7 @@ fn tier1_admit_rejects_and_does_not_store() {
     let mut bc = new_test_chain();
     // initializer == vote == 7 → FR6 self-vote.
     let block = node_transfer_block(5, 7, 4, 7);
-    let result = bc.tier1_admit(&block.view(), &block.view().hash(), 1_000);
+    let result = bc.tier1_admit(&block.view(), &block.view().hash());
     assert_eq!(result, Err(AdmitError::Rejected(Tier1Failure::SelfVote)));
     assert_eq!(bc.blocks.len(), 0, "a rejected block must not be stored");
 }
@@ -109,7 +109,7 @@ fn on_tick_emits_parent_recovery_request() {
             assert_eq!(req.missing_parent_hash(), &[0u8; 32]);
             assert_eq!(req.claimed_parent_sequence(), 4, "tail.sequence - 1");
         }
-        TickOutcome::Idle => panic!("a Stored head past its retry window must emit"),
+        other => panic!("a Stored head past its retry window must emit: {other:?}"),
     }
     assert!(
         matches!(next, NextCall::At(_)),
@@ -187,9 +187,7 @@ fn receive_block_extend_advances_head() {
         TickOutcome::SendParentRecoveryRequest(req) => {
             assert_eq!(req.claimed_parent_sequence(), 4);
         }
-        TickOutcome::Idle => {
-            panic!("the advanced Stored head must still request its tail parent")
-        }
+        other => panic!("the advanced Stored head must still request its tail parent: {other:?}"),
     }
 }
 
@@ -399,7 +397,7 @@ fn single_genesis_guard_rejects_second_seq0() {
     // the gate's checks (the proof of possession among them) running at all.
     let bare = node_transfer_block(0, 7, 0, 7);
     assert_eq!(
-        bc.tier1_admit(&bare.view(), &bare.view().hash(), 300),
+        bc.tier1_admit(&bare.view(), &bare.view().hash()),
         Err(AdmitError::Rejected(Tier1Failure::DuplicateGenesis))
     );
 }
@@ -420,7 +418,7 @@ fn a_sequence_zero_block_with_a_non_zero_previous_hash_is_refused() {
     assert_eq!(bc.blocks.len(), 0, "nothing is stored");
     assert_eq!(bc.current_active_head(), None, "nothing is anchored");
     assert_eq!(
-        bc.tier1_admit(&block.view(), &block.view().hash(), 100),
+        bc.tier1_admit(&block.view(), &block.view().hash()),
         Err(AdmitError::Rejected(Tier1Failure::GenesisShape))
     );
 }
@@ -439,7 +437,7 @@ fn a_forged_block_zero_cannot_take_the_anchor() {
     let transfer = NodeTransfer::new_signed(0, 0, 0, 0, u64::MAX, 0, 0, &forger);
     let forged = block_zero_from(&registration, &transfer, [0u8; 32], &forger);
     assert_eq!(
-        bc.tier1_admit(&forged.view(), &forged.view().hash(), 100),
+        bc.tier1_admit(&forged.view(), &forged.view().hash()),
         Err(AdmitError::Rejected(Tier1Failure::CreatorSignatureInvalid))
     );
     assert_eq!(bc.blocks.len(), 0, "the forgery is not stored");
@@ -580,11 +578,11 @@ fn fr6_registration_at_the_node_cap_is_evidence_in_the_pass() {
     let mut bc = new_test_chain();
     let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
     let anchor = balance_block(100, cfg_hash, &[(1, 500, 10, 0x31)], TEST_MAX_NODES - 1);
-    bc.tier1_admit(&anchor.view(), &anchor.view().hash(), 0)
+    bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     let reg = registration_block(101, anchor.view().hash(), 1, TEST_MAX_NODES, 0x43);
     let ri = bc
-        .tier1_admit(&reg.view(), &reg.view().hash(), 0)
+        .tier1_admit(&reg.view(), &reg.view().hash())
         .expect("registration admitted");
     assert_eq!(
         bc.run_processing_pass(ri).map(|_| ()),
@@ -603,11 +601,11 @@ fn fr6_registration_just_below_the_node_cap_registers() {
     let mut bc = new_test_chain();
     let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
     let anchor = balance_block(100, cfg_hash, &[(1, 500, 10, 0x31)], TEST_MAX_NODES - 2);
-    bc.tier1_admit(&anchor.view(), &anchor.view().hash(), 0)
+    bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     let reg = registration_block(101, anchor.view().hash(), 1, TEST_MAX_NODES - 1, 0x43);
     let ri = bc
-        .tier1_admit(&reg.view(), &reg.view().hash(), 0)
+        .tier1_admit(&reg.view(), &reg.view().hash())
         .expect("registration admitted");
     assert!(bc.run_processing_pass(ri).is_ok());
     assert!(bc.node_info.is_seeded(TEST_MAX_NODES - 1));
@@ -622,7 +620,7 @@ fn fr6_balance_block_at_the_node_cap_is_evidence() {
     let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
     let over = balance_block(100, cfg_hash, &[(1, 500, 10, 0x31)], TEST_MAX_NODES);
     let oi = bc
-        .tier1_admit(&over.view(), &over.view().hash(), 0)
+        .tier1_admit(&over.view(), &over.view().hash())
         .expect("admitted");
     // The over-cap block is the floor of this window-anchored candidate: it
     // is condemned before it can seed the watermark.
@@ -638,7 +636,7 @@ fn fr6_balance_block_at_the_node_cap_is_evidence() {
     let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
     let at_limit = balance_block(100, cfg_hash, &[(1, 500, 10, 0x31)], TEST_MAX_NODES - 1);
     let ai = bc
-        .tier1_admit(&at_limit.view(), &at_limit.view().hash(), 0)
+        .tier1_admit(&at_limit.view(), &at_limit.view().hash())
         .expect("admitted");
     assert!(bc.run_processing_pass(ai).is_ok());
 }

@@ -131,7 +131,7 @@ fn fr2_without_a_configuration_no_segment_qualifies() {
     for seq in 100..=105 {
         let blk = linked_transfer_block(seq, prev);
         prev = blk.view().hash();
-        bc.tier1_admit(&blk.view(), &blk.view().hash(), 0)
+        bc.tier1_admit(&blk.view(), &blk.view().hash())
             .expect("a transfer block is admitted");
     }
     assert!(bc.chain_config.active_configuration().is_none());
@@ -141,7 +141,7 @@ fn fr2_without_a_configuration_no_segment_qualifies() {
     );
 
     let genesis = genesis_zero_block(1_007);
-    bc.tier1_admit(&genesis.view(), &genesis.view().hash(), 0)
+    bc.tier1_admit(&genesis.view(), &genesis.view().hash())
         .expect("the genesis is admitted");
     assert!(
         bc.evaluate_stopping_condition().is_none(),
@@ -150,7 +150,7 @@ fn fr2_without_a_configuration_no_segment_qualifies() {
 
     let cfg = w6_config_anchor_block(1, genesis.view().hash());
     let cfg_idx = bc
-        .tier1_admit(&cfg.view(), &cfg.view().hash(), 0)
+        .tier1_admit(&cfg.view(), &cfg.view().hash())
         .expect("block #1 is admitted");
     assert_eq!(bc.active_chain_length(), Some(W6));
     assert_eq!(
@@ -325,11 +325,11 @@ fn fr2_active_length_triggers_at_w() {
 fn fr2_selection_highest_sequence_then_lowest_hash() {
     let mut bc = new_test_chain();
     let g = genesis_zero_block(1_007);
-    bc.tier1_admit(&g.view(), &g.view().hash(), 0)
+    bc.tier1_admit(&g.view(), &g.view().hash())
         .expect("genesis admitted");
     // Block #1 names the configuration both branches inherit (Story 5.13).
     let cfg = chain_config_anchor_block(1, g.view().hash());
-    bc.tier1_admit(&cfg.view(), &cfg.view().hash(), 0)
+    bc.tier1_admit(&cfg.view(), &cfg.view().hash())
         .expect("config admitted");
     let gh = cfg.view().hash();
     // Two distinct seq-2 children of block #1 (a fork) → both
@@ -337,10 +337,10 @@ fn fr2_selection_highest_sequence_then_lowest_hash() {
     let a = salted_linked_block(2, gh, 3);
     let b = salted_linked_block(2, gh, 4);
     let a_idx = bc
-        .tier1_admit(&a.view(), &a.view().hash(), 0)
+        .tier1_admit(&a.view(), &a.view().hash())
         .expect("A admitted");
     let b_idx = bc
-        .tier1_admit(&b.view(), &b.view().hash(), 0)
+        .tier1_admit(&b.view(), &b.view().hash())
         .expect("B admitted");
     let a_hash = a.view().hash();
     let b_hash = b.view().hash();
@@ -353,7 +353,7 @@ fn fr2_selection_highest_sequence_then_lowest_hash() {
     // Extend branch A to seq 3 → the higher sequence now outranks the tie.
     let c = salted_linked_block(3, a_hash, 3);
     let c_idx = bc
-        .tier1_admit(&c.view(), &c.view().hash(), 0)
+        .tier1_admit(&c.view(), &c.view().hash())
         .expect("C admitted");
     assert_eq!(
         bc.evaluate_stopping_condition(),
@@ -367,13 +367,13 @@ fn fr2_selection_highest_sequence_then_lowest_hash() {
 /// hash (the block-table index differs by order, the chosen tip does not).
 #[test]
 fn fr2_selection_is_order_independent() {
-    fn winner_hash(order: &[u32; 2], now: u64) -> [u8; 32] {
+    fn winner_hash(order: &[u32; 2]) -> [u8; 32] {
         let mut bc = new_test_chain();
         let g = genesis_zero_block(1_007);
-        bc.tier1_admit(&g.view(), &g.view().hash(), now)
+        bc.tier1_admit(&g.view(), &g.view().hash())
             .expect("genesis");
         let cfg = chain_config_anchor_block(1, g.view().hash());
-        bc.tier1_admit(&cfg.view(), &cfg.view().hash(), now)
+        bc.tier1_admit(&cfg.view(), &cfg.view().hash())
             .expect("config");
         let gh = cfg.view().hash();
         let blocks = [
@@ -381,7 +381,7 @@ fn fr2_selection_is_order_independent() {
             salted_linked_block(2, gh, order[1]),
         ];
         for blk in &blocks {
-            bc.tier1_admit(&blk.view(), &blk.view().hash(), now)
+            bc.tier1_admit(&blk.view(), &blk.view().hash())
                 .expect("child admitted");
         }
         let win = bc
@@ -391,8 +391,8 @@ fn fr2_selection_is_order_independent() {
     }
     // Order- AND now-independent (FR63/NFR5): the evaluator reads no clock/PRNG.
     assert_eq!(
-        winner_hash(&[3, 4], 1_000),
-        winner_hash(&[4, 3], 9_999_999),
+        winner_hash(&[3, 4]),
+        winner_hash(&[4, 3]),
         "same winning tip regardless of admission order or wall-clock base"
     );
 }
@@ -406,7 +406,7 @@ fn fr2_anchored_genesis_does_not_preempt_higher_branch() {
     let mut bc = new_w6_chain();
     // Anchored genesis (a short genesis-anchored candidate).
     let g = genesis_zero_block(1_007);
-    bc.tier1_admit(&g.view(), &g.view().hash(), 0)
+    bc.tier1_admit(&g.view(), &g.view().hash())
         .expect("genesis admitted");
     assert_eq!(
         bc.current_active_head(),
@@ -416,17 +416,17 @@ fn fr2_anchored_genesis_does_not_preempt_higher_branch() {
     // Block #1 names the configuration, so the genesis branch is itself a
     // qualifying candidate (Story 5.13) — the one that must not win.
     let cfg = w6_config_anchor_block(1, g.view().hash());
-    bc.tier1_admit(&cfg.view(), &cfg.view().hash(), 0)
+    bc.tier1_admit(&cfg.view(), &cfg.view().hash())
         .expect("config admitted");
     // A separate non-genesis branch of length W + H = 9 (#97 → tip 105),
     // its window tail #100 naming the same configuration.
     let below = w6_horizon_block();
     for block in &w6_below() {
-        bc.tier1_admit(&block.view(), &block.view().hash(), 0)
+        bc.tier1_admit(&block.view(), &block.view().hash())
             .expect("the blocks below the window admitted");
     }
     let tail = w6_config_anchor_block(100, below.view().hash());
-    bc.tier1_admit(&tail.view(), &tail.view().hash(), 0)
+    bc.tier1_admit(&tail.view(), &tail.view().hash())
         .expect("tail admitted");
     let mut prev = tail.view().hash();
     let mut tip_idx = 0;
@@ -434,7 +434,7 @@ fn fr2_anchored_genesis_does_not_preempt_higher_branch() {
         let blk = linked_transfer_block(seq, prev);
         prev = blk.view().hash();
         tip_idx = bc
-            .tier1_admit(&blk.view(), &blk.view().hash(), 0)
+            .tier1_admit(&blk.view(), &blk.view().hash())
             .expect("child admitted");
     }
     // Highest tip sequence (105) wins over the anchored genesis (seq 0).
@@ -452,13 +452,13 @@ fn fr2_anchored_genesis_does_not_preempt_higher_branch() {
 fn fr2_genesis_anchored_multiblock_below_w_qualifies() {
     let mut bc = new_test_chain(); // W = 16
     let g = genesis_zero_block(1_007);
-    bc.tier1_admit(&g.view(), &g.view().hash(), 0)
+    bc.tier1_admit(&g.view(), &g.view().hash())
         .expect("genesis admitted");
     // Block #1, carrying the configuration (Story 5.13) → a 2-block
     // genesis-anchored segment (< W).
     let c = chain_config_anchor_block(1, g.view().hash());
     let c_idx = bc
-        .tier1_admit(&c.view(), &c.view().hash(), 0)
+        .tier1_admit(&c.view(), &c.view().hash())
         .expect("child admitted");
     assert_eq!(
         bc.evaluate_stopping_condition(),
@@ -481,7 +481,7 @@ fn fr3_derives_balance_block_seed_and_watermark() {
     let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
     let anchor = balance_block(100, cfg_hash, &[(1, 500, 10, 0x31), (2, 300, 20, 0x32)], 2);
     let ai = bc
-        .tier1_admit(&anchor.view(), &anchor.view().hash(), 0)
+        .tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("balance anchor admitted");
 
     bc.run_processing_pass(ai).expect("pass succeeds");
@@ -518,13 +518,13 @@ fn fr3_derives_registration_and_watermark() {
     // respect to everything below — see `chain_config_anchor_block`.
     let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
     let anchor = balance_block(100, cfg_hash, &[(1, 1_000, 0, 0x31)], 1);
-    bc.tier1_admit(&anchor.view(), &anchor.view().hash(), 0)
+    bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     // FR6 registration monotonicity: `new_node_id` must be the pre-block
     // watermark + 1 (watermark is 1 from the balance block's max_node_id → 2).
     let reg = registration_block(101, anchor.view().hash(), 1, 2, 0x45);
     let ri = bc
-        .tier1_admit(&reg.view(), &reg.view().hash(), 0)
+        .tier1_admit(&reg.view(), &reg.view().hash())
         .expect("registration admitted");
 
     bc.run_processing_pass(ri).expect("pass succeeds");
@@ -556,13 +556,13 @@ fn fr3_derives_node_transfer_between_seeded_nodes() {
     // respect to everything below — see `chain_config_anchor_block`.
     let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
     let anchor = balance_block(100, cfg_hash, &[(1, 500, 0, 0x31), (2, 300, 0, 0x32)], 2);
-    bc.tier1_admit(&anchor.view(), &anchor.view().hash(), 0)
+    bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     // vote 0 — the permanent node-#0 vote-target exception (FR37/FR54), so the
     // FR6 vote-target check passes without seeding a dedicated target node.
     let tx = transfer_block(101, anchor.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 0);
     let ti = bc
-        .tier1_admit(&tx.view(), &tx.view().hash(), 0)
+        .tier1_admit(&tx.view(), &tx.view().hash())
         .expect("transfer admitted");
 
     bc.run_processing_pass(ti).expect("pass succeeds");
@@ -587,7 +587,7 @@ fn fr3_preseed_zone_auto_accepts() {
     // A transfer from node 7 to node 9, neither ever seeded.
     let anchor = chained_node_transfer_block(100, cfg_hash, 3, 99, 7);
     let ai = bc
-        .tier1_admit(&anchor.view(), &anchor.view().hash(), 0)
+        .tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
 
     bc.run_processing_pass(ai)
@@ -606,13 +606,13 @@ fn fr3_preseed_zone_auto_accepts() {
 fn fr3_genesis_anchored_watermark_zero() {
     let mut bc = new_test_chain();
     let g = genesis_zero_block(1_037);
-    bc.tier1_admit(&g.view(), &g.view().hash(), 0)
+    bc.tier1_admit(&g.view(), &g.view().hash())
         .expect("genesis admitted");
     // FR8 (Story 5.9, AC3): block #1 carries the chain-config. It contributes
     // no balance block, so the watermark this test measures is untouched.
     let ci = {
         let cfg = chain_config_anchor_block(1, g.view().hash());
-        bc.tier1_admit(&cfg.view(), &cfg.view().hash(), 0)
+        bc.tier1_admit(&cfg.view(), &cfg.view().hash())
             .expect("chain-config block admitted")
     };
 
@@ -640,16 +640,16 @@ fn fr3_backward_mark_follows_selected_branch_only() {
         &[(1, 1000, 0, 0x31), (2, 0, 0, 0x32), (3, 0, 0, 0x33)],
         3,
     );
-    bc.tier1_admit(&anchor.view(), &anchor.view().hash(), 0)
+    bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     let ah = anchor.view().hash();
     let left = transfer_block(101, ah, 1, 2, 100, TEST_TRANSFER_FEE, 0); // 1 → 2 (vote node #0)
     let right = transfer_block(101, ah, 1, 3, 200, TEST_TRANSFER_FEE, 0); // 1 → 3 (sibling; vote node #0)
     let li = bc
-        .tier1_admit(&left.view(), &left.view().hash(), 0)
+        .tier1_admit(&left.view(), &left.view().hash())
         .expect("left admitted");
     let _ri = bc
-        .tier1_admit(&right.view(), &right.view().hash(), 0)
+        .tier1_admit(&right.view(), &right.view().hash())
         .expect("right admitted");
 
     bc.run_processing_pass(li).expect("pass over left tip");
@@ -673,11 +673,11 @@ fn fr3_not_resumable_clean_reentry() {
     // respect to everything below — see `chain_config_anchor_block`.
     let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
     let anchor = balance_block(100, cfg_hash, &[(1, 500, 10, 0x31)], 1);
-    bc.tier1_admit(&anchor.view(), &anchor.view().hash(), 0)
+    bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     let tx = transfer_block(101, anchor.view().hash(), 1, 1, 0, TEST_TRANSFER_FEE, 0);
     let ti = bc
-        .tier1_admit(&tx.view(), &tx.view().hash(), 0)
+        .tier1_admit(&tx.view(), &tx.view().hash())
         .expect("tx admitted");
 
     bc.run_processing_pass(ti).expect("first pass");
@@ -697,12 +697,13 @@ fn fr3_not_resumable_clean_reentry() {
     );
 }
 
-/// AC8 — the derived projection is `now`-independent and reproducible: the
-/// same candidate admitted under two different `now` bases yields a
-/// byte-identical projection.
+/// AC8 — the derived projection is reproducible: the same candidate yields a
+/// byte-identical projection. It is clock-independent by construction: Tier 1
+/// admission takes no `now` since Story 8.3 removed the head arrival stamp,
+/// its last clock input (DEC-444).
 #[test]
 fn fr3_projection_is_clock_independent_and_reproducible() {
-    fn run(now_base: u64) -> (u64, u64, u32, u32) {
+    fn run() -> (u64, u64, u32, u32) {
         let mut bc = new_test_chain();
         // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
         // block in scope, so the segment is anchored by one. Inert with
@@ -710,11 +711,11 @@ fn fr3_projection_is_clock_independent_and_reproducible() {
         let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
         let anchor = balance_block(100, cfg_hash, &[(1, 500, 0, 0x31), (2, 300, 0, 0x32)], 2);
         let _ai = bc
-            .tier1_admit(&anchor.view(), &anchor.view().hash(), now_base)
+            .tier1_admit(&anchor.view(), &anchor.view().hash())
             .expect("anchor admitted");
         let tx = transfer_block(101, anchor.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 0);
         let ti = bc
-            .tier1_admit(&tx.view(), &tx.view().hash(), now_base + 5_000)
+            .tier1_admit(&tx.view(), &tx.view().hash())
             .expect("tx admitted");
         bc.run_processing_pass(ti).expect("pass");
         (
@@ -724,7 +725,7 @@ fn fr3_projection_is_clock_independent_and_reproducible() {
             bc.node_info.max_known_node_id(),
         )
     }
-    assert_eq!(run(0), run(1_000_000), "projection independent of `now`");
+    assert_eq!(run(), run(), "projection reproducible");
 }
 
 /// AC9 (Story 5.4) — the FR4 Ready transition + FR9 Tier-3 Active-promotion
@@ -852,22 +853,22 @@ fn fr5_deletes_offender_subtree_and_spares_sibling() {
     let mut bc = new_test_chain();
     let genesis = genesis_zero_block(1_000);
     let gi = bc
-        .tier1_admit(&genesis.view(), &genesis.view().hash(), 0)
+        .tier1_admit(&genesis.view(), &genesis.view().hash())
         .expect("genesis admitted");
     // Offending branch: genesis ← b1 ← b2.
     let b1 = transfer_block(1, genesis.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 0);
     let bi1 = bc
-        .tier1_admit(&b1.view(), &b1.view().hash(), 0)
+        .tier1_admit(&b1.view(), &b1.view().hash())
         .expect("b1 admitted");
     let b2 = transfer_block(2, b1.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 0);
     let bi2 = bc
-        .tier1_admit(&b2.view(), &b2.view().hash(), 0)
+        .tier1_admit(&b2.view(), &b2.view().hash())
         .expect("b2 admitted");
     // Sibling branch forking at the genesis (a different amount → a distinct
     // hash, so it is a genuine second child, not an FR11 duplicate).
     let c1 = transfer_block(1, genesis.view().hash(), 1, 2, 200, TEST_TRANSFER_FEE, 0);
     let ci1 = bc
-        .tier1_admit(&c1.view(), &c1.view().hash(), 0)
+        .tier1_admit(&c1.view(), &c1.view().hash())
         .expect("c1 admitted");
     assert_eq!(bc.blocks.len(), 4);
 
@@ -914,15 +915,15 @@ fn fr5_non_invalid_error_deletes_only_the_candidate_head() {
     fn run(err: ProcessingError) -> (usize, bool, bool) {
         let mut bc = new_test_chain();
         let genesis = genesis_zero_block(1_000);
-        bc.tier1_admit(&genesis.view(), &genesis.view().hash(), 0)
+        bc.tier1_admit(&genesis.view(), &genesis.view().hash())
             .expect("genesis admitted");
         let b1 = transfer_block(1, genesis.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 0);
         let bi1 = bc
-            .tier1_admit(&b1.view(), &b1.view().hash(), 0)
+            .tier1_admit(&b1.view(), &b1.view().hash())
             .expect("b1 admitted");
         let b2 = transfer_block(2, b1.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 0);
         let bi2 = bc
-            .tier1_admit(&b2.view(), &b2.view().hash(), 0)
+            .tier1_admit(&b2.view(), &b2.view().hash())
             .expect("b2 admitted");
         bc.set_lifecycle_phase(LifecyclePhase::Processing);
         bc.recover_from_failed_pass(err, bi2);
@@ -970,14 +971,14 @@ fn fr5_degenerate_target_still_rolls_back_and_reverts() {
     // respect to everything below — see `chain_config_anchor_block`.
     let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
     let anchor = balance_block(100, cfg_hash, &[(1, 500, 10, 0x31), (2, 300, 20, 0x32)], 5);
-    bc.tier1_admit(&anchor.view(), &anchor.view().hash(), 0)
+    bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     let tx = transfer_block(101, anchor.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 0);
-    bc.tier1_admit(&tx.view(), &tx.view().hash(), 0)
+    bc.tier1_admit(&tx.view(), &tx.view().hash())
         .expect("tx admitted");
     let reg = registration_block(102, tx.view().hash(), 1, 3, 0x43);
     let ri = bc
-        .tier1_admit(&reg.view(), &reg.view().hash(), 0)
+        .tier1_admit(&reg.view(), &reg.view().hash())
         .expect("registration admitted");
 
     // Dirty the working set for real, so the rollback has something to undo.
@@ -1029,15 +1030,15 @@ fn fr5_working_set_is_clean_after_recovery() {
     // → out-of-sequence registration (id 3, expected 6).
     let anchor = balance_block(100, cfg_hash, &[(1, 500, 10, 0x31), (2, 300, 20, 0x32)], 5);
     let ai = bc
-        .tier1_admit(&anchor.view(), &anchor.view().hash(), 0)
+        .tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     let tx = transfer_block(101, anchor.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 0);
     let ti = bc
-        .tier1_admit(&tx.view(), &tx.view().hash(), 0)
+        .tier1_admit(&tx.view(), &tx.view().hash())
         .expect("tx admitted");
     let reg = registration_block(102, tx.view().hash(), 1, 3, 0x43);
     let ri = bc
-        .tier1_admit(&reg.view(), &reg.view().hash(), 0)
+        .tier1_admit(&reg.view(), &reg.view().hash())
         .expect("registration admitted");
 
     let err = bc.run_processing_pass(ri).expect_err("watermark violation");
@@ -1092,11 +1093,11 @@ fn fr5_clears_active_head_when_its_block_is_deleted() {
     let mut bc = new_test_chain();
     let genesis = genesis_zero_block(1_000);
     let gi = bc
-        .tier1_admit(&genesis.view(), &genesis.view().hash(), 0)
+        .tier1_admit(&genesis.view(), &genesis.view().hash())
         .expect("genesis admitted");
     let child = transfer_block(1, genesis.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 0);
     let ci = bc
-        .tier1_admit(&child.view(), &child.view().hash(), 0)
+        .tier1_admit(&child.view(), &child.view().hash())
         .expect("child admitted");
     assert_eq!(bc.active_chain_head_idx, gi);
 
@@ -1119,7 +1120,7 @@ fn fr5_clears_active_head_when_its_block_is_deleted() {
     assert_eq!(bc.chain_heads.count(), 0, "no tracked tip remains");
     // Re-acquisition is now possible — the guard no longer refuses a genesis.
     assert!(
-        bc.tier1_admit(&genesis.view(), &genesis.view().hash(), 0)
+        bc.tier1_admit(&genesis.view(), &genesis.view().hash())
             .is_ok(),
         "a node that discarded its genesis can re-acquire one"
     );
@@ -1137,15 +1138,15 @@ fn fr5_restores_active_chain_marking_and_keeps_the_genesis_bootstrap() {
     let mut bc = new_test_chain();
     let genesis = genesis_zero_block(1_000);
     let gi = bc
-        .tier1_admit(&genesis.view(), &genesis.view().hash(), 0)
+        .tier1_admit(&genesis.view(), &genesis.view().hash())
         .expect("genesis admitted");
     let b1 = transfer_block(1, genesis.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 0);
     let bi1 = bc
-        .tier1_admit(&b1.view(), &b1.view().hash(), 0)
+        .tier1_admit(&b1.view(), &b1.view().hash())
         .expect("b1 admitted");
     let b2 = transfer_block(2, b1.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 0);
     let bi2 = bc
-        .tier1_admit(&b2.view(), &b2.view().hash(), 0)
+        .tier1_admit(&b2.view(), &b2.view().hash())
         .expect("b2 admitted");
     // Stand in for a prior promotion: mark the whole chain Active and move
     // the anchor to the tip, exactly as `promote_candidate_active` would —
@@ -1334,7 +1335,7 @@ fn fr3_creator_credit_skipped_for_unseeded_creator() {
     let cfg_hash = admit_rewarded_anchor(&mut bc, 99, [0xAB; 32], 500);
     let blk = credit_block(100, cfg_hash, 8, 500, 7, 9, 0);
     let bi = bc
-        .tier1_admit(&blk.view(), &blk.view().hash(), 0)
+        .tier1_admit(&blk.view(), &blk.view().hash())
         .expect("block admitted");
 
     bc.run_processing_pass(bi).expect("pass succeeds");
@@ -1363,11 +1364,11 @@ fn fr3_creator_credit_applied_to_seeded_creator() {
     // receiver 9 are within the valid node-id range — only node 3 is
     // individually seeded (partial FR50 coverage).
     let anchor = balance_block_mined(100, cfg_hash, &[(3, 100, 0, 0x33)], 9, 500);
-    bc.tier1_admit(&anchor.view(), &anchor.view().hash(), 0)
+    bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     let blk = credit_block(101, anchor.view().hash(), 3, 500, 7, 9, 0);
     let bi = bc
-        .tier1_admit(&blk.view(), &blk.view().hash(), 0)
+        .tier1_admit(&blk.view(), &blk.view().hash())
         .expect("credit block admitted");
 
     bc.run_processing_pass(bi).expect("pass succeeds");
@@ -1394,11 +1395,11 @@ fn fr6_rejects_out_of_sequence_registration() {
     // Balance block declares max_node_id 5 → watermark 5; the next valid
     // registration id is 6. A registration for id 3 violates the stride-1 rule.
     let anchor = balance_block(100, cfg_hash, &[(1, 100, 0, 0x31)], 5);
-    bc.tier1_admit(&anchor.view(), &anchor.view().hash(), 0)
+    bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     let reg = registration_block(101, anchor.view().hash(), 1, 3, 0x43);
     let ri = bc
-        .tier1_admit(&reg.view(), &reg.view().hash(), 0)
+        .tier1_admit(&reg.view(), &reg.view().hash())
         .expect("registration admitted (Tier 1 does not check the watermark)");
 
     let result = bc.run_processing_pass(ri);
@@ -1432,12 +1433,12 @@ fn fr6_rejects_unknown_vote_target() {
     // max_node_id 8 so the transfer's initializer 1 and receiver 2 are in range;
     // the vote target 9 is beyond the watermark → cannot exist.
     let anchor = balance_block(100, cfg_hash, &[(1, 500, 0, 0x31)], 8);
-    bc.tier1_admit(&anchor.view(), &anchor.view().hash(), 0)
+    bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     // Vote target 9 is beyond max_known_node_id (8) → not a possible node.
     let tx = transfer_block(101, anchor.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 9);
     let ti = bc
-        .tier1_admit(&tx.view(), &tx.view().hash(), 0)
+        .tier1_admit(&tx.view(), &tx.view().hash())
         .expect("tx admitted");
     assert_eq!(
         bc.run_processing_pass(ti),
@@ -1463,13 +1464,13 @@ fn fr6_rejects_out_of_range_referenced_node() {
     let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
     // Window-anchored, watermark 5 (only node 1 individually seeded).
     let anchor = balance_block(100, cfg_hash, &[(1, 500, 0, 0x31)], 5);
-    bc.tier1_admit(&anchor.view(), &anchor.view().hash(), 0)
+    bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     // Output side: receiver 9 is beyond the watermark (and below the node
     // cap: an id at or above it is `NodeCountExceeded`, Story 7.3 RD3).
     let out = transfer_block(101, anchor.view().hash(), 1, 9, 100, TEST_TRANSFER_FEE, 0);
     let oi = bc
-        .tier1_admit(&out.view(), &out.view().hash(), 0)
+        .tier1_admit(&out.view(), &out.view().hash())
         .expect("out admitted");
     assert_eq!(
         bc.run_processing_pass(oi),
@@ -1484,7 +1485,7 @@ fn fr6_rejects_out_of_range_referenced_node() {
     // existence is still range-bounded.
     let inp = transfer_block(101, anchor.view().hash(), 8, 2, 100, TEST_TRANSFER_FEE, 0);
     let ii = bc
-        .tier1_admit(&inp.view(), &inp.view().hash(), 0)
+        .tier1_admit(&inp.view(), &inp.view().hash())
         .expect("inp admitted");
     assert_eq!(
         bc.run_processing_pass(ii),
@@ -1513,12 +1514,12 @@ fn fr6_vote_target_in_range_but_not_individually_seeded_is_accepted() {
     // max_node_id = 10 (nodes 2..=10 exist pre-window / elsewhere in the window
     // but are not individually seeded by THIS block).
     let anchor = balance_block(100, cfg_hash, &[(1, 500, 0, 0x31)], 10);
-    bc.tier1_admit(&anchor.view(), &anchor.view().hash(), 0)
+    bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     // Node 1 (seeded) votes for node 5: 5 ∉ seeded-set but 5 ≤ watermark(10).
     let tx = transfer_block(101, anchor.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 5);
     let ti = bc
-        .tier1_admit(&tx.view(), &tx.view().hash(), 0)
+        .tier1_admit(&tx.view(), &tx.view().hash())
         .expect("tx admitted");
     assert_eq!(
         bc.run_processing_pass(ti).map(|_| ()),
@@ -1528,7 +1529,7 @@ fn fr6_vote_target_in_range_but_not_individually_seeded_is_accepted() {
     // Boundary: a vote for node 11 (> watermark 10) is still exact-evidence invalid.
     let tx2 = transfer_block(101, anchor.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 11);
     let ti2 = bc
-        .tier1_admit(&tx2.view(), &tx2.view().hash(), 0)
+        .tier1_admit(&tx2.view(), &tx2.view().hash())
         .expect("tx2 admitted");
     assert_eq!(
         bc.run_processing_pass(ti2),
@@ -1560,13 +1561,13 @@ fn fr6_window_anchored_registration_before_first_balance_is_trusted() {
     // stride-1 against a 0 watermark would demand id 1, so the OLD per-0 check
     // would reject it. It precedes the segment's only balance block (seq 101).
     let reg = registration_block(100, cfg_hash, 1, 7, 0x47);
-    bc.tier1_admit(&reg.view(), &reg.view().hash(), 0)
+    bc.tier1_admit(&reg.view(), &reg.view().hash())
         .expect("registration admitted");
     // Balance block at seq 101: declares the full count (max_node_id 10) — the
     // existence floor — and seeds node 1.
     let bal = balance_block(101, reg.view().hash(), &[(1, 100, 0, 0x31)], 10);
     let bi = bc
-        .tier1_admit(&bal.view(), &bal.view().hash(), 0)
+        .tier1_admit(&bal.view(), &bal.view().hash())
         .expect("balance admitted");
     assert_eq!(
         bc.run_processing_pass(bi).map(|_| ()),
@@ -1609,11 +1610,11 @@ fn a_roster_bounded_pass_judges_an_unseeded_initializers_vote_target() {
             let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
             let block = case(vote, cfg_hash);
             let ci = bc
-                .tier1_admit(&block.view(), &block.view().hash(), 0)
+                .tier1_admit(&block.view(), &block.view().hash())
                 .expect("the pre-floor block admitted");
             let bal = balance_block(101, block.view().hash(), &[(1, 100, 0, 0x31)], 10);
             let bi = bc
-                .tier1_admit(&bal.view(), &bal.view().hash(), 0)
+                .tier1_admit(&bal.view(), &bal.view().hash())
                 .expect("the floor admitted");
             let want = if refused {
                 Err(ProcessingError::Invalid {
@@ -1670,14 +1671,14 @@ fn a_failed_floor_read_is_a_local_fault() {
     for fault in [false, true] {
         let mut bc = failing_test_chain();
         let cfg = chain_config_anchor_block(99, [0xAB; 32]);
-        bc.tier1_admit(&cfg.view(), &cfg.view().hash(), 0)
+        bc.tier1_admit(&cfg.view(), &cfg.view().hash())
             .expect("config admitted");
         let reg = registration_block(100, cfg.view().hash(), 1, 7, 0x47);
-        bc.tier1_admit(&reg.view(), &reg.view().hash(), 0)
+        bc.tier1_admit(&reg.view(), &reg.view().hash())
             .expect("registration admitted");
         let bal = balance_block(101, reg.view().hash(), &[(1, 100, 0, 0x31)], 10);
         let bi = bc
-            .tier1_admit(&bal.view(), &bal.view().hash(), 0)
+            .tier1_admit(&bal.view(), &bal.view().hash())
             .expect("balance admitted");
         if fault {
             bc.storage.failing_slot = bi;
@@ -1711,11 +1712,11 @@ fn fr6_rejects_wrong_block_creator_signature() {
     // signed by the WRONG key ([9u8] ≠ the trust anchor pubkey([1u8])).
     // Outside Ready, intake does not judge it; the FR3 pass does.
     let genesis = genesis_zero_block(1_000);
-    bc.tier1_admit(&genesis.view(), &genesis.view().hash(), 0)
+    bc.tier1_admit(&genesis.view(), &genesis.view().hash())
         .expect("genesis admitted");
     // FR8 (Story 5.9, AC3): the candidate must name a configuration.
     let cfg = chain_config_anchor_block(1, genesis.view().hash());
-    bc.tier1_admit(&cfg.view(), &cfg.view().hash(), 0)
+    bc.tier1_admit(&cfg.view(), &cfg.view().hash())
         .expect("chain-config block admitted");
     let wrong = Crypto::new([9u8; PRIVATE_KEY_SIZE])
         .ok()
@@ -1737,7 +1738,7 @@ fn fr6_rejects_wrong_block_creator_signature() {
     builder.add_node_transfer(&nt).ok().expect("add transfer");
     let block = builder.build_signed(&wrong).ok().expect("build signed");
     let idx = bc
-        .tier1_admit(&block.view(), &block.view().hash(), 0)
+        .tier1_admit(&block.view(), &block.view().hash())
         .expect("admitted (outside Ready the creator signature is not a Tier 1 gate)");
     assert_eq!(
         bc.run_processing_pass(idx),
@@ -1762,12 +1763,12 @@ fn fr6_rejects_later_balance_block_max_node_id_mismatch() {
     let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
     // Earliest balance block → watermark initialized to 1.
     let b0 = balance_block(100, cfg_hash, &[(1, 500, 0, 0x31)], 1);
-    bc.tier1_admit(&b0.view(), &b0.view().hash(), 0)
+    bc.tier1_admit(&b0.view(), &b0.view().hash())
         .expect("earliest balance block admitted");
     // A later balance block claims max_node_id 5 ≠ the tracked watermark 1.
     let b1 = balance_block(101, b0.view().hash(), &[(1, 400, 0, 0x31)], 5);
     let i1 = bc
-        .tier1_admit(&b1.view(), &b1.view().hash(), 0)
+        .tier1_admit(&b1.view(), &b1.view().hash())
         .expect("later balance block admitted");
     assert_eq!(
         bc.run_processing_pass(i1),
@@ -1813,7 +1814,7 @@ fn fr6_rejects_divergent_chain_config() {
         .expect("set chain-config payload");
     let block = builder.build_signed(&signer).ok().expect("build signed");
     let idx = bc
-        .tier1_admit(&block.view(), &block.view().hash(), 0)
+        .tier1_admit(&block.view(), &block.view().hash())
         .expect("admitted (content-signature gate is Story 5.6)");
     assert_eq!(
         bc.run_processing_pass(idx),
@@ -1836,12 +1837,12 @@ fn fr6_rejects_duplicate_public_key() {
     // respect to everything below — see `chain_config_anchor_block`.
     let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
     let anchor = balance_block(100, cfg_hash, &[(1, 500, 0, 0x31)], 1);
-    bc.tier1_admit(&anchor.view(), &anchor.view().hash(), 0)
+    bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     // pk_byte == 1 ⇒ new_public_key == pubkey([1u8]) == node 1's seeded key.
     let reg = registration_block(101, anchor.view().hash(), 1, 2, 1);
     let ri = bc
-        .tier1_admit(&reg.view(), &reg.view().hash(), 0)
+        .tier1_admit(&reg.view(), &reg.view().hash())
         .expect("registration admitted");
     assert_eq!(
         bc.run_processing_pass(ri),
@@ -1863,18 +1864,18 @@ fn fr6_rejects_unseeded_actor_on_genesis_anchored_candidate() {
     let mut bc = new_test_chain();
     // Genesis block #0 seeds node #0 only (FR54); node 1 never registers.
     let genesis = genesis_zero_block(1_000);
-    bc.tier1_admit(&genesis.view(), &genesis.view().hash(), 0)
+    bc.tier1_admit(&genesis.view(), &genesis.view().hash())
         .expect("genesis admitted");
     // FR8 (Story 5.9, AC3): block #1 carries the chain-config the candidate
     // must name — the existence check precedes the forward traversal (PRD
     // FR3), and it sits below the offender so the walk still reaches it.
     let cfg = chain_config_anchor_block(1, genesis.view().hash());
-    bc.tier1_admit(&cfg.view(), &cfg.view().hash(), 0)
+    bc.tier1_admit(&cfg.view(), &cfg.view().hash())
         .expect("chain-config block admitted");
     // Block #2: a transfer whose initializer (node 1) never registered.
     let child = transfer_block(2, cfg.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 0);
     let ci = bc
-        .tier1_admit(&child.view(), &child.view().hash(), 0)
+        .tier1_admit(&child.view(), &child.view().hash())
         .expect("child admitted");
     assert_eq!(
         bc.run_processing_pass(ci),
@@ -1893,7 +1894,7 @@ fn admit_all(bc: &mut TestChain, blocks: &[&Block]) -> u32 {
     let mut last = NONE_REF;
     for block in blocks {
         last = bc
-            .tier1_admit(&block.view(), &block.view().hash(), 0)
+            .tier1_admit(&block.view(), &block.view().hash())
             .expect("admitted");
     }
     last

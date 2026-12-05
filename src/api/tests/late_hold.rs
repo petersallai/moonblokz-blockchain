@@ -61,7 +61,7 @@ fn run_with_replay() -> (SupportChain, SupportChain, Block, Block, Block) {
         assert_eq!(receive(node, &r), ReceiveBlockOutcome::AcceptedSilently);
     }
     let e = l
-        .build_evidence_block(l.active_chain_head_idx, 0)
+        .build_evidence_block(l.active_chain_head_idx)
         .expect("the evidence");
     assert_eq!(e.view().sequence(), 8);
     assert_eq!(g.late_hold_length(), Some(4), "L = H = 4");
@@ -215,7 +215,7 @@ fn a_rewind_across_the_exit_block_reproduces_the_live_engine() {
     let live = l.vote_engine.accumulated_vote_of(0);
 
     let e2 = l
-        .build_evidence_block(l.active_chain_head_idx, 0)
+        .build_evidence_block(l.active_chain_head_idx)
         .expect("the second evidence");
     assert!(
         g.vote_engine == l.vote_engine,

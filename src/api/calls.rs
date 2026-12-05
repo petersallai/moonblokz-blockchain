@@ -33,25 +33,41 @@ impl<
         self.local_node_id
     }
 
-    /// FR19/FR46 tick: run the parent-recovery scheduler. First evaluates the
-    /// FR46 **global emit cooldown** (`last_parent_request_emit_timestamp +
+    /// The time-driven root (AR4). First FR45 creation (Story 8.3, DEC-406):
+    /// in Ready, when the local node may create and trigger (a) or (b) holds
+    /// on the exact fill, the block is built, admitted and returned as
+    /// [`TickOutcome::SendCreatedBlock`]; FR15 then runs if the admission
+    /// expired mempool entries (DEC-371). Otherwise the FR19 parent-recovery
+    /// request, one per call. The returned `NextCall` carries both deadlines
+    /// (AC2); Story 8.4 extends this into the full multi-deadline scheduler
+    /// with its precedence (DEC-409).
+    pub fn on_tick(&mut self, now: u64) -> CallResult<TickOutcome> {
+        let before = self.head_mark();
+        let created = self.create_block(now);
+        self.reevaluate_if_due();
+        let (outcome, creation) = match created {
+            Ok(block) => (TickOutcome::SendCreatedBlock(block), Creation::Open),
+            Err(creation) => (self.parent_recovery_tick(now), creation),
+        };
+        (outcome, self.settle_call(before, now, creation))
+    }
+
+    /// FR19/FR46 parent recovery. First evaluates the FR46 **global emit
+    /// cooldown** (`last_parent_request_emit_timestamp +
     /// parent_recovery_min_emit_interval ≤ now`); only if it has cleared does it
     /// select the most-overdue Stored head (deterministic FR63 tie-breaks) and
     /// emit **exactly one** [`ParentRecoveryRequest`], updating both the head's
     /// `last_request_timestamp` and the module-scope emit timestamp to `now`.
-    /// Reports `NextCall::At(exact next-eligible instant)` while Stored heads
-    /// remain (`NextCall::Idle` when none do). Story 8.4 extends this into the
-    /// full multi-deadline scheduler.
-    pub fn on_tick(&mut self, now: u64) -> CallResult<TickOutcome> {
+    fn parent_recovery_tick(&mut self, now: u64) -> TickOutcome {
         let Some((min_emit, per_head_retry)) = self.parent_recovery_intervals() else {
-            return (TickOutcome::Idle, NextCall::Idle);
+            return TickOutcome::Idle;
         };
 
         let cooldown_cleared = self
             .last_parent_request_emit_timestamp
             .saturating_add(min_emit)
             <= now;
-        let outcome = if cooldown_cleared {
+        if cooldown_cleared {
             match self
                 .chain_heads
                 .select_parent_recovery(&self.blocks, now, per_head_retry)
@@ -65,8 +81,7 @@ impl<
             }
         } else {
             TickOutcome::Idle
-        };
-        (outcome, self.next_parent_recovery_call())
+        }
     }
 
     // --- State-changing Ready-state-only intake entry points (FR14 / FR55) ---------
@@ -84,19 +99,21 @@ impl<
     /// while collecting). In `Ready` it classifies the transaction against the
     /// head and admits an Accepted or Deferred one to the mempool (Story 7.3,
     /// [`Self::classify_and_admit`]). Every return carries the pending
-    /// parent-recovery deadline. Intake reads no clock: `now` is unused, so the
-    /// outcome depends only on the bytes and the state (FR14, FR63).
+    /// parent-recovery and block-creation deadlines (AC2 of Story 8.3). The
+    /// classification reads no clock, so the outcome depends only on the
+    /// bytes and the state (FR14, FR63); `now` dates only the deadlines.
     pub fn receive_transaction(
         &mut self,
         tx: TransactionView<'_>,
-        _now: u64,
+        now: u64,
     ) -> CallResult<ReceiveTransactionOutcome> {
+        let before = self.head_mark();
         let outcome = if self.is_ready() {
             self.classify_and_admit(tx)
         } else {
             ReceiveTransactionOutcome::NotReady
         };
-        (outcome, self.next_parent_recovery_call())
+        (outcome, self.settle_call(before, now, Creation::Open))
     }
 
     /// FR55 local transaction-creation surface (Ready-state-only). While not `Ready`

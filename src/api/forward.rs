@@ -231,8 +231,14 @@ impl<
     /// otherwise (Story 6.14's horizon). `Ok(None)` while `S_head + 1 < W` (the
     /// growth phase drops nothing); `Err` when either end or the dropped block
     /// is not retained, a local failure. RAM only. Shared by the extension's
-    /// FR48 gate and the FR12 replay-completion check (Story 6.4 AC5.4).
-    fn dropped_by_extension(&self, head: u32, tail: u32, w: u32) -> Result<Option<u32>, ()> {
+    /// FR48 gate, the FR12 replay-completion check (Story 6.4 AC5.4) and the
+    /// creator's obligation gate (Story 8.3, DEC-448).
+    pub(super) fn dropped_by_extension(
+        &self,
+        head: u32,
+        tail: u32,
+        w: u32,
+    ) -> Result<Option<u32>, ()> {
         let (Some(tail_entry), Some(head_entry)) = (self.blocks.get(tail), self.blocks.get(head))
         else {
             return Err(());

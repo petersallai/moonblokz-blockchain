@@ -239,7 +239,7 @@ impl<
     /// (DEC-205); a re-entry that reaches `Ready` again runs the restart's one
     /// comparison, and a second restore failure re-enters without a further
     /// one (the next FR22 trigger compares). At most two switches per call.
-    pub(super) fn compare_and_switch(&mut self, candidates: [Option<u32>; 2], now: u64) {
+    pub(super) fn compare_and_switch(&mut self, candidates: [Option<u32>; 2]) {
         let mut candidates = candidates;
         for comparisons_left in [true, false] {
             let Some(head) = self.unheld_switch_target(&mut candidates) else {
@@ -252,7 +252,7 @@ impl<
             {
                 return;
             }
-            let Some(driver_best) = self.reenter_collecting(now) else {
+            let Some(driver_best) = self.reenter_collecting() else {
                 return;
             };
             if !comparisons_left {
@@ -272,7 +272,7 @@ impl<
     /// block Stored, block #0 the root if retained), and `chain_heads` is
     /// rebuilt from the tree. The FR8 lock is irrevocable and stays. Returns
     /// the side-branch driver's best when the spine reached `Ready`.
-    pub(super) fn reenter_collecting(&mut self, now: u64) -> Option<Option<u32>> {
+    pub(super) fn reenter_collecting(&mut self) -> Option<Option<u32>> {
         // Story 6.6 AC4: the accumulator is Ready-state work.
         self.approval.clear();
         // DEC-315: the mempool restarts empty, as after FR59's restart; no
@@ -306,7 +306,7 @@ impl<
         }
         self.chain_heads.clear();
         self.chain_heads
-            .rebuild_from_blocks(&mut self.blocks, now, self.active_chain_head_idx);
+            .rebuild_from_blocks(&mut self.blocks, self.active_chain_head_idx);
         self.seed_missing_parent_hashes();
         self.set_lifecycle_phase(LifecyclePhase::Collecting);
         if self.chain_config.active_configuration().is_some() {

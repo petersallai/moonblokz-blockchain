@@ -74,9 +74,10 @@ impl<
     ///
     /// The mempool is not durable (FR30) and is not reconstructed; it is empty.
     ///
-    /// **Two things do not survive, by construction.** A head's FR18
-    /// `arrival_timestamp` is not persisted, so every rebuilt head takes `now`;
-    /// and `last_request_timestamp` restarts at zero, which the FR19 scheduler
+    /// **Two things do not survive, by construction.** The active head's FR18
+    /// local acceptance time `t_accept` is not persisted, so a restart that
+    /// reaches Ready takes `now` (DEC-444); and `last_request_timestamp`
+    /// restarts at zero, which the FR19 scheduler
     /// reads as "never requested". A restarted node's parent-recovery schedule
     /// therefore **restarts rather than resumes** — callers relying on recovery
     /// pacing across a reboot should expect one immediate round.
@@ -95,6 +96,8 @@ impl<
                 NextCall::Idle,
             );
         }
+
+        let before = self.head_mark();
 
         // Step 1 — the durable footprint, read exactly once.
         //
@@ -167,7 +170,7 @@ impl<
         }
 
         // Step 3 — rebuild the tree, its linkage and its heads.
-        let RebuildStats { admitted, unusable } = self.rebuild_block_tree_from_storage(now);
+        let RebuildStats { admitted, unusable } = self.rebuild_block_tree_from_storage();
         if admitted == 0 {
             let outcome = if unusable != 0 {
                 // Slots were present and not one of them could be rebuilt. This
@@ -188,7 +191,7 @@ impl<
             } else {
                 InitOutcome::StartedCollecting
             };
-            return (outcome, self.next_parent_recovery_call());
+            return (outcome, self.settle_call(before, now, Creation::Open));
         }
 
         // Step 4 — FR8 tentative re-establishment.
@@ -231,7 +234,7 @@ impl<
         // re-entry; a restart consumes it here, as `receive_block` does.
         if self.reentry_due {
             self.reentry_due = false;
-            self.reenter_after_failed_restore(now);
+            self.reenter_after_failed_restore();
         }
         // Story 6.1 AC3: side branches get their Tier 2 and their values after
         // the cleanups, so no retarget lands on a value computed before them.
@@ -239,7 +242,7 @@ impl<
         // (Story 6.2 D1): one comparison follows.
         if self.is_ready() {
             let driver_best = self.connect_side_branches();
-            self.compare_and_switch([None, driver_best], now);
+            self.compare_and_switch([None, driver_best]);
         }
         // DEC-371: a switch here ran FR32 step (3); its FR15 pass belongs to
         // this call (the pool is empty after a restart, FR59).
@@ -250,7 +253,7 @@ impl<
         } else {
             InitOutcome::ResumedCollecting
         };
-        (outcome, self.next_parent_recovery_call())
+        (outcome, self.settle_call(before, now, Creation::Open))
     }
 
     /// Parses `bytes` and trims it to the block's own structurally recovered
@@ -319,7 +322,7 @@ impl<
     /// step 6 re-runs the FR8 lock-time cleanups over everything off it — so the
     /// node still converges. What is **not** claimed is that the rebuilt tree
     /// equals the pre-shutdown tree.
-    pub(super) fn rebuild_block_tree_from_storage(&mut self, now: u64) -> RebuildStats {
+    pub(super) fn rebuild_block_tree_from_storage(&mut self) -> RebuildStats {
         let limit = self.durable_scan_limit();
         let mut admitted = 0usize;
         let mut unusable = 0usize;
@@ -430,7 +433,7 @@ impl<
 
         // Pass 4 — heads and branch bookkeeping from the finished graph.
         self.chain_heads
-            .rebuild_from_blocks(&mut self.blocks, now, self.active_chain_head_idx);
+            .rebuild_from_blocks(&mut self.blocks, self.active_chain_head_idx);
 
         // Pass 5 — seed each Stored head's missing-parent cache.
         //

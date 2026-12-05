@@ -42,8 +42,8 @@ impl<
     /// proposer's approval-less deviation `y@p` claiming the same `u` and its
     /// creator's blocks, and `A'` is not empty.
     ///
-    /// Stories 8.3 / 8.5 call it when the local node creates a deviation
-    /// block; nothing does before Epic 8.
+    /// Story 8.5 calls it when the local node creates a deviation block
+    /// (Story 8.3 creates normal-form blocks only); nothing does before it.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_approval(&mut self, d_idx: u32) -> bool {
         let mut members = [0u32; MAX_SUBGROUP];
@@ -250,13 +250,14 @@ impl<
     /// creation pull), never `receive_block`. Its `BlockBuilder`, the
     /// projection's read buffer and the aggregation (about 5 KB Schnorr, 12 KB
     /// `bls-min-sig`, 28 KB `bls-min-pk`) do not fit above `receive_block`
-    /// within DEC-137's margin. Consumers: Stories 8.3 / 8.4.
+    /// within DEC-137's margin. Consumers: Story 8.4 and Epic 9 (Story 8.3's
+    /// ordinary creation builds no evidence block).
     ///
     /// The aggregation's preconditions (crypto crate): every contribution was
     /// verified against its key (FR26 (ii) or the accumulator's deferred check,
     /// D3) and the signers are distinct (one support per rank, D2).
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn build_evidence_block(&mut self, tip_idx: u32, now: u64) -> Option<Block> {
+    pub(crate) fn build_evidence_block(&mut self, tip_idx: u32) -> Option<Block> {
         let d_idx = self.approval_live_ram()?;
         let (_, u, cv_d) = self.header_votes_at(d_idx)?;
         if !self.approval.is_complete() || !self.approval_live_reads_with(d_idx, Some(u)) {
@@ -386,7 +387,7 @@ impl<
             Projected::Done => {}
             Projected::Refused => return None,
             Projected::RestoreFailed => {
-                self.reenter_after_failed_restore(now);
+                self.reenter_after_failed_restore();
                 return None;
             }
         }
@@ -587,9 +588,9 @@ impl<
     /// D4's failed restore, 6.3's `RestoreFailed`: re-enter collecting
     /// (DEC-205) and, when the re-entry reaches Ready again, run the restart's
     /// FR22 comparison, as [`Self::compare_and_switch`] does.
-    pub(super) fn reenter_after_failed_restore(&mut self, now: u64) {
-        if let Some(driver_best) = self.reenter_collecting(now) {
-            self.compare_and_switch([None, driver_best], now);
+    pub(super) fn reenter_after_failed_restore(&mut self) {
+        if let Some(driver_best) = self.reenter_collecting() {
+            self.compare_and_switch([None, driver_best]);
         }
     }
 

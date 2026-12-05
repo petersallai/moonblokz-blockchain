@@ -177,7 +177,7 @@ fn a_window_anchored_joiner_reads_the_founders_total() {
 
     let mut pass = new_w6_chain();
     for block in &chain {
-        pass.tier1_admit(&block.view(), &block.view().hash(), 0)
+        pass.tier1_admit(&block.view(), &block.view().hash())
             .expect("admitted");
     }
     let t = tip(&pass);
@@ -192,7 +192,7 @@ fn a_window_anchored_joiner_reads_the_founders_total() {
     let mut joiner = new_w6_chain();
     for block in &chain[2..] {
         joiner
-            .tier1_admit(&block.view(), &block.view().hash(), 0)
+            .tier1_admit(&block.view(), &block.view().hash())
             .expect("admitted");
     }
     joiner.drive_dominant_chain_acquisition();

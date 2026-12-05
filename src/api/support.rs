@@ -71,11 +71,12 @@ impl<
     pub fn receive_support(
         &mut self,
         support: SupportView<'_>,
-        _now: u64,
+        now: u64,
     ) -> CallResult<ReceiveSupportOutcome> {
         if self.restart_refused {
             return (ReceiveSupportOutcome::Rejected, NextCall::Idle);
         }
+        let before = self.head_mark();
         let (sequence, key, supporter) = (
             support.deviation_sequence(),
             self.support_dedupe.key(support.tail()),
@@ -90,7 +91,7 @@ impl<
         } else {
             ReceiveSupportOutcome::Rejected
         };
-        (outcome, self.next_parent_recovery_call())
+        (outcome, self.settle_call(before, now, Creation::Open))
     }
 
     /// FR26 checks (ii)–(iv) for a support not in the dedupe cache: `None`

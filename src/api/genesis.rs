@@ -223,6 +223,8 @@ impl<
             // `VoteEngineError::NotParameterized`.
             VoteEngine::init(field_slot(&raw mut (*p).vote_engine));
             (&raw mut (*p).last_parent_request_emit_timestamp).write(0);
+            (&raw mut (*p).t_accept).write(T_ACCEPT_UNSET);
+            (&raw mut (*p).next_obligation).write(None);
             (&raw mut (*p).active_chain_head_idx).write(NONE_REF);
             (&raw mut (*p).tentative_config_block_idx).write(NONE_REF);
             (&raw mut (*p).snake_chain_tail_idx).write(NONE_REF);
@@ -280,6 +282,8 @@ impl<
             node_info: NodeInfoState::new(),
             vote_engine: VoteEngine::new(),
             last_parent_request_emit_timestamp: 0,
+            t_accept: T_ACCEPT_UNSET,
+            next_obligation: None,
             active_chain_head_idx: NONE_REF,
             tentative_config_block_idx: NONE_REF,
             snake_chain_tail_idx: NONE_REF,
@@ -522,7 +526,7 @@ impl<
         self.active_chain_head_idx = 0;
         let active_head = self.active_chain_head_idx;
         self.chain_heads
-            .on_block_admitted(&mut self.blocks, 0, None, [0u8; 32], 0, active_head);
+            .on_block_admitted(&mut self.blocks, 0, None, [0u8; 32], active_head);
 
         // Block #1 — chain-config, chained to Block #0; becomes the active tip.
         self.storage
@@ -557,7 +561,6 @@ impl<
             1,
             Some(0),
             block_1_prev_hash,
-            0,
             active_head,
         );
         self.establish_snake_chain_window();

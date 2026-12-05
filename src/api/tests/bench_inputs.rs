@@ -736,7 +736,7 @@ fn approval_chain(
     assert!(l.open_approval(d_idx), "the proposer's accumulator opens");
     let r_eff = crate::approval::required_signers(l.approval.members().len());
     accumulate(&mut l, blocks.last().expect("d"), d_idx, r_eff);
-    let e = l.build_evidence_block(d_idx, 0).expect("evidence");
+    let e = l.build_evidence_block(d_idx).expect("evidence");
     assert_eq!(e.view().sequence(), p + 1);
     assert_eq!(receive(&mut g, &e), ReceiveBlockOutcome::AcceptedSilently);
     blocks.push(e);
