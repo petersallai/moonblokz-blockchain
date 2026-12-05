@@ -1215,7 +1215,7 @@ fn a_penalty_only_fact_block_in_deviation_form_is_an_ordinary_deviation() {
             "member {member}: the deviation's intake"
         );
     }
-    let e = l.build_evidence_block(d_idx, 0).expect("evidence");
+    let e = l.build_evidence_block(d_idx).expect("evidence");
     // A member, fed the same chain, supports `d` through the deviation's arm.
     let (_, mut v, _) = support_chain(members[0]);
     for block in &run {

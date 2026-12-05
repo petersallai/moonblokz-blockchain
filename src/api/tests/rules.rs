@@ -725,7 +725,7 @@ fn a_window_anchored_pass_scans_down_to_its_segment_start() {
         let mut bc = new_w6_chain();
         for block in segment {
             let view = block.view();
-            bc.tier1_admit(&view, &view.hash(), 0).expect("admitted");
+            bc.tier1_admit(&view, &view.hash()).expect("admitted");
         }
         let tip = bc.blocks.find(101, &again.view().hash()).expect("stored");
         (bc.run_processing_pass(tip).map(|_| ()), tip)
@@ -952,7 +952,7 @@ fn the_fr3_pass_equals_the_head_extension_under_the_new_rules() {
     let mut mesh = new_unconfigured_test_chain();
     for block in [&b0, &b1, &b2, &b3, &b4] {
         let view = block.view();
-        mesh.tier1_admit(&view, &view.hash(), 0).expect("admitted");
+        mesh.tier1_admit(&view, &view.hash()).expect("admitted");
     }
     mesh.drive_dominant_chain_acquisition();
     assert!(mesh.is_ready());
@@ -993,7 +993,7 @@ fn tier_one_bounds_an_anchor_by_the_window_only_once_locked() {
     // Tentative: a stray chain-config block declares `W = 16`.
     let mut bc = new_unconfigured_test_chain();
     let stray = chain_config_block_from(500, [0xEE; 32], &mut window_config_builder(TEST_W));
-    bc.tier1_admit(&stray.view(), &stray.view().hash(), 0)
+    bc.tier1_admit(&stray.view(), &stray.view().hash())
         .expect("the stray is admitted");
     assert!(bc.chain_config.tentative_content().is_some());
     assert_eq!(bc.active_chain_length(), Some(TEST_W), "held");
@@ -1003,8 +1003,7 @@ fn tier_one_bounds_an_anchor_by_the_window_only_once_locked() {
         "not enforceable"
     );
     assert!(
-        bc.tier1_admit(&below.view(), &below.view().hash(), 0)
-            .is_ok(),
+        bc.tier1_admit(&below.view(), &below.view().hash()).is_ok(),
         "a tentative W must not refuse it"
     );
 
@@ -1019,12 +1018,12 @@ fn tier_one_bounds_an_anchor_by_the_window_only_once_locked() {
     assert_eq!(bc.enforceable_active_chain_length(), Some(TEST_W));
     let stored = bc.blocks.len();
     assert_eq!(
-        bc.tier1_admit(&below.view(), &below.view().hash(), 0),
+        bc.tier1_admit(&below.view(), &below.view().hash()),
         Err(AdmitError::Rejected(Tier1Failure::AnchorBelowWindow))
     );
     assert_eq!(bc.blocks.len(), stored, "not stored");
     assert!(
-        bc.tier1_admit(&at_tail.view(), &at_tail.view().hash(), 0)
+        bc.tier1_admit(&at_tail.view(), &at_tail.view().hash())
             .is_ok(),
         "an anchor at s − W is admitted"
     );

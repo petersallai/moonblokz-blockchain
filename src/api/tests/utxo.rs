@@ -149,18 +149,18 @@ fn utxo_distance_bound_is_below_w() {
     fn verdict(referenced: u32) -> (Result<(), ProcessingError>, u32) {
         let mut bc = new_w6_chain();
         let cfg = w6_config_anchor_block(99, [0xAB; 32]);
-        bc.tier1_admit(&cfg.view(), &cfg.view().hash(), 0)
+        bc.tier1_admit(&cfg.view(), &cfg.view().hash())
             .expect("config admitted");
         let seed = balance_block(100, cfg.view().hash(), &[(2, 0, 0, 0x32)], 3);
-        bc.tier1_admit(&seed.view(), &seed.view().hash(), 0)
+        bc.tier1_admit(&seed.view(), &seed.view().hash())
             .expect("seed admitted");
         let clean = w6_clean_block(101, seed.view().hash(), 1);
-        bc.tier1_admit(&clean.view(), &clean.view().hash(), 0)
+        bc.tier1_admit(&clean.view(), &clean.view().hash())
             .expect("clean slot admitted");
         let tx = utxo_tx(102, &[(referenced, 0, 5 + CX_FEE)], None, &[Err((2, 5))]);
         let spend = complex_tx_block(102, clean.view().hash(), 3, 0, &[&tx]);
         let si = bc
-            .tier1_admit(&spend.view(), &spend.view().hash(), 0)
+            .tier1_admit(&spend.view(), &spend.view().hash())
             .expect("spend admitted");
         (bc.run_processing_pass(si).map(|_| ()), si)
     }
@@ -260,7 +260,7 @@ fn utxo_input_not_before_block_is_rejected_at_intake() {
         let tx = utxo_tx(101, &[(referenced, 0, 1)], None, &[Err((2, 1))]);
         let block = complex_tx_block(101, h100, 3, 0, &[&tx]);
         assert_eq!(
-            bc.tier1_admit(&block.view(), &block.view().hash(), 0),
+            bc.tier1_admit(&block.view(), &block.view().hash()),
             Err(AdmitError::Rejected(Tier1Failure::UtxoInputNotBeforeBlock))
         );
     }
@@ -311,7 +311,7 @@ fn utxo_amount_counts_as_input() {
     let over = utxo_tx(102, &[(101, 0, 50)], Some((1, 10)), &[Err((2, 61))]);
     let over = complex_tx_block(102, mint.view().hash(), 3, 0, &[&over]);
     assert_eq!(
-        bc.tier1_admit(&over.view(), &over.view().hash(), 0),
+        bc.tier1_admit(&over.view(), &over.view().hash()),
         Err(AdmitError::Rejected(Tier1Failure::InputsLessThanOutputs))
     );
     let tx = utxo_tx(
@@ -422,7 +422,7 @@ fn utxo_double_spend_within_one_block_is_unavailable() {
     admit(&mut bc, &mint);
     let spend = complex_tx_block(102, mint.view().hash(), 3, 0, &[&same_tx]);
     assert_eq!(
-        bc.tier1_admit(&spend.view(), &spend.view().hash(), 0).err(),
+        bc.tier1_admit(&spend.view(), &spend.view().hash()).err(),
         Some(AdmitError::Rejected(Tier1Failure::DuplicateUtxoInput))
     );
     // Two transactions spending it: the second finds the bit cleared.
@@ -468,7 +468,7 @@ fn utxo_value_overflow_is_invalid() {
     let both = utxo_tx(102, &[(101, 0, HALF), (101, 1, HALF)], None, &[]);
     let both = complex_tx_block(102, mint.view().hash(), 3, 0, &[&both]);
     assert_eq!(
-        bc.tier1_admit(&both.view(), &both.view().hash(), 0),
+        bc.tier1_admit(&both.view(), &both.view().hash()),
         Err(AdmitError::Rejected(Tier1Failure::AmountOverflow))
     );
 
@@ -548,7 +548,7 @@ fn failing_read_utxo_chain() -> (FailingReadChain, Block, u32) {
 }
 
 fn failing_read_admit(bc: &mut FailingReadChain, block: &Block) -> u32 {
-    bc.tier1_admit(&block.view(), &block.view().hash(), 0)
+    bc.tier1_admit(&block.view(), &block.view().hash())
         .expect("block admitted")
 }
 
@@ -669,7 +669,7 @@ fn tier1_utxo_output_cap_is_the_locked_value_only() {
     // Tentative: a stray chain-config block declares the cap of 1.
     let mut bc = new_unconfigured_test_chain();
     let stray = chain_config_block_from(500, [0xEE; 32], &mut one_utxo_output_config_builder());
-    bc.tier1_admit(&stray.view(), &stray.view().hash(), 0)
+    bc.tier1_admit(&stray.view(), &stray.view().hash())
         .expect("the stray is admitted");
     assert!(bc.chain_config.tentative_content().is_some());
     assert_eq!(
@@ -680,7 +680,7 @@ fn tier1_utxo_output_cap_is_the_locked_value_only() {
         "the tentative configuration really declares the cap of 1"
     );
     assert!(
-        bc.tier1_admit(&two_outputs.view(), &two_outputs.view().hash(), 0)
+        bc.tier1_admit(&two_outputs.view(), &two_outputs.view().hash())
             .is_ok(),
         "a tentative-only cap must not reject the block (FR9)"
     );
@@ -695,12 +695,12 @@ fn tier1_utxo_output_cap_is_the_locked_value_only() {
     let mut bc = new_chain(crypto, storage, chain_config, 5, 0);
     let stored = bc.blocks.len();
     assert_eq!(
-        bc.tier1_admit(&two_outputs.view(), &two_outputs.view().hash(), 0),
+        bc.tier1_admit(&two_outputs.view(), &two_outputs.view().hash()),
         Err(AdmitError::Rejected(Tier1Failure::TooManyUtxoOutputs))
     );
     assert_eq!(bc.blocks.len(), stored, "not stored");
     assert!(
-        bc.tier1_admit(&one_output.view(), &one_output.view().hash(), 0)
+        bc.tier1_admit(&one_output.view(), &one_output.view().hash())
             .is_ok(),
         "exactly the cap is admitted"
     );

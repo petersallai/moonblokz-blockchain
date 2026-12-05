@@ -138,7 +138,7 @@ fn a_held_twin_yields_to_the_next_ranked_candidate() {
         Some(xi),
         "FR21 ranks the twin first"
     );
-    bc.compare_and_switch([Some(xi), Some(a3i)], 0);
+    bc.compare_and_switch([Some(xi), Some(a3i)]);
     assert_eq!(head_of(&bc), (3, a3.view().hash()), "the next-ranked won");
     assert!(!attempted(&bc, &x), "the held twin was never attempted");
 }

@@ -73,7 +73,7 @@ fn addendum(outcome: ReceiveBlockOutcome) -> Option<[u8; 32]> {
 fn the_size_test_is_the_greedy_turn() {
     let (hi, lo) = (one(3 * F, 3, 1), one(F, 3, 2));
     let block = block_of(4, [0; 32], &[&hi, &lo]);
-    let bound = Bound::of(&block.view()).expect("a trigger");
+    let bound = Bound::of(&block.view(), None).expect("a trigger");
     let len = hi.as_bytes().len();
     let fixed = block.view().serialized_bytes().len() - 2 * len;
     assert_eq!(fixed, HEADER_SIZE + 2);
@@ -107,7 +107,7 @@ fn the_size_test_is_the_greedy_turn() {
 fn the_fee_and_reference_tests() {
     let lo = one(F, 3, 1);
     let block = block_of(4, [0; 32], &[&lo]);
-    let bound = Bound::of(&block.view()).expect("a trigger");
+    let bound = Bound::of(&block.view(), None).expect("a trigger");
     let same = one(F, 3, 2);
     assert!(
         !bound.qualifies(&view(&same), u64::from(F), usize::MAX, usize::MAX),
@@ -138,7 +138,7 @@ fn content_class_and_replay() {
         b.add_node_transfer(&lo).ok().expect("transfer");
         b.add_complex_transaction(&spend).ok().expect("complex");
     });
-    let bound = Bound::of(&with_complex.view()).expect("a trigger");
+    let bound = Bound::of(&with_complex.view(), None).expect("a trigger");
     assert!(
         !bound.qualifies(&reg_view, 10_000, usize::MAX, usize::MAX),
         "no registration"
@@ -154,7 +154,7 @@ fn content_class_and_replay() {
         b.add_node_transfer(&lo).ok().expect("transfer");
         b.add_registration(&reg).ok().expect("registration");
     });
-    let bound = Bound::of(&with_registration.view()).expect("a trigger");
+    let bound = Bound::of(&with_registration.view(), None).expect("a trigger");
     assert!(
         !bound.qualifies(&spend_view, 10_000, usize::MAX, usize::MAX),
         "no complex"
@@ -167,7 +167,7 @@ fn content_class_and_replay() {
             .expect("carry-forward");
         b.add_node_transfer(&lo).ok().expect("transfer");
     });
-    let bound = Bound::of(&with_carry.view()).expect("a trigger");
+    let bound = Bound::of(&with_carry.view(), None).expect("a trigger");
     let len = lo.as_bytes().len();
     let fixed = HEADER_SIZE + 2 + carry.as_bytes().len();
     let better = one(F + 1, 3, 3);
@@ -194,12 +194,12 @@ fn content_class_and_replay() {
             .ok()
             .expect("carry-forward");
     });
-    assert!(Bound::of(&only_carry.view()).is_none(), "replay only");
+    assert!(Bound::of(&only_carry.view(), None).is_none(), "replay only");
     let (_, _, blocks) = support_chain(3);
     let config_block = blocks[1].view();
     assert_ne!(config_block.payload_type(), PAYLOAD_TYPE_TRANSACTION);
     assert!(
-        Bound::of(&config_block).is_none(),
+        Bound::of(&config_block, None).is_none(),
         "not a transaction block"
     );
 }
@@ -433,7 +433,7 @@ fn the_output_cap_is_the_greedy_turn() {
         b.add_node_transfer(&lo).ok().expect("transfer");
         b.add_complex_transaction(&spend).ok().expect("complex");
     });
-    let bound = Bound::of(&block.view()).expect("a trigger");
+    let bound = Bound::of(&block.view(), None).expect("a trigger");
     let candidate = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Ok(30), Ok(30)]);
     let cv = TransactionView::from_bytes(candidate.as_bytes()).expect("cx");
     // A fee-per-byte of 2: `spend` (about 6) is ahead with its one output.
@@ -451,7 +451,7 @@ fn the_output_cap_is_the_greedy_turn() {
             .expect("carry-forward");
         b.add_node_transfer(&lo).ok().expect("transfer");
     });
-    let bound = Bound::of(&with_carry.view()).expect("a trigger");
+    let bound = Bound::of(&with_carry.view(), None).expect("a trigger");
     assert!(
         bound.qualifies(&cv, top, usize::MAX, 4),
         "the carry-forward's 2 are fixed"
@@ -471,7 +471,7 @@ fn the_blocks_own_and_replay_blocks() {
     assert!(!in_pool(&bc, better.as_bytes()));
 
     let balance = seeding_balance_block(&bc, 5, b4.view().hash());
-    assert!(Bound::of(&balance.view()).is_none(), "replay content");
+    assert!(Bound::of(&balance.view(), None).is_none(), "replay content");
 }
 
 /// DEC-382 — refused candidates are marked Deferred and the choice is drawn

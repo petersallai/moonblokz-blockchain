@@ -106,16 +106,21 @@ fn w6_ready_on_segment(last: u32) -> (W6Chain, [[u8; 32]; 8]) {
 /// `seq − base`. A `base ≡ 100 (mod 6)` keeps every residue mod `W` and `H`
 /// (Story 8.1's ceiling chain, DEC-436).
 fn w6_ready_on_segment_at(base: u32, last: u32) -> (W6Chain, [[u8; 32]; 8]) {
-    let mut bc = new_w6_chain();
+    w6_ready_on_segment_as(5, base, last)
+}
+
+/// [`w6_ready_on_segment_at`] as the local node `local`.
+fn w6_ready_on_segment_as(local: u32, base: u32, last: u32) -> (W6Chain, [[u8; 32]; 8]) {
+    let mut bc = new_w6_chain_as(local);
     let mut hashes = [[0u8; 32]; 8];
     let below = w6_below_under(base);
     for block in &below {
-        bc.tier1_admit(&block.view(), &block.view().hash(), 0)
+        bc.tier1_admit(&block.view(), &block.view().hash())
             .expect("the blocks below the window admitted");
     }
     let anchor = w6_config_anchor_block(base, below[2].view().hash());
     hashes[0] = anchor.view().hash();
-    bc.tier1_admit(&anchor.view(), &hashes[0], 0)
+    bc.tier1_admit(&anchor.view(), &hashes[0])
         .expect("anchor admitted");
     for seq in base + 1..=last {
         // `base + 6` drops the chain-config block at `base`, so it is its
@@ -128,7 +133,7 @@ fn w6_ready_on_segment_at(base: u32, last: u32) -> (W6Chain, [[u8; 32]; 8]) {
             _ => linked_transfer_block(seq, prev),
         };
         hashes[(seq - base) as usize] = blk.view().hash();
-        bc.tier1_admit(&blk.view(), &blk.view().hash(), 0)
+        bc.tier1_admit(&blk.view(), &blk.view().hash())
             .expect("block admitted");
     }
     bc.drive_dominant_chain_acquisition();
@@ -251,7 +256,7 @@ fn snake_ready_entry_on_a_longer_genesis_segment_releases_the_excess() {
     let mut bc = new_w6_chain();
     let (mut founder, genesis, b1) = w6_founder();
     for block in [&genesis, &b1] {
-        bc.tier1_admit(&block.view(), &block.view().hash(), 0)
+        bc.tier1_admit(&block.view(), &block.view().hash())
             .expect("genesis admitted");
     }
     let mut prev = b1.view().hash();
@@ -266,8 +271,7 @@ fn snake_ready_entry_on_a_longer_genesis_segment_releases_the_excess() {
             ReceiveBlockOutcome::AcceptedSilently
         );
         prev = blk.view().hash();
-        bc.tier1_admit(&blk.view(), &prev, 0)
-            .expect("block admitted");
+        bc.tier1_admit(&blk.view(), &prev).expect("block admitted");
     }
     bc.drive_dominant_chain_acquisition();
     assert!(bc.is_ready());
@@ -358,7 +362,7 @@ fn snake_advance_refuses_a_tail_off_the_active_path() {
     let b106 = w6_extension(&bc, 106, h[5]);
     extend_active_head(&mut bc, &b106, 0);
     let fork = salted_linked_block(106, h[5], 9);
-    let fork_idx = admit_fork(&mut bc, &fork, 0);
+    let fork_idx = admit_fork(&mut bc, &fork);
     let len = bc.block_tree_len();
     let real_tail = bc.snake_chain_tail_idx;
     bc.snake_chain_tail_idx = fork_idx; // not on the active path
@@ -375,10 +379,10 @@ fn snake_advance_refuses_a_tail_off_the_active_path() {
 /// the reclamation, and a fork carrying a pre-window actor would lose the
 /// FR23 replay it could otherwise win on a hash tie (Story 6.14 D6 lets a
 /// window-anchored chain switch).
-fn admit_fork(bc: &mut W6Chain, fork: &Block, now: u64) -> u32 {
+fn admit_fork(bc: &mut W6Chain, fork: &Block) -> u32 {
     let view = fork.view();
     let idx = bc
-        .tier1_admit(&view, &view.hash(), now)
+        .tier1_admit(&view, &view.hash())
         .expect("the fork is admitted");
     assert_eq!(
         bc.blocks.get(idx).map(|e| e.status()),
@@ -417,13 +421,13 @@ fn drive_past_w(now: u64) -> ([DriveRecord; 2], W6Chain, [[u8; 32]; 5]) {
     let fork_a = salted_linked_block(103, h[2], 5);
     let fork_a_child = salted_linked_block(104, fork_a.view().hash(), 5);
     for blk in [&fork_a, &fork_a_child] {
-        admit_fork(&mut bc, blk, now);
+        admit_fork(&mut bc, blk);
     }
     // Dropping #100 (chain-config) needs a chain-config extension (FR49).
     let b106 = w6_extension(&bc, 106, h[5]);
     let first = drive_step(&mut bc, &b106, now);
     let fork_b = salted_linked_block(104, h[3], 8);
-    admit_fork(&mut bc, &fork_b, now);
+    admit_fork(&mut bc, &fork_b);
     assert!(!bc.chain_heads.has_stored_head(), "every fork is Connected");
     // A Ready projection is complete (Story 6.0 D3): this segment seeds no
     // node but #0, so the extension names no other actor; #107 is a clean
@@ -432,7 +436,7 @@ fn drive_past_w(now: u64) -> ([DriveRecord; 2], W6Chain, [[u8; 32]; 5]) {
     let second = drive_step(&mut bc, &b107, now);
     // A fork inside the bound (`A = S_head − H`) is kept.
     let keep = salted_linked_block(105, h[4], 6);
-    admit_fork(&mut bc, &keep, now);
+    admit_fork(&mut bc, &keep);
     (
         [first, second],
         bc,
@@ -695,7 +699,7 @@ fn snake_reset_sites_clear_the_tail() {
     bc.snake_chain_tail_idx = 3;
     let genesis = genesis_zero_block(1_037);
     let gi = bc
-        .tier1_admit(&genesis.view(), &genesis.view().hash(), 0)
+        .tier1_admit(&genesis.view(), &genesis.view().hash())
         .expect("genesis admitted");
     assert!(!bc.is_ready());
     assert_eq!(bc.snake_chain_tail_idx, NONE_REF);
@@ -710,7 +714,7 @@ fn snake_reset_sites_clear_the_tail() {
     // Restart rebuild.
     let mut bc = new_test_chain();
     bc.snake_chain_tail_idx = 0;
-    bc.rebuild_block_tree_from_storage(0);
+    bc.rebuild_block_tree_from_storage();
     assert!(!bc.is_ready());
     assert_eq!(bc.snake_chain_tail_idx, NONE_REF);
 
@@ -778,7 +782,7 @@ fn snake_restart_rereleases_a_resurrected_tail_block() {
 fn admit_all(bc: &mut W6Chain, blocks: &[&Block]) {
     for blk in blocks {
         let view = blk.view();
-        bc.tier1_admit(&view, &view.hash(), 0).expect("admitted");
+        bc.tier1_admit(&view, &view.hash()).expect("admitted");
     }
 }
 
@@ -993,7 +997,7 @@ fn ready_intake_refuses_blocks_outside_the_switch_bound() {
         ReceiveBlockOutcome::DuplicateKnown
     );
     let fork = salted_linked_block(103, h[2], 9);
-    admit_fork(&mut bc, &fork, 0);
+    admit_fork(&mut bc, &fork);
     assert_eq!(bc.block_tree_len(), len + 1);
 }
 
@@ -1095,11 +1099,11 @@ fn a_restart_equals_a_fresh_node_once_every_vote_is_seeded() {
     let b99 = salted_linked_block(99, b98.view().hash(), 0);
     let mut bc = new_w6_chain();
     for below in [&b97, &b98, &b99] {
-        bc.tier1_admit(&below.view(), &below.view().hash(), 0)
+        bc.tier1_admit(&below.view(), &below.view().hash())
             .expect("below the window");
     }
     let mut prev = w6_config_anchor_block(100, b99.view().hash());
-    bc.tier1_admit(&prev.view(), &prev.view().hash(), 0)
+    bc.tier1_admit(&prev.view(), &prev.view().hash())
         .expect("anchor");
     for seq in 101..=105 {
         let blk = if seq == 102 {
@@ -1108,7 +1112,7 @@ fn a_restart_equals_a_fresh_node_once_every_vote_is_seeded() {
         } else {
             linked_transfer_block(seq, prev.view().hash())
         };
-        bc.tier1_admit(&blk.view(), &blk.view().hash(), 0)
+        bc.tier1_admit(&blk.view(), &blk.view().hash())
             .expect("segment block");
         prev = blk;
     }
@@ -1519,6 +1523,33 @@ fn horizon_switch_and_release_are_replay_deterministic() {
     );
 }
 
+/// A [`w6_founder`] extended through `receive_block` (at `now = 0`) to the
+/// head #8: #3 node #0's mint of `outputs` (paying them and the fee from its
+/// balance), #6 its balance replay, #7 the chain-config replay, the others
+/// [`w6_clean_block`]s. The block #9 drops #3 (FR48). Returns the node and
+/// the blocks #0..=#8.
+fn w6_founder_with_mint(outputs: &[Result<u64, (u32, u64)>]) -> (W6Chain, std::vec::Vec<Block>) {
+    let (mut founder, g, c1) = w6_founder();
+    let mut chain = std::vec![g, c1];
+    let mut prev = chain[1].view().hash();
+    for seq in 2..=8 {
+        let blk = match seq {
+            3 => {
+                let paid: u64 = outputs.iter().map(|o| o.as_ref().map_or(0, |a| *a)).sum();
+                let tx = utxo_tx(3, &[], Some((0, paid + CX_FEE)), outputs);
+                complex_tx_block(3, prev, 0, 0, &[&tx])
+            }
+            6 => w6_balance_block(Some(&founder), seq, prev),
+            7 => w6_config_anchor_block(seq, prev),
+            _ => w6_clean_block(seq, prev, 0),
+        };
+        extend_active_head(&mut founder, &blk, 0);
+        prev = blk.view().hash();
+        chain.push(blk);
+    }
+    (founder, chain)
+}
+
 /// Review patch (Story 7.1, AC4b, DEC-330) — end to end on a W6 founder: a
 /// mint at #3 drops when #9 extends the head. With every unspent output at
 /// most the custodian fee (1) nothing is owed, so a plain #9 extends the head
@@ -1529,24 +1560,8 @@ fn horizon_switch_and_release_are_replay_deterministic() {
 #[test]
 fn a_tail_whose_outputs_are_all_at_most_the_fee_drops_without_a_carry_forward() {
     for (outputs, owed) in [(&[Ok(1), Ok(1)][..], false), (&[Ok(1), Ok(2)][..], true)] {
-        let (mut founder, g, c1) = w6_founder();
-        let mut chain = std::vec![g, c1];
-        let mut prev = chain[1].view().hash();
-        for seq in 2..=8 {
-            let blk = match seq {
-                3 => {
-                    let paid: u64 = outputs.iter().map(|o| o.as_ref().map_or(0, |a| *a)).sum();
-                    let tx = utxo_tx(3, &[], Some((0, paid + CX_FEE)), outputs);
-                    complex_tx_block(3, prev, 0, 0, &[&tx])
-                }
-                6 => w6_balance_block(Some(&founder), seq, prev),
-                7 => w6_config_anchor_block(seq, prev),
-                _ => w6_clean_block(seq, prev, 0),
-            };
-            extend_active_head(&mut founder, &blk, 0);
-            prev = blk.view().hash();
-            chain.push(blk);
-        }
+        let (mut founder, chain) = w6_founder_with_mint(outputs);
+        let prev = chain[8].view().hash();
         let plain = w6_clean_block(9, prev, 0);
 
         // Ready: the head extension's FR48 gate.
@@ -1613,7 +1628,12 @@ const CEILING_BASE: u32 = u32::MAX - 11;
 /// Every step runs under the test build's overflow checks. `head` is at
 /// least `CEILING_BASE + 6`; returns the node and the head block.
 fn w6_extended_to(head: u32) -> (W6Chain, Block) {
-    let (mut bc, h) = w6_ready_on_segment_at(CEILING_BASE, CEILING_BASE + 5);
+    w6_extended_to_as(5, head)
+}
+
+/// [`w6_extended_to`] as the local node `local`.
+fn w6_extended_to_as(local: u32, head: u32) -> (W6Chain, Block) {
+    let (mut bc, h) = w6_ready_on_segment_as(local, CEILING_BASE, CEILING_BASE + 5);
     let mut prev = h[5];
     let mut top = None;
     for seq in CEILING_BASE + 6..=head {
@@ -1774,4 +1794,140 @@ fn a_linked_block_at_the_sequence_ceiling_is_refused_unstored() {
     assert_eq!(bc.snake_chain_tail_idx, twin.snake_chain_tail_idx);
     assert_eq!(bc.active_branch_value, twin.active_branch_value);
     assert_eq!(bc.circulating_currency, twin.circulating_currency);
+}
+
+// ===================================================================
+// Story 8.3 — ordinary block creation on the window (FR48 obligation, FR53)
+// ===================================================================
+
+use super::creation::INTERVAL;
+
+/// Node #0's evaluable self-transfer of nothing on the founder chain, voting
+/// for itself (valid while it is the only node), anchored at `anchor`.
+fn founder_transfer(anchor: u32, comment: u64) -> NodeTransfer {
+    let signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("test key");
+    NodeTransfer::new_signed(0, anchor, 0, 0, 0, TEST_TRANSFER_FEE, comment, &signer)
+}
+
+fn w6_head_hash(bc: &W6Chain) -> [u8; 32] {
+    *bc.blocks
+        .get(bc.active_chain_head_idx)
+        .expect("a head")
+        .hash()
+}
+
+/// Submits `tx` at `now` and ticks once past trigger (b)'s interval: the
+/// created block's sequence, if the tick emitted one that became the head.
+fn w6_submit_and_tick(bc: &mut W6Chain, tx: &NodeTransfer, now: u64) -> Option<u32> {
+    let view = TransactionView::from_bytes(tx.as_bytes()).expect("a transaction");
+    let (outcome, _) = bc.receive_transaction(view, now);
+    assert_eq!(outcome, ReceiveTransactionOutcome::AcceptedToMempool);
+    match bc.on_tick(now + INTERVAL) {
+        (TickOutcome::SendCreatedBlock(created), _) => {
+            let mut buf = [0u8; MAX_BLOCK_SIZE];
+            let view = bc.created_block(&created, &mut buf).expect("readable");
+            assert_eq!(w6_head_hash(bc), view.hash(), "the head");
+            Some(view.sequence())
+        }
+        _ => None,
+    }
+}
+
+/// AC9 (DEC-448, M9) — the FR48 obligation of the block the next one would
+/// drop gates creation: below `W` (no drop) node #0 creates every head; at
+/// the head #5, #6 would drop #0 (a seed source, owed a balance replay) and
+/// at #6, #7 would drop the chain-config #1 (owed its replay): the node
+/// creates neither — the replays are Story 9.5's, so a peer's block extends
+/// the head instead; at #7, #8 drops the own #2, which owes nothing.
+#[test]
+fn creation_waits_out_an_owed_replay() {
+    let (mut founder, _, _) = w6_founder();
+    let mut now = 0;
+    for seq in 2..=5 {
+        let tx = founder_transfer(seq - 1, u64::from(seq));
+        assert_eq!(
+            w6_submit_and_tick(&mut founder, &tx, now),
+            Some(seq),
+            "below W"
+        );
+        now += 2 * INTERVAL;
+    }
+    let tx = founder_transfer(5, 6);
+    assert_eq!(
+        w6_submit_and_tick(&mut founder, &tx, now),
+        None,
+        "#0 owes a balance replay"
+    );
+    let balance = w6_balance_block(Some(&founder), 6, w6_head_hash(&founder));
+    extend_active_head(&mut founder, &balance, now + INTERVAL);
+    now += 2 * INTERVAL;
+    let tx = founder_transfer(6, 7);
+    assert_eq!(
+        w6_submit_and_tick(&mut founder, &tx, now),
+        None,
+        "#1 owes its replay"
+    );
+    let config = w6_config_anchor_block(7, w6_head_hash(&founder));
+    extend_active_head(&mut founder, &config, now + INTERVAL);
+    now += 2 * INTERVAL;
+    let tx = founder_transfer(7, 8);
+    assert_eq!(
+        w6_submit_and_tick(&mut founder, &tx, now),
+        Some(8),
+        "#2 owes nothing"
+    );
+}
+
+/// AC9 (DEC-448, M9) — a dropped mint: with every unspent output at most the
+/// custodian fee nothing is owed and node #0 creates #9 over it; with one
+/// above, the carry-forward is owed and it creates nothing.
+#[test]
+fn creation_waits_out_an_owed_carry_forward() {
+    for (outputs, created) in [(&[Ok(1), Ok(1)][..], true), (&[Ok(1), Ok(2)][..], false)] {
+        let (mut founder, _) = w6_founder_with_mint(outputs);
+        let tx = founder_transfer(8, 9);
+        let expected = created.then_some(9);
+        assert_eq!(
+            w6_submit_and_tick(&mut founder, &tx, 0),
+            expected,
+            "{outputs:?}"
+        );
+    }
+}
+
+/// AC2 (FR53, M6) — node #0, the top, creates `u32::MAX − 1` (a clean slot)
+/// at the head `u32::MAX − 2`; at the head `u32::MAX − 1` an ordinary held
+/// entry (inserted directly: FR14 admits nothing there) gives no creation
+/// instant and no block.
+#[test]
+fn creation_stops_at_the_sequence_ceiling() {
+    let (mut bc, _) = w6_extended_to_as(0, u32::MAX - 2);
+    assert_eq!(top_of(&bc), 0, "precondition: the local node is the top");
+    let tx = ceiling_transfer(u32::MAX - 2, TEST_TRANSFER_FEE);
+    assert_eq!(w6_submit_and_tick(&mut bc, &tx, 0), Some(u32::MAX - 1));
+
+    let (mut bc, _) = w6_extended_to_as(0, u32::MAX - 1);
+    let nt = ceiling_transfer(u32::MAX - 2, TEST_TRANSFER_FEE);
+    let view = TransactionView::from_bytes(nt.as_bytes()).expect("a transaction");
+    assert!(matches!(
+        bc.mempool
+            .try_add(view, u64::from(TEST_TRANSFER_FEE), false, false, false),
+        moonblokz_mempool::AddResult::Admitted
+    ));
+    // Every entry's `NextCall` (intake refuses everything at the ceiling,
+    // FR14, but still returns the call), then the tick.
+    let other = ceiling_transfer(u32::MAX - 2, TEST_TRANSFER_FEE + 1);
+    let view = TransactionView::from_bytes(other.as_bytes()).expect("a transaction");
+    let (outcome, next) = bc.receive_transaction(view, 0);
+    assert_eq!(outcome, ReceiveTransactionOutcome::Rejected);
+    assert!(
+        matches!(next, NextCall::Idle),
+        "no creation instant at intake"
+    );
+    let (outcome, next) = bc.on_tick(INTERVAL);
+    assert_eq!(outcome, TickOutcome::Idle);
+    assert!(
+        matches!(next, NextCall::Idle),
+        "no creation instant at the ceiling"
+    );
 }

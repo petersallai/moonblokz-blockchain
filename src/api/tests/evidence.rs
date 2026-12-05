@@ -10,7 +10,7 @@ fn evidence_by(proposer: u32) -> (Block, Block, std::vec::Vec<u32>) {
     let (_, mut l, _, d, d_idx) = proposer_chain(proposer);
     accumulate(&mut l, &d, d_idx, 2);
     let members = l.approval.members().to_vec();
-    let e = l.build_evidence_block(d_idx, 0).expect("evidence");
+    let e = l.build_evidence_block(d_idx).expect("evidence");
     (d, e, members)
 }
 
@@ -20,7 +20,7 @@ fn evidence_by(proposer: u32) -> (Block, Block, std::vec::Vec<u32>) {
 pub(super) fn evidence_observer(proposer: u32) -> (SupportChain, Block, Block) {
     let (mut g, mut l, _, d, d_idx) = proposer_chain(proposer);
     accumulate(&mut l, &d, d_idx, 2);
-    let e = l.build_evidence_block(d_idx, 0).expect("evidence");
+    let e = l.build_evidence_block(d_idx).expect("evidence");
     assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&g), (6, d.view().hash()));
     (g, d, e)
@@ -490,7 +490,7 @@ fn the_open_run_follows_the_head() {
     accumulate(&mut l, &d, d_idx, 2);
     let tip = l.active_chain_head_idx;
     let e = l
-        .build_evidence_block(tip, 0)
+        .build_evidence_block(tip)
         .expect("evidence over the replay");
     assert_eq!(e.view().sequence(), 8);
     let verified = counted(&AGGREGATE_VERIFICATIONS);
@@ -1459,7 +1459,7 @@ fn w8_chain_with(
     }
     let d_idx = l.active_chain_head_idx;
     accumulate(&mut l, &d, d_idx, 3);
-    let e = l.build_evidence_block(d_idx, 0).expect("evidence");
+    let e = l.build_evidence_block(d_idx).expect("evidence");
     (g, e, [x6, x7, d])
 }
 
@@ -1867,7 +1867,7 @@ fn w8_long_evidence() -> (SupportChain, Block, std::vec::Vec<Block>) {
     blocks.push(d);
     let d_idx = l.active_chain_head_idx;
     accumulate(&mut l, blocks.last().expect("d"), d_idx, 3);
-    let e = l.build_evidence_block(d_idx, 0).expect("evidence");
+    let e = l.build_evidence_block(d_idx).expect("evidence");
     assert_eq!(e.view().sequence(), 14);
     (g, e, blocks)
 }
@@ -2303,7 +2303,7 @@ fn an_evidence_counts_its_claim_clamped_at_the_cap() {
 fn the_own_side_evidence_releases_the_accumulator() {
     let (_, mut l, _, d, d_idx, y) = sibling_proposer();
     accumulate(&mut l, &d, d_idx, 2);
-    let e = l.build_evidence_block(d_idx, 0).expect("evidence");
+    let e = l.build_evidence_block(d_idx).expect("evidence");
     assert!(l.approval_live());
     plant_child(&mut l, &e, d_idx, true, true);
     let e_idx = l.blocks.find(7, &e.view().hash()).expect("held");
@@ -2313,8 +2313,8 @@ fn the_own_side_evidence_releases_the_accumulator() {
     );
     assert_eq!(head_of(&l), (6, y.view().hash()));
     assert!(!l.approval_live(), "released");
-    assert!(l.build_evidence_block(d_idx, 0).is_none());
-    assert!(l.build_evidence_block(e_idx, 0).is_none());
+    assert!(l.build_evidence_block(d_idx).is_none());
+    assert!(l.build_evidence_block(e_idx).is_none());
     assert_eq!(
         l.approval_step(7, Ok(TailObligation::None), 0, 0),
         ApprovalStep::Hold
@@ -2392,7 +2392,7 @@ fn replay_evidence() -> (Block, Block, Block, Block) {
     assert_eq!(receive(&mut l, &r), ReceiveBlockOutcome::AcceptedSilently);
     accumulate(&mut l, &d, d_idx, 2);
     let tip = l.active_chain_head_idx;
-    let e = l.build_evidence_block(tip, 0).expect("evidence over r");
+    let e = l.build_evidence_block(tip).expect("evidence over r");
     assert_eq!(e.view().sequence(), 8);
     (d, r, e, sibling)
 }
@@ -2519,7 +2519,7 @@ fn a_tentative_intake_judges_only_rules_one_to_three() {
     );
     assert!(entry_of(&c, &unclean).is_some());
     assert_eq!(
-        c.tier1_admit(&foreign.view(), &foreign.view().hash(), 0),
+        c.tier1_admit(&foreign.view(), &foreign.view().hash()),
         Err(AdmitError::Rejected(Tier1Failure::DeviationRun))
     );
     assert_eq!(

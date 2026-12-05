@@ -35,8 +35,9 @@ impl<
     /// its exact carry-forward would have no output, which DEC-308 refuses, and
     /// the block could never drop. No set bit, no read; a set bit costs one
     /// read of the dropping block, in its own frame. The one decision for the
-    /// Ready extension, the FR3 pass and FR12 eligibility (Stories 8.3 / 9.5
-    /// reuse it on the creator side).
+    /// Ready extension, the FR3 pass, FR12 eligibility and the creator's
+    /// obligation gate (Story 8.3, DEC-448; Story 9.5 builds the replays it
+    /// names).
     ///
     /// The fee is resolved at the carrying head's pre-state under the per-block
     /// chain-info source (DEC-305), `served` as for the step (DEC-340): where
@@ -342,7 +343,6 @@ impl<
             {
                 break;
             }
-            let _ = classify_tail_drop(&self.blocks, &self.node_info, self.snake_chain_tail_idx);
             if !self.advance_snake_chain_tail() {
                 break;
             }

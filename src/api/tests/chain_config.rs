@@ -2,21 +2,21 @@
 
 use super::*;
 
-/// AC2 — the neutrality proof: with the base override set (the window alone)
-/// the configuration module resolves every parameter the blockchain reads to
-/// the exact constant the retired `FixedChainConfig` returned. This is what
-/// lets the rest of the suite keep its expected values unchanged, and it
-/// replaces the stub's own `fixed_returns_expected_constants`.
+/// The code-baked defaults the blockchain reads, under the base override set
+/// (the window alone): the values the rest of the suite relies on. IDs 1 / 2
+/// are the specification's 900 000 / 240 000 since Story 8.3, their first
+/// reader (DEC-411); the others are the retired `FixedChainConfig`'s constants
+/// (Story 5.8's neutrality proof), except where a later decision moved them.
 #[test]
-fn code_baked_defaults_reproduce_the_retired_stub() {
+fn code_baked_defaults_the_blockchain_reads() {
     let (crypto, _, _) = test_backends();
     let chain_config = locked_chain_config(&crypto, TestChain::BUILD_LIMITS);
     let config = chain_config
         .active_configuration()
         .expect("a locked module answers with a handle");
 
-    assert_eq!(config.inter_block_interval_ms(), 60_000);
-    assert_eq!(config.grace_period_window_ms(), 30_000);
+    assert_eq!(config.inter_block_interval_ms(), 900_000);
+    assert_eq!(config.grace_period_window_ms(), 240_000);
     assert_eq!(config.block_size_limit(), 2015);
     assert_eq!(config.max_utxo_outputs(), 32);
     assert_eq!(config.required_support(), 40);
@@ -76,11 +76,11 @@ fn chain_info_reads_the_derived_watermark() {
     let mut bc = new_test_chain();
     let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
     let anchor = balance_block(100, cfg_hash, &[(1, 1_000, 0, 0x31)], 1);
-    bc.tier1_admit(&anchor.view(), &anchor.view().hash(), 0)
+    bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     let reg = registration_block(101, anchor.view().hash(), 1, 2, 0x45);
     let ri = bc
-        .tier1_admit(&reg.view(), &reg.view().hash(), 0)
+        .tier1_admit(&reg.view(), &reg.view().hash())
         .expect("registration admitted");
     bc.run_processing_pass(ri).expect("pass succeeds");
     assert_eq!(
@@ -272,7 +272,7 @@ fn fr8_candidate_without_config_block_is_refused() {
     let mut bc = new_test_chain();
     let genesis = genesis_zero_block(1_037);
     let gi = bc
-        .tier1_admit(&genesis.view(), &genesis.view().hash(), 0)
+        .tier1_admit(&genesis.view(), &genesis.view().hash())
         .expect("genesis admitted");
 
     assert_eq!(
