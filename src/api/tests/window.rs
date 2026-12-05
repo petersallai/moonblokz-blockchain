@@ -1818,11 +1818,19 @@ fn w6_head_hash(bc: &W6Chain) -> [u8; 32] {
 
 /// Submits `tx` at `now` and ticks once past trigger (b)'s interval: the
 /// created block's sequence, if the tick emitted one that became the head.
+/// The intake's creation instant agrees (DEC-448: none while an obligation
+/// is due — the founder chain has no Stored head, so its `NextCall` is the
+/// creation call alone), and a tick that creates nothing stores nothing.
 fn w6_submit_and_tick(bc: &mut W6Chain, tx: &NodeTransfer, now: u64) -> Option<u32> {
     let view = TransactionView::from_bytes(tx.as_bytes()).expect("a transaction");
-    let (outcome, _) = bc.receive_transaction(view, now);
+    let (outcome, next) = bc.receive_transaction(view, now);
     assert_eq!(outcome, ReceiveTransactionOutcome::AcceptedToMempool);
-    match bc.on_tick(now + INTERVAL) {
+    let instant = match next {
+        NextCall::At(at) => Some(at),
+        NextCall::Idle => None,
+    };
+    let stored = bc.blocks.len();
+    let created = match bc.on_tick(now + INTERVAL) {
         (TickOutcome::SendCreatedBlock(created), _) => {
             let mut buf = [0u8; MAX_BLOCK_SIZE];
             let view = bc.created_block(&created, &mut buf).expect("readable");
@@ -1830,7 +1838,12 @@ fn w6_submit_and_tick(bc: &mut W6Chain, tx: &NodeTransfer, now: u64) -> Option<u
             Some(view.sequence())
         }
         _ => None,
+    };
+    assert_eq!(instant.is_some(), created.is_some(), "the creation instant");
+    if created.is_none() {
+        assert_eq!(bc.blocks.len(), stored, "nothing built or stored");
     }
+    created
 }
 
 /// AC9 (DEC-448, M9) — the FR48 obligation of the block the next one would
@@ -1838,7 +1851,9 @@ fn w6_submit_and_tick(bc: &mut W6Chain, tx: &NodeTransfer, now: u64) -> Option<u
 /// the head #5, #6 would drop #0 (a seed source, owed a balance replay) and
 /// at #6, #7 would drop the chain-config #1 (owed its replay): the node
 /// creates neither — the replays are Story 9.5's, so a peer's block extends
-/// the head instead; at #7, #8 drops the own #2, which owes nothing.
+/// the head instead; at #7, #8 drops the own #2, which owes nothing, and so
+/// on to #11; at #11, #12 would drop the balance block #6 (owed its replay).
+/// No creation instant is armed while a replay is owed.
 #[test]
 fn creation_waits_out_an_owed_replay() {
     let (mut founder, _, _) = w6_founder();
@@ -1875,6 +1890,22 @@ fn creation_waits_out_an_owed_replay() {
         w6_submit_and_tick(&mut founder, &tx, now),
         Some(8),
         "#2 owes nothing"
+    );
+    for seq in 9..=11 {
+        now += 2 * INTERVAL;
+        let tx = founder_transfer(seq - 1, u64::from(seq));
+        assert_eq!(
+            w6_submit_and_tick(&mut founder, &tx, now),
+            Some(seq),
+            "an own transfer block owes nothing"
+        );
+    }
+    now += 2 * INTERVAL;
+    let tx = founder_transfer(11, 12);
+    assert_eq!(
+        w6_submit_and_tick(&mut founder, &tx, now),
+        None,
+        "the balance block #6 owes its replay"
     );
 }
 

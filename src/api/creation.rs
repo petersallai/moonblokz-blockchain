@@ -1,5 +1,5 @@
 //! FR45 ordinary transactional block creation (Story 8.3; DEC-405, DEC-406,
-//! DEC-443..451).
+//! DEC-443..452).
 //!
 //! The creation root is [`Blockchain::on_tick`] (DEC-406): in Ready, the
 //! local node — the top of the active head's creator order (DEC-440),
@@ -37,7 +37,8 @@ pub(super) struct HeadMark {
 }
 
 /// What a call's own creation attempt leaves for the creation call it
-/// returns (DEC-450). Every root but `on_tick` passes [`Creation::Open`].
+/// returns (DEC-452, amending DEC-450). Every root but `on_tick` passes
+/// [`Creation::Open`].
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Creation {
@@ -387,7 +388,7 @@ impl<
         let mut buf = [0u8; MAX_TRANSACTION_SIZE];
         let (mut payload, mut outputs, mut included) = (2usize, 0usize, 0usize);
         let mut cursor = None;
-        while let Some((slot, len)) = self.mempool.top_after(cursor).map(|(slot, tx, _)| {
+        while let Some((slot, len)) = self.mempool.top_after(cursor).map(|(slot, tx)| {
             let len = tx.len().min(MAX_TRANSACTION_SIZE);
             buf[..len].copy_from_slice(&tx.as_bytes()[..len]);
             (slot, len)

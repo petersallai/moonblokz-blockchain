@@ -36,14 +36,23 @@ impl<
     /// The time-driven root (AR4). First FR45 creation (Story 8.3, DEC-406):
     /// in Ready, when the local node may create and trigger (a) or (b) holds
     /// on the exact fill, the block is built, admitted and returned as
-    /// [`TickOutcome::SendCreatedBlock`]; FR15 then runs if the admission
-    /// expired mempool entries (DEC-371). Otherwise the FR19 parent-recovery
-    /// request, one per call. The returned `NextCall` carries both deadlines
-    /// (AC2); Story 8.4 extends this into the full multi-deadline scheduler
-    /// with its precedence (DEC-409).
+    /// [`TickOutcome::SendCreatedBlock`]. The admission runs the per-block
+    /// step, so this is a root as `receive_block` is: a re-entry the step
+    /// asked for runs here (DEC-390), then FR15 if the admission expired
+    /// mempool entries (DEC-371; FR15 follows step (3), so it runs after the
+    /// creation, not before — every other root that sets its flag consumes
+    /// it). Otherwise the FR19 parent-recovery request, one per call. The
+    /// returned `NextCall` carries both deadlines (AC2); Story 8.4 extends
+    /// this into the full multi-deadline scheduler with its precedence
+    /// (DEC-409).
     pub fn on_tick(&mut self, now: u64) -> CallResult<TickOutcome> {
+        debug_assert!(!self.reevaluation_due, "consumed at every root");
         let before = self.head_mark();
         let created = self.create_block(now);
+        if self.reentry_due {
+            self.reentry_due = false;
+            self.reenter_after_failed_restore();
+        }
         self.reevaluate_if_due();
         let (outcome, creation) = match created {
             Ok(block) => (TickOutcome::SendCreatedBlock(block), Creation::Open),

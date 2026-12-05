@@ -66,8 +66,8 @@ impl<
     /// entry is inserted with that `parent_ref` (or `NONE_REF` when unresolved).
     /// After insertion the chain_heads mutation events (i) new-block admission
     /// and (ii) tail-pointing parent admission run, tracking the tip and
-    /// scheduling parent-recovery for a missing ancestor. `now` stamps the head
-    /// arrival timestamp (FR18) and drives the bootstrap `last_request_timestamp`.
+    /// scheduling parent-recovery for a missing ancestor (a new Stored head's
+    /// `last_request_timestamp` is `0`, so the next tick requests at once).
     pub(crate) fn tier1_admit(
         &mut self,
         block: &BlockView,

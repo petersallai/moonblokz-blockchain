@@ -439,9 +439,9 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
     /// the restart rebuild needs it.
     ///
     /// The incremental [`Self::on_block_admitted`] path cannot serve here: it
-    /// assumes live arrival (its merge/fork accounting is written around one block appearing at a time),
-    /// so replaying it over durable slots would make the result depend on slot
-    /// order. This builds from the finished graph instead — every block that is
+    /// assumes live arrival (its merge/fork accounting is written around one
+    /// block appearing at a time), so replaying it over durable slots would
+    /// make the result depend on slot order. This builds from the finished graph instead — every block that is
     /// no retained block's parent is a tip (FR19's defining invariant) — and
     /// then recomputes `head_ref_count` from the tree's edges, which is the same
     /// full recompute the FR5 deletion follow-up already relies on.
@@ -882,10 +882,9 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
     /// (`last_request_timestamp`) remain valid and are preserved — no durable
     /// read and no `now` needed.
     ///
-    /// The
-    /// retarget is skipped when the parent is gone, still has other children (it
-    /// is not a tip, and its other branches carry their own entries), or already
-    /// has an entry.
+    /// The retarget is skipped when the parent is gone, still has other
+    /// children (it is not a tip, and its other branches carry their own
+    /// entries), or already has an entry.
     ///
     /// **There is always an entry to retarget, so no fallback insert is needed**
     /// (ratified 2026-07-30 — do not add a "no removed entry available" branch).

@@ -9,9 +9,9 @@
 //! detection, ancestry recovery, and bounded full-retention. The FR9 status
 //! enum and transition map are Story 4.2's deliverable: `flags` reserves the
 //! bits (see below) but this module does not interpret or validate status
-//! transitions. `chain_heads.rs` (Story 4.4) owns tip-tracking, eviction,
-//! and the chain-head arrival-timestamp retention FR18 requires (see the
-//! note on that below); `BlockTable::insert` never evicts or overwrites a
+//! transitions. `chain_heads.rs` (Story 4.4) owns tip-tracking and eviction
+//! (no arrival timestamps: see the note below); `BlockTable::insert` never
+//! evicts or overwrites a
 //! non-empty slot — a full table is a terminal [`BlockTableError::Full`].
 //!
 //! **Ancestry identity is immutable once inserted — only deleted and

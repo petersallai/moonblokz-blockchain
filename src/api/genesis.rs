@@ -505,9 +505,8 @@ impl<
         // `StorageNotEmpty` guard above guarantees slots 0/1 are free. Genesis
         // blocks are valid by construction, so they bypass the tier1 intake gate;
         // they are placed exactly as that path establishes the genesis anchor
-        // (`on_active_chain` + active head + `chain_heads`), with a sentinel
-        // arrival timestamp of 0 — genesis heads sit on the active chain and are
-        // never parent-recovery-scheduled, so the timestamp is unused. Both are
+        // (`on_active_chain` + active head + `chain_heads`) — genesis heads sit
+        // on the active chain and are never parent-recovery-scheduled. Both are
         // Active: the step above validated them (D7).
 
         // Both genesis blocks are written with the signatures-accepted flag set:

@@ -83,12 +83,10 @@ fn tick<S: StorageTrait>(bc: &mut Chain16<S>, now: u64) -> (Option<Block>, NextC
     (block, next)
 }
 
-/// Accepted with no FR13 addendum (a support may be due).
+/// Accepted with no FR13 addendum. Exactly `AcceptedSilently`: under a due
+/// support FR13 does not run (DEC-378), so that outcome would hide it.
 fn silent(outcome: &ReceiveBlockOutcome) -> bool {
-    matches!(
-        outcome,
-        ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
-    )
+    *outcome == ReceiveBlockOutcome::AcceptedSilently
 }
 
 /// The transactions of `block`, as bytes, in order.
@@ -159,8 +157,11 @@ fn a_node_signing_with_another_key_or_unregistered_creates_nothing() {
     assert!(tick(&mut bc, INTERVAL).0.is_none());
     assert_eq!(bc.blocks.len(), 6, "nothing built or stored");
 
+    // An unregistered node never ranks: the rank gate refuses it before the
+    // key comparison (DEC-440), so this half pins the gate, not D4.
     let mut unregistered = creator(7);
     assert!(unregistered.node_info.public_key_of(7).is_none());
+    assert!(!admitted(&unregistered.vote_engine, 7, 0));
     submit(&mut unregistered, pay(10, F, 1).as_bytes());
     assert!(tick(&mut unregistered, INTERVAL).0.is_none());
 }
@@ -213,10 +214,12 @@ fn trigger_b_creates_at_the_interval() {
 
 /// AC2 — every state-changing entry returns the creation instant, so an
 /// unrelated call between the transaction and the instant does not lose it:
-/// a support, a duplicate block, a tick.
+/// a support, a duplicate block, a side block (admitted, Tier 2 judged,
+/// `Connected`, the head unmoved), a tick.
 #[test]
 fn every_entry_returns_the_creation_instant() {
-    let (_, mut bc, blocks) = creator_chain(1, 80);
+    set_grace_admits(true);
+    let (g, mut bc, blocks) = creator_chain(1, 80);
     submit(&mut bc, pay(10, F, 1).as_bytes());
     let body = body_of(&support_by(3, 4, 6, blocks[5].view().hash()));
     let (_, next) = bc.receive_support(SupportView::from_bytes(&body).expect("one body"), 3);
@@ -224,6 +227,13 @@ fn every_entry_returns_the_creation_instant() {
     let (outcome, next) = bc.receive_block(blocks[4].view(), 4);
     assert_eq!(outcome, ReceiveBlockOutcome::DuplicateKnown);
     assert_eq!(at(next), Some(INTERVAL), "receive_block");
+    let side = deviation_after(&g, &blocks[4], 2, 2);
+    let (outcome, next) = bc.receive_block(side.view(), 4);
+    assert!(silent(&outcome));
+    assert_eq!(status_of(&bc, &side), Some(BlockStatus::Connected));
+    assert_eq!(head_of(&bc).1, blocks[5].view().hash(), "a side block");
+    assert_eq!(at(next), Some(INTERVAL), "receive_block, a side block");
+    set_grace_admits(false);
     let (block, next) = tick(&mut bc, 5);
     assert!(block.is_none());
     assert_eq!(at(next), Some(INTERVAL), "on_tick");
@@ -293,6 +303,32 @@ fn the_header_is_the_normal_form_of_the_top() {
     let mut peer = g;
     assert!(silent(&receive(&mut peer, &block)));
     assert_eq!(head_of(&peer).1, view.hash(), "a peer makes it its head");
+}
+
+/// AC5 — `mined_amount` is ID 5 at the head's chain-info: on a chain that
+/// declares `mining_reward = 3` the founder's block carries 3, and a fresh
+/// peer on the same genesis accepts it as its head.
+#[test]
+fn the_header_carries_the_chains_mining_reward() {
+    let mut config = window_config_builder(TEST_W);
+    config
+        .add_literal(parameter::MINING_REWARD, &3u32.to_le_bytes())
+        .ok()
+        .expect("a four-byte literal is well-formed");
+    let (crypto, storage, chain_config) = test_backends();
+    let mut bc = new_chain(crypto, storage, chain_config, 0, 0);
+    let genesis = bc
+        .process_genesis(CURRENCY, config.content())
+        .ok()
+        .expect("genesis succeeds");
+    submit(&mut bc, own(1, 1, F, 1).as_bytes());
+    let block = tick(&mut bc, INTERVAL).0.expect("created");
+    assert_eq!(block.view().mined_amount(), 3, "ID 5");
+    let mut peer = local_node(5, local_storage(5));
+    for b in [&genesis.block_one, &genesis.block_zero, &block] {
+        assert!(silent(&receive(&mut peer, b)));
+    }
+    assert_eq!(head_of(&peer).1, block.view().hash(), "a peer accepts it");
 }
 
 // --- AC7: the outcome -------------------------------------------------------------------
@@ -801,14 +837,7 @@ fn fr13_agrees_on_a_cap_bound_block() {
         let txs = txs_of(&block);
         assert_eq!(txs.len(), 2, "equal: {equal}");
         assert_eq!(txs[1], d.as_bytes().to_vec(), "equal: {equal}");
-        assert!(
-            matches!(
-                receive(&mut g, &block),
-                ReceiveBlockOutcome::AcceptedSilently
-                    | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
-            ),
-            "equal: {equal}"
-        );
+        assert!(silent(&receive(&mut g, &block)), "equal: {equal}");
     }
 }
 
@@ -929,4 +958,24 @@ fn a_restart_measures_the_interval_from_its_own_instant() {
     let (outcome, next) = submit_at(&mut restarted, pay(10, F, 1).as_bytes(), T0 + 5);
     assert_eq!(outcome, O::AcceptedToMempool);
     assert_eq!(at(next), Some(T0 + INTERVAL));
+}
+
+/// DEC-390 (DEC-371) — `on_tick` admits through the per-block step, so it is
+/// a root: a re-entry the step asked for runs before it returns. Set directly,
+/// as the restart's test does (`currency.rs`); the re-entry clears the
+/// mempool (DEC-315), and the spine reaches Ready again.
+#[test]
+fn a_tick_consumes_a_pending_reentry_at_its_root() {
+    let mut bc = creator(1);
+    let tx = pay(10, F, 1);
+    submit(&mut bc, tx.as_bytes());
+    bc.reentry_due = true;
+    let (block, _) = tick(&mut bc, INTERVAL - 1);
+    assert!(block.is_none(), "a short fill");
+    assert!(!bc.reentry_due, "consumed at the root");
+    assert!(
+        !in_pool(&bc, tx.as_bytes()),
+        "re-entered: the mempool restarts"
+    );
+    assert!(bc.is_ready(), "the spine reached Ready again");
 }

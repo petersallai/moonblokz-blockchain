@@ -208,8 +208,8 @@ where
     // 4. Story 4.2 Tier 1 admission. `hash` (computed once in step 1) is
     //    threaded in; admission trusts this dispatcher's FR11 dedup and does
     //    not re-check it, then does the storage-first insert at `Stored` and
-    //    runs the Story 4.4 FR19 chain_heads mutation events (`now` stamps the
-    //    head arrival timestamp / bootstrap scheduling).
+    //    runs the Story 4.4 FR19 chain_heads mutation events (parent-recovery
+    //    scheduling).
     match bc.tier1_admit(block, &hash) {
         Ok(idx) => (ReceiveBlockOutcome::AcceptedSilently, Some(idx)),
         Err(AdmitError::Rejected(_)) | Err(AdmitError::InvalidExtension) => (
