@@ -283,8 +283,7 @@ impl<
             return Ok(());
         }
         // DEC-396: the vote condition gates step 3 only.
-        let votes_known =
-            !trusted_zone || (0..=last_node).all(|n| self.vote_seeded_below(n, p, w, projection));
+        let votes_known = self.every_vote_known(p, projection);
         let tip = self
             .blocks
             .get(idx)
@@ -685,7 +684,8 @@ impl<
     /// Inside a run the rules above admit only its proposer, in normal form
     /// (I-11); where the run state is unknown the check is trusted with them.
     /// It runs before the creator signature: nothing can cure it, the parent
-    /// being fixed. The top is judged only where it is known (DEC-438), and
+    /// being fixed. The top is judged only where it is known (DEC-438,
+    /// DEC-442: [`Self::every_vote_known`] at the block's own sequence), and
     /// that is evaluated only when the comparison would refuse.
     pub(super) fn check_run_rules(
         &self,
@@ -726,7 +726,7 @@ impl<
         if run.is_none()
             && view.first_voted_node() == view.creator()
             && self.vote_engine.top_creator() != Some(view.creator())
-            && self.top_known(projection)
+            && self.every_vote_known(view.sequence(), projection)
         {
             return Err(invalid(ValidationReason::CreatorNotTop));
         }

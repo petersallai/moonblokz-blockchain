@@ -308,8 +308,7 @@ impl<
                     .is_some_and(|bottom| bottom >= projection.anchor)
                     && projection.roster_bounded);
             if window {
-                let votes_known = !trusted_zone
-                    || (0..=last_node).all(|n| self.vote_seeded_below(n, f, w, projection));
+                let votes_known = self.every_vote_known(f, projection);
                 let k = if votes_known {
                     let k = (0..=last_node)
                         .filter(|&n| self.vote_engine.ranks_above(n, view.creator()))

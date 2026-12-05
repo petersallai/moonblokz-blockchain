@@ -1603,7 +1603,7 @@ fn a_vote_trusted_evidence_checks_its_subgroup_and_aggregate() {
     let (mut g, e) = w8_evidence();
     let projection = vote_trusted();
     assert!(
-        !(0..=5).all(|n| g.vote_seeded_below(n, 8, 8, &projection)),
+        !(0..=5).all(|n| g.vote_known_at(n, 8, Some(8), &projection)),
         "precondition: a vote unknown at `p − 1`"
     );
     let verified = counted(&AGGREGATE_VERIFICATIONS);
@@ -1657,7 +1657,7 @@ fn a_vote_trusted_evidence_checks_the_late_values_it_knows() {
         .expect("a listed node other than #0");
     let id = late[known].0;
     assert!(
-        !(0..=5).all(|n| g.vote_seeded_below(n, 8, 8, &vote_trusted())),
+        !(0..=5).all(|n| g.vote_known_at(n, 8, Some(8), &vote_trusted())),
         "precondition: a vote unknown at `p − 1`"
     );
     assert!(g.vote_seeded(id, &vote_trusted()), "precondition: known");
@@ -1792,7 +1792,7 @@ fn a_late_value_is_judged_at_the_tip_not_at_p_minus_one() {
         ..window_anchored(5)
     };
     assert!(
-        !g.vote_seeded_below(2, 13, 8, &projection) && g.vote_seeded(2, &projection),
+        !g.vote_known_at(2, 13, Some(8), &projection) && g.vote_seeded(2, &projection),
         "precondition: node 2 unknown at p − 1, known at the tip"
     );
     let late = evidence_of(&e, 3).late;
@@ -1827,7 +1827,7 @@ fn a_read_fault_in_the_vote_trusted_zone_is_local() {
     };
     let mut o = observer();
     assert!(
-        !(0..=5).all(|n| o.vote_seeded_below(n, 8, 8, &vote_trusted())),
+        !(0..=5).all(|n| o.vote_known_at(n, 8, Some(8), &vote_trusted())),
         "precondition: a vote unknown at `p − 1`"
     );
     assert_eq!(judge_on(&mut o, &e, &vote_trusted()), Ok(()), "the control");
@@ -1911,7 +1911,7 @@ fn the_pointer_fallback_alone_still_judges_the_aggregate() {
         ..window_anchored(5)
     };
     let unknown: std::vec::Vec<u32> = (0..=5)
-        .filter(|&n| !g.vote_seeded_below(n, 13, 8, &projection))
+        .filter(|&n| !g.vote_known_at(n, 13, Some(8), &projection))
         .collect();
     assert_eq!(
         unknown,

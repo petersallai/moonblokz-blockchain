@@ -524,7 +524,7 @@ impl<
             view,
             projection.complete,
             |node| self.vote_seeded(node, projection) || seeds_here(node),
-            || self.top_known(projection),
+            || self.every_vote_known(seq, projection),
         );
         if header != Ok(true) {
             self.invert_transactions(view, idx, applied);

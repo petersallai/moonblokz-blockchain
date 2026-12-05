@@ -465,11 +465,11 @@ fn the_window_bound_needs_a_seeded_node() {
         anchor: 0,
     };
     assert!(
-        founder.vote_seeded_below(0, 10, W6, &projection),
+        founder.vote_known_at(0, 10, Some(W6), &projection),
         "seeded: the bound holds"
     );
     assert!(
-        !founder.vote_seeded_below(15, 10, W6, &projection),
+        !founder.vote_known_at(15, 10, Some(W6), &projection),
         "never seeded: not known"
     );
 }
