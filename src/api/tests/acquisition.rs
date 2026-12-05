@@ -1581,6 +1581,124 @@ fn fr6_window_anchored_registration_before_first_balance_is_trusted() {
     );
 }
 
+/// D5 (DEC-441) — a roster-bounded window-anchored pass judges every vote
+/// target by the watermark, its initializer's seeding aside. Before the
+/// floor (#101, `max_node_id` 10) nodes #0 and #1 are unseeded, yet a node
+/// transfer, a registration and a balance-input complex transaction at #100
+/// voting for node 12 are refused (`VoteTargetUnknown`); the control, each
+/// voting for node 10, passes. Before D5 the seeded gate trusted all three,
+/// and the engine credited the off-roster node 12.
+#[test]
+fn a_roster_bounded_pass_judges_an_unseeded_initializers_vote_target() {
+    let cases: [fn(u32, [u8; 32]) -> Block; 3] = [
+        |vote, prev| transfer_vote(100, prev, 9, 100, vote),
+        |vote, prev| {
+            let reg = registration_tx_priced(99, 0, 10, 0x4A, TEST_REGISTRATION_PRICE, vote);
+            tx_block(100, prev, 0, |b| {
+                b.add_registration(&reg).ok().expect("add registration");
+            })
+        },
+        |vote, prev| {
+            let cx = utxo_tx_vote(vote, 100, &[], Some((1, 100 + CX_FEE)), &[Err((2, 100))]);
+            complex_tx_block(100, prev, 0, 0, &[&cx])
+        },
+    ];
+    for (i, case) in cases.iter().enumerate() {
+        for (vote, refused) in [(10, false), (12, true)] {
+            let mut bc = new_test_chain();
+            let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
+            let block = case(vote, cfg_hash);
+            let ci = bc
+                .tier1_admit(&block.view(), &block.view().hash(), 0)
+                .expect("the pre-floor block admitted");
+            let bal = balance_block(101, block.view().hash(), &[(1, 100, 0, 0x31)], 10);
+            let bi = bc
+                .tier1_admit(&bal.view(), &bal.view().hash(), 0)
+                .expect("the floor admitted");
+            let want = if refused {
+                Err(ProcessingError::Invalid {
+                    block_idx: ci,
+                    reason: ValidationReason::VoteTargetUnknown,
+                })
+            } else {
+                Ok(())
+            };
+            assert_eq!(
+                bc.run_processing_pass(bi).map(|_| ()),
+                want,
+                "case {i}, vote {vote}"
+            );
+        }
+    }
+}
+
+/// [`new_test_chain`] over a [`FailingReadStorage`], unarmed.
+fn failing_test_chain() -> Chain16<FailingReadStorage> {
+    let crypto = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("key");
+    let chain_config = locked_chain_config(&crypto, TestChain::BUILD_LIMITS);
+    let node_zero = *crypto.public_key().serialize();
+    let storage = FailingReadStorage {
+        inner: initialized_storage([1u8; PRIVATE_KEY_SIZE]),
+        failing_slot: NONE_REF,
+        reads_left: core::cell::Cell::new(0),
+        failures_left: core::cell::Cell::new(u32::MAX),
+        attempts: core::cell::Cell::new(0),
+        reads: core::cell::Cell::new(0),
+    };
+    let mut slot = core::mem::MaybeUninit::<Chain16<FailingReadStorage>>::uninit();
+    Chain16::<FailingReadStorage>::init(
+        &mut slot,
+        crypto,
+        storage,
+        chain_config,
+        5,
+        node_zero,
+        crate::test_seed(0),
+    );
+    // SAFETY: `init` returned, so every field of `slot` is initialized.
+    unsafe { slot.assume_init() }
+}
+
+/// Review P1 — the window-anchored pass reads its floor (the earliest
+/// balance block) once before the forward walk. A failed read there is a
+/// local fault (`StorageRead`), not a 0 watermark the range checks would
+/// take as authoritative: they would refuse the pre-floor registration's
+/// initializer, node #1, and FR5 would delete a valid block. One failure
+/// only, so it is the floor read that fails; the control passes.
+#[test]
+fn a_failed_floor_read_is_a_local_fault() {
+    for fault in [false, true] {
+        let mut bc = failing_test_chain();
+        let cfg = chain_config_anchor_block(99, [0xAB; 32]);
+        bc.tier1_admit(&cfg.view(), &cfg.view().hash(), 0)
+            .expect("config admitted");
+        let reg = registration_block(100, cfg.view().hash(), 1, 7, 0x47);
+        bc.tier1_admit(&reg.view(), &reg.view().hash(), 0)
+            .expect("registration admitted");
+        let bal = balance_block(101, reg.view().hash(), &[(1, 100, 0, 0x31)], 10);
+        let bi = bc
+            .tier1_admit(&bal.view(), &bal.view().hash(), 0)
+            .expect("balance admitted");
+        if fault {
+            bc.storage.failing_slot = bi;
+            bc.storage.failures_left.set(1);
+        }
+        let want = if fault {
+            Err(ProcessingError::StorageRead)
+        } else {
+            Ok(())
+        };
+        assert_eq!(
+            bc.run_processing_pass(bi).map(|_| ()),
+            want,
+            "fault {fault}"
+        );
+        if fault {
+            assert_eq!(bc.storage.attempts.get(), 1, "only the floor read");
+        }
+    }
+}
+
 /// AC2 (Story 5.4) — FR6 block-creator signature: a block whose creator key
 /// is derivable (node #0 → the FR69 trust anchor) but whose signature was
 /// produced by a different key is rejected (the first block-creator-signature

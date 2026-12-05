@@ -937,11 +937,16 @@ impl<
         // storage read; the block is re-read (and re-validated) in the forward walk.
         // One read buffer for the floor read and the whole forward walk.
         let mut buf = [0u8; MAX_BLOCK_SIZE];
-        if !genesis_anchored
-            && floor_balance_idx != NONE_REF
-            && let Some(view) = self.view_retained(floor_balance_idx, &mut buf)
-            && let Some(payload) = view.balances()
-        {
+        if !genesis_anchored && floor_balance_idx != NONE_REF {
+            // A failed read is a local fault, as in the forward walk: the
+            // range checks below take the watermark as authoritative, so it
+            // must never stay 0 for want of the floor (review P1).
+            let Some(view) = self.view_retained(floor_balance_idx, &mut buf) else {
+                return Err(ProcessingError::StorageRead);
+            };
+            let Some(payload) = view.balances() else {
+                return Err(ProcessingError::StorageRead);
+            };
             // DEC-228: an over-cap floor is exact evidence here, before it could
             // seed a watermark the chain forbids — and before a block that
             // precedes it is measured against one.

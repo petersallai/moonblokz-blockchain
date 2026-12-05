@@ -30,8 +30,10 @@ use moonblokz_vote::VoteEngine;
 /// I-10 against the parent's top in the step. Callers make the determination
 /// only in Ready; it is not made while collecting (`lifecycle.rs`).
 ///
-/// An id above the registered-node watermark `w` holds no vote (the step's
-/// range check, DEC-439, keeps every credit off it), so it ranks in the
+/// An id above the registered-node watermark `w` holds no vote on a
+/// roster-bounded projection, which every caller hands (they run only in
+/// Ready, whose projection is complete): the step's range checks keep every
+/// credit off it (DEC-439 for a creator, DEC-441 for a vote target). It ranks in the
 /// zero-vote tail behind every registered node, whatever their votes: every
 /// registered node is admitted at `k = w`, such an id only from `k = w + 1`.
 /// That admission has no effect — an unregistered id cannot sign a valid block

@@ -1384,9 +1384,10 @@ fn a_utxo_only_transaction_needs_an_existing_vote_target() {
 }
 
 /// FR37 — the UTXO-only vote check reads the watermark only where it is
-/// authoritative: a window-anchored projection before its first balance
-/// block trusts the target (its node ids are not all known yet), after it
-/// the check applies (as for a registration's watermark).
+/// authoritative: a window-anchored projection with no balance block
+/// (`roster_bounded` false) trusts the target; one with a floor judges it,
+/// before its first balance block too, since the floor seeded the full count
+/// before the walk (D5, DEC-441; it was `saw_balance_block` before).
 #[test]
 fn the_utxo_only_vote_check_waits_for_an_authoritative_watermark() {
     let (mut bc, _) = faulty_utxo_genesis();
@@ -1406,6 +1407,7 @@ fn the_utxo_only_vote_check_waits_for_an_authoritative_watermark() {
     };
     let early = Projection {
         complete: false,
+        roster_bounded: false,
         saw_balance_block: false,
         ..Projection::COMPLETE
     };
@@ -1417,7 +1419,7 @@ fn the_utxo_only_vote_check_waits_for_an_authoritative_watermark() {
     bc.invert_transaction(&tx, head, false);
     let later = Projection {
         complete: false,
-        saw_balance_block: true,
+        saw_balance_block: false,
         ..Projection::COMPLETE
     };
     assert!(matches!(

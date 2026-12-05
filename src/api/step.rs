@@ -940,7 +940,10 @@ impl<
             if projection.roster_bounded && !is_genesis_zero {
                 self.check_node_id_in_range(receiver).map_err(&invalid)?;
             }
-            if seeded && !is_genesis_zero {
+            // The vote target must name a node that can exist, judged by the
+            // watermark wherever it is authoritative, the initializer's
+            // seeding aside (D5, DEC-441).
+            if projection.roster_bounded && !is_genesis_zero {
                 self.check_vote_target(vote).map_err(&invalid)?;
             }
             let fee = transaction_fee(tx, false);
@@ -1033,9 +1036,11 @@ impl<
                 {
                     return Err(invalid(ValidationReason::RegistrationPriceMismatch));
                 }
-                if debits {
-                    self.check_vote_target(vote).map_err(&invalid)?;
-                }
+            }
+            // D5 (DEC-441): the vote target under the authoritative watermark,
+            // the initializer's seeding aside. Genesis #0 is node #0's own.
+            if projection.roster_bounded && !is_genesis_zero {
+                self.check_vote_target(vote).map_err(&invalid)?;
             }
             if debits && self.node_info.balance_of(init) < debit {
                 return Err(invalid(ValidationReason::InsufficientBalance));
@@ -1198,17 +1203,13 @@ impl<
             derivation.failed_utxo_ref = reference;
             return Err(invalid(reason));
         }
-        // FR37: the vote target of a transaction with no balance input (UTXO
-        // inputs only, or none) must exist too (a balance input's arm below checks it under its
-        // seeded initializer). Curable, so after every signature (DEC-350)
-        // and before any effect; judged by the watermark once it is
-        // authoritative — a complete projection, or a window-anchored one
-        // past its first balance block, as for a registration's watermark.
-        // Node ids are never retired, so a carry-forward's target passes too.
-        if !is_genesis_zero
-            && cx.inputs().all(|input| input.as_balance().is_none())
-            && (projection.complete || projection.saw_balance_block)
-        {
+        // FR37: the vote target must exist. Curable, so after every signature
+        // (DEC-350) and before any effect; judged by the watermark wherever it
+        // is authoritative (`roster_bounded`: block #0 on, or the floor's
+        // count on a window-anchored segment), whatever the inputs and their
+        // initializers' seeding (D5, DEC-441). Node ids are never retired, so
+        // a carry-forward's target passes too.
+        if !is_genesis_zero && projection.roster_bounded {
             self.check_vote_target(vote).map_err(&invalid)?;
         }
         // Pass 2, in order: the checks a later state can cure, then each
@@ -1228,7 +1229,6 @@ impl<
                 // An unseeded initializer in an incomplete pass is trusted
                 // with the rest of its effects.
                 if !is_genesis_zero && self.node_info.is_seeded(binit) {
-                    self.check_vote_target(vote).map_err(&invalid)?;
                     if self.node_info.balance_of(binit) < bi.amount() {
                         return Err(invalid(ValidationReason::InsufficientBalance));
                     }
@@ -1397,10 +1397,12 @@ impl<
     /// (`0 <= max`), kept explicit as the permanent FR37/FR54 node-#0 target that is
     /// valid even for a window-anchored candidate not containing block #0.
     ///
-    /// The residual edge — a transaction validated *before* the window's first
-    /// balance block, when the watermark is still 0 — is the same ordering
-    /// assumption the FR6 registration-monotonicity check already relies on (it too
-    /// reads `max_known_node_id`), so this introduces no new dependency.
+    /// Callers gate it on `roster_bounded`, as the FR6 node-existence checks:
+    /// on a window-anchored segment the floor (its earliest balance block) seeds
+    /// the watermark before the forward walk, so a transaction that precedes the
+    /// first balance block is measured against the full count too, whatever its
+    /// initializer's seeding (D5, DEC-441); a segment with no balance block has
+    /// no bound and trusts the target (AC4).
     ///
     /// An id at or above the chain's `max_node_count` can never exist (the
     /// configuration is locked for the chain's life, DEC-228):

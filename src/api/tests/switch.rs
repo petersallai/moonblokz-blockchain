@@ -16,31 +16,42 @@ fn attempted<S: StorageTrait>(bc: &Chain16<S>, block: &Block) -> bool {
 
 /// AC10.1 / AC10.2 / AC2; Story 6.3 AC11.1 — trigger (i): a side
 /// extension that outranks the active branch is switched to; a lower one
-/// is not. The real-header branch `g3`, `g4` is an honest fork (Story 6.12,
-/// FR70; [`tie_fork`], Story 8.2): node #0's `g3` beside node #1's active
-/// deviation `d3`, then node #1's `g4`; it wins only with `g4`. A
-/// forged-value fork by node #1 from an older active block (#2) is
-/// attempted and deleted.
+/// is not. The honest fork goes through approval evidence ([`evidence_fork`],
+/// Story 8.2 review D6): proposer 4's deviation `d6` stays below the top's
+/// active `n6`, and its evidence `e7` makes it win, judged in the replay. A
+/// forged-value fork by the top from an older active block (#5) is attempted
+/// and deleted.
 #[test]
 fn fr22_side_extension_and_fork_that_outrank_switch() {
-    let (mut bc, a2, d3, g3, g4) = tie_fork_chain(20);
-    let d3i = slot(&bc, &d3);
-    // `g3`: node #0's sibling of `d3`, tying its value 0 as the smaller tip,
+    let (mut bc, blocks, n6, d6, e7) = evidence_fork();
+    assert_eq!(receive(&mut bc, &n6), ReceiveBlockOutcome::AcceptedSilently);
+    let n6i = slot(&bc, &n6);
+    let base = bc.active_branch_value - v(&n6);
+    // `d6`: a deviation beside the top's normal block, worth less (DEC-156),
     // so it stays below the active tip.
-    assert_eq!(receive(&mut bc, &g3), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(status_of(&bc, &g3), Some(BlockStatus::Connected));
-    assert_eq!(head_of(&bc), (3, d3.view().hash()), "a smaller tip");
-    // EXTEND past the active value: `g4` (node #1, credited by `g3`) is
-    // worth more than `d3`.
-    assert!(v(&g3) + v(&g4) > v(&d3));
-    assert_eq!(receive(&mut bc, &g4), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(head_of(&bc), (4, g4.view().hash()), "switched");
-    assert_eq!(bc.active_branch_value, v(&g3) + v(&g4));
-    assert_eq!(status_of(&bc, &d3), Some(BlockStatus::Connected));
-    assert_eq!(status_of(&bc, &g3), Some(BlockStatus::Active));
+    assert_eq!(receive(&mut bc, &d6), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(status_of(&bc, &d6), Some(BlockStatus::Connected));
+    assert_eq!(head_of(&bc), (6, n6.view().hash()), "a lower side tip");
+    // EXTEND past the active value: `e7` counts its supporters' vote sum.
+    let lifted = v(&d6) + block_value::<16>(&e7.view());
+    let verified = counted(&AGGREGATE_VERIFICATIONS);
+    assert_eq!(receive(&mut bc, &e7), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&bc), (7, e7.view().hash()), "switched");
     assert_eq!(
-        bc.chain_heads.branch_value_of(d3i),
-        Some(v(&d3)),
+        counted(&AGGREGATE_VERIFICATIONS),
+        verified + 1,
+        "the replay judged the evidence"
+    );
+    assert_eq!(
+        bc.active_open_run, NO_OPEN_RUN,
+        "the evidence closed the run"
+    );
+    assert_eq!(bc.active_branch_value, base + lifted);
+    assert_eq!(status_of(&bc, &n6), Some(BlockStatus::Connected));
+    assert_eq!(status_of(&bc, &d6), Some(BlockStatus::Active));
+    assert_eq!(
+        bc.chain_heads.branch_value_of(n6i),
+        Some(base + v(&n6)),
         "the old head keeps the old active value (FR21 (iv))"
     );
     // The comparison itself (AC4): the active head and no candidate.
@@ -49,15 +60,35 @@ fn fr22_side_extension_and_fork_that_outrank_switch() {
         None
     );
     assert_eq!(bc.switch_target([None, None]), None);
-    // FORK from an older active block (#2) with a forged value: node #1's
-    // `f3` beside node #0's active `g3` (an honest fork against the active
-    // branch, FR70; against the side `d3`, by the same node #1, it is a twin,
-    // which the hold ignores: only a twin of an active block is held). The comparison
-    // picks it, the replay refuses it (I-09), and the active chain stays.
-    let f3 = valued_by(3, a2.view().hash(), 5000, 22, 1, NODE_ONE_KEY);
-    assert_eq!(receive(&mut bc, &f3), ReceiveBlockOutcome::AcceptedSilently);
-    assert!(attempted(&bc, &f3));
-    assert_eq!(head_of(&bc), (4, g4.view().hash()));
+    // FORK from an older active block (#5) with a forged value: the top's
+    // `f6` beside the active `d6` (an honest fork against the active branch,
+    // FR70; against the side `n6`, by the same node #1, it is a twin, which
+    // the hold ignores: only a twin of an active block is held). The
+    // comparison picks it, the replay refuses it (I-09), and the active chain
+    // stays.
+    let forged = u32::try_from(base + lifted + 1000).expect("a header value");
+    let f6 = valued_by(6, blocks[5].view().hash(), forged, 22, 1, key_of(1));
+    assert_eq!(receive(&mut bc, &f6), ReceiveBlockOutcome::AcceptedSilently);
+    assert!(attempted(&bc, &f6));
+    assert_eq!(head_of(&bc), (7, e7.view().hash()));
+}
+
+/// AC10.1 / D4 — an honest tie ([`tie_fork`]): node #0's `g3` ties the
+/// active `d3` at value 0 as the smaller tip and stays below it; node #1's
+/// `g4` on it outranks, and the switch lands on `g4` (Story 8.2 review D6:
+/// the tie-break-decided honest switch beside [`evidence_fork`]'s
+/// value-decided one).
+#[test]
+fn fr22_an_honest_tie_switches_once_the_loser_outranks() {
+    let (mut bc, _, d3, g3, g4) = tie_fork_chain(20);
+    assert_eq!(v(&g3), v(&d3));
+    assert_eq!(receive(&mut bc, &g3), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(status_of(&bc, &g3), Some(BlockStatus::Connected));
+    assert_eq!(head_of(&bc), (3, d3.view().hash()), "the smaller tip");
+    assert!(v(&g3) + v(&g4) > v(&d3));
+    assert_eq!(receive(&mut bc, &g4), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&bc), (4, g4.view().hash()), "switched");
+    assert_eq!(status_of(&bc, &d3), Some(BlockStatus::Connected));
 }
 
 /// AC10.1 / D4 — on an equal value the larger tip wins: a smaller side
@@ -1086,7 +1117,11 @@ fn failing_zero_tip_chain() -> (Chain16<FailingReadStorage>, Block, Block, Block
 /// node #0's normal-form `g3` (one, worth 0, crediting node #1) tie on value,
 /// and the larger `d3` outranks (FR22 D4); `g4`, node #1's — the top once
 /// `g3` credited it — is worth `I(1000)`, so `g3`, `g4` outranks `d3`.
-/// Neither node #1 block needs funds: node #0 casts every vote. Returns
+/// Neither node #1 block needs funds: node #0 casts every vote. Under I-10
+/// a branch that loses at the fork and wins one block later is honest only
+/// on such a vote tie or through approval evidence ([`evidence_fork`]); the
+/// tests whose switch must be honest use the latter (Story 8.2 review D6),
+/// [`fr22_an_honest_tie_switches_once_the_loser_outranks`] this one. Returns
 /// `a2`, `d3`, `g3` and `g4`.
 fn tie_fork(salt: u64) -> (Block, Block, Block, Block) {
     let (_, _, b1) = ready_genesis(16);
@@ -1103,6 +1138,28 @@ fn tie_fork(salt: u64) -> (Block, Block, Block, Block) {
     let g4 = alt(4, g3.view().hash(), 1, 1, 0, salt + 3, false);
     assert!(g3.view().len() < d3.view().len());
     (a2, d3, g3, g4)
+}
+
+/// Story 8.2 review D6 (b): an honest depth-2 switch through approval
+/// evidence. On Story 6.4's chain ([`support_chain`]) node #1, the top at
+/// #5, creates the normal `n6`; proposer 4 deviates beside it (`d6`, worth
+/// its own snapshot, below `n6`: a deviation is never worth more, DEC-156),
+/// collects two supports and builds its evidence `e7` on `d6`, worth its
+/// supporters' vote sum, so the branch `d6`, `e7` outranks `n6`. Returns
+/// node #0's builder `g` at #5 (the observer, which has seen none of them),
+/// Story 6.4's blocks, `n6`, `d6` and `e7`.
+fn evidence_fork() -> (SupportChain, [Block; 6], Block, Block, Block) {
+    let (g, mut l, blocks, d6, d_idx) = proposer_chain(4);
+    assert_eq!(g.vote_engine.top_creator(), Some(1));
+    let n6 = normal_after(&g, &blocks[5], 1, 60);
+    accumulate(&mut l, &d6, d_idx, 2);
+    let e7 = l.build_evidence_block(d_idx, 0).expect("the evidence");
+    assert!(v(&d6) < v(&n6), "the deviation is below the normal block");
+    assert!(
+        v(&d6) + block_value::<16>(&e7.view()) > v(&n6),
+        "the evidence lifts it"
+    );
+    (g, blocks, n6, d6, e7)
 }
 
 /// [`tie_fork`]'s genesis node with `a2` and `d3` received: `d3` is the
@@ -1234,7 +1291,8 @@ fn heavier_sibling(a2: &Block) -> Block {
 /// Connected, off the chain, with no bit; the old head keeps the old
 /// active value; the replayed blocks carry the signature mark. Both forks
 /// are honest (Story 6.12, FR70): node #1's `s3` beside node #0's `z3`,
-/// and node #0's `g3` beside node #1's deviation `d3` ([`tie_fork`]).
+/// and proposer 4's deviation `d6` lifted by its evidence `e7` beside the
+/// top's `n6` ([`evidence_fork`], Story 8.2 review D6).
 #[test]
 fn fr23_switch_matches_a_fresh_node_on_the_new_chain() {
     let (mut bc, _, a2, a3) = zero_tip_chain();
@@ -1258,20 +1316,32 @@ fn fr23_switch_matches_a_fresh_node_on_the_new_chain() {
     assert_same_projection(&bc, &fresh, "depth 1");
     let _ = b1; // the fresh node's own genesis
 
-    // Depth 2: `g3` ties `d3` as the smaller tip; `g4` makes it win.
-    let (mut bc, a2, d3, g3, g4) = tie_fork_chain(20);
-    assert_eq!(v(&g3), v(&d3));
-    for blk in [&g3, &g4] {
+    // Depth 2: `d6` stays below the active `n6`; `e7` makes it win.
+    let (mut bc, blocks, n6, d6, e7) = evidence_fork();
+    for blk in [&n6, &d6, &e7] {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
-    assert_eq!(head_of(&bc), (4, g4.view().hash()));
-    let (mut fresh, _, _) = ready_genesis(16);
-    for blk in [&a2, &g3, &g4] {
+    assert_eq!(head_of(&bc), (7, e7.view().hash()));
+    assert_eq!(status_of(&bc, &n6), Some(BlockStatus::Connected));
+    assert!(
+        [&d6, &e7].iter().all(|blk| bc
+            .blocks
+            .get(slot(&bc, blk))
+            .is_some_and(|e| e.is_signature_verified())),
+        "the replayed blocks carry the mark"
+    );
+    let mut fresh = local_node(3, local_storage(3));
+    for blk in [&blocks[1], &blocks[0]]
+        .into_iter()
+        .chain(&blocks[2..])
+        .chain([&d6, &e7])
+    {
         assert_eq!(
             receive(&mut fresh, blk),
             ReceiveBlockOutcome::AcceptedSilently
         );
     }
+    assert_eq!(head_of(&fresh), (7, e7.view().hash()));
     assert_same_projection(&bc, &fresh, "depth 2");
 }
 
@@ -2125,24 +2195,24 @@ fn fr23_signature_prepass() {
 
 /// AC10 — the same block set in three admission orders ends on the same
 /// head with the same derived state, through zero, one or two switches.
-/// `g3`, `g4` is an honest fork (Story 6.12, FR70; [`tie_fork`], Story 8.2):
-/// node #0's `g3` beside node #1's deviation `d3`, which outranks `g3` alone
-/// as the larger tip of the same value.
+/// The fork goes through approval evidence ([`evidence_fork`], Story 8.2
+/// review D6): the top's `n6` beside proposer 4's deviation `d6`, which only
+/// its evidence `e7` lifts above `n6`; in the second order `e7` arrives
+/// first, an orphan connected by `d6`.
 #[test]
 fn fr23_admission_order_does_not_change_the_outcome() {
-    let (a2, d3, g3, g4) = tie_fork(20);
-    let base = || {
-        let (mut bc, _, _) = ready_genesis(16);
-        assert_eq!(receive(&mut bc, &a2), ReceiveBlockOutcome::AcceptedSilently);
-        bc
-    };
-    let orders = [[&d3, &g3, &g4], [&g4, &g3, &d3], [&g3, &d3, &g4]];
+    let (_, blocks, n6, d6, e7) = evidence_fork();
+    let orders = [[&n6, &d6, &e7], [&e7, &d6, &n6], [&d6, &n6, &e7]];
     let run = |order: &[&Block; 3]| {
-        let mut bc = base();
-        for blk in order {
+        let mut bc = local_node(3, local_storage(3));
+        for blk in [&blocks[1], &blocks[0]]
+            .into_iter()
+            .chain(&blocks[2..])
+            .chain(order.iter().copied())
+        {
             assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
         }
-        assert_eq!(head_of(&bc), (4, g4.view().hash()));
+        assert_eq!(head_of(&bc), (7, e7.view().hash()));
         bc
     };
     let first = run(&orders[0]);

@@ -163,6 +163,15 @@ fn same_creator_blocks_on_different_parents_are_not_held() {
     let template = tx_block(4, h3.view().hash(), 0, votes_for(4, 1, 1, 61));
     let forged = revalue(&template, 5000);
     assert_eq!(forged.view().creator(), a4.view().creator(), "precondition");
+    // The reason the doc names: Tier 2's run header rule (review P5).
+    let free = bc.blocks.next_free_index().expect("a free slot");
+    assert!(matches!(
+        bc.tier2_check(&forged.view(), free, slot(&bc, &h3)),
+        Err(ProcessingError::Invalid {
+            reason: ValidationReason::RunHeader,
+            ..
+        })
+    ));
     assert_eq!(
         receive(&mut bc, &forged),
         ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence),
