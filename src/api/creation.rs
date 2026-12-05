@@ -50,10 +50,11 @@ pub(super) enum Creation {
     /// the output cap or a repeated registration key, so its `At(now)` would
     /// repeat on an unchanged state.
     FillShort,
-    /// A block was built but is not the active head (a local failure: a
-    /// storage write, a full table, an `Extension::Local` step): no creation
-    /// call until the next state-changing call, so a persistent fault cannot
-    /// turn into a signing loop.
+    /// The attempt failed locally: the vote growth or the signing failed, or
+    /// a built block did not become the active head (a storage write, a full
+    /// table, an `Extension::Local` step): no creation call until the next
+    /// state-changing call, so a persistent fault cannot turn into a signing
+    /// loop (DEC-452).
     Refused,
 }
 
