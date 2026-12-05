@@ -2025,9 +2025,10 @@ pub(super) type SupportChain = Chain16<SupportStorage>;
 
 /// The Story 6.4 chain on `W = w` (configuration `extra` added): genesis
 /// by node #0, then `a2` (node #0, registering nodes 1..=5), `a3` (node 1,
-/// one credit for node 4), `a4` (node 4, three for node 1) and `a5` (node
-/// 3, one for node 5). At #5 node 1 tops the order (`u = 1`), node 5 holds
-/// 1000 and nodes 0, 2, 3 and 4 hold 0; `A = {0, 1, 3, 4}`; node 2 is
+/// one credit for node 4), `a4` (node 4, one for node 3) and `a5` (node 3,
+/// one each for nodes 1 and 5), each by its parent's top (I-10). At #5
+/// nodes 1 and 5 hold one credit each and node 1 tops the order by its lower
+/// id (`u = 1`); nodes 0, 2, 3 and 4 hold 0; `A = {0, 1, 3, 4}`; node 2 is
 /// registered but never creates. Returns the builder `g` (node #0, local
 /// id 0), the `local` node fed the same blocks over `storage`, Ready, and
 /// the blocks `b0..=a5`.
