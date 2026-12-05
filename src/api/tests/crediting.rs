@@ -151,7 +151,8 @@ fn a_currency_dependent_reward_is_judged_at_the_pre_state() {
     );
     let b3 = transfer_with_mined(3, b2.view().hash(), 900);
     assert_eq!(receive(&mut g, &b3), ReceiveBlockOutcome::AcceptedSilently);
-    let b4 = transfer_with_mined(4, b3.view().hash(), 800);
+    // #3 credited node #1, the top: it creates #4 (I-10, Story 8.2).
+    let b4 = by_top(&g, &transfer_with_mined(4, b3.view().hash(), 800));
     assert_eq!(receive(&mut g, &b4), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&g), (4, b4.view().hash()));
     assert_eq!(
@@ -387,7 +388,8 @@ fn a_replay_reward_that_overflows_the_creator_is_invalid() {
 // --- AC3: the liveness credit through the step -------------------------------
 
 /// On the W6 harness (`H = 3`, #2 a clean slot): node #0 registers node #1
-/// at #3, and node #1 creates #4, so node #0 — the creator of #1 — gains
+/// at #3 and votes for it, so node #1 tops the order and creates #4 (I-10,
+/// Story 8.2), and node #0 — the creator of #1 — gains
 /// `⌈1000 / 100⌉ = 10` (DEC-178, at the default `vote_interest`). At #3 the candidate (node #0, creator of
 /// #0) is the block's own creator, so nothing is credited there. The undo
 /// takes the credit back.
@@ -396,7 +398,12 @@ fn the_liveness_credit_reaches_the_creator_of_s_minus_h() {
     let (mut bc, _, b1) = ready_genesis_w6();
     let b2 = transfer(2, b1.view().hash(), 0, 1);
     assert_eq!(receive(&mut bc, &b2), ReceiveBlockOutcome::AcceptedSilently);
-    let b3 = register(3, b2.view().hash(), 1, NODE_ONE_KEY);
+    let reg = registration_tx(2, 0, 1, NODE_ONE_KEY);
+    let vote = transfer_tx(3, 1, 1);
+    let b3 = tx_block(3, b2.view().hash(), 0, |b| {
+        b.add_registration(&reg).ok().expect("add registration");
+        b.add_node_transfer(&vote).ok().expect("add vote");
+    });
     assert_eq!(receive(&mut bc, &b3), ReceiveBlockOutcome::AcceptedSilently);
     // The exact boundary `s = H`: the candidate is read (the creator of #0)
     // and skipped only because it is #3's own creator.

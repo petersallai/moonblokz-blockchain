@@ -744,13 +744,14 @@ fn a_window_anchored_pass_scans_down_to_its_segment_start() {
 }
 
 /// A genesis node on `builder` with node #0's `a2` (registering node #1 and
-/// crediting it once) and its zero-valued tip `z3`: node #1's sibling of
+/// crediting it once) and its zero-valued tip `z3` (node #0's deviation:
+/// node #1 tops the order at `a2`, I-10, Story 8.2): node #1's sibling of
 /// `z3` at its real value (`I(1000)`) outranks it, so the FR23 switch
 /// replays that sibling (Story 6.12 FR70: an honest fork).
 fn zero_tip_on(builder: &ChainConfigPayloadBuilder) -> (TestChain, Block) {
     let (mut bc, _, b1) = genesis_with(builder);
     let a2 = alt(2, b1.view().hash(), 0, 0, 1, 7, true);
-    let z3 = alt(3, a2.view().hash(), 0, 0, 1, 8, false);
+    let z3 = zero_deviation(&alt(3, a2.view().hash(), 0, 0, 1, 8, false));
     for block in [&a2, &z3] {
         assert_eq!(
             receive(&mut bc, block),
@@ -930,16 +931,21 @@ fn the_fr3_pass_equals_the_head_extension_under_the_new_rules() {
     });
     let reg = registration_tx(3, 0, 2, 0x32);
     let by_one = transfer_by(1, NODE_ONE_KEY, 0, 9, 3, TEST_TRANSFER_FEE, 0, 0);
-    let b4 = tx_block(4, b3.view().hash(), 0, |b| {
-        b.add_registration(&reg).ok().expect("registration");
-        b.add_node_transfer(&by_one).ok().expect("node #1's vote");
-    });
-    for block in [&b2, &b3, &b4] {
+    for block in [&b2, &b3] {
         assert_eq!(
             receive(&mut g, block),
             ReceiveBlockOutcome::AcceptedSilently
         );
     }
+    // #3 credited node #1, the top: it creates #4 (I-10, Story 8.2).
+    let b4 = by_top(
+        &g,
+        &tx_block(4, b3.view().hash(), 0, |b| {
+            b.add_registration(&reg).ok().expect("registration");
+            b.add_node_transfer(&by_one).ok().expect("node #1's vote");
+        }),
+    );
+    assert_eq!(receive(&mut g, &b4), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&g), (4, b4.view().hash()));
     assert_eq!(g.node_info.max_known_node_id(), 2);
 

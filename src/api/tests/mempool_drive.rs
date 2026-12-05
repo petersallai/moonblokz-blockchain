@@ -6,7 +6,8 @@ use super::super::duplicate::same_key;
 use super::super::mempool_drive::expired;
 use super::intake::transfer_by;
 use super::switch::{
-    full_w6_genesis_with_node_one, seeding_balance_block, w6_node_one_prefix, zero_tip_chain,
+    full_w6_genesis_with_node_one, seeding_balance_block, w6_node_one_deviation,
+    w6_node_one_prefix, zero_tip_chain,
 };
 use super::*;
 
@@ -73,14 +74,15 @@ pub(super) fn spend_of_mint(
     utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, outputs)
 }
 
-/// Node #0's `o4` on the mint, spending `(3, 0)` into one output.
+/// Node #0's `o4` on the mint, spending `(3, 0)` into one output: a
+/// deviation (the mint credited node #1, the top at #4, I-10), worth node
+/// #0's 0.
 pub(super) fn o4_of<S: StorageTrait>(bc: &Chain16<S>, mint: &Block) -> Block {
     let tx = spend_of_mint(&[Ok(60)]);
-    real_on(
+    deviation_on(
         bc,
         &complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]),
         0,
-        1,
     )
 }
 
@@ -139,24 +141,25 @@ fn step_two_removes_what_the_block_confirms() {
     assert_eq!(bc.mempool.entry_count(), 4);
 
     // A registration and a complex transaction never share a block (Tier 1).
-    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
-        b.add_node_transfer(&t).ok().expect("transfer");
-        b.add_registration(&reg).ok().expect("registration");
-        b.add_node_transfer(&t2).ok().expect("second transfer");
-    });
+    let b4 = by_top(
+        &bc,
+        &tx_block(4, mint.view().hash(), 0, |b| {
+            b.add_node_transfer(&t).ok().expect("transfer");
+            b.add_registration(&reg).ok().expect("registration");
+            b.add_node_transfer(&t2).ok().expect("second transfer");
+        }),
+    );
     assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(
         bc.mempool.entry_count(),
         1,
         "only the complex variant is left"
     );
-    let b5 = real_on(
+    let b5 = by_top(
         &bc,
         &tx_block(5, b4.view().hash(), 0, |b| {
             b.add_complex_transaction(&cx).ok().expect("balance spend");
         }),
-        0,
-        1,
     );
     assert_eq!(receive(&mut bc, &b5), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(bc.mempool.entry_count(), 0, "every same-key entry left");
@@ -275,11 +278,10 @@ fn surviving_and_re_added_entries_are_verified_again_after_a_switch() {
     let (mut bc, mint) = faulty_utxo_genesis();
     let spend = spend_of_mint(&[Ok(60)]);
     let cx = utxo_tx_vote(1, 4, &[], Some((0, 5 + CX_FEE)), &[Err((1, 5))]);
-    let o4 = real_on(
+    let o4 = deviation_on(
         &bc,
         &complex_tx_block(4, mint.view().hash(), 0, 0, &[&spend, &cx]),
         0,
-        1,
     );
     assert_eq!(receive(&mut bc, &o4), ReceiveBlockOutcome::AcceptedSilently);
     let t = zero_transfer(3, TEST_TRANSFER_FEE);
@@ -294,14 +296,12 @@ fn surviving_and_re_added_entries_are_verified_again_after_a_switch() {
     assert!(is_verified(&bc, cx.as_bytes()));
     assert!(!is_verified(&bc, t.as_bytes()), "the surviving bit cleared");
     let at_switch = counted(&TX_SIGNATURE_VERIFICATIONS) - before;
-    let n5 = real_on(
+    let n5 = by_top(
         &bc,
         &tx_block(5, n4.view().hash(), 0, |b| {
             b.add_node_transfer(&t).ok().expect("transfer");
             b.add_complex_transaction(&cx).ok().expect("balance spend");
         }),
-        0,
-        1,
     );
     let before = counted(&TX_SIGNATURE_VERIFICATIONS);
     assert_eq!(receive(&mut bc, &n5), ReceiveBlockOutcome::AcceptedSilently);
@@ -328,10 +328,13 @@ fn a_re_add_skips_a_key_the_pool_already_holds() {
     let t = zero_transfer(3, TEST_TRANSFER_FEE);
     let t2 = transfer_by(0, 1, 1, 7, 3, TEST_TRANSFER_FEE, 1, 0);
     let t2_variant = transfer_by(0, 1, 1, 7, 3, TEST_TRANSFER_FEE + 1, 1, 0);
-    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
-        b.add_node_transfer(&t).ok().expect("transfer");
-        b.add_node_transfer(&t2).ok().expect("second transfer");
-    });
+    let b4 = by_top(
+        &bc,
+        &tx_block(4, mint.view().hash(), 0, |b| {
+            b.add_node_transfer(&t).ok().expect("transfer");
+            b.add_node_transfer(&t2).ok().expect("second transfer");
+        }),
+    );
     assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
     put(&mut bc, t.as_bytes(), true, false);
     put(&mut bc, t2_variant.as_bytes(), true, false);
@@ -532,10 +535,27 @@ fn a_committed_switch_expires_at_the_new_heads_bound() {
     );
     let n6 = seeding_balance_block(&fresh, 6, n5.view().hash());
     let n7 = w6_config_anchor_block(7, n6.view().hash());
-    let n8 = tx_block(8, n7.view().hash(), 0, votes_by(8, 1, 0, 3, 53));
-    let n9 = tx_block(9, n8.view().hash(), 0, votes_by(9, 1, 0, 3, 57));
+    for blk in [&n6, &n7] {
+        assert_eq!(
+            receive(&mut fresh, blk),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    // #7's liveness credit goes to `n4`'s creator: node #1 tops #8 (I-10).
+    let n8 = by_top(
+        &fresh,
+        &tx_block(8, n7.view().hash(), 0, votes_by(8, 1, 0, 3, 53)),
+    );
+    assert_eq!(
+        receive(&mut fresh, &n8),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    let n9 = by_top(
+        &fresh,
+        &tx_block(9, n8.view().hash(), 0, votes_by(9, 1, 0, 3, 57)),
+    );
 
-    let (mut bc, _, _) = full_w6_genesis_with_node_one();
+    let (mut bc, _, _) = w6_node_one_deviation();
     let stale = transfer_by(0, 1, 1, 5, 3, TEST_TRANSFER_FEE, 1, 0);
     let kept = transfer_by(0, 1, 1, 5, 4, TEST_TRANSFER_FEE, 1, 0);
     put(&mut bc, stale.as_bytes(), false, false);
@@ -561,7 +581,8 @@ fn a_committed_switch_expires_at_the_new_heads_bound() {
 #[test]
 fn a_restore_expires_at_the_original_heads_bound() {
     let (mut bc, _, b5) = full_w6_genesis_with_node_one();
-    let r6 = snapshot_block(&bc, 6, b5.view().hash());
+    // Node #0's replay of #0, beside the top node #1: a deviation (I-10).
+    let r6 = deviation_on(&bc, &snapshot_block(&bc, 6, b5.view().hash()), 0);
     assert_eq!(receive(&mut bc, &r6), ReceiveBlockOutcome::AcceptedSilently);
     let stale = transfer_by(0, 1, 1, 5, 0, TEST_TRANSFER_FEE, 1, 0);
     let fresh = transfer_by(0, 1, 1, 5, 1, TEST_TRANSFER_FEE, 1, 0);
@@ -689,20 +710,21 @@ fn a_block_of_verified_entries_is_derived_without_verifying_them() {
         assert!(is_verified(&bc, bytes));
     }
     // A registration and a complex transaction never share a block (Tier 1).
-    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
-        b.add_node_transfer(&t).ok().expect("transfer");
-        b.add_registration(&reg).ok().expect("registration");
-    });
+    let b4 = by_top(
+        &bc,
+        &tx_block(4, mint.view().hash(), 0, |b| {
+            b.add_node_transfer(&t).ok().expect("transfer");
+            b.add_registration(&reg).ok().expect("registration");
+        }),
+    );
     let before = counted(&TX_SIGNATURE_VERIFICATIONS);
     assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
-    let b5 = real_on(
+    let b5 = by_top(
         &bc,
         &tx_block(5, b4.view().hash(), 0, |b| {
             b.add_complex_transaction(&cx).ok().expect("balance spend");
             b.add_complex_transaction(&spend).ok().expect("utxo spend");
         }),
-        0,
-        1,
     );
     assert_eq!(receive(&mut bc, &b5), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&bc).0, 5);
@@ -740,9 +762,12 @@ fn only_verified_exact_bytes_skip_verification() {
     let t = zero_transfer(3, TEST_TRANSFER_FEE);
     assert_eq!(submit(&mut bc, t.as_bytes()), O::AcceptedToMempool);
     let forged = NodeTransfer::new(1, 3, 0, 0, 5, TEST_TRANSFER_FEE, 0, &[0xAA; SIGNATURE_SIZE]);
-    let bad = tx_block(4, mint.view().hash(), 0, |b| {
-        b.add_node_transfer(&forged).ok().expect("forged transfer");
-    });
+    let bad = by_top(
+        &bc,
+        &tx_block(4, mint.view().hash(), 0, |b| {
+            b.add_node_transfer(&forged).ok().expect("forged transfer");
+        }),
+    );
     let before = counted(&TX_SIGNATURE_VERIFICATIONS);
     let _ = receive(&mut bc, &bad);
     assert_eq!(counted(&TX_SIGNATURE_VERIFICATIONS) - before, 1, "verified");
@@ -750,9 +775,12 @@ fn only_verified_exact_bytes_skip_verification() {
 
     let (mut bc, mint) = faulty_utxo_genesis();
     put(&mut bc, t.as_bytes(), true, false);
-    let good = tx_block(4, mint.view().hash(), 0, |b| {
-        b.add_node_transfer(&t).ok().expect("transfer");
-    });
+    let good = by_top(
+        &bc,
+        &tx_block(4, mint.view().hash(), 0, |b| {
+            b.add_node_transfer(&t).ok().expect("transfer");
+        }),
+    );
     let before = counted(&TX_SIGNATURE_VERIFICATIONS);
     assert_eq!(
         receive(&mut bc, &good),
@@ -771,23 +799,19 @@ fn only_verified_exact_bytes_skip_verification() {
         "DEC-374: Deferred by its future anchor, its signature verified"
     );
     // When the chain reaches its anchor, its block skips it.
-    let b5 = real_on(
+    let b5 = by_top(
         &bc,
         &tx_block(5, good.view().hash(), 0, |b| {
             let t2 = transfer_by(0, 1, 1, 7, 4, TEST_TRANSFER_FEE, 1, 0);
             b.add_node_transfer(&t2).ok().expect("transfer");
         }),
-        0,
-        1,
     );
     assert_eq!(receive(&mut bc, &b5), ReceiveBlockOutcome::AcceptedSilently);
-    let b6 = real_on(
+    let b6 = by_top(
         &bc,
         &tx_block(6, b5.view().hash(), 0, |b| {
             b.add_node_transfer(&future).ok().expect("future transfer");
         }),
-        0,
-        1,
     );
     let before = counted(&TX_SIGNATURE_VERIFICATIONS);
     assert_eq!(receive(&mut bc, &b6), ReceiveBlockOutcome::AcceptedSilently);
@@ -885,13 +909,20 @@ fn one_transfer(amount: u64, anchor: u32, fee: u32, vote: u32, comment: u64) -> 
     transfer_by(1, NODE_ONE_KEY, 0, amount, anchor, fee, vote, comment)
 }
 
-/// A node-#0 block at `seq` on `prev` carrying `txs`.
-fn transfers_block(seq: u32, prev: &Block, txs: &[&NodeTransfer]) -> Block {
-    tx_block(seq, prev.view().hash(), 0, |b| {
+/// The block of `bc`'s top at `seq` on `prev`, `bc`'s active head, carrying
+/// `txs` (I-10).
+fn transfers_block<S: StorageTrait>(
+    bc: &Chain16<S>,
+    seq: u32,
+    prev: &Block,
+    txs: &[&NodeTransfer],
+) -> Block {
+    let template = tx_block(seq, prev.view().hash(), 0, |b| {
         for tx in txs {
             b.add_node_transfer(tx).ok().expect("transfer");
         }
-    })
+    });
+    by_top(bc, &template)
 }
 
 /// DEC-371..374 — a transfer Deferred for its vote target is admitted with
@@ -918,7 +949,7 @@ fn a_vote_target_registration_promotes_the_waiting_transfer() {
     put(&mut bc, ordinary.as_bytes(), false, false);
 
     let other = zero_transfer(3, TEST_TRANSFER_FEE);
-    let b4 = transfers_block(4, &mint, &[&other]);
+    let b4 = transfers_block(&bc, 4, &mint, &[&other]);
     assert!(accepted(&receive(&mut bc, &b4)));
     assert!(
         is_deferred(&bc, waiting.as_bytes()),
@@ -959,14 +990,16 @@ fn a_vote_target_registration_promotes_the_waiting_transfer() {
 #[test]
 fn a_credit_promotes_a_balance_short_transfer() {
     let (mut bc, mint) = faulty_utxo_genesis();
-    let short = one_transfer(NODE_ONE_FUNDS, 3, TEST_TRANSFER_FEE, 0, 1);
+    // Node #1 earns #4's fee as its creator (I-10), so the debit exceeds its
+    // funds by more than that; #5's credit of 1 000 covers it.
+    let short = one_transfer(NODE_ONE_FUNDS + 500, 3, TEST_TRANSFER_FEE, 0, 1);
     assert_eq!(submit(&mut bc, short.as_bytes()), O::Deferred);
     let unrelated = zero_transfer(3, TEST_TRANSFER_FEE);
-    let b4 = transfers_block(4, &mint, &[&unrelated]);
+    let b4 = transfers_block(&bc, 4, &mint, &[&unrelated]);
     assert!(accepted(&receive(&mut bc, &b4)));
     assert!(is_deferred(&bc, short.as_bytes()), "Remains-Deferred, kept");
     let credit = transfer_by(0, 1, 1, 1_000, 4, TEST_TRANSFER_FEE, 1, 0);
-    let b5 = transfers_block(5, &b4, &[&credit]);
+    let b5 = transfers_block(&bc, 5, &b4, &[&credit]);
     assert!(accepted(&receive(&mut bc, &b5)));
     assert!(in_pool(&bc, short.as_bytes()) && !is_deferred(&bc, short.as_bytes()));
 }
@@ -986,9 +1019,12 @@ fn an_unseeded_initializer_is_verified_once_its_key_arrives() {
     );
 
     let reg = registration_tx(3, 0, 2, 0x32);
-    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
-        b.add_registration(&reg).ok().expect("registration");
-    });
+    let b4 = by_top(
+        &bc,
+        &tx_block(4, mint.view().hash(), 0, |b| {
+            b.add_registration(&reg).ok().expect("registration");
+        }),
+    );
     let before = counted(&TX_SIGNATURE_VERIFICATIONS);
     assert!(accepted(&receive(&mut bc, &b4)));
     assert_eq!(
@@ -999,7 +1035,7 @@ fn an_unseeded_initializer_is_verified_once_its_key_arrives() {
     assert!(is_deferred(&bc, two.as_bytes()) && is_verified(&bc, two.as_bytes()));
 
     let credit = transfer_by(0, 1, 2, 1_000, 4, TEST_TRANSFER_FEE, 1, 0);
-    let b5 = transfers_block(5, &b4, &[&credit]);
+    let b5 = transfers_block(&bc, 5, &b4, &[&credit]);
     let before = counted(&TX_SIGNATURE_VERIFICATIONS);
     assert!(accepted(&receive(&mut bc, &b5)));
     assert_eq!(
@@ -1018,13 +1054,14 @@ fn a_future_anchor_is_promoted_when_the_chain_reaches_it() {
     let later = one_transfer(10, 5, TEST_TRANSFER_FEE, 0, 1);
     assert_eq!(submit(&mut bc, later.as_bytes()), O::Deferred);
     assert!(is_verified(&bc, later.as_bytes()));
-    let b4 = transfers_block(4, &mint, &[&zero_transfer(3, TEST_TRANSFER_FEE)]);
+    let b4 = transfers_block(&bc, 4, &mint, &[&zero_transfer(3, TEST_TRANSFER_FEE)]);
     assert!(accepted(&receive(&mut bc, &b4)));
     assert!(
         is_deferred(&bc, later.as_bytes()),
         "block 5 cannot include it"
     );
     let b5 = transfers_block(
+        &bc,
         5,
         &b4,
         &[&transfer_by(0, 1, 1, 7, 4, TEST_TRANSFER_FEE, 1, 0)],
@@ -1047,7 +1084,12 @@ fn a_switch_promotes_the_variants_its_undo_revives() {
 
     // Node #1's heavier block at 4 spends nothing: the switch revives (3, 0).
     let n4 = resign(
-        &transfers_block(4, &mint, &[&one_transfer(10, 3, TEST_TRANSFER_FEE, 0, 9)]),
+        &transfers_block(
+            &bc,
+            4,
+            &mint,
+            &[&one_transfer(10, 3, TEST_TRANSFER_FEE, 0, 9)],
+        ),
         1,
         vote_snapshot(1000),
         NODE_ONE_KEY,
@@ -1066,13 +1108,20 @@ fn a_switch_promotes_the_variants_its_undo_revives() {
 fn one_pass_per_call() {
     use crate::approval::test_seams::{FR15_PASSES, counted};
     let (mut bc, mint) = faulty_utxo_genesis();
-    let b4 = transfers_block(4, &mint, &[&zero_transfer(3, TEST_TRANSFER_FEE)]);
+    // Built on a node that follows the chain, so each is by the top of its
+    // parent (I-10).
+    let (mut follower, _) = faulty_utxo_genesis();
+    let b4 = transfers_block(&follower, 4, &mint, &[&zero_transfer(3, TEST_TRANSFER_FEE)]);
+    assert!(accepted(&receive(&mut follower, &b4)));
     let b5 = transfers_block(
+        &follower,
         5,
         &b4,
         &[&transfer_by(0, 1, 1, 7, 4, TEST_TRANSFER_FEE, 1, 0)],
     );
+    assert!(accepted(&receive(&mut follower, &b5)));
     let b6 = transfers_block(
+        &follower,
         6,
         &b5,
         &[&transfer_by(0, 1, 1, 8, 5, TEST_TRANSFER_FEE, 1, 0)],
@@ -1100,7 +1149,7 @@ fn one_pass_per_call() {
 fn a_scan_fault_admission_is_rescanned() {
     let (mut bc, mint) = faulty_utxo_genesis();
     let included = one_transfer(10, 3, TEST_TRANSFER_FEE, 0, 1);
-    let b4 = transfers_block(4, &mint, &[&included]);
+    let b4 = transfers_block(&bc, 4, &mint, &[&included]);
     assert!(accepted(&receive(&mut bc, &b4)));
     let b4_slot = bc.blocks.find(4, &b4.view().hash()).expect("b4");
 
@@ -1114,6 +1163,7 @@ fn a_scan_fault_admission_is_rescanned() {
     // A pass that cannot read again leaves both as they are. Block #5's own
     // references lie above #4, so its admission reads nothing below.
     let b5 = transfers_block(
+        &bc,
         5,
         &b4,
         &[&transfer_by(0, 1, 1, 7, 4, TEST_TRANSFER_FEE, 1, 0)],
@@ -1137,6 +1187,7 @@ fn a_scan_fault_admission_is_rescanned() {
 
     bc.storage.failing_read_slot = NONE_REF;
     let b6 = transfers_block(
+        &bc,
         6,
         &b5,
         &[&transfer_by(0, 1, 1, 8, 5, TEST_TRANSFER_FEE, 1, 0)],
@@ -1178,9 +1229,12 @@ fn complex_deferred_entries_are_rejudged_without_verifying() {
         assert!(is_verified(&bc, bytes));
     }
     let reg = registration_tx(3, 0, 2, 0x32);
-    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
-        b.add_registration(&reg).ok().expect("registration");
-    });
+    let b4 = by_top(
+        &bc,
+        &tx_block(4, mint.view().hash(), 0, |b| {
+            b.add_registration(&reg).ok().expect("registration");
+        }),
+    );
     let before = counted(&TX_SIGNATURE_VERIFICATIONS);
     assert!(accepted(&receive(&mut bc, &b4)));
     assert_eq!(
@@ -1214,11 +1268,9 @@ fn an_unresolved_utxo_is_verified_once_its_output_exists() {
         "no output, no address"
     );
 
-    let b4 = real_on(
+    let b4 = by_top(
         &bc,
         &complex_tx_block(4, mint.view().hash(), 0, 0, &[&maker]),
-        0,
-        1,
     );
     let before = counted(&TX_SIGNATURE_VERIFICATIONS);
     assert!(accepted(&receive(&mut bc, &b4)));
@@ -1229,11 +1281,9 @@ fn an_unresolved_utxo_is_verified_once_its_output_exists() {
     );
     assert!(!is_deferred(&bc, waiting.as_bytes()) && is_verified(&bc, waiting.as_bytes()));
 
-    let b5 = real_on(
+    let b5 = by_top(
         &bc,
         &complex_tx_block(5, b4.view().hash(), 0, 0, &[&waiting]),
-        0,
-        1,
     );
     let before = counted(&TX_SIGNATURE_VERIFICATIONS);
     assert!(accepted(&receive(&mut bc, &b5)));
@@ -1260,17 +1310,23 @@ fn a_deferred_pool_changes_no_derivation() {
     assert!(is_verified(&bc, waiting.as_bytes()) && scan_pending(&bc, pending.as_bytes()));
 
     let reg = registration_tx(3, 0, 2, 0x32);
-    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
-        b.add_registration(&reg).ok().expect("registration");
-    });
+    let b4 = by_top(
+        &bc,
+        &tx_block(4, mint.view().hash(), 0, |b| {
+            b.add_registration(&reg).ok().expect("registration");
+        }),
+    );
+    for chain in [&mut bc, &mut replica] {
+        assert!(accepted(&receive(chain, &b4)));
+    }
     let b5 = transfers_block(
+        &bc,
         5,
         &b4,
         &[&transfer_by(0, 1, 2, 1_000, 4, TEST_TRANSFER_FEE, 1, 0)],
     );
-    for blk in [&b4, &b5] {
-        assert!(accepted(&receive(&mut bc, blk)));
-        assert!(accepted(&receive(&mut replica, blk)));
+    for chain in [&mut bc, &mut replica] {
+        assert!(accepted(&receive(chain, &b5)));
     }
     assert!(
         bc.node_info == replica.node_info
@@ -1296,19 +1352,20 @@ fn a_utxo_only_transaction_needs_an_existing_vote_target() {
     );
     assert!(is_verified(&bc, unknown.as_bytes()));
 
-    let in_block = real_on(
+    let in_block = by_top(
         &bc,
         &complex_tx_block(4, mint.view().hash(), 0, 0, &[&unknown]),
-        0,
-        1,
     );
     let _ = receive(&mut bc, &in_block);
     assert_eq!(head_of(&bc).0, 3, "refused: the vote target does not exist");
 
     let reg = registration_tx(3, 0, 2, 0x32);
-    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
-        b.add_registration(&reg).ok().expect("registration");
-    });
+    let b4 = by_top(
+        &bc,
+        &tx_block(4, mint.view().hash(), 0, |b| {
+            b.add_registration(&reg).ok().expect("registration");
+        }),
+    );
     assert!(accepted(&receive(&mut bc, &b4)));
     assert!(
         in_pool(&bc, unknown.as_bytes()) && !is_deferred(&bc, unknown.as_bytes()),
@@ -1318,20 +1375,19 @@ fn a_utxo_only_transaction_needs_an_existing_vote_target() {
     let (mut bc, mint) = faulty_utxo_genesis();
     let known = utxo_tx_vote(1, 4, &[(3, 1, 40 + CX_FEE)], None, &[Ok(40)]);
     assert_eq!(submit(&mut bc, known.as_bytes()), O::AcceptedToMempool);
-    let b4 = real_on(
+    let b4 = by_top(
         &bc,
         &complex_tx_block(4, mint.view().hash(), 0, 0, &[&known]),
-        0,
-        1,
     );
     assert!(accepted(&receive(&mut bc, &b4)));
     assert_eq!(head_of(&bc).0, 4, "a known target is valid");
 }
 
 /// FR37 — the UTXO-only vote check reads the watermark only where it is
-/// authoritative: a window-anchored projection before its first balance
-/// block trusts the target (its node ids are not all known yet), after it
-/// the check applies (as for a registration's watermark).
+/// authoritative: a window-anchored projection with no balance block
+/// (`roster_bounded` false) trusts the target; one with a floor judges it,
+/// before its first balance block too, since the floor seeded the full count
+/// before the walk (D5, DEC-441; it was `saw_balance_block` before).
 #[test]
 fn the_utxo_only_vote_check_waits_for_an_authoritative_watermark() {
     let (mut bc, _) = faulty_utxo_genesis();
@@ -1351,6 +1407,7 @@ fn the_utxo_only_vote_check_waits_for_an_authoritative_watermark() {
     };
     let early = Projection {
         complete: false,
+        roster_bounded: false,
         saw_balance_block: false,
         ..Projection::COMPLETE
     };
@@ -1362,7 +1419,7 @@ fn the_utxo_only_vote_check_waits_for_an_authoritative_watermark() {
     bc.invert_transaction(&tx, head, false);
     let later = Projection {
         complete: false,
-        saw_balance_block: true,
+        saw_balance_block: false,
         ..Projection::COMPLETE
     };
     assert!(matches!(

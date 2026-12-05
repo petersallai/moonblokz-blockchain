@@ -448,16 +448,12 @@ fn a_slot_holds_only_clean_blocks() {
 #[test]
 fn a_ready_node_refuses_unclean_content_at_a_slot() {
     let (mut g, _, blocks) = support_chain(3);
-    let at_six = real_on(
-        &g,
-        &register(6, blocks[5].view().hash(), 6, key_of(6)),
-        0,
-        1,
-    );
+    // Each block by the top of its parent (I-10, Story 8.2).
+    let at_six = by_top(&g, &register(6, blocks[5].view().hash(), 6, key_of(6)));
     assert_eq!(step_reason(&mut g, &at_six), None, "off the slot");
-    let x6 = normal_after(&g, &blocks[5], 2, 61);
+    let x6 = top_credits(&g, &blocks[5], &[2], 61);
     assert_eq!(receive(&mut g, &x6), ReceiveBlockOutcome::AcceptedSilently);
-    let at_seven = real_on(&g, &register(7, x6.view().hash(), 6, key_of(6)), 0, 1);
+    let at_seven = by_top(&g, &register(7, x6.view().hash(), 6, key_of(6)));
     assert_eq!(
         step_reason(&mut g, &at_seven),
         Some(ValidationReason::SlotNotClean)
@@ -466,7 +462,7 @@ fn a_ready_node_refuses_unclean_content_at_a_slot() {
         receive(&mut g, &at_seven),
         ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
     );
-    let clean = normal_after(&g, &x6, 2, 62);
+    let clean = top_credits(&g, &x6, &[2], 62);
     assert_eq!(
         receive(&mut g, &clean),
         ReceiveBlockOutcome::AcceptedSilently
@@ -611,7 +607,7 @@ fn walk_reads(
 fn the_run_rules_read_only_inside_a_run() {
     let (_, e, _) = evidence_by(4);
     let (mut g, mut l, blocks) = support_chain_on(3, failing_storage(3), 16, |_| {});
-    let x6 = normal_after(&g, &blocks[5], 2, 61);
+    let x6 = top_credits(&g, &blocks[5], &[2], 61);
     assert_eq!(run_rule_reads(&mut l, &x6), (Ok(()), 0), "no run: RAM only");
     let a4 = l.blocks.find(4, &blocks[4].view().hash()).expect("#4");
     assert_ne!(blocks[4].view().consumed_votes(), 0);
@@ -1051,10 +1047,11 @@ fn alternative_evidence(d: &Block, e: &Block, members: &[u32]) -> Block {
     })
 }
 
-/// A block by node 5 on `e_alt`, which a node holding `d`, `e_alt` builds
-/// (any deviation and its evidence). Node 5 held the chain's only vote
-/// (1 000 at #5) until the evidence, whose late list resets it (Story 7.7,
-/// DEC-344), so `x8` is worth 0: it lengthens the branch, nothing more.
+/// A block by the top on `e_alt` (I-10, Story 8.2), which a node holding
+/// `d`, `e_alt` builds (any deviation and its evidence). Nodes 1 and 5 held
+/// the chain's votes (1 000 each at #5) until the evidence, whose late list
+/// resets them (Story 7.7, DEC-344), so `x8` is worth 0: it lengthens the
+/// branch, nothing more.
 fn child_of_alternative(d: &Block, e_alt: &Block) -> Block {
     let (mut g, _, _) = support_chain(2);
     for block in [d, e_alt] {
@@ -1064,13 +1061,17 @@ fn child_of_alternative(d: &Block, e_alt: &Block) -> Block {
         );
     }
     assert_eq!(head_of(&g), (7, e_alt.view().hash()));
-    normal_after(&g, e_alt, 5, 81)
+    let top = g.vote_engine.top_creator().expect("a top");
+    let x8 = normal_after(&g, e_alt, top, 81);
+    assert_eq!(x8.view().consumed_votes(), 0, "worth nothing");
+    x8
 }
 
 /// Two blocks on `e_alt` that make its branch outrank the active one by
 /// value, not by a hash-dependent tie-break: the evidence leaves every vote
-/// at 0 (its late list resets nodes 1, 5 and 0, Story 7.7), so `x8` (node 3)
-/// votes for node 4, and `x9` (node 4) is worth `I(1000)`.
+/// at 0 (its late list resets nodes 1, 5 and 0, Story 7.7), so `x8` (by the
+/// top, I-10) votes for node 4, and `x9` (node 4, then the top) is worth
+/// `I(1000)`.
 fn valued_children_of_alternative(d: &Block, e_alt: &Block) -> (Block, Block) {
     let (mut g, _, _) = support_chain(2);
     for block in [d, e_alt] {
@@ -1079,11 +1080,9 @@ fn valued_children_of_alternative(d: &Block, e_alt: &Block) -> (Block, Block) {
             ReceiveBlockOutcome::AcceptedSilently
         );
     }
-    let x8 = real_on(
+    let x8 = by_top(
         &g,
         &tx_block(8, e_alt.view().hash(), 0, votes_for(8, 4, 1, 81)),
-        3,
-        key_of(3),
     );
     assert_eq!(receive(&mut g, &x8), ReceiveBlockOutcome::AcceptedSilently);
     let x9 = real_on(
@@ -1179,7 +1178,8 @@ fn a_switch_judges_the_evidence_of_the_new_branch() {
 }
 
 /// AC6 — a switch to an evidence block that lies below the old head's
-/// sequence: the active `x6..x8` (node 2's, worth nothing) gives way to
+/// sequence: the active `x6..x8` (node 2's deviation and its run's
+/// replays — not the top at #5, so worth nothing, I-10) gives way to
 /// node 4's `d@6, e@7`, judged on the walk with the engine at `d`
 /// below the old head #8. (The window is not full on this fixture, so the
 /// counter's tail is #0 and the correction range is empty.)
@@ -1187,7 +1187,7 @@ fn a_switch_judges_the_evidence_of_the_new_branch() {
 fn a_switch_to_an_evidence_below_the_old_head() {
     let (d, e, _) = evidence_by(4);
     let (mut g, _, blocks) = support_chain(3);
-    let x6 = normal_after(&g, &blocks[5], 2, 61);
+    let x6 = deviation_after(&g, &blocks[5], 2, 61);
     assert_eq!(receive(&mut g, &x6), ReceiveBlockOutcome::AcceptedSilently);
     let x7 = normal_after(&g, &x6, 2, 62);
     assert_eq!(receive(&mut g, &x7), ReceiveBlockOutcome::AcceptedSilently);
@@ -1417,10 +1417,12 @@ fn a_window_anchored_pass_trusts_an_evidence_without_its_window() {
     assert_eq!(counted(&AGGREGATE_VERIFICATIONS) - verified, 1);
 }
 
-/// Story 6.4's chain on `W = 8` (`H = 4`), with node 2's clean blocks
-/// `x6`, `x7` and node 5's balance deviation `d@8` (listing node 2; it drops
-/// #0, node #0's seed source, as its replay): the window at `p − 1` is
-/// `[0, 7]`, so `p − W = 0`, and `A' = {0, 2, 3, 4}` (`m = 4`, `r_eff = 3`).
+/// Story 6.4's chain on `W = 8` (`H = 4`), with the clean blocks `x6`
+/// (node 1) and `x7` (node 5), each by the top of its parent (I-10, Story
+/// 8.2) and one credit for node 2, so `u = 2` at #7, and node 5's balance
+/// deviation `d@8` (listing node 2; it drops #0, node #0's seed source, as
+/// its replay): the window at `p − 1` is `[0, 7]`, so `p − W = 0`, and
+/// `A' = {0, 1, 3, 4}` (`m = 4`, `r_eff = 3`).
 /// Returns node #0 at `d` and node 5's evidence (built, never admitted: its
 /// own drop of #1 would need a chain-config replay).
 fn w8_evidence() -> (SupportChain, Block) {
@@ -1439,11 +1441,11 @@ fn w8_chain_with(
     extra: impl FnOnce(&mut ChainConfigPayloadBuilder),
 ) -> (SupportChain, Block, [Block; 3]) {
     let (mut g, mut l, blocks) = support_chain_on(5, local_storage(5), 8, extra);
-    let x6 = normal_after(&g, &blocks[5], 2, 61);
+    let x6 = top_credits(&g, &blocks[5], &[2], 61);
     for node in [&mut g, &mut l] {
         assert_eq!(receive(node, &x6), ReceiveBlockOutcome::AcceptedSilently);
     }
-    let x7 = normal_after(&g, &x6, 2, 62);
+    let x7 = top_credits(&g, &x6, &[2], 62);
     for node in [&mut g, &mut l] {
         assert_eq!(receive(node, &x7), ReceiveBlockOutcome::AcceptedSilently);
     }
@@ -1601,7 +1603,7 @@ fn a_vote_trusted_evidence_checks_its_subgroup_and_aggregate() {
     let (mut g, e) = w8_evidence();
     let projection = vote_trusted();
     assert!(
-        !(0..=5).all(|n| g.vote_seeded_below(n, 8, 8, &projection)),
+        !(0..=5).all(|n| g.vote_known_at(n, 8, Some(8), &projection)),
         "precondition: a vote unknown at `p − 1`"
     );
     let verified = counted(&AGGREGATE_VERIFICATIONS);
@@ -1655,7 +1657,7 @@ fn a_vote_trusted_evidence_checks_the_late_values_it_knows() {
         .expect("a listed node other than #0");
     let id = late[known].0;
     assert!(
-        !(0..=5).all(|n| g.vote_seeded_below(n, 8, 8, &vote_trusted())),
+        !(0..=5).all(|n| g.vote_known_at(n, 8, Some(8), &vote_trusted())),
         "precondition: a vote unknown at `p − 1`"
     );
     assert!(g.vote_seeded(id, &vote_trusted()), "precondition: known");
@@ -1699,13 +1701,8 @@ fn a_vote_trusted_evidence_checks_its_late_list_shape() {
     let late = evidence_of(&e, 3).late;
     let u = d.view().first_voted_node();
     assert_eq!(late[0].0, u, "precondition: u first");
+    assert!(late.len() > 1, "precondition: a late node besides u");
     let last_node = g.node_info.max_known_node_id();
-    // A node in range, not the proposer and not listed: in `u`'s place it
-    // breaks only the u-first rule (its value is not judged under
-    // `no_vote_known`).
-    let stand_in = (0..=last_node)
-        .find(|&n| n != 5 && late.iter().all(|&(id, _)| id != n))
-        .expect("an unlisted node");
     let refused = Err(Some(ValidationReason::EvidenceLateList));
     for (block, why) in [
         (
@@ -1719,8 +1716,14 @@ fn a_vote_trusted_evidence_checks_its_late_list_shape() {
             }),
             "an id twice",
         ),
+        // Every node but the proposer ranks above it here (it created #7,
+        // I-10, Story 8.2), so every other node is listed: without `u` the
+        // list opens with another late node and breaks only the u-first rule
+        // (no value is judged under `no_vote_known`).
         (
-            evidence_with(&e, 3, |ev| ev.late[0].0 = stand_in),
+            evidence_with(&e, 3, |ev| {
+                ev.late.remove(0);
+            }),
             "u not first",
         ),
         (evidence_with(&e, 3, |ev| ev.late.clear()), "an empty list"),
@@ -1789,7 +1792,7 @@ fn a_late_value_is_judged_at_the_tip_not_at_p_minus_one() {
         ..window_anchored(5)
     };
     assert!(
-        !g.vote_seeded_below(2, 13, 8, &projection) && g.vote_seeded(2, &projection),
+        !g.vote_known_at(2, 13, Some(8), &projection) && g.vote_seeded(2, &projection),
         "precondition: node 2 unknown at p − 1, known at the tip"
     );
     let late = evidence_of(&e, 3).late;
@@ -1824,7 +1827,7 @@ fn a_read_fault_in_the_vote_trusted_zone_is_local() {
     };
     let mut o = observer();
     assert!(
-        !(0..=5).all(|n| o.vote_seeded_below(n, 8, 8, &vote_trusted())),
+        !(0..=5).all(|n| o.vote_known_at(n, 8, Some(8), &vote_trusted())),
         "precondition: a vote unknown at `p − 1`"
     );
     assert_eq!(judge_on(&mut o, &e, &vote_trusted()), Ok(()), "the control");
@@ -1841,11 +1844,12 @@ fn a_read_fault_in_the_vote_trusted_zone_is_local() {
 }
 
 /// Story 7.9's world: Story 6.4's chain on `W = 8` (`H = 4`) carried past
-/// genesis as `support.rs`'s `long_support_chain` is — `a6` (node 2), `a7`
-/// (node 5), `r8` (node #0's balance replay of node #0), `r9` (node 3's
-/// chain-config replay), `r10` (node #0's balance replay of nodes 1..=5),
-/// `a11` (node 3) — then `b12` (node 4) and node 5's deviation `d@13`, a
-/// balance block listing node 2 (so node 2's seed pointer lies at `p`).
+/// genesis as `support.rs`'s `long_support_chain` is, each block by the
+/// top of its parent (I-10, Story 8.2) — `a6` (node 1), `a7` (node 5), `r8`
+/// (node #0's balance replay of node #0), `r9` (node 3's chain-config
+/// replay), `r10` (node 1's balance replay of nodes 1..=5), `a11` (node 2)
+/// — then `b12` (node 1) and node 5's deviation `d@13`, a balance block
+/// listing node 2 (so node 2's seed pointer lies at `p`).
 /// Node #0's entries are #0 and #8, nodes 1..=5's #2 and #10. A segment
 /// from `a = 5` puts `p − W = a`, and below `a + H = 9` node #0 has no vote
 /// seed until #16. Returns `g` at `d`, node 5's evidence `e@14` (three of
@@ -1868,44 +1872,25 @@ fn w8_long_evidence() -> (SupportChain, Block, std::vec::Vec<Block>) {
     (g, e, blocks)
 }
 
-/// [`w8_long_evidence`]'s chain up to `b12` (node 4, one credit for node 3):
-/// `g`, node 5 (`l`), the blocks `#0..=#12`, and `y12`, node 4's twin of
-/// `b12` (one credit for node 1 instead), built on the same state.
+/// [`w8_long_evidence`]'s chain up to `b12` (node 1, the top at #11, one
+/// credit each for nodes 4 and 2: node 4, with its liveness credit, is `u`
+/// at #12 and node 2 ranks second, above the proposer node 5): `g`, node 5
+/// (`l`), the blocks `#0..=#12`, and `y12`, node 1's twin of `b12` (one
+/// credit for node 3 instead), built on the same state.
 pub(super) fn w8_long_chain() -> (SupportChain, SupportChain, std::vec::Vec<Block>, Block) {
-    use super::support::normal_votes;
     let (mut g, mut l, base) = support_chain_on(5, local_storage(5), 8, |_| {});
-    let mut blocks: std::vec::Vec<Block> = base.into_iter().collect();
-    let extend = |g: &mut SupportChain,
-                  l: &mut SupportChain,
-                  blocks: &mut std::vec::Vec<Block>,
-                  b: Block| {
-        assert_eq!(receive(g, &b), ReceiveBlockOutcome::AcceptedSilently);
-        assert_eq!(receive(l, &b), ReceiveBlockOutcome::AcceptedSilently);
-        blocks.push(b);
-    };
-    let head = |blocks: &std::vec::Vec<Block>| blocks.last().expect("a head").view().hash();
-    let a6 = normal_votes(&g, blocks.last().expect("a5"), 2, 3);
-    extend(&mut g, &mut l, &mut blocks, a6);
-    let a7 = normal_votes(&g, blocks.last().expect("a6"), 5, 2);
-    extend(&mut g, &mut l, &mut blocks, a7);
-    let r8 = real_on(
-        &g,
-        &balance_snapshot(&g, 8, head(&blocks), &[0]),
-        0,
-        key_of(0),
-    );
-    extend(&mut g, &mut l, &mut blocks, r8);
-    let template = chain_config_block_from(9, head(&blocks), &mut window_config_builder(8));
-    let r9 = real_on(&g, &template, 3, key_of(3));
-    extend(&mut g, &mut l, &mut blocks, r9);
-    let replay = balance_snapshot(&g, 10, head(&blocks), &[1, 2, 3, 4, 5]);
-    let r10 = real_on(&g, &replay, 0, key_of(0));
-    extend(&mut g, &mut l, &mut blocks, r10);
-    let a11 = normal_votes(&g, blocks.last().expect("r10"), 3, 1);
-    extend(&mut g, &mut l, &mut blocks, a11);
-    let b12 = normal_votes(&g, blocks.last().expect("a11"), 4, 3);
-    let y12 = normal_votes(&g, blocks.last().expect("a11"), 4, 1);
-    extend(&mut g, &mut l, &mut blocks, b12);
+    let tail = super::support::long_tail(&mut g, &base[5], |g, b| {
+        assert_eq!(receive(g, b), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(receive(&mut l, b), ReceiveBlockOutcome::AcceptedSilently);
+    });
+    let mut blocks: std::vec::Vec<Block> = base.into_iter().chain(tail).collect();
+    let a11 = blocks.last().expect("a11");
+    let b12 = top_credits(&g, a11, &[4, 2], 1200);
+    let y12 = top_credits(&g, a11, &[3], 1200);
+    for node in [&mut g, &mut l] {
+        assert_eq!(receive(node, &b12), ReceiveBlockOutcome::AcceptedSilently);
+    }
+    blocks.push(b12);
     (g, l, blocks, y12)
 }
 
@@ -1926,7 +1911,7 @@ fn the_pointer_fallback_alone_still_judges_the_aggregate() {
         ..window_anchored(5)
     };
     let unknown: std::vec::Vec<u32> = (0..=5)
-        .filter(|&n| !g.vote_seeded_below(n, 13, 8, &projection))
+        .filter(|&n| !g.vote_known_at(n, 13, Some(8), &projection))
         .collect();
     assert_eq!(
         unknown,
@@ -1956,18 +1941,19 @@ fn the_pointer_fallback_alone_still_judges_the_aggregate() {
     );
 }
 
-/// [`w8_long_evidence`]'s `g` carried to #16: `e`, `b15` (node 3, a clean
-/// slot) and `r16` (node #0's balance replay of #8, its seed source, which
-/// #16 drops). Returns `g` there and the blocks `#0..=#16`.
+/// [`w8_long_evidence`]'s `g` carried to #16, each block by the top of its
+/// parent (I-10, Story 8.2): `e`, `b15` (node #0, a clean slot, one credit
+/// for node 4) and `r16` (node 3's balance replay of node #0, whose seed
+/// source #8 #16 drops). Returns `g` there and the blocks `#0..=#16`.
 pub(super) fn w8_long_segment() -> (SupportChain, std::vec::Vec<Block>) {
     let (mut g, e, mut blocks) = w8_long_evidence();
     assert_eq!(receive(&mut g, &e), ReceiveBlockOutcome::AcceptedSilently);
     blocks.push(e);
-    let b15 = super::support::normal_votes(&g, blocks.last().expect("e"), 3, 4);
+    let b15 = top_credits(&g, blocks.last().expect("e"), &[4], 1500);
     assert_eq!(receive(&mut g, &b15), ReceiveBlockOutcome::AcceptedSilently);
     blocks.push(b15);
     let head = blocks.last().expect("b15").view().hash();
-    let r16 = real_on(&g, &balance_snapshot(&g, 16, head, &[0]), 0, key_of(0));
+    let r16 = by_top(&g, &balance_snapshot(&g, 16, head, &[0]));
     assert_eq!(receive(&mut g, &r16), ReceiveBlockOutcome::AcceptedSilently);
     blocks.push(r16);
     assert_eq!(head_of(&g), (16, blocks[16].view().hash()));
@@ -2059,6 +2045,235 @@ fn a_restart_refuses_a_junk_aggregate_in_its_vote_trusted_zone() {
         assert_eq!(entry_of(&restarted, block), None, "deleted by FR5");
     }
     assert!(entry_of(&restarted, &blocks[13]).is_some(), "d stays");
+}
+
+// -- Story 8.2 AC2 (D2, DEC-438): where a window-anchored pass judges a top --
+
+/// A registered node other than the top of `state`'s creator order and
+/// than `avoid`.
+fn non_top(state: &SupportChain, avoid: &[u32]) -> u32 {
+    let top = state.vote_engine.top_creator().expect("a top creator");
+    (1..=5u32)
+        .find(|&n| n != top && !avoid.contains(&n))
+        .expect("a non-top node")
+}
+
+/// A restart over [`w8_long_segment`]'s store (its pass anchors at
+/// `a = 4`, `a + H = 8`: the candidate is the `W + H + 1` blocks
+/// `#4..=#16`; roster-bounded by the balance blocks `r8`, `r10`) with
+/// each of `writes` saved over the slot of the segment's block at its
+/// sequence, or (`None`) into a free slot, on a joiner's store (slot flags
+/// clear): the outcome, the restarted node's head and whether it holds
+/// `probe`.
+fn restart_with(
+    writes: &[(Option<usize>, &Block)],
+    probe: &Block,
+) -> (InitOutcome, (u32, [u8; 32]), bool) {
+    let (mut g, blocks) = w8_long_segment();
+    for (over, block) in writes {
+        let idx = match over {
+            Some(s) => {
+                let view = blocks[*s].view();
+                g.blocks.find(view.sequence(), &view.hash()).expect("held")
+            }
+            None => g.blocks.next_free_index().expect("a free slot"),
+        };
+        g.storage.save_block(idx, block, false).ok().expect("saved");
+    }
+    clear_slot_flags(&mut g.storage);
+    let mut restarted = local_node(0, g.storage);
+    let (outcome, _) = restarted.initialize_from_storage(500);
+    assert!(
+        entry_of(&restarted, &blocks[0]).is_none() && entry_of(&restarted, &blocks[6]).is_some(),
+        "precondition: a window-anchored restart (no #0, #6 held)"
+    );
+    (
+        outcome,
+        head_of(&restarted),
+        entry_of(&restarted, probe).is_some(),
+    )
+}
+
+/// AC2 (D2, DEC-438) — before every registered vote is known at `p − 1` the
+/// window-anchored pass trusts the top. A joiner given [`w8_long_segment`]'s
+/// `#5..=#16` passes them as a window-anchored segment (`a = 5`,
+/// `a + H = 9`): node #0's seed sources #0 and #8 lie below `a + H` and
+/// `b15` (its own block, the creator reset) is its next, so at `p − 1 = 14`
+/// its vote is unknown. `bad15` takes `b15`'s place by a non-top node `x`
+/// (node #1 credits node #4, so node #0's balance and vote stay as at #14):
+/// in normal form it is refused in Ready for `CreatorNotTop`, as a deviation
+/// naming a non-top `first_voted_node` for `VoteHeaderMismatch` (review P3:
+/// `check_header`'s own top-known gate). With `r16` rebuilt on it (node #0's
+/// replay, by `x` at its reset vote 0, node #0 still unknown at #15) the
+/// joiner's pass applies both and is Ready on them.
+#[test]
+fn a_window_anchored_pass_trusts_the_top_before_every_vote_is_known() {
+    for deviation in [false, true] {
+        trusts_the_top_before_every_vote_is_known(deviation);
+    }
+}
+
+fn trusts_the_top_before_every_vote_is_known(deviation: bool) {
+    let (blocks, bad15, r16) = {
+        let (mut at14, e, mut blocks) = w8_long_evidence();
+        assert_eq!(
+            receive(&mut at14, &e),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        let e = {
+            blocks.push(e);
+            blocks[14].view().hash()
+        };
+        // Not node 2, `#11`'s creator, whose liveness credit `#15` pays,
+        // nor node 4, `bad15`'s credit target.
+        let x = non_top(&at14, &[2, 4]);
+        let template = tx_block(15, e, 0, votes_by(15, 1, 4, 1, 1500));
+        let (bad15, reason) = if deviation {
+            let first = non_top(&at14, &[2, 4, x]);
+            let snapshot = |n| vote_snapshot(at14.vote_engine.accumulated_vote_of(n));
+            let bad = reheader(&template, x, snapshot(x), first, snapshot(first), key_of(x));
+            (bad, ValidationReason::VoteHeaderMismatch)
+        } else {
+            let bad = real_on(&at14, &template, x, key_of(x));
+            (bad, ValidationReason::CreatorNotTop)
+        };
+        assert_eq!(
+            step_reason(&mut at14, &bad15),
+            Some(reason),
+            "refused in Ready (deviation {deviation})"
+        );
+        let replay = balance_snapshot(&at14, 16, bad15.view().hash(), &[0]);
+        let r16 = resign(&replay, x, vote_snapshot(0), key_of(x));
+        (blocks, bad15, r16)
+    };
+    let mut joiner = local_node(5, local_storage(5));
+    for block in blocks[5..=14].iter().chain([&bad15, &r16]) {
+        assert_eq!(
+            receive(&mut joiner, block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    assert!(joiner.is_ready(), "trusted in the pass ({deviation})");
+    assert!(
+        entry_of(&joiner, &blocks[4]).is_none(),
+        "precondition: a window-anchored segment from #5"
+    );
+    assert_eq!(head_of(&joiner), (16, r16.view().hash()), "{deviation}");
+    assert!(entry_of(&joiner, &bad15).is_some(), "{deviation}");
+}
+
+/// AC2 (D2, DEC-438) — once every registered vote is known at `p − 1` the
+/// window-anchored pass judges the top: at #16 node #0 is seeded (`b15`,
+/// `r16`), nodes #1..#5 by `r10`. At #17, which drops `r9`, a chain-config
+/// replay by a non-top node in normal form (`CreatorNotTop` in Ready) and
+/// one as a deviation naming a non-top `first_voted_node`
+/// (`VoteHeaderMismatch`) are refused there and FR5 deletes them, the
+/// restart Ready on `r16`; the top's own replay at #17 is applied (the
+/// refusal is the creator's).
+#[test]
+fn a_window_anchored_pass_judges_the_top_once_every_vote_is_known() {
+    let (r16, good, refused) = {
+        let (mut g, blocks) = w8_long_segment();
+        let r16 = blocks[16].view().hash();
+        let replay = chain_config_block_from(17, r16, &mut window_config_builder(8));
+        let good = by_top(&g, &replay);
+        assert_eq!(step_reason(&mut g, &good), None, "the top's replay");
+        let x = non_top(&g, &[]);
+        let normal = real_on(&g, &replay, x, key_of(x));
+        let first = non_top(&g, &[x]);
+        let snapshot = |n| vote_snapshot(g.vote_engine.accumulated_vote_of(n));
+        let deviation = reheader(&replay, x, snapshot(x), first, snapshot(first), key_of(x));
+        let mut refused = std::vec::Vec::new();
+        for (bad, reason) in [
+            (normal, ValidationReason::CreatorNotTop),
+            (deviation, ValidationReason::VoteHeaderMismatch),
+        ] {
+            assert_eq!(step_reason(&mut g, &bad), Some(reason), "in Ready");
+            refused.push((bad, reason));
+        }
+        (r16, good, refused)
+    };
+    let (outcome, head, _) = restart_with(&[(None, &good)], &good);
+    assert_eq!(outcome, InitOutcome::ResumedReady);
+    assert_eq!(head, (17, good.view().hash()), "the top's replay applied");
+    for (bad, reason) in &refused {
+        let (outcome, head, held) = restart_with(&[(None, bad)], bad);
+        assert_eq!(outcome, InitOutcome::ResumedReady, "{reason:?}");
+        assert_eq!(head, (16, r16), "{reason:?}");
+        assert!(!held, "{reason:?}: deleted by FR5");
+    }
+}
+
+/// Story 8.2 AC3 (D3, DEC-439) — in a roster-bounded window-anchored pass
+/// a creator id that names no node is refused, where it was trusted before
+/// (no key, no vote to judge it by). The block sits where I-10 trusts the
+/// top (review P2), so only the range check can refuse it: a joiner given
+/// [`w8_long_segment`]'s `#5..=#14` (`a = 5`, node #0's vote unknown at
+/// `p − 1 = 14`, as in the test above) receives `bad15` (node #1 crediting
+/// node #4) by `max_known_node_id + 1` (`NodeIdOutOfRange`) or by
+/// `max_node_count` (`NodeCountExceeded`), and node #0's replay `r16` on it.
+/// `bad15` is refused at its step, before its signature, and FR5 deletes it
+/// with `r16`; the real `b15` and `r16` then make the joiner Ready.
+#[test]
+fn a_window_anchored_pass_refuses_a_creator_id_that_names_no_node() {
+    let (blocks, refused) = {
+        let (mut at14, e, _) = w8_long_evidence();
+        assert_eq!(
+            receive(&mut at14, &e),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        let (_, blocks) = w8_long_segment();
+        assert_eq!(head_of(&at14), (14, blocks[14].view().hash()), "one build");
+        let template = tx_block(15, blocks[14].view().hash(), 0, votes_by(15, 1, 4, 1, 1500));
+        let w = at14.node_info.max_known_node_id();
+        let mut refused = std::vec::Vec::new();
+        for (creator, reason) in [
+            (w + 1, ValidationReason::NodeIdOutOfRange),
+            (16, ValidationReason::NodeCountExceeded),
+        ] {
+            let bad = resign(&template, creator, 0, 0x60);
+            assert_eq!(step_reason(&mut at14, &bad), Some(reason), "in Ready");
+            let replay = balance_snapshot(&at14, 16, bad.view().hash(), &[0]);
+            let child = resign(&replay, 0, 0, key_of(0));
+            refused.push((bad, child, reason));
+        }
+        (blocks, refused)
+    };
+    for (bad, child, reason) in &refused {
+        let mut joiner = local_node(5, local_storage(5));
+        for block in blocks[5..=14].iter().chain([bad, child]) {
+            assert_eq!(
+                receive(&mut joiner, block),
+                ReceiveBlockOutcome::AcceptedSilently,
+                "{reason:?}"
+            );
+        }
+        assert!(
+            entry_of(&joiner, bad).is_none(),
+            "{reason:?}: deleted by FR5"
+        );
+        assert!(
+            entry_of(&joiner, child).is_none(),
+            "{reason:?}: with its child"
+        );
+        for block in &blocks[15..=16] {
+            assert_eq!(
+                receive(&mut joiner, block),
+                ReceiveBlockOutcome::AcceptedSilently,
+                "{reason:?}"
+            );
+        }
+        assert!(joiner.is_ready(), "{reason:?}");
+        assert!(
+            entry_of(&joiner, &blocks[4]).is_none(),
+            "window-anchored from #5"
+        );
+        assert_eq!(
+            head_of(&joiner),
+            (16, blocks[16].view().hash()),
+            "{reason:?}"
+        );
+    }
 }
 
 // -- AC9: the FR21 value arm --
@@ -2316,15 +2531,17 @@ fn a_tentative_intake_judges_only_rules_one_to_three() {
 
 /// N35b (AC6) — the registration signature is final with bit 6: an
 /// aborted switch over junk undoes and restores node 1's registration
-/// block `x6` (heavier than node 5's `d@6`) without verifying its
+/// block `x6` (heavier than node 4's `d@6`: node 1, `u`, holds 1 000 and
+/// node 4 none; node 5's, at node 5's equal 1 000, would tie it under
+/// I-10, Story 8.2) without verifying its
 /// registration again; only `d`'s transaction is verified, forward — and
 /// once more when FR15 judges its re-added copy on the kept chain at the
 /// restore's end (DEC-371): `d` holds transfers only, so the registration
 /// still is not.
 #[test]
 fn a_restore_verifies_no_registration_again() {
-    let (d5, e5, _) = evidence_by(5);
-    let junk = evidence_with(&e5, 2, |ev| ev.supporter_vote_sum = u64::MAX);
+    let (d4, e4, _) = evidence_by(4);
+    let junk = evidence_with(&e4, 2, |ev| ev.supporter_vote_sum = u64::MAX);
     let (mut g, _, blocks) = support_chain(3);
     let x6 = real_on(
         &g,
@@ -2333,11 +2550,11 @@ fn a_restore_verifies_no_registration_again() {
         key_of(1),
     );
     assert!(
-        x6.view().consumed_votes() > d5.view().consumed_votes(),
+        x6.view().consumed_votes() > d4.view().consumed_votes(),
         "x6 is heavier"
     );
     assert_eq!(receive(&mut g, &x6), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(receive(&mut g, &d5), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(receive(&mut g, &d4), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&g), (6, x6.view().hash()));
     let value = g.active_branch_value;
     let signatures = counted(&TX_SIGNATURE_VERIFICATIONS);
@@ -2352,7 +2569,7 @@ fn a_restore_verifies_no_registration_again() {
         6,
         "the registration restored"
     );
-    let d_txs = d5.view().transactions().expect("txs").iter().count() as u32;
+    let d_txs = d4.view().transactions().expect("txs").iter().count() as u32;
     // `d`'s transactions once forward, and once more when FR15 judges their
     // re-added copies on the kept chain at the restore's end (DEC-371).
     assert_eq!(counted(&TX_SIGNATURE_VERIFICATIONS) - signatures, 2 * d_txs);

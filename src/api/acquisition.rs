@@ -937,11 +937,16 @@ impl<
         // storage read; the block is re-read (and re-validated) in the forward walk.
         // One read buffer for the floor read and the whole forward walk.
         let mut buf = [0u8; MAX_BLOCK_SIZE];
-        if !genesis_anchored
-            && floor_balance_idx != NONE_REF
-            && let Some(view) = self.view_retained(floor_balance_idx, &mut buf)
-            && let Some(payload) = view.balances()
-        {
+        if !genesis_anchored && floor_balance_idx != NONE_REF {
+            // A failed read is a local fault, as in the forward walk: the
+            // range checks below take the watermark as authoritative, so it
+            // must never stay 0 for want of the floor (review P1).
+            let Some(view) = self.view_retained(floor_balance_idx, &mut buf) else {
+                return Err(ProcessingError::StorageRead);
+            };
+            let Some(payload) = view.balances() else {
+                return Err(ProcessingError::StorageRead);
+            };
             // DEC-228: an over-cap floor is exact evidence here, before it could
             // seed a watermark the chain forbids — and before a block that
             // precedes it is measured against one.
@@ -1111,32 +1116,63 @@ impl<
                 .is_some_and(|source| source.sequence() >= projection.vote_seed_from)
     }
 
-    /// Story 6.7 D5 — [`Self::vote_seeded`] at `p − 1` in a window-anchored
-    /// pass standing at a later tip: a node whose latest seed source lies at
-    /// or above `p` had an earlier one at `p − 1`, which the pass no longer
-    /// knows, so its vote there is not known to be exact — unless
-    /// `p − w ≥ a + H` (Story 7.6 D5, DEC-388): FR50 then gave every node a
-    /// seed event in `[p − w, p − 1]`, at or above `a + H`, which seeded its
-    /// vote (DEC-177) whatever the pointer says now. That is what makes
-    /// DEC-262's "always exact by `p − 1 ≥ a + H + W − 1`" hold. A node the
-    /// segment never seeded shows that its FR50 premise failed (a segment
-    /// whose replays omit it, content-bound by Story 9.3): it stays
-    /// not-known, so the check is trusted rather than judged on an unknown
-    /// vote (code review P12). It gates only the vote-dependent parts of an
-    /// evidence or twin-fact check (Story 7.9, DEC-396): the subgroup and the
-    /// aggregate are judged wherever their window lies in the segment.
-    pub(super) fn vote_seeded_below(
+    /// DEC-442 (Story 8.2) — whether every registered node's accumulated
+    /// vote (`0..=max_known_node_id`) is known at `p − 1`: the one predicate
+    /// behind every check that ranks a node against all others.
+    /// - A creator-order top, `p` = the block's own sequence: I-10's creator
+    ///   in [`Self::check_run_rules`], I-09's deviation `first_voted_node` in
+    ///   the vote crate's `check_header`. Both ask only when the comparison
+    ///   would refuse.
+    /// - An approval evidence block's step 3, `p` = the deviation (DEC-262),
+    ///   and a twin-fact opener's rank, `p` = the fact block. There it gates
+    ///   only the vote-dependent parts (DEC-396): the subgroup and the
+    ///   aggregate are judged wherever their window lies in the segment.
+    ///
+    /// Always true in a complete projection. In a window-anchored FR3 pass it
+    /// needs an authoritative watermark (without one the registered set itself
+    /// is unknown), and then every node must satisfy one of:
+    /// - registered inside the segment: its vote is exact (0 at registration);
+    /// - its latest seed source lies in `[a + H, p)` (DEC-177). A source at or
+    ///   above `p` replaced an earlier one at `p − 1` that the pass no longer
+    ///   knows. In the per-block step every source is at most `p − 1`, so
+    ///   there the bound is the plain `≥ a + H`;
+    /// - `p − W ≥ a + H` and the node is seeded (DEC-388): FR50 gave every
+    ///   node a seed event in `[p − W, p − 1]`, at or above `a + H`, which
+    ///   seeded its vote whatever the pointer says now. This is what makes
+    ///   DEC-262's "always exact by `p − 1 ≥ a + H + W − 1`" hold. `W` is the
+    ///   held one; without a configuration only the pointer decides.
+    ///
+    /// An unknown vote is at most its true value, so it could hide the true
+    /// top. A node the segment never seeded shows that its FR50 premise failed
+    /// (a segment whose replays omit it, content-checked by Story 9.3): it
+    /// stays not known, so the check is trusted rather than judged on an
+    /// unknown vote. A seeded node past the FR50 bound on such a segment is
+    /// judged on its pass vote (DEC-442 amends DEC-438); the pass has no
+    /// branch for an invalid chain (DEC-393). Pass-local, no stored state.
+    pub(super) fn every_vote_known(&self, p: u32, projection: &Projection) -> bool {
+        if projection.complete {
+            return true;
+        }
+        if !projection.roster_bounded {
+            return false;
+        }
+        let w = self.active_chain_length();
+        (0..=self.node_info.max_known_node_id().min(MAX_NODES as u32 - 1))
+            .all(|node| self.vote_known_at(node, p, w, projection))
+    }
+
+    /// [`Self::every_vote_known`]'s per-node rule in a non-complete
+    /// projection, with the held `W` (`None` without a configuration).
+    pub(super) fn vote_known_at(
         &self,
         node: u32,
         p: u32,
-        w: u32,
+        w: Option<u32>,
         projection: &Projection,
     ) -> bool {
-        projection.complete
-            || (p
-                .checked_sub(w)
-                .is_some_and(|bottom| bottom >= projection.vote_seed_from)
-                && self.node_info.is_seeded(node))
+        (w.and_then(|w| p.checked_sub(w))
+            .is_some_and(|bottom| bottom >= projection.vote_seed_from)
+            && self.node_info.is_seeded(node))
             || node >= projection.first_segment_registration
             || self
                 .node_info

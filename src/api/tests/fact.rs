@@ -962,12 +962,14 @@ fn the_round_seed_is_bound_to_the_openers_rank() {
     // Round 0's order under the right index, and round 0 claimed whole: the
     // carried `k` is the opener's rank (DN1), and the order is round `k`'s.
     let wrong = [(k, order(0)), (0, order(0)), (0, order(k))].map(|(c, m)| retry(c, m));
-    // P2: the same round in normal form, by a node that is not the top.
+    // P2: the same round in normal form, by a node that is not the top —
+    // since Story 8.2 refused first by I-10 (`CreatorNotTop`, DEC-437), ahead
+    // of the fact rules.
     let normal = opener_block(opener, k, order(k));
     assert_eq!(fact_reason(&mut l, &right), None);
     assert_eq!(
         fact_reason(&mut l, &normal),
-        Some(ValidationReason::TwinFactKind)
+        Some(ValidationReason::CreatorNotTop)
     );
     for block in &wrong {
         assert_eq!(
@@ -1328,12 +1330,13 @@ fn an_unverified_opener_gets_no_support() {
 // --- Story 7.9: rule 6 in a window-anchored pass (DEC-396) -----------------
 
 /// Story 7.9 (DEC-396): I-43 rule 6 in the vote-trusted zone, on
-/// `evidence.rs`'s long W8 chain at `b12`: `y12` is node 4's twin of `b12`
-/// (`s = 12`, `P = #11`), and the top opens round 0 at `q = 13`. With
+/// `evidence.rs`'s long W8 chain at `b12`: `y12` is node 1's twin of `b12`
+/// (`s = 12`, `P = #11`), and the top (node 4) opens round 0 at `q = 13`. With
 /// `s − W = 4 ≥ a` the window at `P` lies in the segment; with no vote known
 /// at `q − 1` the opener's rank cannot be judged, so the carried subgroup is
 /// recomputed for the carried round. The oracle: `A` at `P` over `[4, 11]`
-/// is `{0, 2, 3, 4, 5}` (the creators of `a4..=a11`), without `c = 4`.
+/// is `{0, 1, 2, 3, 4, 5}` (the creators of `a4..=a11`, each the top of its
+/// parent since Story 8.2), without `c = 1`.
 #[test]
 fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
     let (mut g, _, blocks, y12) = super::evidence::w8_long_chain();
@@ -1344,10 +1347,12 @@ fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
         .active_configuration()
         .expect("a configuration")
         .required_support();
-    let size = subgroup_size(required, 4).expect("a subgroup") as usize;
+    let c = y12.view().creator();
+    assert_eq!(c, 1, "precondition: node 1's twin");
+    let size = subgroup_size(required, 5).expect("a subgroup") as usize;
     let order = |k: u32| {
-        let seed = twin_seed(12, currency, 4, k);
-        let mut members = std::vec![0u32, 2, 3, 5];
+        let seed = twin_seed(12, currency, c, k);
+        let mut members = std::vec![0u32, 2, 3, 4, 5];
         members.sort_by_key(|&n| node_value(&seed, n));
         members.truncate(size);
         members
@@ -1391,14 +1396,14 @@ fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
             key_of(top),
             vote_snapshot(engine.accumulated_vote_of(top)),
             &y12,
-            vote_snapshot(engine.accumulated_vote_of(4)),
+            vote_snapshot(engine.accumulated_vote_of(c)),
             k,
             members,
         )
     };
     let right = opener(0, &order(0));
     let mut other_member = order(0);
-    *other_member.last_mut().expect("a member") = 4;
+    *other_member.last_mut().expect("a member") = c;
     let wrong_member = opener(0, &other_member);
     let other_round = (1..8)
         .find(|&k| order(k) != order(0))
@@ -1408,7 +1413,7 @@ fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
     let wrong_round = opener(other_round, &order(other_round));
     let round_zero_other_members = opener(0, &order(other_round));
     // A retry by a node below the top (deviation form, naming the top).
-    let retrier = [0u32, 2, 3, 5]
+    let retrier = [0u32, 2, 3, 4, 5]
         .into_iter()
         .find(|&n| n != top)
         .expect("a node below the top");
@@ -1424,7 +1429,7 @@ fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
             ),
             (top, vote_snapshot(engine.accumulated_vote_of(top))),
             &y12,
-            vote_snapshot(engine.accumulated_vote_of(4)),
+            vote_snapshot(engine.accumulated_vote_of(c)),
             k,
             members,
         )

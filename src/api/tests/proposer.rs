@@ -127,13 +127,20 @@ fn open_refuses_while_not_ready_or_for_a_foreign_block() {
 
 #[test]
 fn open_refuses_a_normal_form_block() {
-    let (g, mut l, blocks) = support_chain(5);
-    let normal = normal_after(&g, &blocks[5], 5, 1);
+    // Node 5's own normal-form block needs node 5 at the top (I-10, Story
+    // 8.2): node 1, the top at #5, creates #6, after which node 5 (1 100)
+    // tops the order.
+    let (mut g, mut l, blocks) = support_chain(5);
+    let a6 = top_credits(&g, &blocks[5], &[2], 1);
+    for node in [&mut g, &mut l] {
+        assert_eq!(receive(node, &a6), ReceiveBlockOutcome::AcceptedSilently);
+    }
+    let normal = normal_after(&g, &a6, 5, 1);
     assert_eq!(
         receive(&mut l, &normal),
         ReceiveBlockOutcome::AcceptedSilently
     );
-    let idx = l.blocks.find(6, &normal.view().hash()).expect("held");
+    let idx = l.blocks.find(7, &normal.view().hash()).expect("held");
     assert_refused(&mut l, idx, "normal form");
 }
 
@@ -559,8 +566,11 @@ fn an_obligated_own_drop_needs_its_replay() {
 }
 
 /// AC9 test 5 — the builder at the threshold: proposer 2, credited at #6
-/// by node 3 so that its deviation `d@7` consumes votes and it ranks `k ≥
-/// 2` at `p − 1`; its supports arrive out of rank order. The block frames
+/// by node 1 (the top at #5, I-10, Story 8.2), with node #0, so that its
+/// deviation `d@7` consumes votes and it ranks `k ≥ 2` at `p − 1` (below
+/// node 5, `u`, and node #0); `u` created no block in the window, so
+/// `A' = {0, 1, 3, 4}`, `m = 4`, `r_eff = 3`; its supports arrive out of
+/// rank order. The block frames
 /// exactly, a second node admits it on `d`, its header carries the FR27
 /// overrides, its bitmap has exactly the held ranks LSB-first, its
 /// aggregate verifies in rank order, and its value and late list equal the
@@ -568,8 +578,7 @@ fn an_obligated_own_drop_needs_its_replay() {
 #[test]
 fn the_evidence_block_carries_the_approval() {
     let (mut g, mut l, blocks) = support_chain(2);
-    let template = tx_block(6, blocks[5].view().hash(), 0, votes_for(6, 2, 1, 600));
-    let a6 = real_on(&g, &template, 3, key_of(3));
+    let a6 = top_credits(&g, &blocks[5], &[2, 0], 600);
     assert_eq!(receive(&mut g, &a6), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(receive(&mut l, &a6), ReceiveBlockOutcome::AcceptedSilently);
     let d = deviation_after(&g, &a6, 2, 1);
@@ -580,9 +589,9 @@ fn the_evidence_block_carries_the_approval() {
     let members: std::vec::Vec<u32> = l.approval.members().to_vec();
     assert_eq!(
         members,
-        expected_members_at(7, 2, &[0, 3, 4], seed_currency(&l, d_idx))
+        expected_members_at(7, 2, &[0, 1, 3, 4], seed_currency(&l, d_idx))
     );
-    for &n in &[members[2], members[0]] {
+    for &n in &[members[3], members[2], members[0]] {
         assert_eq!(
             intake(&mut l, &support_by(n, 2, 7, h)),
             ReceiveSupportOutcome::Accepted
@@ -615,19 +624,25 @@ fn the_evidence_block_carries_the_approval() {
     assert_eq!((view.mined_amount(), view.previous_hash()), (0, &h[..]));
 
     // (d) the bitmap and the aggregate.
-    let ev = evidence_of(&e, 2);
-    assert_eq!((ev.deviation_sequence, ev.m), (7, 3));
-    assert_eq!(ev.bitmap, [0b101]);
+    let ev = evidence_of(&e, 3);
+    assert_eq!((ev.deviation_sequence, ev.m), (7, 4));
+    assert_eq!(ev.bitmap, [0b1101]);
     assert!(aggregate_verifies_at(
         &ev.aggregate,
         7,
         2,
         &h,
-        &[members[0], members[2]]
+        &[members[0], members[2], members[3]]
     ));
     #[cfg(feature = "schnorr")]
     assert!(
-        !aggregate_verifies_at(&ev.aggregate, 7, 2, &h, &[members[2], members[0]]),
+        !aggregate_verifies_at(
+            &ev.aggregate,
+            7,
+            2,
+            &h,
+            &[members[2], members[0], members[3]]
+        ),
         "bound to the rank order"
     );
 
@@ -661,7 +676,7 @@ fn the_evidence_block_carries_the_approval() {
         .sum();
     let cv = u64::from(d.view().consumed_votes());
     assert!(cv > 0, "d consumes votes");
-    assert_eq!(ev.supporter_vote_sum, 2 * sum - cv);
+    assert_eq!(ev.supporter_vote_sum, 3 * sum - cv);
 
     // (f) the late list: every rank above the proposer, `u` first (DEC-344),
     // in creator order, valued after the evidence's interest step at the tip
@@ -1194,14 +1209,13 @@ fn tier1_refuses_a_framed_evidence_with_a_byte_after_it() {
 /// fixture): it names sequence 7.
 fn evidence_naming_seven() -> Block {
     let (mut g, mut l, blocks) = support_chain(2);
-    let template = tx_block(6, blocks[5].view().hash(), 0, votes_for(6, 2, 1, 600));
-    let a6 = real_on(&g, &template, 3, key_of(3));
+    let a6 = top_credits(&g, &blocks[5], &[2, 0], 600);
     assert_eq!(receive(&mut g, &a6), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(receive(&mut l, &a6), ReceiveBlockOutcome::AcceptedSilently);
     let d = deviation_after(&g, &a6, 2, 1);
     assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
     let d_idx = l.blocks.find(7, &d.view().hash()).expect("d");
-    accumulate(&mut l, &d, d_idx, 2);
+    accumulate(&mut l, &d, d_idx, 3); // `r_eff = 3` of `m = 4`
     l.build_evidence_block(d_idx, 0).expect("evidence")
 }
 

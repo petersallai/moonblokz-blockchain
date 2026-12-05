@@ -30,6 +30,7 @@ mod acquisition;
 mod admission;
 mod bench_inputs;
 mod chain_config;
+mod creator;
 mod crediting;
 mod currency;
 mod evidence;

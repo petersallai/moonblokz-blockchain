@@ -123,11 +123,14 @@ fn a_transaction_on_the_chain_is_already_confirmed() {
     let t = zero_transfer(3, 1, 0);
     let cx = utxo_tx_vote(1, 4, &[], Some((0, 5 + CX_FEE)), &[Err((1, 5))]);
     let spend = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
-    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
-        b.add_node_transfer(&t).ok().expect("transfer");
-        b.add_complex_transaction(&cx).ok().expect("balance spend");
-        b.add_complex_transaction(&spend).ok().expect("utxo spend");
-    });
+    let b4 = by_top(
+        &bc,
+        &tx_block(4, mint.view().hash(), 0, |b| {
+            b.add_node_transfer(&t).ok().expect("transfer");
+            b.add_complex_transaction(&cx).ok().expect("balance spend");
+            b.add_complex_transaction(&spend).ok().expect("utxo spend");
+        }),
+    );
     assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
 
     let bumped = transfer_by(0, 1, 0, 5, 3, TEST_TRANSFER_FEE + 9, 1, 0);
@@ -159,7 +162,10 @@ fn a_transaction_on_the_chain_is_already_confirmed() {
 fn a_spent_utxo_input_is_deferred_after_its_signature() {
     let (mut bc, mint) = faulty_utxo_genesis();
     let spend = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
-    let b4 = complex_tx_block(4, mint.view().hash(), 0, 0, &[&spend]);
+    let b4 = by_top(
+        &bc,
+        &complex_tx_block(4, mint.view().hash(), 0, 0, &[&spend]),
+    );
     assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
     let competing = utxo_tx(5, &[(3, 0, 60 + CX_FEE)], None, &[Ok(60)]);
     let forged = utxo_tx_signed(0, 5, &[(3, 0, 60 + CX_FEE)], None, &[Ok(60)], &other_key());
@@ -197,7 +203,10 @@ fn the_utxo_equivalence_scan_runs_only_when_every_input_is_spent() {
     use crate::approval::test_seams::{DUPLICATE_SCAN_READS, counted};
     let (mut bc, mint) = faulty_utxo_genesis();
     let spend = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
-    let b4 = complex_tx_block(4, mint.view().hash(), 0, 0, &[&spend]);
+    let b4 = by_top(
+        &bc,
+        &complex_tx_block(4, mint.view().hash(), 0, 0, &[&spend]),
+    );
     assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
     let one_unspent = utxo_tx(
         5,
@@ -372,9 +381,12 @@ fn a_partly_applied_complex_transaction_is_restored() {
     let (mut bc, mint) = faulty_utxo_genesis();
     let (mut replica, _) = faulty_utxo_genesis();
     let reg = registration_tx(3, 0, 2, 0x32);
-    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
-        b.add_registration(&reg).ok().expect("registration");
-    });
+    let b4 = by_top(
+        &bc,
+        &tx_block(4, mint.view().hash(), 0, |b| {
+            b.add_registration(&reg).ok().expect("registration");
+        }),
+    );
     for node in [&mut bc, &mut replica] {
         assert_eq!(receive(node, &b4), ReceiveBlockOutcome::AcceptedSilently);
     }
@@ -772,19 +784,24 @@ fn every_outcome_leaves_the_projection_as_it_was() {
     let (mut bc, mint) = faulty_utxo_genesis();
     let (mut replica, _) = faulty_utxo_genesis();
     let confirmed = zero_transfer(3, 1, 0);
-    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
-        b.add_node_transfer(&confirmed).ok().expect("transfer");
-    });
+    let b4 = by_top(
+        &bc,
+        &tx_block(4, mint.view().hash(), 0, |b| {
+            b.add_node_transfer(&confirmed).ok().expect("transfer");
+        }),
+    );
     for node in [&mut bc, &mut replica] {
         assert_eq!(receive(node, &b4), ReceiveBlockOutcome::AcceptedSilently);
     }
     let accepted = zero_transfer(4, 1, 1);
     let spend = utxo_tx(5, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
+    // Node #1 holds its funds and #4's fee (it created #4, the top after
+    // #3, I-10, Story 8.2): one unit more is short.
     let short = transfer_by(
         1,
         NODE_ONE_KEY,
         0,
-        NODE_ONE_FUNDS,
+        NODE_ONE_FUNDS + u64::from(TEST_TRANSFER_FEE) + 1,
         4,
         TEST_TRANSFER_FEE,
         0,
@@ -828,9 +845,12 @@ fn every_outcome_leaves_the_projection_as_it_was() {
 fn a_confirmed_key_matches_its_initializers_resignings_only() {
     let (mut bc, mint) = faulty_utxo_genesis();
     let confirmed = zero_transfer(3, 1, 0);
-    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
-        b.add_node_transfer(&confirmed).ok().expect("transfer");
-    });
+    let b4 = by_top(
+        &bc,
+        &tx_block(4, mint.view().hash(), 0, |b| {
+            b.add_node_transfer(&confirmed).ok().expect("transfer");
+        }),
+    );
     assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
     let other_vote = transfer_by(0, 1, 0, 5, 3, TEST_TRANSFER_FEE, 0, 0);
     let other_vote_and_fee = transfer_by(0, 1, 0, 5, 3, TEST_TRANSFER_FEE + 3, 0, 0);
@@ -904,9 +924,12 @@ fn a_later_slot_registration_is_accepted_once_its_slot_arrives() {
     let later = registration_tx(3, 0, 3, 0x33);
     assert_eq!(submit(&mut bc, later.as_bytes()), O::Deferred);
     let slot_two = registration_tx(3, 0, 2, 0x32);
-    let b4 = tx_block(4, mint.view().hash(), 0, |b| {
-        b.add_registration(&slot_two).ok().expect("registration");
-    });
+    let b4 = by_top(
+        &bc,
+        &tx_block(4, mint.view().hash(), 0, |b| {
+            b.add_registration(&slot_two).ok().expect("registration");
+        }),
+    );
     for node in [&mut bc, &mut fresh] {
         assert_eq!(receive(node, &b4), ReceiveBlockOutcome::AcceptedSilently);
     }
@@ -1027,18 +1050,24 @@ fn an_overflow_is_rejected() {
     for (case, block, bytes) in [
         (
             "a transfer",
-            tx_block(4, prev, 0, |b| {
-                b.add_node_transfer(&transfer).ok().expect("transfer");
-            }),
+            by_top(
+                &bc,
+                &tx_block(4, prev, 0, |b| {
+                    b.add_node_transfer(&transfer).ok().expect("transfer");
+                }),
+            ),
             transfer.as_bytes(),
         ),
         (
             "a registration",
-            tx_block(4, prev, 0, |b| {
-                b.add_registration(&registration)
-                    .ok()
-                    .expect("registration");
-            }),
+            by_top(
+                &bc,
+                &tx_block(4, prev, 0, |b| {
+                    b.add_registration(&registration)
+                        .ok()
+                        .expect("registration");
+                }),
+            ),
             registration.as_bytes(),
         ),
     ] {

@@ -135,8 +135,11 @@ pub(super) fn genesis_zero_transactions(amount: u64) -> (Crypto, Registration, N
 /// makes an orphan (Stored head); this helper links a child to its parent.
 pub(super) fn linked_transfer_block(seq: u32, prev: [u8; 32]) -> Block {
     let signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("test key");
+    // Node 7's transfer votes for the creator, node #0, whose vote the
+    // creator reset clears in the same block: it moves no vote, so node #0
+    // stays the FR38 top (I-10, Story 8.2).
     let nt = NodeTransfer::new_signed(
-        3,
+        0,
         seq.saturating_sub(1),
         7,
         9,
@@ -732,14 +735,27 @@ pub(super) fn w6_horizon_block() -> Block {
     b99
 }
 
-/// A clean (Story 6.7 D8) block at `seq` on `prev`: one node transfer of
-/// nothing, at the minimum fee, by node #0 to itself, voting for `vote` —
-/// 0 while node #0 is the only node, another existing node once there are
-/// more (DEC-190). Valid wherever node #0 is seeded, so it extends a Ready
-/// W6 head at any position, a clean slot included.
-pub(super) fn w6_clean_block(seq: u32, prev: [u8; 32], vote: u32) -> Block {
+/// A clean (Story 6.7 D8) block at `seq` on `prev` by node #0: one transfer
+/// of nothing by `initiator` to itself, at the minimum fee, signed with the
+/// universal test key, voting for node #0 — node #0's own while it is the
+/// only node, another node's once there are more (DEC-190). The creator reset
+/// clears the credit in the same block, so it moves no vote and node #0
+/// stays the FR38 top (I-10, Story 8.2). Valid wherever node #0 and
+/// `initiator` are seeded (a [`w6_balance_block`] seeds node 1 with that
+/// key), so it extends a Ready W6 head at any position, a clean slot
+/// included.
+pub(super) fn w6_clean_block(seq: u32, prev: [u8; 32], initiator: u32) -> Block {
     let signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("test key");
-    let nt = NodeTransfer::new_signed(vote, seq - 1, 0, 0, 0, TEST_TRANSFER_FEE, 0, &signer);
+    let nt = NodeTransfer::new_signed(
+        0,
+        seq - 1,
+        initiator,
+        initiator,
+        0,
+        TEST_TRANSFER_FEE,
+        0,
+        &signer,
+    );
     tx_block(seq, prev, 0, |b| {
         b.add_node_transfer(&nt).ok().expect("add transfer");
     })
@@ -1818,7 +1834,7 @@ pub(super) fn verified<S: StorageTrait>(bc: &Chain16<S>, block: &Block) -> Optio
         .map(|entry| entry.is_signature_verified())
 }
 
-/// `block`'s transaction or balance payload under a new header:
+/// `block`'s payload under a new header:
 /// `creator`, signed with `[key; 32]`, with the given vote fields (the
 /// deviation form of [`resign`]).
 pub(super) fn reheader(
@@ -1862,6 +1878,11 @@ pub(super) fn reheader(
             .set_max_node_id(payload.max_node_id())
             .ok()
             .expect("set max node id");
+    } else {
+        builder
+            .set_chain_config_payload(view.payload())
+            .ok()
+            .expect("chain-config payload");
     }
     builder.build_signed(&signer).ok().expect("build signed")
 }
@@ -1913,8 +1934,13 @@ pub(super) fn balance_snapshot<S: StorageTrait>(
 
 /// `template` as a deviation by `creator` on `state`, whose active head is
 /// the block's parent: real snapshots, `first_voted_node` the top of the
-/// order at `p − 1` (I-09, FR37).
-fn deviation_on<S: StorageTrait>(state: &Chain16<S>, template: &Block, creator: u32) -> Block {
+/// order at `p − 1` (I-09, FR37) — how a node other than the top creates a
+/// valid block there (I-10, Story 8.2). It opens a run (Story 6.7).
+pub(super) fn deviation_on<S: StorageTrait>(
+    state: &Chain16<S>,
+    template: &Block,
+    creator: u32,
+) -> Block {
     let top = state.vote_engine.top_creator().expect("a top creator");
     let snapshot = |n| vote_snapshot(state.vote_engine.accumulated_vote_of(n));
     reheader(
@@ -1925,6 +1951,24 @@ fn deviation_on<S: StorageTrait>(state: &Chain16<S>, template: &Block, creator: 
         snapshot(top),
         key_of(creator),
     )
+}
+
+/// `template` as the block of the FR38 top of `state`, whose active head is
+/// the block's parent — the only node whose normal-form block extends it
+/// (I-10, Story 8.2) — signed with its fixture key ([`key_of`]) at its real
+/// snapshot.
+pub(super) fn by_top<S: StorageTrait>(state: &Chain16<S>, template: &Block) -> Block {
+    let top = state.vote_engine.top_creator().expect("a top creator");
+    real_on(state, template, top, key_of(top))
+}
+
+/// `template` (node #0's) as node #0's deviation on a two-creator chain at
+/// a parent node #0 created crediting node #1 once ([`alt`]): node #1 tops
+/// the order at `I(1000)` and node #0 holds 0, so node #0's block there is
+/// valid only in deviation form (I-10, Story 8.2), worth 0. It opens a run
+/// in which only node #0 creates (Story 6.7).
+pub(super) fn zero_deviation(template: &Block) -> Block {
+    reheader(template, 0, 0, 1, vote_snapshot(1000), 1)
 }
 
 /// The key byte of node `n` in these fixtures (node #0's is `1`). Every
@@ -1981,9 +2025,10 @@ pub(super) type SupportChain = Chain16<SupportStorage>;
 
 /// The Story 6.4 chain on `W = w` (configuration `extra` added): genesis
 /// by node #0, then `a2` (node #0, registering nodes 1..=5), `a3` (node 1,
-/// one credit for node 4), `a4` (node 4, three for node 1) and `a5` (node
-/// 3, one for node 5). At #5 node 1 tops the order (`u = 1`), node 5 holds
-/// 1000 and nodes 0, 2, 3 and 4 hold 0; `A = {0, 1, 3, 4}`; node 2 is
+/// one credit for node 4), `a4` (node 4, one for node 3) and `a5` (node 3,
+/// one each for nodes 1 and 5), each by its parent's top (I-10). At #5
+/// nodes 1 and 5 hold one credit each and node 1 tops the order by its lower
+/// id (`u = 1`); nodes 0, 2, 3 and 4 hold 0; `A = {0, 1, 3, 4}`; node 2 is
 /// registered but never creates. Returns the builder `g` (node #0, local
 /// id 0), the `local` node fed the same blocks over `storage`, Ready, and
 /// the blocks `b0..=a5`.
@@ -2034,22 +2079,30 @@ pub(super) fn support_chain_with<S: StorageTrait>(
         b.add_node_transfer(&funding).ok().expect("add funding");
     });
     let a2 = real_on(&g, &regs, 0, 1);
-    let next = |g: &mut SupportChain, l: &mut Chain16<S>, prev: &Block, plan: (u32, u32, u32)| {
+    // Each block is by the creator-order top of its parent (I-10, DEC-437):
+    // `votes` are `(initializer, target, n)` groups of self-transfers.
+    let next = |g: &mut SupportChain,
+                l: &mut Chain16<S>,
+                prev: &Block,
+                creator: u32,
+                votes: &[(u32, u32, u32)]| {
         assert_eq!(receive(g, prev), ReceiveBlockOutcome::AcceptedSilently);
         assert_eq!(receive(l, prev), ReceiveBlockOutcome::AcceptedSilently);
-        let (creator, target, n) = plan;
+        assert_eq!(g.vote_engine.top_creator(), Some(creator), "entitled");
         let seq = prev.view().sequence() + 1;
-        let template = tx_block(
-            seq,
-            prev.view().hash(),
-            0,
-            votes_for(seq, target, n, 100 * u64::from(seq)),
-        );
+        let template = tx_block(seq, prev.view().hash(), 0, |b| {
+            for (i, &(by, target, n)) in votes.iter().enumerate() {
+                votes_by(seq, by, target, n, 100 * u64::from(seq) + 10 * i as u64)(b);
+            }
+        });
         real_on(g, &template, creator, key_of(creator))
     };
-    let a3 = next(&mut g, &mut l, &a2, (1, 4, 1));
-    let a4 = next(&mut g, &mut l, &a3, (4, 1, 3));
-    let a5 = next(&mut g, &mut l, &a4, (3, 5, 1));
+    // a2 credits #1 (the top for a3), a3 #4 (the top for a4), a4 #3 (the top
+    // for a5); a5 credits #1 and #5 alike, so `u = 1` leads by its lower id.
+    // The creators #0, #1, #4, #3 make the window's active set.
+    let a3 = next(&mut g, &mut l, &a2, 1, &[(0, 4, 1)]);
+    let a4 = next(&mut g, &mut l, &a3, 4, &[(0, 3, 3)]);
+    let a5 = next(&mut g, &mut l, &a4, 3, &[(0, 1, 1), (0, 5, 1)]);
     assert_eq!(receive(&mut g, &a5), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(receive(&mut l, &a5), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&l).0, 5);
@@ -2076,6 +2129,19 @@ pub(super) fn normal_after(g: &SupportChain, prev: &Block, creator: u32, salt: u
     let seq = prev.view().sequence() + 1;
     let template = tx_block(seq, prev.view().hash(), 0, votes_to(seq, creator, 1, salt));
     real_on(g, &template, creator, key_of(creator))
+}
+
+/// The next normal-form block on `prev` (the active head of `g`) by the
+/// top of `g`'s creator order (I-10, Story 8.2), one credit for each of
+/// `targets`, its transactions from `salt`.
+pub(super) fn top_credits(g: &SupportChain, prev: &Block, targets: &[u32], salt: u64) -> Block {
+    let seq = prev.view().sequence() + 1;
+    let template = tx_block(seq, prev.view().hash(), 0, |b| {
+        for (i, &target) in targets.iter().enumerate() {
+            votes_to(seq, target, 1, salt + 10 * i as u64)(b);
+        }
+    });
+    by_top(g, &template)
 }
 
 /// The support `node` sends for `block`, if any.
@@ -2376,22 +2442,6 @@ pub(super) fn plant_child<S: StorageTrait>(
 }
 
 // -- Story 6.12: honest (different-creator) forks ----------------------------
-
-/// Story 6.12 (FR70): `template` as `creator`'s block (signed with `[key;
-/// 32]`), worth its real FR21 value on the chain a `W = 16` genesis node
-/// reaches by receiving `path` (I-09). The node a sibling of the same creator
-/// would be a twin of has another creator here, so a fork built from it is
-/// honest and FR22 may switch to it.
-pub(super) fn real_after(path: &[&Block], template: &Block, creator: u32, key: u8) -> Block {
-    let (mut fresh, _, _) = ready_genesis(16);
-    for blk in path {
-        assert_eq!(
-            receive(&mut fresh, blk),
-            ReceiveBlockOutcome::AcceptedSilently
-        );
-    }
-    real_on(&fresh, template, creator, key)
-}
 
 /// Story 6.12 (FR70): [`valued`] by `creator` (signed with `[key; 32]`): a
 /// one-transfer block with a forged value, so an honest-fork winner the

@@ -349,6 +349,10 @@ pub(crate) enum ValidationReason {
     /// FR48 clean slot (AC4 rule 5, D8): a block at `s ≡ H − 1 (mod H)` that
     /// is not clean.
     SlotNotClean,
+    /// I-10 / FR44 (Story 8.2, DEC-404, DEC-437): a normal-form block
+    /// (`first_voted_node == creator`) outside an open deviation run whose
+    /// creator is not the FR38 top of its parent's vote state.
+    CreatorNotTop,
     /// FR6 / FR12 / ADR-015 (Story 6.7 AC5): the evidence's `m`, its signer
     /// count against `r_eff`, or a signer outside the subgroup at `p − 1`.
     EvidenceSubgroup,

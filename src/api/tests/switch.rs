@@ -16,37 +16,42 @@ fn attempted<S: StorageTrait>(bc: &Chain16<S>, block: &Block) -> bool {
 
 /// AC10.1 / AC10.2 / AC2; Story 6.3 AC11.1 — trigger (i): a side
 /// extension that outranks the active branch is switched to; a lower one
-/// is not. The real-header branch `g3`, `g4` is an honest fork (Story 6.12,
-/// FR70): node #0's `g3` beside node #1's active `a3`, then node #1's `g4`;
-/// it wins only with `g4`. A forged-value fork by node #1 from an older
-/// active block (#2) is attempted and deleted.
+/// is not. The honest fork goes through approval evidence ([`evidence_fork`],
+/// Story 8.2 review D6): proposer 4's deviation `d6` stays below the top's
+/// active `n6`, and its evidence `e7` makes it win, judged in the replay. A
+/// forged-value fork by the top from an older active block (#5) is attempted
+/// and deleted.
 #[test]
 fn fr22_side_extension_and_fork_that_outrank_switch() {
-    let (mut bc, _, a2, a3) = two_creator_chain();
-    let a3i = slot(&bc, &a3);
-    // `g3`: node #0's sibling of `a3`, worth 0 (node #0 created `a2`), so
-    // it stays below the active tip.
-    let g3 = alt(3, a2.view().hash(), 0, 0, 1, 20, false);
-    assert_eq!(receive(&mut bc, &g3), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(status_of(&bc, &g3), Some(BlockStatus::Connected));
-    assert_eq!(head_of(&bc), (3, a3.view().hash()), "a lower value");
-    // EXTEND past the active value: `g4` (node #1, credited by `a2` and
-    // `g3`) is worth more than `a3`.
-    let g4 = real_after(
-        &[&a2, &g3],
-        &alt(4, g3.view().hash(), 1, 0, 1, 21, false),
-        1,
-        NODE_ONE_KEY,
-    );
-    assert!(v(&g3) + v(&g4) > v(&a3));
-    assert_eq!(receive(&mut bc, &g4), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(head_of(&bc), (4, g4.view().hash()), "switched");
-    assert_eq!(bc.active_branch_value, v(&g3) + v(&g4));
-    assert_eq!(status_of(&bc, &a3), Some(BlockStatus::Connected));
-    assert_eq!(status_of(&bc, &g3), Some(BlockStatus::Active));
+    let (mut bc, blocks, n6, d6, e7) = evidence_fork();
+    assert_eq!(receive(&mut bc, &n6), ReceiveBlockOutcome::AcceptedSilently);
+    let n6i = slot(&bc, &n6);
+    let base = bc.active_branch_value - v(&n6);
+    // `d6`: a deviation beside the top's normal block, worth less (DEC-156),
+    // so it stays below the active tip.
+    assert_eq!(receive(&mut bc, &d6), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(status_of(&bc, &d6), Some(BlockStatus::Connected));
+    assert_eq!(head_of(&bc), (6, n6.view().hash()), "a lower side tip");
+    // EXTEND past the active value: `e7` counts its supporters' vote sum.
+    let lifted = v(&d6) + block_value::<16>(&e7.view());
+    let verified = counted(&AGGREGATE_VERIFICATIONS);
+    assert_eq!(receive(&mut bc, &e7), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&bc), (7, e7.view().hash()), "switched");
     assert_eq!(
-        bc.chain_heads.branch_value_of(a3i),
-        Some(v(&a3)),
+        counted(&AGGREGATE_VERIFICATIONS),
+        verified + 1,
+        "the replay judged the evidence"
+    );
+    assert_eq!(
+        bc.active_open_run, NO_OPEN_RUN,
+        "the evidence closed the run"
+    );
+    assert_eq!(bc.active_branch_value, base + lifted);
+    assert_eq!(status_of(&bc, &n6), Some(BlockStatus::Connected));
+    assert_eq!(status_of(&bc, &d6), Some(BlockStatus::Active));
+    assert_eq!(
+        bc.chain_heads.branch_value_of(n6i),
+        Some(base + v(&n6)),
         "the old head keeps the old active value (FR21 (iv))"
     );
     // The comparison itself (AC4): the active head and no candidate.
@@ -55,15 +60,35 @@ fn fr22_side_extension_and_fork_that_outrank_switch() {
         None
     );
     assert_eq!(bc.switch_target([None, None]), None);
-    // FORK from an older active block (#2) with a forged value: node #1's
-    // `f3` beside node #0's active `g3` (an honest fork against the active
-    // branch, FR70; against the side `a3`, by the same node #1, it is a twin,
-    // which the hold ignores: only a twin of an active block is held). The comparison
-    // picks it, the replay refuses it (I-09), and the active chain stays.
-    let f3 = valued_by(3, a2.view().hash(), 5000, 22, 1, NODE_ONE_KEY);
-    assert_eq!(receive(&mut bc, &f3), ReceiveBlockOutcome::AcceptedSilently);
-    assert!(attempted(&bc, &f3));
-    assert_eq!(head_of(&bc), (4, g4.view().hash()));
+    // FORK from an older active block (#5) with a forged value: the top's
+    // `f6` beside the active `d6` (an honest fork against the active branch,
+    // FR70; against the side `n6`, by the same node #1, it is a twin, which
+    // the hold ignores: only a twin of an active block is held). The
+    // comparison picks it, the replay refuses it (I-09), and the active chain
+    // stays.
+    let forged = u32::try_from(base + lifted + 1000).expect("a header value");
+    let f6 = valued_by(6, blocks[5].view().hash(), forged, 22, 1, key_of(1));
+    assert_eq!(receive(&mut bc, &f6), ReceiveBlockOutcome::AcceptedSilently);
+    assert!(attempted(&bc, &f6));
+    assert_eq!(head_of(&bc), (7, e7.view().hash()));
+}
+
+/// AC10.1 / D4 — an honest tie ([`tie_fork`]): node #0's `g3` ties the
+/// active `d3` at value 0 as the smaller tip and stays below it; node #1's
+/// `g4` on it outranks, and the switch lands on `g4` (Story 8.2 review D6:
+/// the tie-break-decided honest switch beside [`evidence_fork`]'s
+/// value-decided one).
+#[test]
+fn fr22_an_honest_tie_switches_once_the_loser_outranks() {
+    let (mut bc, _, d3, g3, g4) = tie_fork_chain(20);
+    assert_eq!(v(&g3), v(&d3));
+    assert_eq!(receive(&mut bc, &g3), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(status_of(&bc, &g3), Some(BlockStatus::Connected));
+    assert_eq!(head_of(&bc), (3, d3.view().hash()), "the smaller tip");
+    assert!(v(&g3) + v(&g4) > v(&d3));
+    assert_eq!(receive(&mut bc, &g4), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&bc), (4, g4.view().hash()), "switched");
+    assert_eq!(status_of(&bc, &d3), Some(BlockStatus::Connected));
 }
 
 /// AC10.1 / D4 — on an equal value the larger tip wins: a smaller side
@@ -142,19 +167,23 @@ fn fr22_tie_goes_to_the_lower_hash_not_the_creator() {
 /// their parent's arrival; of two, the higher-ranked is the target, in
 /// any arrival order. Trigger (v): a Tier 2 deletion's retarget onto a
 /// Connected block that outranks. Each target's forged value is refused
-/// by the replay (Story 6.3), which deletes it and nothing below it.
+/// by the replay (Story 6.3), which deletes it and nothing below it. The
+/// side branch grows from [`tie_fork`]'s `a2` (Story 8.2, I-10).
 #[test]
 fn fr22_connected_orphans_and_the_retarget_reach_the_seam() {
     let run = |order: &[usize]| {
-        let (mut bc, _, a2, a3) = two_creator_chain();
-        let m3 = valued(3, a2.view().hash(), 0, 30);
-        let p4 = valued(4, m3.view().hash(), 100, 31);
-        let q4 = valued(4, m3.view().hash(), 2000, 32);
+        // Node #0's `m3` ties the active `d3` as the smaller tip; `p4` and
+        // `q4` are by `m3`'s top, node #1 (I-10), at forged values: `p4`
+        // ties the active value as a smaller tip, `q4` outranks it.
+        let (mut bc, a2, d3, _, _) = tie_fork_chain(30);
+        let m3 = alt(3, a2.view().hash(), 0, 0, 1, 33, false);
+        let p4 = valued_by(4, m3.view().hash(), 0, 31, 1, NODE_ONE_KEY);
+        let q4 = valued_by(4, m3.view().hash(), 2000, 32, 1, NODE_ONE_KEY);
         for &i in order {
             let blk = [&m3, &p4, &q4][i];
             assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
         }
-        assert_eq!(head_of(&bc), (3, a3.view().hash()));
+        assert_eq!(head_of(&bc), (3, d3.view().hash()));
         (
             attempted(&bc, &q4),
             attempted(&bc, &p4),
@@ -413,16 +442,22 @@ fn fr22_comparison_reads_nothing() {
 #[test]
 fn fr22_compares_after_the_continuation() {
     let (mut bc, mint) = faulty_utxo_genesis();
-    let b4 = alt(4, mint.view().hash(), 0, 0, 5, 7, false);
+    // Node #1, the top at #4 (the mint credited it, I-10): its five votes
+    // for node #0 are one credit (the per-target cap, DEC-176), so node #0
+    // tops the order at #5.
+    let b4 = real_on(
+        &bc,
+        &tx_block(4, mint.view().hash(), 0, votes_by(4, 1, 0, 5, 7)),
+        1,
+        NODE_ONE_KEY,
+    );
     assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
     let tx = utxo_tx(5, &[(3, 1, 40 + CX_FEE)], None, &[Err((1, 40))]);
-    // Node #1: credited once by the mint and once by `b4`'s five votes (the
-    // per-target cap, DEC-176).
     let c5 = resign(
         &complex_tx_block(5, b4.view().hash(), 0, 0, &[&tx]),
+        0,
+        vote_snapshot(1000),
         1,
-        vote_snapshot(vote_snapshot(1000) + 1000),
-        NODE_ONE_KEY,
     );
     bc.storage.failing_read_slot = slot(&bc, &mint);
     assert_eq!(receive(&mut bc, &c5), ReceiveBlockOutcome::AcceptedSilently);
@@ -433,7 +468,7 @@ fn fr22_compares_after_the_continuation() {
     );
     bc.storage.failing_read_slot = NONE_REF;
 
-    // Above `b4` (worth 0), below `b4` + `c5` (`I(1100 + 1000)` = 2 310).
+    // Above `b4` (`I(1000)` = 1 100), below `b4` + `c5` (2 200).
     let x = valued(4, mint.view().hash(), 1500, 40);
     assert_eq!(receive(&mut bc, &x), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&bc), (5, c5.view().hash()), "the continuation ran");
@@ -590,8 +625,8 @@ fn header_vote_form_is_refused_while_collecting() {
 /// AC10.11 / D6 — branch-independent keys beyond node #0: a node seeded at
 /// or below `S_tail` (by its seed-source block's sequence) and a node whose
 /// seed source was released are judged at intake; a node seeded inside the
-/// window is not. A direct head extension and a good orphan by node #0 are
-/// stored marked.
+/// window is not. A direct head extension by the top and a good orphan by
+/// node #0 are stored marked.
 #[test]
 fn branch_independent_keys_beyond_node_zero() {
     let (mut bc, b0, b1) = ready_genesis(16);
@@ -647,8 +682,9 @@ fn branch_independent_keys_beyond_node_zero() {
             .is_some_and(|e| !e.is_signature_verified())
     );
 
-    // Node #0: a direct head extension and a good orphan, each marked.
-    let a3 = alt(3, a2.view().hash(), 0, 0, 0, 41, false);
+    // A direct head extension by the top, node #1 (I-10), and a good orphan
+    // by node #0, each marked.
+    let a3 = alt(3, a2.view().hash(), 1, 1, 0, 41, false);
     assert_eq!(receive(&mut bc, &a3), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&bc), (3, a3.view().hash()));
     let orphan = transfer(9, [0x44; 32], 0, 5);
@@ -1043,12 +1079,13 @@ fn faulty_zero_tip_chain() -> (Chain16<FaultyStorage>, Block, Block, Block) {
 }
 
 /// Story 6.12 (FR70): node #0's block at #3 on `a2`, worth 0 (node #0
-/// created `a2`), voting for node #1. As the active tip in place of node
+/// created `a2`), voting for node #1 — a deviation, since `a2` made node #1
+/// the top (I-10, [`zero_deviation`]). As the active tip in place of node
 /// #1's `a3`, it makes node #1's blocks at #3 honest (different-creator)
 /// forks that outrank it by value at depth 1 — a sibling by `a3`'s own
 /// creator would be an FR70 twin, which FR22 holds.
 fn zero_tip(a2: &Block) -> Block {
-    alt(3, a2.view().hash(), 0, 0, 1, 8, false)
+    zero_deviation(&alt(3, a2.view().hash(), 0, 0, 1, 8, false))
 }
 
 /// Story 6.12: [`two_creator_chain`] with [`zero_tip`] as the tip `z3`.
@@ -1074,36 +1111,104 @@ fn failing_zero_tip_chain() -> (Chain16<FailingReadStorage>, Block, Block, Block
     (bc, b1, a2, z3)
 }
 
-/// Story 6.12 (FR70): node #0's lower sibling `g3` of node #1's `a3` (worth
-/// 0), then node #1's `g4` at its real value: an honest fork that loses at
-/// #3 and wins once extended (depth 2).
-fn honest_depth_two(a2: &Block, salt: u64) -> (Block, Block) {
-    let g3 = alt(3, a2.view().hash(), 0, 0, 1, salt, false);
-    let g4 = real_after(
-        &[a2, &g3],
-        &alt(4, g3.view().hash(), 1, 0, 1, salt + 1, false),
+/// Story 8.2 (I-10): an honest depth-two fork. `a2` (node #0's) registers
+/// node #1 with no credit, so both hold 0 and node #0 tops the order at #3
+/// by its lower id. Node #1's deviation `d3` (two transactions, worth 0) and
+/// node #0's normal-form `g3` (one, worth 0, crediting node #1) tie on value,
+/// and the larger `d3` outranks (FR22 D4); `g4`, node #1's — the top once
+/// `g3` credited it — is worth `I(1000)`, so `g3`, `g4` outranks `d3`.
+/// Neither node #1 block needs funds: node #0 casts every vote. Under I-10
+/// a branch that loses at the fork and wins one block later is honest only
+/// on such a vote tie or through approval evidence ([`evidence_fork`]); the
+/// tests whose switch must be honest use the latter (Story 8.2 review D6),
+/// [`fr22_an_honest_tie_switches_once_the_loser_outranks`] this one. Returns
+/// `a2`, `d3`, `g3` and `g4`.
+fn tie_fork(salt: u64) -> (Block, Block, Block, Block) {
+    let (_, _, b1) = ready_genesis(16);
+    let a2 = alt(2, b1.view().hash(), 0, 0, 0, salt, true);
+    let d3 = reheader(
+        &tx_block(3, a2.view().hash(), 0, votes_for(3, 1, 2, salt + 1)),
         1,
+        0,
+        0,
+        0,
         NODE_ONE_KEY,
     );
-    (g3, g4)
+    let g3 = alt(3, a2.view().hash(), 0, 0, 1, salt + 2, false);
+    let g4 = alt(4, g3.view().hash(), 1, 1, 0, salt + 3, false);
+    assert!(g3.view().len() < d3.view().len());
+    (a2, d3, g3, g4)
+}
+
+/// Story 8.2 review D6 (b): an honest depth-2 switch through approval
+/// evidence. On Story 6.4's chain ([`support_chain`]) node #1, the top at
+/// #5, creates the normal `n6`; proposer 4 deviates beside it (`d6`, worth
+/// its own snapshot, below `n6`: a deviation is never worth more, DEC-156),
+/// collects two supports and builds its evidence `e7` on `d6`, worth its
+/// supporters' vote sum, so the branch `d6`, `e7` outranks `n6`. Returns
+/// node #0's builder `g` at #5 (the observer, which has seen none of them),
+/// Story 6.4's blocks, `n6`, `d6` and `e7`.
+fn evidence_fork() -> (SupportChain, [Block; 6], Block, Block, Block) {
+    let (g, mut l, blocks, d6, d_idx) = proposer_chain(4);
+    assert_eq!(g.vote_engine.top_creator(), Some(1));
+    let n6 = normal_after(&g, &blocks[5], 1, 60);
+    accumulate(&mut l, &d6, d_idx, 2);
+    let e7 = l.build_evidence_block(d_idx, 0).expect("the evidence");
+    assert!(v(&d6) < v(&n6), "the deviation is below the normal block");
+    assert!(
+        v(&d6) + block_value::<16>(&e7.view()) > v(&n6),
+        "the evidence lifts it"
+    );
+    (g, blocks, n6, d6, e7)
+}
+
+/// [`tie_fork`]'s genesis node with `a2` and `d3` received: `d3` is the
+/// active tip, worth 0.
+fn tie_fork_chain(salt: u64) -> (TestChain, Block, Block, Block, Block) {
+    let (mut bc, _, _) = ready_genesis(16);
+    let (a2, d3, g3, g4) = tie_fork(salt);
+    for blk in [&a2, &d3] {
+        assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
+    }
+    assert_eq!(head_of(&bc), (3, d3.view().hash()));
+    (bc, a2, d3, g3, g4)
 }
 
 /// Story 6.12 (FR70): [`full_w6_genesis`] whose `b3` registers node #1
-/// (node #0's block; #2 is a clean slot, Story 6.7 D8), so a block of node
-/// #1 above `b3` is an honest fork beside node #0's active block at its
-/// sequence. Returns `b3` and `b5`.
+/// (node #0's block; #2 is a clean slot, Story 6.7 D8). `b3`'s funding
+/// credits node #1, the top at #4 (I-10, Story 8.2): `b4` is node #1's, its
+/// node-#0 transfer voting for its creator; `b5` is node #0's (node #0 tops
+/// the order again), voting for node #1, so node #1 is the top at #6 and its
+/// block there is an honest fork beside node #0's deviation. Returns `b3`
+/// and `b5`.
 pub(super) fn full_w6_genesis_with_node_one() -> (Chain16<W6Storage>, Block, Block) {
     let (mut bc, _, b3) = w6_node_one_prefix();
     // Node #0's transfers vote for node #1, which `b3` registered (node #0
     // may not vote for itself then, DEC-190).
-    let b4 = transfer_vote(4, b3.view().hash(), 0, 9, 1);
+    let b4 = real_on(
+        &bc,
+        &transfer_vote(4, b3.view().hash(), 0, 9, 1),
+        1,
+        NODE_ONE_KEY,
+    );
+    assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
+    let b5 = real_on(&bc, &transfer_vote(5, b4.view().hash(), 0, 10, 1), 0, 1);
+    assert_eq!(receive(&mut bc, &b5), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(bc.active_snake_chain_window(), Ok((0, 5)));
+    assert_eq!(bc.vote_engine.top_creator(), Some(1));
+    (bc, b3, b5)
+}
+
+/// [`full_w6_genesis_with_node_one`] whose `b4` is node #0's deviation from
+/// the top node #1 (I-10, Story 8.2), worth 0, and `b5` its run's next block
+/// (Story 6.7): a branch of node #1's from `b3` is an honest fork beside it
+/// that outranks it. Returns `b3` and `b5`.
+pub(super) fn w6_node_one_deviation() -> (Chain16<W6Storage>, Block, Block) {
+    let (mut bc, _, b3) = w6_node_one_prefix();
+    let b4 = deviation_on(&bc, &transfer_vote(4, b3.view().hash(), 0, 9, 1), 0);
+    assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
     let b5 = transfer_vote(5, b4.view().hash(), 0, 10, 1);
-    for block in [&b4, &b5] {
-        assert_eq!(
-            receive(&mut bc, block),
-            ReceiveBlockOutcome::AcceptedSilently
-        );
-    }
+    assert_eq!(receive(&mut bc, &b5), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(bc.active_snake_chain_window(), Ok((0, 5)));
     (bc, b3, b5)
 }
@@ -1186,7 +1291,8 @@ fn heavier_sibling(a2: &Block) -> Block {
 /// Connected, off the chain, with no bit; the old head keeps the old
 /// active value; the replayed blocks carry the signature mark. Both forks
 /// are honest (Story 6.12, FR70): node #1's `s3` beside node #0's `z3`,
-/// and node #0's `g3` beside node #1's `a3`.
+/// and proposer 4's deviation `d6` lifted by its evidence `e7` beside the
+/// top's `n6` ([`evidence_fork`], Story 8.2 review D6).
 #[test]
 fn fr23_switch_matches_a_fresh_node_on_the_new_chain() {
     let (mut bc, _, a2, a3) = zero_tip_chain();
@@ -1210,21 +1316,32 @@ fn fr23_switch_matches_a_fresh_node_on_the_new_chain() {
     assert_same_projection(&bc, &fresh, "depth 1");
     let _ = b1; // the fresh node's own genesis
 
-    // Depth 2: `g3` is worth less than `a3`; `g4` makes it win.
-    let (mut bc, _, a2, a3) = two_creator_chain();
-    let (g3, g4) = honest_depth_two(&a2, 20);
-    assert!(v(&g3) < v(&a3));
-    for blk in [&g3, &g4] {
+    // Depth 2: `d6` stays below the active `n6`; `e7` makes it win.
+    let (mut bc, blocks, n6, d6, e7) = evidence_fork();
+    for blk in [&n6, &d6, &e7] {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
-    assert_eq!(head_of(&bc), (4, g4.view().hash()));
-    let (mut fresh, _, _) = ready_genesis(16);
-    for blk in [&a2, &g3, &g4] {
+    assert_eq!(head_of(&bc), (7, e7.view().hash()));
+    assert_eq!(status_of(&bc, &n6), Some(BlockStatus::Connected));
+    assert!(
+        [&d6, &e7].iter().all(|blk| bc
+            .blocks
+            .get(slot(&bc, blk))
+            .is_some_and(|e| e.is_signature_verified())),
+        "the replayed blocks carry the mark"
+    );
+    let mut fresh = local_node(3, local_storage(3));
+    for blk in [&blocks[1], &blocks[0]]
+        .into_iter()
+        .chain(&blocks[2..])
+        .chain([&d6, &e7])
+    {
         assert_eq!(
             receive(&mut fresh, blk),
             ReceiveBlockOutcome::AcceptedSilently
         );
     }
+    assert_eq!(head_of(&fresh), (7, e7.view().hash()));
     assert_same_projection(&bc, &fresh, "depth 2");
 }
 
@@ -1312,22 +1429,15 @@ fn fr23_undo_inverts_every_block_kind() {
     let (bc, mint) = faulty_utxo_genesis();
     let (replica, _) = faulty_utxo_genesis();
     let tx = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Ok(30), Ok(30)]);
-    check(
-        bc,
-        &replica,
-        &complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]),
-        "utxo",
-    );
+    // By the top, node #1 (the mint credited it, I-10).
+    let utxo = by_top(&bc, &complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]));
+    check(bc, &replica, &utxo, "utxo");
     // A complex block paying its creator a fee (60 in, 50 out).
     let (bc, mint) = faulty_utxo_genesis();
     let (replica, _) = faulty_utxo_genesis();
     let tx = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Ok(50)]);
-    check(
-        bc,
-        &replica,
-        &complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]),
-        "utxo fee",
-    );
+    let fee = by_top(&bc, &complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]));
+    check(bc, &replica, &fee, "utxo fee");
 
     // Genesis #1: undone, then re-applied by the same step.
     let (mut bc, _, b1) = ready_genesis(16);
@@ -1354,15 +1464,15 @@ fn fr23_undo_inverts_every_block_kind() {
 /// block deleted.
 #[test]
 fn fr23_replay_resolves_utxo_against_the_new_chain() {
-    // `o4`: node #0 spends (3, 0) into one output (worth 0: node #0
-    // created the mint). Node #1's blocks at #4 are honest forks of it
+    // `o4`: node #0 spends (3, 0) into one output, a deviation from the top
+    // node #1 (I-10), worth 0. Node #1's blocks at #4 are honest forks of it
     // (Story 6.12, FR70).
     let spend = |outputs: &[Result<u64, (u32, u64)>]| {
         let tx = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, outputs);
         move |mint: &Block| complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx])
     };
     let (mut bc, mint) = faulty_utxo_genesis();
-    let o4 = real_on(&bc, &spend(&[Ok(60)])(&mint), 0, 1);
+    let o4 = deviation_on(&bc, &spend(&[Ok(60)])(&mint), 0);
     assert_eq!(receive(&mut bc, &o4), ReceiveBlockOutcome::AcceptedSilently);
     let (mi, oi) = (slot(&bc, &mint), slot(&bc, &o4));
     assert_eq!(bc.blocks.utxo_available(mi, 0), Some(false));
@@ -1387,46 +1497,50 @@ fn fr23_replay_resolves_utxo_against_the_new_chain() {
     assert_eq!(bc.blocks.utxo_available(ni, 0), Some(true));
     assert_eq!(bc.blocks.utxo_available(ni, 1), Some(true));
 
-    // An output only the abandoned branch holds: `x5` spends (4, 0),
-    // which on its own branch is `x4`, a block without outputs. Here `o4`
-    // is node #1's (worth 1100) and `x4` node #0's (worth 0), an honest
-    // fork (FR70) that outranks only with `x5` (node #1's, credited by the
-    // mint and `x4`).
-    let (mut bc, mint) = faulty_utxo_genesis();
-    let (mut replica, _) = faulty_utxo_genesis();
-    let o4 = resign(
-        &spend(&[Ok(60)])(&mint),
+    // An output only the abandoned branch holds ([`tie_fork`]'s shape, Story
+    // 8.2): node #1's deviation `o3` mints (3, 0); node #0's `x3` beside it
+    // holds no output and ties its value 0 as the smaller tip; `x4`, node
+    // #1's (credited by `x3`), spends (3, 0), so `x3`, `x4` outranks only
+    // with a reference the new branch cannot resolve.
+    let (_, _, b1) = ready_genesis(16);
+    let a2 = alt(2, b1.view().hash(), 0, 0, 0, 80, true);
+    let mint_tx = utxo_tx_vote(1, 3, &[], Some((0, 60 + 2 * CX_FEE)), &[Ok(60 + CX_FEE)]);
+    let o3 = reheader(
+        &tx_block(3, a2.view().hash(), 0, |b| {
+            b.add_complex_transaction(&mint_tx).ok().expect("mint");
+            votes_for(3, 1, 1, 81)(b);
+        }),
+        1,
+        0,
+        0,
+        0,
+        NODE_ONE_KEY,
+    );
+    let x3 = alt(3, a2.view().hash(), 0, 0, 1, 82, false);
+    assert!(x3.view().len() < o3.view().len());
+    let tx = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Ok(60)]);
+    let x4 = resign(
+        &complex_tx_block(4, x3.view().hash(), 0, 0, &[&tx]),
         1,
         vote_snapshot(1000),
         NODE_ONE_KEY,
     );
-    assert_eq!(receive(&mut bc, &o4), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(
-        receive(&mut replica, &o4),
-        ReceiveBlockOutcome::AcceptedSilently
-    );
-    let x4 = resign(
-        &tx_block(4, mint.view().hash(), 0, votes_for(4, 1, 1, 90)),
-        0,
-        vote_snapshot(0),
-        1,
-    );
-    let tx = utxo_tx(5, &[(4, 0, 60 + CX_FEE)], None, &[Ok(60)]);
-    let x5 = resign(
-        &complex_tx_block(5, x4.view().hash(), 0, 0, &[&tx]),
-        1,
-        vote_snapshot(vote_snapshot(1000) + 1000),
-        NODE_ONE_KEY,
-    );
-    for blk in [&x5, &x4] {
+    let (mut bc, _, _) = ready_genesis(16);
+    let (mut replica, _, _) = ready_genesis(16);
+    for node in [&mut bc, &mut replica] {
+        for blk in [&a2, &o3] {
+            assert_eq!(receive(node, blk), ReceiveBlockOutcome::AcceptedSilently);
+        }
+    }
+    for blk in [&x4, &x3] {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
-    assert_eq!(head_of(&bc), (4, o4.view().hash()), "restored");
-    assert_eq!(status_of(&bc, &x5), None, "refused and deleted");
-    assert_eq!(status_of(&bc, &x4), Some(BlockStatus::Connected));
+    assert_eq!(head_of(&bc), (3, o3.view().hash()), "restored");
+    assert_eq!(status_of(&bc, &x4), None, "refused and deleted");
+    assert_eq!(status_of(&bc, &x3), Some(BlockStatus::Connected));
     assert_eq!(
-        bc.chain_heads.branch_value_of(slot(&bc, &x4)),
-        Some(brute_value(&bc, slot(&bc, &x4)))
+        bc.chain_heads.branch_value_of(slot(&bc, &x3)),
+        Some(brute_value(&bc, slot(&bc, &x3)))
     );
     assert_same_projection(&bc, &replica, "restored after a bad reference");
 }
@@ -1480,10 +1594,13 @@ fn fr23_seed_sources_are_restored_by_the_backward_scan() {
     assert_eq!(bc.node_info.seed_source_of(0), Some(s3i));
     assert_eq!(bc.node_info.seed_source_of(1), Some(s3i));
     // A larger sibling of `s3` (worth 0 as well) wins: node #1's, an
-    // honest fork beside node #0's `s3` (Story 6.12, FR70).
-    let n3 = resign(
+    // honest fork beside node #0's `s3` (Story 6.12, FR70) — a deviation,
+    // node #0 being the top at #3 (I-10, Story 8.2).
+    let n3 = reheader(
         &tx_block(3, r2.view().hash(), 0, votes_for(3, 1, 3, 80)),
         1,
+        vote_snapshot(0),
+        0,
         vote_snapshot(0),
         NODE_ONE_KEY,
     );
@@ -1550,12 +1667,8 @@ fn fr23_replay_checks_key_uniqueness_on_the_new_branch() {
             votes_by(3, 1, 0, 1, salt)(b);
         }
     };
-    let k3 = resign(
-        &tx_block(3, a2.view().hash(), 0, registering(99)),
-        0,
-        vote_snapshot(0),
-        1,
-    );
+    // Node #0's, beside the top node #1: a deviation (I-10, Story 8.2).
+    let k3 = zero_deviation(&tx_block(3, a2.view().hash(), 0, registering(99)));
     for blk in [&a2, &k3] {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
@@ -1674,38 +1787,44 @@ fn fr23_local_failures_keep_the_candidate() {
     assert_eq!(head_of(&bc), (3, s3.view().hash()));
     bc.storage.fail_saves = false;
 
-    // Forward replay: `n4` spends from the mint, which cannot be read.
+    // Forward replay: `n5` spends from the mint, which cannot be read. The
+    // fork sits above node #1's `b4` (worth 1 100, crediting node #0); `o5`
+    // is node #1's deviation from the top node #0 (I-10, Story 8.2), worth 0,
+    // and `n5`, node #0's, outranks it.
     let (mut bc, mint) = faulty_utxo_genesis();
-    let o4 = real_on(
+    let b4 = real_on(
         &bc,
         &tx_block(4, mint.view().hash(), 0, votes_by(4, 1, 0, 1, 7)),
         1,
         NODE_ONE_KEY,
     );
-    assert_eq!(receive(&mut bc, &o4), ReceiveBlockOutcome::AcceptedSilently);
-    let tx = utxo_tx_vote(1, 4, &[(3, 0, 60 + CX_FEE)], None, &[Ok(60)]);
-    let n4 = complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]);
-    assert_eq!(receive(&mut bc, &n4), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(status_of(&bc, &n4), Some(BlockStatus::Connected));
-    let n5 = resign(
-        &tx_block(5, n4.view().hash(), 0, votes_by(5, 1, 0, 1, 9)),
+    assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
+    let o5 = deviation_on(
+        &bc,
+        &tx_block(5, b4.view().hash(), 0, votes_by(5, 1, 0, 1, 8)),
         1,
-        vote_snapshot(vote_snapshot(1000) + 1000),
-        NODE_ONE_KEY,
     );
-    bc.storage.failing_read_slot = slot(&bc, &mint);
-    assert_eq!(receive(&mut bc, &n5), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(head_of(&bc), (4, o4.view().hash()), "kept");
-    // Story 6.7 review: `n5`'s run walk cannot read the mint, so its Tier 2
-    // gives no verdict and it stays Stored (local).
-    assert_eq!(status_of(&bc, &n5), Some(BlockStatus::Stored));
-    bc.storage.failing_read_slot = NONE_REF;
-    // `n5`'s transfer credited node #0 once.
-    let n6 = resign(
-        &tx_block(6, n5.view().hash(), 0, votes_by(6, 1, 0, 1, 10)),
+    assert_eq!(receive(&mut bc, &o5), ReceiveBlockOutcome::AcceptedSilently);
+    let tx = utxo_tx_vote(1, 5, &[(3, 0, 60 + CX_FEE)], None, &[Ok(60)]);
+    let n5 = resign(
+        &complex_tx_block(5, b4.view().hash(), 0, 0, &[&tx]),
         0,
         vote_snapshot(1000),
         1,
+    );
+    bc.storage.failing_read_slot = slot(&bc, &mint);
+    assert_eq!(receive(&mut bc, &n5), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&bc), (5, o5.view().hash()), "kept");
+    // Its Tier 2 resolves the UTXO source, which cannot be read: no
+    // verdict, so it stays Stored (local).
+    assert_eq!(status_of(&bc, &n5), Some(BlockStatus::Stored));
+    bc.storage.failing_read_slot = NONE_REF;
+    // `n5`'s spend credited node #1, the top at #6.
+    let n6 = resign(
+        &tx_block(6, n5.view().hash(), 0, votes_for(6, 1, 1, 10)),
+        1,
+        vote_snapshot(1000),
+        NODE_ONE_KEY,
     );
     assert_eq!(receive(&mut bc, &n6), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(
@@ -1719,7 +1838,8 @@ fn fr23_local_failures_keep_the_candidate() {
     let (mut bc, b1) = faulty_genesis(16);
     let a2 = alt(2, b1.view().hash(), 0, 0, 1, 7, true);
     assert_eq!(receive(&mut bc, &a2), ReceiveBlockOutcome::AcceptedSilently);
-    let s3 = snapshot_block(&bc, 3, a2.view().hash());
+    // Node #0's, beside the top node #1: a deviation (I-10, Story 8.2).
+    let s3 = deviation_on(&bc, &snapshot_block(&bc, 3, a2.view().hash()), 0);
     assert_eq!(receive(&mut bc, &s3), ReceiveBlockOutcome::AcceptedSilently);
     let n3 = alt(3, a2.view().hash(), 1, 1, 0, 8, false);
     bc.storage.failing_read_slot = 0;
@@ -1847,18 +1967,55 @@ fn fr23_tail_advances_wait_for_the_commit() {
             ReceiveBlockOutcome::AcceptedSilently
         );
         let n6 = seeding_balance_block(&fresh, 6, n5.view().hash());
-        let n7 = if last_is_replay {
-            w6_config_anchor_block(7, n6.view().hash())
-        } else {
-            tx_block(7, n6.view().hash(), 0, votes_by(7, 1, 0, 3, 52))
+        let n7 = w6_config_anchor_block(7, n6.view().hash());
+        for blk in [&n6, &n7] {
+            assert_eq!(
+                receive(&mut fresh, blk),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+        }
+        // #7's liveness credit (DEC-178) goes to `n4`'s creator: node #1
+        // tops the order at #8, and `n8` credits node #0 (I-10).
+        let n8 = by_top(
+            &fresh,
+            &tx_block(8, n7.view().hash(), 0, votes_by(8, 1, 0, 3, 53)),
+        );
+        assert_eq!(
+            receive(&mut fresh, &n8),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        let n9 = by_top(
+            &fresh,
+            &tx_block(9, n8.view().hash(), 0, votes_by(9, 1, 0, 3, 57)),
+        );
+        if last_is_replay {
+            return [n4, n5, n6, n7, n8, n9];
+        }
+        // The skipped replay, under the same headers above it (the switch
+        // never applies them).
+        let header_of = |template: Block, real: &Block| {
+            let creator = real.view().creator();
+            resign(
+                &template,
+                creator,
+                real.view().consumed_votes(),
+                key_of(creator),
+            )
         };
-        let n8 = tx_block(8, n7.view().hash(), 0, votes_by(8, 1, 0, 3, 53));
-        let n9 = tx_block(9, n8.view().hash(), 0, votes_by(9, 1, 0, 3, 57));
-        [n4, n5, n6, n7, n8, n9]
+        let skip = tx_block(7, n6.view().hash(), 0, votes_by(7, 1, 0, 3, 52));
+        let s8 = header_of(
+            tx_block(8, skip.view().hash(), 0, votes_by(8, 1, 0, 3, 53)),
+            &n8,
+        );
+        let s9 = header_of(
+            tx_block(9, s8.view().hash(), 0, votes_by(9, 1, 0, 3, 57)),
+            &n9,
+        );
+        [n4, n5, n6, skip, s8, s9]
     };
     for last_is_replay in [false, true] {
-        let (mut bc, _, b5) = full_w6_genesis_with_node_one();
-        let (replica, _, _) = full_w6_genesis_with_node_one();
+        let (mut bc, _, b5) = w6_node_one_deviation();
+        let (replica, _, _) = w6_node_one_deviation();
         let blocks = branch(last_is_replay);
         assert!(blocks[5].view().len() > b5.view().len());
         for blk in blocks.iter().rev() {
@@ -1897,13 +2054,14 @@ fn fr23_tail_advances_wait_for_the_commit() {
 /// block at #6 is bound against the dropped block the horizon retained
 /// (#0, node #0's seed source), and skipping that replay is exact
 /// evidence. The fork is deleted and the original chain restored. The
-/// fork `s6` is node #1's, an honest fork beside node #0's `r6` (Story
-/// 6.12, FR70); node #1 is registered in `b3`.
+/// fork `s6` is node #1's, an honest fork beside node #0's deviation `r6`
+/// (Story 6.12, FR70; I-10, Story 8.2); node #1 is registered in `b3`.
 #[test]
 fn fr23_replay_binds_against_the_horizon() {
     let (mut bc, _, b5) = full_w6_genesis_with_node_one();
     let (mut replica, _, _) = full_w6_genesis_with_node_one();
-    let r6 = snapshot_block(&bc, 6, b5.view().hash());
+    // Node #0's replay of #0, beside the top node #1: a deviation (I-10).
+    let r6 = deviation_on(&bc, &snapshot_block(&bc, 6, b5.view().hash()), 0);
     for node in [&mut bc, &mut replica] {
         assert_eq!(receive(node, &r6), ReceiveBlockOutcome::AcceptedSilently);
     }
@@ -1941,22 +2099,31 @@ fn fr23_replay_binds_against_the_horizon() {
 /// Rebased by Story 6.12 (FR70): both new branches are honest forks — node
 /// #0's `s3` and `k3` beside node #1's `a3` — and the FR22 twin check reads
 /// `a3`'s header once before the pre-pass runs.
+///
+/// Rebased by Story 8.2 (I-10): the old tip is node #1's deviation `d3`
+/// ([`tie_fork`]), beside which node #0, the top at #3, creates `s3` and
+/// `k3`; node #2's `n4` is a deviation from the top node #1, so I-10 passes
+/// and the replay judges its signature.
 #[test]
 fn fr23_signature_prepass() {
-    let (mut bc, _, a2, a3) = failing_two_creator_chain();
+    let (mut bc, b1) = failing_genesis(16);
+    let (a2, a3, s3, _) = tie_fork(20);
+    assert_eq!(a2.view().previous_hash(), b1.view().hash());
+    for blk in [&a2, &a3] {
+        assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
+    }
     let forged_sibling = resign(&heavier_sibling(&a2), 1, vote_snapshot(1000), 0x66);
     assert_eq!(
         receive(&mut bc, &forged_sibling),
         ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence),
         "Tier 1 judges it against the key at its active parent"
     );
-    let s3 = alt(3, a2.view().hash(), 0, 0, 1, 20, false);
     assert_eq!(receive(&mut bc, &s3), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(head_of(&bc), (3, a3.view().hash()), "a lower value");
+    assert_eq!(head_of(&bc), (3, a3.view().hash()), "a smaller tip");
     let bad = resign(
-        &alt(4, s3.view().hash(), 1, 0, 1, 41, false),
+        &alt(4, s3.view().hash(), 1, 1, 0, 41, false),
         1,
-        vote_snapshot(vote_snapshot(1000) + 1000),
+        vote_snapshot(1000),
         0x66,
     );
     bc.storage.failing_slot = slot(&bc, &a3);
@@ -1975,24 +2142,41 @@ fn fr23_signature_prepass() {
     );
     bc.storage.failing_slot = NONE_REF;
 
-    // `k3` (node #0's) registers node #2 above the common ancestor `a2`;
-    // node #2's `n4` carries a bad signature.
-    let (mut bc, _, a2, a3) = two_creator_chain();
-    let (replica, _, _, _) = two_creator_chain();
-    let k3 = resign(
-        &tx_block(3, a2.view().hash(), 0, |b| {
-            b.add_registration(&registration_tx(2, 0, 2, key_of(2)))
-                .ok()
-                .expect("add registration");
-        }),
-        0,
-        vote_snapshot(0),
-        1,
+    // `k3` (node #0's, the top at #3) registers node #2 above the common
+    // ancestor `a2` and credits it; node #2's deviation `n4` from the top
+    // node #1 carries a bad signature.
+    let tip = || {
+        let (mut bc, _, _) = ready_genesis(16);
+        let a3 = reheader(
+            &tx_block(3, a2.view().hash(), 0, votes_for(3, 1, 4, 70)),
+            1,
+            0,
+            0,
+            0,
+            NODE_ONE_KEY,
+        );
+        for blk in [&a2, &a3] {
+            assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
+        }
+        (bc, a3)
+    };
+    let ((mut bc, a3), (replica, _)) = (tip(), tip());
+    let k3 = tx_block(3, a2.view().hash(), 0, |b| {
+        b.add_registration(&registration_tx(2, 0, 2, key_of(2)))
+            .ok()
+            .expect("add registration");
+        votes_for(3, 2, 1, 71)(b);
+    });
+    assert!(
+        k3.view().len() < a3.view().len(),
+        "the active tip outranks it"
     );
-    let n4 = resign(
+    let n4 = reheader(
         &tx_block(4, k3.view().hash(), 0, votes_for(4, 0, 3, 56)),
         2,
-        5000,
+        vote_snapshot(1000),
+        1,
+        vote_snapshot(1000),
         0x66,
     );
     for blk in [&n4, &k3] {
@@ -2011,26 +2195,24 @@ fn fr23_signature_prepass() {
 
 /// AC10 — the same block set in three admission orders ends on the same
 /// head with the same derived state, through zero, one or two switches.
-/// `g3`, `g4` is an honest fork (Story 6.12, FR70): node #0's `g3` beside
-/// node #1's `a3`.
+/// The fork goes through approval evidence ([`evidence_fork`], Story 8.2
+/// review D6): the top's `n6` beside proposer 4's deviation `d6`, which only
+/// its evidence `e7` lifts above `n6`; in the second order `e7` arrives
+/// first, an orphan connected by `d6`.
 #[test]
 fn fr23_admission_order_does_not_change_the_outcome() {
-    let base = || {
-        let (mut bc, _, b1) = ready_genesis(16);
-        let a2 = alt(2, b1.view().hash(), 0, 0, 1, 7, true);
-        assert_eq!(receive(&mut bc, &a2), ReceiveBlockOutcome::AcceptedSilently);
-        (bc, a2)
-    };
-    let (_, a2) = base();
-    let a3 = alt(3, a2.view().hash(), 1, 1, 0, 8, false);
-    let (g3, g4) = honest_depth_two(&a2, 20);
-    let orders = [[&a3, &g3, &g4], [&g4, &g3, &a3], [&g3, &a3, &g4]];
+    let (_, blocks, n6, d6, e7) = evidence_fork();
+    let orders = [[&n6, &d6, &e7], [&e7, &d6, &n6], [&d6, &n6, &e7]];
     let run = |order: &[&Block; 3]| {
-        let (mut bc, _) = base();
-        for blk in order {
+        let mut bc = local_node(3, local_storage(3));
+        for blk in [&blocks[1], &blocks[0]]
+            .into_iter()
+            .chain(&blocks[2..])
+            .chain(order.iter().copied())
+        {
             assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
         }
-        assert_eq!(head_of(&bc), (4, g4.view().hash()));
+        assert_eq!(head_of(&bc), (7, e7.view().hash()));
         bc
     };
     let first = run(&orders[0]);
@@ -2132,7 +2314,12 @@ fn a_side_blocks_input_signature_is_verified_at_the_switch_replay() {
         let (mut bc, mint) = faulty_utxo_genesis();
         let (mut replica, _) = faulty_utxo_genesis();
         let o4_tx = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Ok(60)]);
-        let o4 = complex_tx_block(4, mint.view().hash(), 0, 0, &[&o4_tx]);
+        // Node #0's, beside the top node #1: a deviation (I-10).
+        let o4 = deviation_on(
+            &bc,
+            &complex_tx_block(4, mint.view().hash(), 0, 0, &[&o4_tx]),
+            0,
+        );
         for node in [&mut bc, &mut replica] {
             assert_eq!(receive(node, &o4), ReceiveBlockOutcome::AcceptedSilently);
         }

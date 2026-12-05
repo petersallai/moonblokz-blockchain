@@ -87,6 +87,7 @@ fn step_inverses_restore_the_derived_state_exactly() {
         Some((0, 10)),
         &[Err((1, 45))],
     );
+    // #3 credited node #1, the top (I-10, Story 8.2): node #1 creates.
     let blocks = [
         tx_block(seq, prev, 0, |b| {
             b.add_node_transfer(&nt).ok().expect("transfer");
@@ -95,7 +96,8 @@ fn step_inverses_restore_the_derived_state_exactly() {
             b.add_registration(&reg).ok().expect("registration");
         }),
         complex_tx_block(seq, prev, 0, 0, &[&cx]),
-    ];
+    ]
+    .map(|block| by_top(&bc, &block));
     for block in &blocks {
         assert_eq!(step_reason(&mut bc, block), None, "the block is valid");
         assert_same_state(&bc, &replica, "after apply and invert");
@@ -109,8 +111,9 @@ fn forward_extension_promotes_each_direct_extension() {
     let (mut bc, _, b1) = ready_genesis(16);
     let reg = register(2, b1.view().hash(), 1, 0x31);
     let t3 = transfer(3, reg.view().hash(), 1, 100);
-    let t4 = transfer(4, t3.view().hash(), 1, 50);
-    for block in [&reg, &t3, &t4] {
+    // #3 credits node #1, so node #1, the top, creates #4 (I-10, Story 8.2).
+    for template in [&reg, &t3, &transfer(4, t3.view().hash(), 1, 50)] {
+        let block = &by_top(&bc, template);
         assert_eq!(
             receive(&mut bc, block),
             ReceiveBlockOutcome::AcceptedSilently
@@ -129,12 +132,17 @@ fn forward_extension_promotes_each_direct_extension() {
         assert!(entry.is_on_active_chain());
     }
     assert_eq!(bc.node_info.max_known_node_id(), 1);
-    assert_eq!(bc.node_info.balance_of(1), 150);
-    // The registration price is absorbed; every fee goes back to the
-    // creator, node #0, so only the price and the transferred amounts leave.
+    // #4's fee reaches its creator, node #1.
+    assert_eq!(
+        bc.node_info.balance_of(1),
+        150 + u64::from(TEST_TRANSFER_FEE)
+    );
+    // The registration price is absorbed; every other fee goes back to the
+    // creator, node #0, so only the price, the transferred amounts and #4's
+    // fee leave.
     assert_eq!(
         bc.node_info.balance_of(0),
-        CURRENCY - TEST_REGISTRATION_PRICE - 100 - 50
+        CURRENCY - TEST_REGISTRATION_PRICE - 100 - 50 - u64::from(TEST_TRANSFER_FEE)
     );
     assert!(bc.is_ready());
 }
@@ -253,10 +261,13 @@ fn invalid_direct_extension_is_not_stored_and_leaves_no_trace() {
 
     // A UTXO spend after an earlier input spent the same output.
     let utxo = || utxo_genesis().0;
-    let (_, mint) = utxo_genesis();
+    let (state, mint) = utxo_genesis();
     let spend = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
     let again = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
-    let double = complex_tx_block(4, mint.view().hash(), 0, 0, &[&spend, &again]);
+    let double = by_top(
+        &state,
+        &complex_tx_block(4, mint.view().hash(), 0, 0, &[&spend, &again]),
+    );
     assert_refused_at_intake(utxo, &double, ValidationReason::UtxoUnavailable);
 }
 
@@ -305,7 +316,7 @@ fn read_failure_at_intake_stores_the_extension_and_retries_it() {
     let (replica, _) = faulty_utxo_genesis();
     let mint_idx = bc.active_chain_head_idx;
     let tx = utxo_tx(4, &[(3, 1, 40 + CX_FEE)], None, &[Err((1, 40))]);
-    let spend = complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]);
+    let spend = by_top(&bc, &complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]));
 
     bc.storage.failing_read_slot = mint_idx;
     assert_eq!(
@@ -338,7 +349,8 @@ fn read_failure_at_intake_stores_the_extension_and_retries_it() {
     );
     assert_eq!(bc.active_chain_head_idx, si, "the retry extended the head");
     assert_eq!(bc.blocks.utxo_available(mint_idx, 1), Some(false));
-    assert_eq!(bc.node_info.balance_of(1), NODE_ONE_FUNDS + 40);
+    // Node #1, the top at #4 (I-10, Story 8.2), also earns the fee.
+    assert_eq!(bc.node_info.balance_of(1), NODE_ONE_FUNDS + 40 + CX_FEE);
 }
 
 #[test]
@@ -346,7 +358,7 @@ fn save_failure_inverts_the_extension_and_is_unstorable() {
     let (mut bc, mint) = faulty_utxo_genesis();
     let (replica, _) = faulty_utxo_genesis();
     let tx = utxo_tx_vote(1, 4, &[(3, 1, 40 + CX_FEE)], Some((0, 5)), &[Err((1, 44))]);
-    let spend = complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]);
+    let spend = by_top(&bc, &complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]));
     bc.storage.fail_saves = true;
     assert_eq!(
         receive(&mut bc, &spend),
@@ -504,12 +516,20 @@ fn extended_genesis() -> (TestChain, [Block; 7]) {
         Some((0, 100 + 3 * CX_FEE)),
         &[Ok(60 + CX_FEE), Ok(40 + CX_FEE)],
     );
-    let mint = complex_tx_block(4, t3.view().hash(), 0, 0, &[&mint_tx]);
+    // From #4 on, each block is created by the top of its parent (I-10,
+    // Story 8.2): #3 credited node #1.
+    let mint = by_top(
+        &bc,
+        &complex_tx_block(4, t3.view().hash(), 0, 0, &[&mint_tx]),
+    );
     receive(&mut bc, &mint);
     let spend_tx = utxo_tx(5, &[(4, 0, 60 + CX_FEE)], None, &[Err((1, 59))]);
-    let spend = complex_tx_block(5, mint.view().hash(), 0, 0, &[&spend_tx]);
+    let spend = by_top(
+        &bc,
+        &complex_tx_block(5, mint.view().hash(), 0, 0, &[&spend_tx]),
+    );
     receive(&mut bc, &spend);
-    let snap = snapshot_block(&bc, 6, spend.view().hash());
+    let snap = by_top(&bc, &snapshot_block(&bc, 6, spend.view().hash()));
     receive(&mut bc, &snap);
     assert_eq!(
         head_of(&bc),
@@ -656,8 +676,10 @@ fn mined_balance_block(
 
 #[test]
 fn balance_block_repeats_the_pre_state_in_ready() {
-    // Two nodes: #0 (the creator) and #1, registered at #2. A transfer at
-    // #3 gives #1 a vote so the snapshot has a non-trivial vote count. The
+    // Two nodes: #0 and #1, registered at #2. A transfer at #3 gives #1 a
+    // vote so the snapshot has a non-trivial vote count; it makes node #1
+    // the top, so node #1 creates the balance blocks at #4 (I-10, Story
+    // 8.2) — listing node #0, a node other than the creator. The
     // chain declares `mining_reward = 3`, so every block carries it (FR6,
     // Story 7.2) and the creator credit is observable.
     let build = || {
@@ -712,14 +734,14 @@ fn balance_block_repeats_the_pre_state_in_ready() {
             0,
         ),
     ] {
-        let bad = mined_balance_block(4, prev, &[entry], 1, 3);
+        let bad = by_top(&bc, &mined_balance_block(4, prev, &[entry], 1, 3));
         assert_eq!(
             step_reason(&mut bc, &bad),
             Some(ValidationReason::BalanceSnapshotMismatch)
         );
     }
     // An entry for a node that does not exist is Invalid in Ready.
-    let ghost = mined_balance_block(4, prev, &[(2, 0, 0, 0)], 1, 3);
+    let ghost = by_top(&bc, &mined_balance_block(4, prev, &[(2, 0, 0, 0)], 1, 3));
     assert_eq!(
         step_reason(&mut bc, &ghost),
         Some(ValidationReason::NodeIdOutOfRange)
@@ -729,13 +751,19 @@ fn balance_block_repeats_the_pre_state_in_ready() {
     let (mut replica, _) = build();
     let mut bad_child_chain = build().0;
     let filler_tx = transfer_tx_vote(4, 0, 7, 1);
-    let filler = tx_block(4, prev, 3, |b| {
-        b.add_node_transfer(&filler_tx).ok().expect("transfer");
-    });
-    let bad = mined_balance_block(5, filler.view().hash(), &[(owner, 0, votes, 0)], 1, 3);
+    let filler = by_top(
+        &bc,
+        &tx_block(4, prev, 3, |b| {
+            b.add_node_transfer(&filler_tx).ok().expect("transfer");
+        }),
+    );
+    receive(&mut replica, &filler);
+    let bad = by_top(
+        &replica,
+        &mined_balance_block(5, filler.view().hash(), &[(owner, 0, votes, 0)], 1, 3),
+    );
     receive(&mut bad_child_chain, &bad);
     receive(&mut bad_child_chain, &filler);
-    receive(&mut replica, &filler);
     assert!(
         bad_child_chain.blocks.find(5, &bad.view().hash()).is_none(),
         "deleted"
@@ -745,8 +773,14 @@ fn balance_block_repeats_the_pre_state_in_ready() {
 
     // The matching snapshot is accepted: the entries leave balances and
     // votes as they were; only the block-level effects apply.
-    let good = mined_balance_block(4, prev, &[(owner, balance, votes, 0)], 1, 3);
-    let vote_one = bc.vote_engine.accumulated_vote_of(1);
+    let good = by_top(
+        &bc,
+        &mined_balance_block(4, prev, &[(owner, balance, votes, 0)], 1, 3),
+    );
+    let (balance_one, vote_zero) = (
+        bc.node_info.balance_of(1),
+        bc.vote_engine.accumulated_vote_of(0),
+    );
     assert_eq!(
         receive(&mut bc, &good),
         ReceiveBlockOutcome::AcceptedSilently
@@ -755,18 +789,19 @@ fn balance_block_repeats_the_pre_state_in_ready() {
     // FR36: the mined amount 3 (a), and, a balance block being replay-bearing,
     // the `replay_block_reward` (default 100, DEC-306) (c).
     assert_eq!(
-        bc.node_info.balance_of(0),
-        balance + 3 + 100,
+        bc.node_info.balance_of(1),
+        balance_one + 3 + 100,
         "the creator credit"
     );
+    assert_eq!(bc.node_info.balance_of(0), balance, "the listed entry");
     assert_eq!(
-        bc.vote_engine.accumulated_vote_of(0),
+        bc.vote_engine.accumulated_vote_of(1),
         0,
         "the creator reset"
     );
     assert!(
-        bc.vote_engine.accumulated_vote_of(1) >= vote_one,
-        "only interest applies to the listed-or-not others"
+        bc.vote_engine.accumulated_vote_of(0) >= vote_zero,
+        "only interest and credits apply to the others"
     );
     let gi = bc.active_chain_head_idx;
     assert!(
@@ -807,7 +842,7 @@ fn balance_block_snapshot_is_checked_in_fr3() {
 fn ready_has_no_trust_zone() {
     let (mut bc, _, b1) = ready_genesis(16);
     let prev = b1.view().hash();
-    // An unseeded creator.
+    // A creator that does not exist.
     let signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("key");
     let header = BlockHeader {
         version: 1,
@@ -825,9 +860,11 @@ fn ready_has_no_trust_zone() {
     let mut builder = BlockBuilder::new().header(header);
     builder.add_node_transfer(&nt).ok().expect("transfer");
     let by_stranger = builder.build_signed(&signer).ok().expect("build");
+    // Story 8.2 (DEC-439): a creator id above the watermark is out of
+    // range in Ready, before any seeding question.
     assert_eq!(
         step_reason(&mut bc, &by_stranger),
-        Some(ValidationReason::UnseededActor)
+        Some(ValidationReason::NodeIdOutOfRange)
     );
     // An initializer that is not seeded (here: does not exist).
     let foreign = transfer_block(2, prev, 7, 0, 1, TEST_TRANSFER_FEE, 0);
@@ -940,7 +977,7 @@ fn partially_applied_complex_transaction_is_inverted_exactly() {
         Some((0, 10)),
         &[Err((1, 5)), Err((9, 5))],
     );
-    let block = complex_tx_block(4, mint.view().hash(), 0, 0, &[&cx]);
+    let block = by_top(&bc, &complex_tx_block(4, mint.view().hash(), 0, 0, &[&cx]));
     assert_eq!(
         step_reason(&mut bc, &block),
         Some(ValidationReason::NodeIdOutOfRange)
@@ -1165,7 +1202,8 @@ fn failed_new_tail_read_is_a_local_failure() {
     );
     assert_eq!(receive(&mut bc, &b5), ReceiveBlockOutcome::AcceptedSilently);
     let before = bc.active_branch_value;
-    let snapshot = snapshot_block(&bc, 6, b5.view().hash());
+    // #5 credited node #1, the top of #6's parent (I-10, Story 8.2).
+    let snapshot = by_top(&bc, &snapshot_block(&bc, 6, b5.view().hash()));
     bc.storage.failing_read_slot = 1; // #1 becomes the tail
     assert_eq!(
         receive(&mut bc, &snapshot),
@@ -1684,10 +1722,11 @@ fn branch_values_are_order_independent_and_survive_a_restart() {
 #[test]
 fn input_signatures_are_verified_on_the_ready_extension() {
     let utxo = || utxo_genesis().0;
-    let (_, mint) = utxo_genesis();
+    let (state, mint) = utxo_genesis();
     let prev = mint.view().hash();
+    // #3 credited node #1, the top (I-10, Story 8.2): node #1 creates #4.
     let refused = |cx: &moonblokz_chain_types::ComplexTransaction, reason| {
-        let block = complex_tx_block(4, prev, 0, 0, &[cx]);
+        let block = by_top(&state, &complex_tx_block(4, prev, 0, 0, &[cx]));
         assert_refused_at_intake(utxo, &block, reason);
     };
     let utxo_input = ValidationReason::UtxoSignatureInvalid;
@@ -1742,7 +1781,7 @@ fn input_signatures_are_verified_on_the_ready_extension() {
 
     // The correctly signed transaction is accepted.
     let mut bc = utxo_genesis().0;
-    let good = complex_tx_block(4, prev, 0, 0, &[&signed]);
+    let good = by_top(&bc, &complex_tx_block(4, prev, 0, 0, &[&signed]));
     assert_eq!(
         receive(&mut bc, &good),
         ReceiveBlockOutcome::AcceptedSilently
@@ -1767,7 +1806,7 @@ fn a_failed_input_signature_leaves_nothing_applied() {
     cx.set_input_signature(1, foreign.serialize())
         .ok()
         .expect("the balance input");
-    let block = complex_tx_block(4, mint.view().hash(), 0, 0, &[&cx]);
+    let block = by_top(&bc, &complex_tx_block(4, mint.view().hash(), 0, 0, &[&cx]));
     assert_eq!(
         step_reason(&mut bc, &block),
         Some(ValidationReason::InputSignatureInvalid)
@@ -1814,7 +1853,7 @@ fn the_bit_six_skip_still_resolves_and_spends() {
     let (mut bc, mint) = utxo_genesis();
     let mi = bc.active_chain_head_idx;
     let tx = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
-    let spend = complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]);
+    let spend = by_top(&bc, &complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]));
     assert_eq!(
         receive(&mut bc, &spend),
         ReceiveBlockOutcome::AcceptedSilently
