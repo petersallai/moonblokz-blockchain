@@ -245,8 +245,9 @@ pub enum TxStateQueryError {
 /// [`Self::AcceptedAndSendSupport`], which carries an **owned**
 /// [`SupportMessage`] (D4), and Story 7.5 [`Self::AcceptedAndSendReDisseminatedTx`],
 /// which carries a transaction hash (DEC-316), so the enum has no lifetime. A
-/// created block is never an intake outcome: it is
-/// [`TickOutcome::SendCreatedBlock`] (DEC-406, DEC-447). One component per
+/// created or released block is never an intake outcome: it is
+/// [`TickOutcome::SendCreatedBlock`] / [`TickOutcome::RelayReleasedBlock`]
+/// (DEC-406, DEC-447, DEC-456). One component per
 /// call (FR10): when support is due, the FR13 addendum is dropped, not
 /// deferred (DEC-378).
 ///
@@ -286,6 +287,16 @@ pub enum ReceiveBlockOutcome {
     /// again. Carries the transaction's SHA-256 hash (DEC-316). A caller that
     /// does not re-disseminate discards it. Changes no chain state.
     AcceptedAndSendReDisseminatedTx([u8; 32]),
+    /// FR9 pacing (Story 8.4, DEC-443, DEC-455) — a small transaction block
+    /// extending the active head arrived before `t_accept + ID 1`. It passed
+    /// the per-block step (or the step failed locally) and is stored, held:
+    /// not relayed, not applied. The module releases it on the tick
+    /// ([`TickOutcome::RelayReleasedBlock`]); the wait is information only
+    /// (DEC-036).
+    Deferred {
+        /// `t_accept + ID 1 − now`, in milliseconds.
+        remaining_wait_time_ms: u64,
+    },
 }
 
 /// FR26 — the classification of a received support message (Story 6.5,
@@ -324,6 +335,12 @@ pub enum RejectReason {
     /// failure). This is **not** an FR10 block-validity classification: the
     /// block may be perfectly valid but could not be stored. `TableFull`
     /// becomes unreachable once Story 4.4 `chain_heads` eviction lands.
+    ///
+    /// No retry state is kept (DEC-463): the call changed nothing and its
+    /// `NextCall` is the one before it. The block is obtained again by relay
+    /// — the caller reports nothing to the radio that marks the message seen,
+    /// so a later copy reaches [`Blockchain::receive_block`] again — or by
+    /// parent recovery once a descendant names it.
     Unstorable,
 }
 
@@ -364,31 +381,40 @@ impl ParentRecoveryRequest {
     }
 }
 
-/// Single-outcome result of [`Blockchain::on_tick`] (AR4): the FR19/FR46
-/// parent-recovery request (Epic 4) and the FR45 created block (Story 8.3).
-/// Story 8.4 adds the remaining tick effects and their one-per-call
-/// precedence (DEC-409), folding the module-scope
-/// `last_parent_request_emit_timestamp` and the creation instant into the full
-/// `SchedulerState` (architecture §6.7).
+/// Single-outcome result of [`Blockchain::on_tick`] (AR4). One per call, in
+/// the FR46 precedence (Story 8.4, DEC-409, DEC-458): the FR9 pacing release,
+/// a created block, the parent-recovery request, the replenishment request
+/// (Story 8.5 adds support between the created block and the request). A
+/// behaviour due but not taken in this call is reported through
+/// `NextCall::At(now)`.
 #[cfg_attr(test, derive(Debug))]
 #[derive(PartialEq, Eq)]
 pub enum TickOutcome {
     /// No time-driven behavior fired this tick.
     Idle,
+    /// FR9 — a block held by pacing (`ReceiveBlockOutcome::Deferred`) reached
+    /// `t_accept + ID 1`, passed the per-block step and is the active head:
+    /// relay it as a received block (DEC-456, DEC-457). Read it through
+    /// [`Blockchain::stored_block`]. Its original sender is not kept.
+    RelayReleasedBlock(StoredBlock),
+    /// FR45 — broadcast the block this node just created, admitted and made
+    /// its active head. Read it through [`Blockchain::stored_block`]; every
+    /// created block kind uses this variant (DEC-447).
+    SendCreatedBlock(StoredBlock),
     /// FR19 — emit a single parent-recovery request for the selected Stored head.
     SendParentRecoveryRequest(ParentRecoveryRequest),
-    /// FR45 — broadcast the block this node just created, admitted and made
-    /// its active head. Read it through [`Blockchain::created_block`]; every
-    /// created block kind uses this variant (DEC-447).
-    SendCreatedBlock(CreatedBlock),
+    /// FR46 — the mempool content is below the fill threshold: send a
+    /// replenishment request (DEC-461). The caller fills the message with
+    /// [`Blockchain::replenishment_snapshot`].
+    SendMempoolReplenishmentRequest,
 }
 
-/// A reference to a block this node created and stored (DEC-447): its
-/// block-table slot and its hash, so a slot reused since then is never read
-/// as the created block ([`Blockchain::created_block`] answers `None`).
+/// A reference to a block stored in this node's block table (DEC-447,
+/// DEC-457): its slot and its hash, so a slot reused since then is never read
+/// as that block ([`Blockchain::stored_block`] answers `None`).
 #[cfg_attr(test, derive(Debug))]
 #[derive(PartialEq, Eq)]
-pub struct CreatedBlock {
+pub struct StoredBlock {
     pub(super) idx: u32,
     pub(super) hash: [u8; 32],
 }

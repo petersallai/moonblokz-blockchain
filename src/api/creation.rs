@@ -7,14 +7,13 @@
 //! mempool by FR45's greedy rule (DEC-405 (1)–(6), DEC-449), builds and signs
 //! it, and admits it through the core every inbound block takes
 //! ([`Blockchain::admit_created`]). Only a block that became the active head
-//! is handed over, by reference ([`CreatedBlock`], DEC-447).
+//! is handed over, by reference ([`StoredBlock`], DEC-447).
 //!
-//! The pull is driven by one rule at every state-changing return
-//! ([`Blockchain::settle_call`]): the earliest of the parent-recovery call,
-//! `At(now)` when a RAM bound of the fill reaches trigger (a)'s threshold, and
-//! trigger (b)'s instant `t_accept + ID 1` (DEC-450). The gates are the
-//! pull's own ([`Blockchain::creation_gate`]), so a returned instant is never
-//! refused for a reason that persists.
+//! The creation term of the deadline registry ([`Blockchain::settle_call`],
+//! Story 8.4): `At(now)` when a RAM bound of the fill reaches trigger (a)'s
+//! threshold, else trigger (b)'s instant `t_accept + ID 1` (DEC-450). The
+//! gates are the pull's own ([`Blockchain::creation_gate`]), so a returned
+//! instant is never refused for a reason that persists.
 
 use super::duplicate::inclusion_floor;
 use super::evidence::{is_clean_slot, is_clean_transaction};
@@ -22,19 +21,6 @@ use super::mempool_drive::expired;
 use super::redissemination::utxo_outputs;
 use super::*;
 use crate::creator::admitted;
-
-/// `t_accept` before a root with a clock has seen the active head (genesis
-/// takes no `now`): trigger (b)'s instant saturates, and the first root
-/// records its own `now`.
-pub(super) const T_ACCEPT_UNSET: u64 = u64::MAX;
-
-/// The active head as one identity: its slot and its hash, so a slot reused
-/// by another block is never mistaken for the same head (DEC-444).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct HeadMark {
-    idx: u32,
-    hash: [u8; 32],
-}
 
 /// What a call's own creation attempt leaves for the creation call it
 /// returns (DEC-452, amending DEC-450). Every root but `on_tick` passes
@@ -60,8 +46,16 @@ pub(super) enum Creation {
 
 /// Trigger (a): the payload (`2 + Σ len`, FR9's "actually-included payload
 /// size") reaches `percent` (ID 20) of the block-size limit.
-fn reaches_threshold(payload: usize, limit: usize, percent: u8) -> bool {
+pub(super) fn reaches_threshold(payload: usize, limit: usize, percent: u8) -> bool {
     payload as u64 * 100 >= limit as u64 * u64::from(percent)
+}
+
+/// FR45 conditions (1) and (3) for block `s` in a window of `w` (DEC-450):
+/// its references lie below `s` and inside its window, and at a clean slot
+/// it is clean (DEC-265). The one predicate of the fill, its RAM bound and
+/// the replenishment snapshot (DEC-461).
+pub(super) fn includable(tx: &TransactionView<'_>, s: u32, w: u32, clean_slot: bool) -> bool {
+    inclusion_floor(tx) <= s && !expired(tx, s, w) && (!clean_slot || is_clean_transaction(tx))
 }
 
 /// FR45 condition (2): `tx` fits the content class of what `builder` holds —
@@ -90,7 +84,7 @@ fn fits_class(builder: &BlockBuilder, tx: &TransactionView<'_>) -> bool {
 /// value the creation path holds (`assemble` writes the signed block over it,
 /// `build_signed_into`; the admission reads it in place).
 #[inline(never)]
-fn unbuilt_block() -> Block {
+pub(super) fn unbuilt_block() -> Block {
     let mut header = [0u8; HEADER_SIZE];
     header[0] = SUPPORTED_VERSION;
     match Block::from_bytes(&header) {
@@ -128,9 +122,9 @@ impl<
     /// (DEC-447): `None` when its slot no longer holds that block (it was
     /// deleted, or the slot reused) or the read failed — the caller drops the
     /// outcome (the DEC-378 precedent). One read; nothing changes.
-    pub fn created_block<'b>(
+    pub fn stored_block<'b>(
         &self,
-        created: &CreatedBlock,
+        created: &StoredBlock,
         buf: &'b mut [u8; MAX_BLOCK_SIZE],
     ) -> Option<BlockView<'b>> {
         if self.blocks.get(created.idx)?.hash() != &created.hash {
@@ -139,60 +133,11 @@ impl<
         self.view_retained(created.idx, buf)
     }
 
-    /// The active head's identity now; the zero hash when there is none.
-    pub(super) fn head_mark(&self) -> HeadMark {
-        let idx = self.active_chain_head_idx;
-        HeadMark {
-            idx,
-            hash: self.blocks.get(idx).map_or([0; 32], |entry| *entry.hash()),
-        }
-    }
-
-    /// The end of every state-changing root (AR4; DEC-444, DEC-448,
-    /// DEC-450). When the active head differs from `before` — its slot or its
-    /// hash — the head was accepted in this call: `t_accept = now` (also when
-    /// none is recorded yet), and the next block's obligation is computed
-    /// again (also after a failed computation, at most one read per call).
-    /// Returns the call's [`NextCall`].
-    pub(super) fn settle_call(
-        &mut self,
-        before: HeadMark,
-        now: u64,
-        creation: Creation,
-    ) -> NextCall {
-        let changed = self.head_mark() != before;
-        if changed || self.t_accept == T_ACCEPT_UNSET {
-            self.t_accept = now;
-        }
-        if changed || self.next_obligation.is_none() {
-            self.next_obligation = self.obligation_for_next_block();
-        }
-        self.next_call(now, creation)
-    }
-
-    /// The one `NextCall` rule (AC2): the earliest of the parent-recovery
-    /// call and the creation call — `At(now)` when the fill's RAM bound
-    /// reaches trigger (a)'s threshold, else trigger (b)'s instant `t_accept +
-    /// ID 1` (a past instant calls back at once) — the creation call only
-    /// while [`Self::creation_gate`] holds and the bound counts a candidate.
-    fn next_call(&self, now: u64, creation: Creation) -> NextCall {
-        let recovery = match self.next_parent_recovery_call() {
-            NextCall::At(at) => Some(at),
-            NextCall::Idle => None,
-        };
-        let create = match creation {
-            Creation::Refused => None,
-            Creation::Open | Creation::FillShort => self.creation_instant(now, creation),
-        };
-        match (recovery, create) {
-            (Some(a), Some(b)) => NextCall::At(a.min(b)),
-            (Some(at), None) | (None, Some(at)) => NextCall::At(at),
-            (None, None) => NextCall::Idle,
-        }
-    }
-
-    /// The creation half of [`Self::next_call`].
-    fn creation_instant(&self, now: u64, creation: Creation) -> Option<u64> {
+    /// The creation term of [`Self::next_call`]: `At(now)` when the fill's
+    /// RAM bound reaches trigger (a)'s threshold, else trigger (b)'s instant
+    /// `t_accept + ID 1` (a past instant calls back at once) — only while
+    /// [`Self::creation_gate`] holds and the bound counts a candidate.
+    pub(super) fn creation_instant(&self, now: u64, creation: Creation) -> Option<u64> {
         let (_, s) = self.creation_gate()?;
         let (count, bound) = self.fill_bound(s)?;
         if count == 0 {
@@ -213,7 +158,7 @@ impl<
     /// be computed (a block not retained, a failed read: [`TailUnreadable`]).
     /// The creator's `served` is true at the head, so `None` is never a
     /// declined fee (deferred-work 873).
-    fn obligation_for_next_block(&self) -> Option<TailObligation> {
+    pub(super) fn obligation_for_next_block(&self) -> Option<TailObligation> {
         if !self.is_ready() {
             return None;
         }
@@ -238,12 +183,18 @@ impl<
         }
         let (head, _, s) = self.next_block().ok()?;
         let local = self.local_node_id;
-        let registered = self
-            .node_info
-            .public_key_of(local)
-            .is_some_and(|key| key == self.crypto.public_key().serialize());
-        (registered && admitted(&self.vote_engine, local, 0) && !self.holds_own_child(head))
-            .then_some((head, s))
+        (self.signs_with_registered_key()
+            && admitted(&self.vote_engine, local, 0)
+            && !self.holds_own_child(head))
+        .then_some((head, s))
+    }
+
+    /// DEC-446: the local node is registered with the key it signs with — a
+    /// comparison, no verification.
+    pub(super) fn signs_with_registered_key(&self) -> bool {
+        self.node_info
+            .public_key_of(self.local_node_id)
+            .is_some_and(|key| key == self.crypto.public_key().serialize())
     }
 
     /// DEC-451 (FR70): whether the active head has a stored child the local
@@ -266,15 +217,12 @@ impl<
     /// max(Σ registrations, Σ complex)` (the two kinds never share a block).
     /// Never below the exact fill: every included candidate passes (1) and
     /// (3), and at most one of the two kinds is included.
-    fn fill_bound(&self, s: u32) -> Option<(usize, usize)> {
+    pub(super) fn fill_bound(&self, s: u32) -> Option<(usize, usize)> {
         let w = self.active_chain_length()?;
         let clean_slot = is_clean_slot(s, self.verification_horizon());
         let (mut count, mut transfers, mut registrations, mut complex) = (0, 0, 0, 0);
         for tx in self.mempool.eligible_iter() {
-            if inclusion_floor(&tx) > s
-                || expired(&tx, s, w)
-                || (clean_slot && !is_clean_transaction(&tx))
-            {
+            if !includable(&tx, s, w, clean_slot) {
                 continue;
             }
             count += 1;
@@ -291,7 +239,7 @@ impl<
 
     /// IDs 20, 1 and 5 at the head's chain-info (the next block's pre-state):
     /// the fill threshold, the creation interval and the mining reward.
-    fn creation_parameters(&self) -> Option<(u8, u32, u32)> {
+    pub(super) fn creation_parameters(&self) -> Option<(u8, u32, u32)> {
         let source = self.chain_info_at_head();
         let configuration = self.chain_config.active_configuration()?;
         let resolved = configuration.with_chain_info(&source);
@@ -307,14 +255,14 @@ impl<
     /// shared core (DEC-446). `Ok` only for a block that became the active
     /// head; anything else is the [`Creation`] the call returns.
     #[inline(never)]
-    pub(super) fn create_block(&mut self, now: u64) -> Result<CreatedBlock, Creation> {
+    pub(super) fn create_block(&mut self, now: u64) -> Result<StoredBlock, Creation> {
         let (head, s) = self.creation_gate().ok_or(Creation::Open)?;
         let mut block = unbuilt_block();
         self.assemble(head, s, now, &mut block)?;
         let view = block.view();
         let hash = view.hash();
         match self.admit_created(&view, &hash) {
-            Ok(idx) if idx == self.active_chain_head_idx => Ok(CreatedBlock { idx, hash }),
+            Ok(idx) if idx == self.active_chain_head_idx => Ok(StoredBlock { idx, hash }),
             // `Extension::Local`: stored under the head, not emitted (DEC-451
             // then refuses a second child).
             Ok(_) => Err(Creation::Refused),
@@ -399,10 +347,8 @@ impl<
                 continue;
             };
             let tx_outputs = utxo_outputs(&tx);
-            if inclusion_floor(&tx) > s
-                || expired(&tx, s, w)
+            if !includable(&tx, s, w, clean_slot)
                 || !fits_class(&builder, &tx)
-                || (clean_slot && !is_clean_transaction(&tx))
                 || HEADER_SIZE + payload + len > limit
                 || outputs + tx_outputs > max_outputs
             {

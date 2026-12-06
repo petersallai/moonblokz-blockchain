@@ -76,8 +76,9 @@ fn a_wrong_mined_amount_is_refused_in_ready_and_at_tier_two() {
     );
     assert_eq!(status_of(&bc, &side), None);
 
-    // A stored child: held as an orphan, judged by the continuation when its
-    // parent arrives, and deleted as exact evidence.
+    // A stored child: held as an orphan, judged when its parent arrives — by
+    // the FR9 release, as it is small (Story 8.4 D3) — and deleted as exact
+    // evidence.
     let (mut bc, _, b1) = ready_genesis(TEST_W);
     let b2 = transfer(2, b1.view().hash(), 0, 1);
     let bad3 = transfer_with_mined(3, b2.view().hash(), 7);
@@ -86,6 +87,7 @@ fn a_wrong_mined_amount_is_refused_in_ready_and_at_tier_two() {
         ReceiveBlockOutcome::AcceptedSilently
     );
     assert_eq!(receive(&mut bc, &b2), ReceiveBlockOutcome::AcceptedSilently);
+    release_held(&mut bc);
     assert_eq!(head_of(&bc), (2, b2.view().hash()), "the child is refused");
     assert_eq!(status_of(&bc, &bad3), None, "deleted");
 }
@@ -492,4 +494,116 @@ fn a_chain_info_custodian_fee_binds_the_tail_classification() {
             "declined: not judged ({outputs:?})"
         );
     }
+}
+
+// --- Story 8.4 AC11: reward attribution inside a run (deferred-work 872, 888) ---
+
+/// Story 8.4 AC11 (deferred-work 872) — a replay-bearing block inside an open
+/// approval run credits `replay_block_reward` to its creator, the proposer
+/// (FR36 (c)): proposer 4's run on Story 6.4's chain, its deviation `d@6`,
+/// a plain run block `b@7` (#7 is a clean slot, `H = 8`) and a hand-built
+/// carry-forward block `r@8` by the proposer (no generator before Epic 9).
+/// Undone, the projection is the one at `b`.
+#[test]
+fn a_replay_block_inside_a_run_credits_the_proposer() {
+    let (mut g, _, _, d, _) = proposer_chain(4);
+    let (mut at_b, _, _, _, _) = proposer_chain(4);
+    let plain = tx_block(7, d.view().hash(), 0, votes_to(7, 1, 1, 70));
+    let b = real_on(&g, &plain, 4, key_of(4));
+    for node in [&mut g, &mut at_b] {
+        assert_eq!(receive(node, &d), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(receive(node, &b), ReceiveBlockOutcome::AcceptedSilently);
+    }
+    assert_ne!(g.active_open_run, NONE_REF, "the run is open");
+    let before = g.node_info.balance_of(4);
+    let carry = utxo_tx(8, &[], None, &[Ok(5)]);
+    let template = complex_tx_block(8, b.view().hash(), 0, 0, &[&carry]);
+    let r = real_on(&g, &template, 4, key_of(4));
+    assert_eq!(step_reason(&mut g, &r), None, "a valid run block");
+    assert_eq!(receive(&mut g, &r), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&g), (8, r.view().hash()));
+    assert_eq!(
+        g.node_info.balance_of(4),
+        before + 100,
+        "the proposer earns the replay reward"
+    );
+    assert_eq!(g.undo_active_head(), Ok(()));
+    same_projection(&g, &at_b, "the replay block undone");
+}
+
+/// Story 8.4 AC11 (deferred-work 888; Story 7.2 D7, DEC-342) — the
+/// blockchain-level D7 case, on the W6 harness (`H = 3`): node #0 creates
+/// #2 and #3 (registering node #1 and voting for it), node #1 creates #4,
+/// where node #0 gains its liveness credit and tops the order (`u = 0`).
+/// Node #1's deviation `d@5` resets `u`, which created `s − H = #2`: the
+/// liveness credit skips it, so `u` ends at 0, where the credit would
+/// otherwise give it `F = 10` (the vote crate's pin). The rewind's inverse
+/// (`undo_block`, which the evidence check's scoped rewind and the switch
+/// share) restores #4's engine exactly, and a fresh node fed the same blocks
+/// derives the same engine.
+#[test]
+fn a_deviation_whose_u_created_s_minus_h_leaves_u_at_zero() {
+    let build = || {
+        let (mut bc, _, b1) = ready_genesis_w6();
+        let b2 = transfer(2, b1.view().hash(), 0, 1);
+        assert_eq!(receive(&mut bc, &b2), ReceiveBlockOutcome::AcceptedSilently);
+        let reg = registration_tx(2, 0, 1, NODE_ONE_KEY);
+        let vote = transfer_tx(3, 1, 1);
+        let b3 = tx_block(3, b2.view().hash(), 0, |b| {
+            b.add_registration(&reg).ok().expect("add registration");
+            b.add_node_transfer(&vote).ok().expect("add vote");
+        });
+        assert_eq!(receive(&mut bc, &b3), ReceiveBlockOutcome::AcceptedSilently);
+        let b4 = real_on(
+            &bc,
+            &tx_block(4, b3.view().hash(), 0, votes_for(4, 1, 1, 70)),
+            1,
+            NODE_ONE_KEY,
+        );
+        assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
+        (bc, [b2, b3, b4])
+    };
+    let (mut bc, [_, _, b4]) = build();
+    assert_eq!(bc.vote_engine.top_creator(), Some(0), "u = 0");
+    assert_eq!(bc.vote_engine.accumulated_vote_of(0), 10);
+    let (at_four, _) = build();
+    let template = tx_block(5, b4.view().hash(), 0, votes_for(5, 1, 1, 80));
+    let d = reheader(
+        &template,
+        1,
+        vote_snapshot(bc.vote_engine.accumulated_vote_of(1)),
+        0,
+        vote_snapshot(10),
+        NODE_ONE_KEY,
+    );
+    assert_eq!(d.view().first_voted_node(), 0);
+    assert_ne!(d.view().creator(), 0, "a deviation");
+    assert_eq!(receive(&mut bc, &d), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&bc), (5, d.view().hash()));
+    assert_eq!(
+        bc.liveness_candidate(bc.active_chain_head_idx, 5, 0),
+        Ok(Some(0)),
+        "u is the creator of s − H"
+    );
+    assert_eq!(bc.vote_engine.accumulated_vote_of(0), 0, "no F for u (D7)");
+
+    let (mut fresh, blocks) = build();
+    assert_eq!(
+        receive(&mut fresh, &d),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    assert_eq!(
+        engine_votes(&fresh),
+        engine_votes(&bc),
+        "a fresh node agrees"
+    );
+    let _ = blocks;
+    assert_eq!(bc.undo_active_head(), Ok(()));
+    assert_eq!(
+        engine_votes(&bc),
+        engine_votes(&at_four),
+        "the exact inverse"
+    );
+    assert!(bc.node_info == at_four.node_info);
+    assert!(bc.vote_engine == at_four.vote_engine);
 }

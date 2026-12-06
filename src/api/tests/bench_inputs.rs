@@ -893,6 +893,7 @@ fn block_code(outcome: &ReceiveBlockOutcome) -> u8 {
         O::Rejected(RejectReason::OutOfWindow) => 5,
         O::Rejected(RejectReason::InvalidEvidence) => 6,
         O::Rejected(RejectReason::Unstorable) => 7,
+        O::Deferred { .. } => 8,
     }
 }
 

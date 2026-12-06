@@ -87,10 +87,12 @@ pub(crate) fn chain_config_content_matches(block: &BlockView<'_>, locked_content
 /// FR10 deterministic single-outcome block-intake classifier.
 ///
 /// Returns exactly one [`ReceiveBlockOutcome`], derived only from the block
-/// bytes, the block-tree state, the active-window bounds, and the durable-locked
-/// chain-config — never from `now`, a PRNG draw, or the transport origin (there
-/// is no origin parameter), so two submissions of identical bytes against
-/// identical state always classify identically (FR10 / FR63).
+/// bytes, the block-tree state, the active-window bounds, the durable-locked
+/// chain-config and `now` — which only the FR9 pacing verdict reads, against
+/// the head's `t_accept` (`Deferred`, Story 8.4) — never from a PRNG draw or
+/// the transport origin (there is no origin parameter), so two submissions of
+/// identical bytes against identical state and time always classify
+/// identically (FR10 / FR63).
 ///
 /// `window` is `Some((S_tail, S_head))` in ready state and `None` in collecting
 /// state (the FR60 window check and its `long-disconnect-detected` log are
@@ -104,7 +106,7 @@ pub(crate) fn chain_config_content_matches(block: &BlockView<'_>, locked_content
 /// Check order — FR11 dedup → FR60 window → FR17 chain-config → Tier 1 — is
 /// load-bearing: FR11 is the authoritative duplicate index and must win over a
 /// window that has since advanced past a still-retained block's sequence; the
-/// FR60 and FR17 gates must both short-circuit *before* [`Blockchain::tier1_admit`],
+/// FR60 and FR17 gates must both short-circuit *before* [`Blockchain::admit_inbound`],
 /// which stores.
 pub(crate) fn classify_block<
     C,
@@ -132,6 +134,7 @@ pub(crate) fn classify_block<
     >,
     block: &BlockView<'_>,
     window: Option<(u32, u32)>,
+    now: u64,
 ) -> (ReceiveBlockOutcome, Option<u32>)
 where
     C: CryptoTrait,
@@ -210,8 +213,16 @@ where
     //    not re-check it, then does the storage-first insert at `Stored` and
     //    runs the Story 4.4 FR19 chain_heads mutation events (parent-recovery
     //    scheduling).
-    match bc.tier1_admit(block, &hash) {
-        Ok(idx) => (ReceiveBlockOutcome::AcceptedSilently, Some(idx)),
+    match bc.admit_inbound(block, &hash, now) {
+        Ok((idx, None)) => (ReceiveBlockOutcome::AcceptedSilently, Some(idx)),
+        // FR9 pacing (DEC-455): stored and held, not an acceptance — no
+        // later gate of the root runs on it.
+        Ok((_, Some(remaining_wait_time_ms))) => (
+            ReceiveBlockOutcome::Deferred {
+                remaining_wait_time_ms,
+            },
+            None,
+        ),
         Err(AdmitError::Rejected(_)) | Err(AdmitError::InvalidExtension) => (
             ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence),
             None,
@@ -705,12 +716,12 @@ mod tests {
         let block = node_transfer_block(5, 3, 4, 7);
         // Store it first (collecting path, no window).
         assert_eq!(
-            classify_block(&mut bc, &block.view(), None).0,
+            classify_block(&mut bc, &block.view(), None, 0).0,
             ReceiveBlockOutcome::AcceptedSilently
         );
         // Now inject a window under which seq 5 is out-of-window (below tail);
         // FR11 dedup must still win.
-        let outcome = classify_block(&mut bc, &block.view(), Some((100, 200))).0;
+        let outcome = classify_block(&mut bc, &block.view(), Some((100, 200)), 0).0;
         assert_eq!(outcome, ReceiveBlockOutcome::DuplicateKnown);
     }
 
@@ -721,7 +732,7 @@ mod tests {
         let mut bc = new_test_chain();
         // S_tail=0, S_head=5, W=16 → out-of-window forward at seq >= 21.
         let block = node_transfer_block(21, 3, 4, 7);
-        let outcome = classify_block(&mut bc, &block.view(), Some((0, 5))).0;
+        let outcome = classify_block(&mut bc, &block.view(), Some((0, 5)), 0).0;
         assert_eq!(
             outcome,
             ReceiveBlockOutcome::Rejected(RejectReason::OutOfWindow)
@@ -762,11 +773,11 @@ mod tests {
         let mut bc = locked_test_chain(&W8_CONFIG_CONTENT);
 
         let last_in = node_transfer_block(12, 3, 4, 7);
-        let outcome = classify_block(&mut bc, &last_in.view(), Some((0, 5))).0;
+        let outcome = classify_block(&mut bc, &last_in.view(), Some((0, 5)), 0).0;
         assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
 
         let first_out = node_transfer_block(13, 3, 4, 7);
-        let outcome = classify_block(&mut bc, &first_out.view(), Some((0, 5))).0;
+        let outcome = classify_block(&mut bc, &first_out.view(), Some((0, 5)), 0).0;
         assert_eq!(
             outcome,
             ReceiveBlockOutcome::Rejected(RejectReason::OutOfWindow),
@@ -779,7 +790,7 @@ mod tests {
         let mut bc = new_test_chain();
         // S_tail=10 → seq 5 is below tail.
         let block = node_transfer_block(5, 3, 4, 7);
-        let outcome = classify_block(&mut bc, &block.view(), Some((10, 20))).0;
+        let outcome = classify_block(&mut bc, &block.view(), Some((10, 20)), 0).0;
         assert_eq!(
             outcome,
             ReceiveBlockOutcome::Rejected(RejectReason::OutOfWindow)
@@ -792,7 +803,7 @@ mod tests {
         let mut bc = new_test_chain();
         // seq 5 within [S_tail=0, S_head+W=21).
         let block = node_transfer_block(5, 3, 4, 7);
-        let outcome = classify_block(&mut bc, &block.view(), Some((0, 5))).0;
+        let outcome = classify_block(&mut bc, &block.view(), Some((0, 5)), 0).0;
         assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
         assert_eq!(bc.block_tree_len(), 1);
     }
@@ -806,7 +817,7 @@ mod tests {
         // admitted in collecting state (window == None). Its anchor sits in
         // its own window (DEC-174 at the locked test `W`).
         let block = node_transfer_block(9_999, 3, 9_998, 7);
-        let outcome = classify_block(&mut bc, &block.view(), None).0;
+        let outcome = classify_block(&mut bc, &block.view(), None, 0).0;
         assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
         assert_eq!(bc.block_tree_len(), 1);
     }
@@ -822,7 +833,7 @@ mod tests {
         let view = BlockView::from_bytes(&bytes[..len])
             .ok()
             .expect("valid raw block");
-        let outcome = classify_block(&mut bc, &view, None).0;
+        let outcome = classify_block(&mut bc, &view, None, 0).0;
         // payload_type=3 is a recognized schema; Tier 1 stores it.
         assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
         assert_eq!(
@@ -841,7 +852,7 @@ mod tests {
         let view = BlockView::from_bytes(&bytes[..len])
             .ok()
             .expect("valid raw block");
-        let outcome = classify_block(&mut bc, &view, None).0;
+        let outcome = classify_block(&mut bc, &view, None, 0).0;
         assert_eq!(
             outcome,
             ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
@@ -865,7 +876,7 @@ mod tests {
         let view = BlockView::from_bytes(&bytes[..len])
             .ok()
             .expect("valid raw block");
-        let outcome = classify_block(&mut bc, &view, None).0;
+        let outcome = classify_block(&mut bc, &view, None, 0).0;
         assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
         assert_eq!(bc.block_tree_len(), 1);
     }

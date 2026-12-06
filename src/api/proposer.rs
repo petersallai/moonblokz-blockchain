@@ -241,9 +241,9 @@ impl<
     /// and holds `r_eff` supports, the tip is `d` or above it on `d`'s branch,
     /// and every block from `d` to the tip is the local node's.
     ///
-    /// It emits, admits and releases nothing: Epic 8 emits the block, which then
-    /// goes through the shared acceptance path, and that admission releases the
-    /// accumulator (AC6). Its only lasting effect is the vote projection's
+    /// It emits, admits and releases nothing: the tick emits the block
+    /// ([`Self::emit_evidence`]), which then goes through the shared
+    /// acceptance path, and that admission releases the accumulator (AC6). Its only lasting effect is the vote projection's
     /// re-entry to collecting when a restore fails (D4).
     ///
     /// **Callable only from a root whose stack allows it**: `on_tick` (Epic 8's
@@ -256,8 +256,11 @@ impl<
     /// The aggregation's preconditions (crypto crate): every contribution was
     /// verified against its key (FR26 (ii) or the accumulator's deferred check,
     /// D3) and the signers are distinct (one support per rank, D2).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn build_evidence_block(&mut self, tip_idx: u32) -> Option<Block> {
+    ///
+    /// Signs into `out`, the caller's one block slot (Story 8.4 AC6, the
+    /// creation path's single block-sized value); `None` leaves `out`
+    /// unspecified.
+    pub(super) fn build_evidence_into(&mut self, tip_idx: u32, out: &mut Block) -> Option<()> {
         let d_idx = self.approval_live_ram()?;
         let (_, u, cv_d) = self.header_votes_at(d_idx)?;
         if !self.approval.is_complete() || !self.approval_live_reads_with(d_idx, Some(u)) {
@@ -395,7 +398,97 @@ impl<
         builder
             .approval_payload_mut(fixed + APPROVAL_LATE_ENTRY_SIZE * late_count)
             .ok()?;
-        builder.build_signed(&self.crypto).ok()
+        builder.build_signed_into(&self.crypto, out).ok()
+    }
+
+    /// [`Self::build_evidence_into`] into an owned block: the 6.6 / 6.7
+    /// fixtures' form.
+    #[cfg(test)]
+    pub(crate) fn build_evidence_block(&mut self, tip_idx: u32) -> Option<Block> {
+        let mut block = super::creation::unbuilt_block();
+        self.build_evidence_into(tip_idx, &mut block)?;
+        Some(block)
+    }
+
+    /// Story 8.4 AC6 (FR27, FR29; D6, DEC-459) — the evidence term: in Ready,
+    /// the tip of the local node's live run when its approval evidence is due
+    /// — the package is complete, the run's next extension owes no
+    /// obligation (`approval_step` → `Evidence`), the tip's next sequence is
+    /// below the FR53 ceiling (DEC-435), the local node signs with its
+    /// registered key (DEC-446), and no own evidence is held above `d` yet.
+    /// `Replay` / `WaitUntil` / `Hold` arm nothing: the FR29 replay term is
+    /// Story 9.2's.
+    pub(super) fn evidence_tip(&self, now: u64) -> Option<u32> {
+        if !self.is_ready() || !self.approval.is_complete() {
+            return None;
+        }
+        let d_idx = self.approval_live_ram()?;
+        let p = self.blocks.get(d_idx)?.sequence();
+        if !self.signs_with_registered_key() || self.holds_own_evidence(d_idx, p) {
+            return None;
+        }
+        let (tip, obligation) = self.evidence_run_tip(d_idx, p)?;
+        let tip_seq = self.blocks.get(tip)?.sequence();
+        crate::snake_chain::next_sequence(tip_seq)?;
+        matches!(
+            self.approval_step(tip_seq, obligation, 0, now),
+            ApprovalStep::Evidence
+        )
+        .then_some(tip)
+    }
+
+    /// The tip of the run on `d` at `d_idx` (sequence `p`) and the obligation
+    /// of its next extension: the active head and the recorded obligation in
+    /// the direct case; in DEC-200's sibling case the highest block on `d`'s
+    /// branch, its obligation computed (a RAM walk, one read for a `Utxo`
+    /// drop).
+    fn evidence_run_tip(
+        &self,
+        d_idx: u32,
+        p: u32,
+    ) -> Option<(u32, Result<TailObligation, TailUnreadable>)> {
+        if self.blocks.get(d_idx)?.is_on_active_chain() {
+            let obligation = self.next_obligation.ok_or(TailUnreadable);
+            return Some((self.active_chain_head_idx, obligation));
+        }
+        let tip = (0..MAX_BLOCKS as u32)
+            .filter(|&idx| self.ancestor_at(idx, p).ok().flatten() == Some(d_idx))
+            .max_by_key(|&idx| self.blocks.get(idx).map_or(0, |entry| entry.sequence()))?;
+        let w = self.active_chain_length()?;
+        let obligation = match self.dropped_by_extension(tip, self.snake_chain_tail_idx, w) {
+            Ok(None) => Ok(TailObligation::None),
+            Ok(Some(dropped)) => self.tail_obligation(dropped, true),
+            Err(()) => Err(TailUnreadable),
+        };
+        Some((tip, obligation))
+    }
+
+    /// The tick's created-block arm (precedence (2), DEC-458): the approval
+    /// evidence when [`Self::evidence_tip`] says so, else the FR45 ordinary
+    /// block ([`Self::create_block`]). `Ok` only for a block that became the
+    /// active head.
+    pub(super) fn create_own_block(&mut self, now: u64) -> Result<StoredBlock, Creation> {
+        match self.evidence_tip(now) {
+            Some(tip) => self.emit_evidence(tip),
+            None => self.create_block(now),
+        }
+    }
+
+    /// Builds the approval evidence on `tip` into the one block slot and
+    /// admits it through the own core (DEC-446), whose evidence check skips
+    /// the aggregate (D7). Any failure is [`Creation::Refused`]: no creation
+    /// call before the next state-changing call (DEC-452).
+    #[inline(never)]
+    fn emit_evidence(&mut self, tip: u32) -> Result<StoredBlock, Creation> {
+        let mut block = super::creation::unbuilt_block();
+        self.build_evidence_into(tip, &mut block)
+            .ok_or(Creation::Refused)?;
+        let view = block.view();
+        let hash = view.hash();
+        match self.admit_created(&view, &hash) {
+            Ok(idx) if idx == self.active_chain_head_idx => Ok(StoredBlock { idx, hash }),
+            _ => Err(Creation::Refused),
+        }
     }
 
     /// AC7 (D1, D2, DEC-194) — aggregates the held supports, in ascending
@@ -679,7 +772,6 @@ impl<
     /// where the drop is clean (Story 9.1's binding), so rule 2 / 3 only read it.
     /// Consumers: Story 8.4 (the deadline and the emission), Stories 9.2–9.5
     /// (the replay content).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn approval_step(
         &self,
         tip_seq: u32,

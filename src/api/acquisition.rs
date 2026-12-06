@@ -999,6 +999,7 @@ impl<
             run_unknown_below: anchor_plus_h,
             counter_tail: u32::MAX,
             anchor,
+            own_aggregate: false,
         };
         let mut prev_hash: Option<[u8; 32]> = None;
         // Story 6.1 D5: the FR21 value of the window the promotion will

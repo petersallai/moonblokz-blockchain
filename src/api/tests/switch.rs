@@ -375,6 +375,8 @@ fn fr22_non_triggers_compare_nothing() {
     for blk in [&a5, &a4] {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
+    // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
+    release_held(&mut bc);
     assert_eq!(head_of(&bc), (5, a5.view().hash()));
     let fi = slot(&bc, &f3);
     let fv = bc.chain_heads.branch_value_of(fi).expect("valued");
@@ -435,10 +437,11 @@ fn fr22_comparison_reads_nothing() {
     assert_eq!(head_of(&bc), (4, a4.view().hash()));
 }
 
-/// AC10.13 (first negative check) — the comparison runs after the
-/// continuation: a fork that outranks the active branch at its intake but
-/// not once the same admission's continuation promotes a pending child
-/// (left Stored by a read fault) does not switch.
+/// AC10.13 (first negative check) — converted by Story 8.4 D3: the
+/// comparison runs after the continuation, but the continuation no longer
+/// promotes a small pending child (left Stored by a read fault) — the FR9
+/// release does, on the tick — so a fork that outranks the active branch
+/// without it is attempted at its intake.
 #[test]
 fn fr22_compares_after_the_continuation() {
     let (mut bc, mint) = faulty_utxo_genesis();
@@ -471,14 +474,15 @@ fn fr22_compares_after_the_continuation() {
     // Above `b4` (`I(1000)` = 1 100), below `b4` + `c5` (2 200).
     let x = valued(4, mint.view().hash(), 1500, 40);
     assert_eq!(receive(&mut bc, &x), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(head_of(&bc), (5, c5.view().hash()), "the continuation ran");
+    // Story 8.4 D3 (DEC-456): `c5` is small, so the continuation leaves it
+    // to the FR9 release; the comparison at the end of `x`'s admission sees
+    // `b4` alone (1 100), attempts `x`, whose replay refuses it.
+    assert!(attempted(&bc, &x), "compared against the head without c5");
+    assert_eq!(status_of(&bc, &x), None, "refused at its replay");
+    assert_eq!(status_of(&bc, &c5), Some(BlockStatus::Stored), "held");
+    release_held(&mut bc);
+    assert_eq!(head_of(&bc), (5, c5.view().hash()), "the release");
     assert_eq!(bc.active_branch_value, v(&b4) + v(&c5));
-    let xv = bc
-        .chain_heads
-        .branch_value_of(slot(&bc, &x))
-        .expect("x is a valued side head");
-    assert!(xv < bc.active_branch_value);
-    assert!(!attempted(&bc, &x));
 }
 
 /// AC10.9 / AC5 — I-09 at Ready intake: each inconsistent vote header is
@@ -879,6 +883,8 @@ fn a_verified_block_is_not_verified_again() {
             assert!(bc.blocks.mark_signature_verified(bi));
         }
         assert_eq!(receive(&mut bc, &a2), ReceiveBlockOutcome::AcceptedSilently);
+        // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
+        release_held(&mut bc);
         if marked {
             assert_eq!(head_of(&bc), (3, bad3.view().hash()), "not re-verified");
         } else {

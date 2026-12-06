@@ -267,7 +267,7 @@ fn snake_ready_entry_on_a_longer_genesis_segment_releases_the_excess() {
             _ => w6_config_anchor_block(seq, prev),
         };
         assert_eq!(
-            founder.receive_block(blk.view(), 0).0,
+            receive(&mut founder, &blk),
             ReceiveBlockOutcome::AcceptedSilently
         );
         prev = blk.view().hash();
@@ -807,7 +807,7 @@ fn fr3_pass_evaluates_the_binding_inside_the_segment() {
             _ => w6_config_anchor_block(seq, prev),
         };
         assert_eq!(
-            founder.receive_block(blk.view(), 0).0,
+            receive(&mut founder, &blk),
             ReceiveBlockOutcome::AcceptedSilently
         );
         prev = blk.view().hash();
@@ -1565,7 +1565,7 @@ fn a_tail_whose_outputs_are_all_at_most_the_fee_drops_without_a_carry_forward() 
         let plain = w6_clean_block(9, prev, 0);
 
         // Ready: the head extension's FR48 gate.
-        let (outcome, _) = founder.receive_block(plain.view(), 0);
+        let outcome = receive(&mut founder, &plain);
         if owed {
             assert_eq!(
                 outcome,
@@ -1800,7 +1800,7 @@ fn a_linked_block_at_the_sequence_ceiling_is_refused_unstored() {
 // Story 8.3 — ordinary block creation on the window (FR48 obligation, FR53)
 // ===================================================================
 
-use super::creation::INTERVAL;
+use super::creation::{INTERVAL, PARKED};
 
 /// Node #0's evaluable self-transfer of nothing on the founder chain, voting
 /// for itself (valid while it is the only node), anchored at `anchor`.
@@ -1822,18 +1822,27 @@ fn w6_head_hash(bc: &W6Chain) -> [u8; 32] {
 /// is due — the founder chain has no Stored head, so its `NextCall` is the
 /// creation call alone), and a tick that creates nothing stores nothing.
 fn w6_submit_and_tick(bc: &mut W6Chain, tx: &NodeTransfer, now: u64) -> Option<u32> {
+    // Story 8.4: the replenishment request parked, so `next` is the creation
+    // term's; never before the head's acceptance (the fixtures' clock,
+    // `unpaced_now`).
+    bc.replenishment_at = PARKED;
+    let now = if bc.t_accept == T_ACCEPT_UNSET {
+        now
+    } else {
+        now.max(bc.t_accept)
+    };
     let view = TransactionView::from_bytes(tx.as_bytes()).expect("a transaction");
     let (outcome, next) = bc.receive_transaction(view, now);
     assert_eq!(outcome, ReceiveTransactionOutcome::AcceptedToMempool);
     let instant = match next {
-        NextCall::At(at) => Some(at),
-        NextCall::Idle => None,
+        NextCall::At(at) if at != PARKED => Some(at),
+        NextCall::At(_) | NextCall::Idle => None,
     };
     let stored = bc.blocks.len();
     let created = match bc.on_tick(now + INTERVAL) {
         (TickOutcome::SendCreatedBlock(created), _) => {
             let mut buf = [0u8; MAX_BLOCK_SIZE];
-            let view = bc.created_block(&created, &mut buf).expect("readable");
+            let view = bc.stored_block(&created, &mut buf).expect("readable");
             assert_eq!(w6_head_hash(bc), view.hash(), "the head");
             Some(view.sequence())
         }
@@ -1947,18 +1956,73 @@ fn creation_stops_at_the_sequence_ceiling() {
     ));
     // Every entry's `NextCall` (intake refuses everything at the ceiling,
     // FR14, but still returns the call), then the tick.
+    // Story 8.4: the replenishment request parked (it still runs at the
+    // ceiling, AC9), so `next` shows no creation instant.
+    bc.replenishment_at = PARKED;
     let other = ceiling_transfer(u32::MAX - 2, TEST_TRANSFER_FEE + 1);
     let view = TransactionView::from_bytes(other.as_bytes()).expect("a transaction");
     let (outcome, next) = bc.receive_transaction(view, 0);
     assert_eq!(outcome, ReceiveTransactionOutcome::Rejected);
     assert!(
-        matches!(next, NextCall::Idle),
+        matches!(next, NextCall::At(PARKED)),
         "no creation instant at intake"
     );
     let (outcome, next) = bc.on_tick(INTERVAL);
     assert_eq!(outcome, TickOutcome::Idle);
     assert!(
-        matches!(next, NextCall::Idle),
+        matches!(next, NextCall::At(PARKED)),
         "no creation instant at the ceiling"
+    );
+}
+
+/// Story 8.4 AC9 (DEC-435) — at the FR53 ceiling the pacing release and the
+/// replenishment request still fire, and no creation call is armed: node
+/// #0, the top, receives the small child `u32::MAX − 1` of the head
+/// `u32::MAX − 2` early — it is held, and the tick releases and relays it;
+/// at the ceiling head that follows, a held entry gives no creation instant,
+/// while the replenishment request comes at its drawn instant.
+#[test]
+fn the_release_and_the_replenishment_run_at_the_sequence_ceiling() {
+    let (mut bc, head) = w6_extended_to_as(0, u32::MAX - 2);
+    let child = w6_extension_at(CEILING_BASE, &bc, u32::MAX - 1, head.view().hash());
+    let early = bc.t_accept + 1;
+    let wait = bc
+        .pace_wait(&child.view(), early)
+        .expect("a small early child");
+    let (outcome, _) = bc.receive_block(child.view(), early);
+    assert_eq!(
+        outcome,
+        ReceiveBlockOutcome::Deferred {
+            remaining_wait_time_ms: wait
+        }
+    );
+    let released = early + wait;
+    let (outcome, _) = bc.on_tick(released);
+    let TickOutcome::RelayReleasedBlock(block) = outcome else {
+        panic!("the release: {outcome:?}");
+    };
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    let view = bc.stored_block(&block, &mut buf).expect("readable");
+    assert_eq!(view.hash(), child.view().hash());
+    assert_eq!(w6_head_hash(&bc), child.view().hash(), "the ceiling head");
+
+    let nt = ceiling_transfer(u32::MAX - 2, TEST_TRANSFER_FEE);
+    let tx = TransactionView::from_bytes(nt.as_bytes()).expect("a transaction");
+    assert!(matches!(
+        bc.mempool
+            .try_add(tx, u64::from(TEST_TRANSFER_FEE), false, false, false),
+        moonblokz_mempool::AddResult::Admitted
+    ));
+    assert_eq!(
+        bc.creation_instant(released, crate::api::creation::Creation::Open),
+        None,
+        "no creation instant at the ceiling"
+    );
+    let _ = bc.on_tick(released);
+    let at = bc.replenishment_at;
+    assert_ne!(at, u64::MAX, "the replenishment request is scheduled");
+    assert_eq!(
+        bc.on_tick(at.max(released)).0,
+        TickOutcome::SendMempoolReplenishmentRequest
     );
 }

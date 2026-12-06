@@ -131,6 +131,7 @@ fn window_anchored(anchor: u32) -> Projection {
         run_unknown_below: 0,
         counter_tail: u32::MAX,
         anchor,
+        own_aggregate: false,
     }
 }
 
@@ -296,6 +297,8 @@ fn the_run_rules_judge_a_stored_child_at_connect() {
         receive(&mut g, &replay),
         ReceiveBlockOutcome::AcceptedSilently
     );
+    // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
+    release_held(&mut g);
     assert_eq!(head_of(&g), (7, replay.view().hash()));
     assert_eq!(entry_of(&g, &foreign), None, "deleted at connect");
 }

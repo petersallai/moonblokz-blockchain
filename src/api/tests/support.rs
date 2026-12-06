@@ -365,10 +365,11 @@ fn support_ignores_an_obligation_due_above_the_deviation() {
     set_grace_admits(false);
 }
 
-/// AC9 — `p + H ≤ S_head` after the head advanced in the same call: `x`
-/// arrives after its eight descendants (`H = 8` on these `W = 16`
-/// chains), which the drive promotes behind it, so `x` is out of the
-/// switch bound by the time it is evaluated. Its run admits only its
+/// AC9 — converted by Story 8.4 D3 (it pinned `p + H ≤ S_head` after the
+/// head advanced in the same call): `x` arrives after its eight descendants
+/// (`H = 8` on these `W = 16` chains), which are small, so the continuation
+/// no longer promotes them behind it — only the FR9 release does, one per
+/// tick, after `x`'s support is decided. Its run admits only its
 /// creator's replays up to `p + H − 1` (Story 6.7 D4), so the eighth
 /// descendant, at `p + H`, is `x`'s evidence: proposer #4 (`pl`) completes
 /// its package and builds it.
@@ -402,8 +403,19 @@ fn no_support_after_the_head_advanced_past_the_horizon() {
             ReceiveBlockOutcome::AcceptedSilently
         );
     }
-    assert_eq!(support_for(&mut l, &x), None);
-    assert_eq!(head_of(&l).0, 14, "the drive promoted the descendants");
+    // Story 8.4 D3 (DEC-456): the descendants are small, so the continuation
+    // leaves them to the FR9 release — `x` is the head when its support is
+    // decided, inside the switch bound, and it is endorsed; the releases then
+    // carry the head past `p + H`, and a later copy of `x` is a duplicate.
+    assert!(support_for(&mut l, &x).is_some());
+    assert_eq!(
+        head_of(&l),
+        (6, x.view().hash()),
+        "the descendants are held"
+    );
+    release_held(&mut l);
+    assert_eq!(head_of(&l).0, 14, "the releases promoted the descendants");
+    assert_eq!(receive(&mut l, &x), ReceiveBlockOutcome::DuplicateKnown);
     set_grace_admits(false);
 }
 

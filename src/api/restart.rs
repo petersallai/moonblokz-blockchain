@@ -82,7 +82,11 @@ impl<
     /// therefore **restarts rather than resumes** — callers relying on recovery
     /// pacing across a reboot should expect one immediate round.
     ///
-    /// Carries a `NextCall` per AR4 (a state-changing init step).
+    /// Carries a `NextCall` per AR4 (a state-changing init step). Every
+    /// `Rejected(_)` return carries `Idle`: a refused restart is terminal and
+    /// its tree empty — nothing to schedule (Story 8.4 AC2); the FR46 term
+    /// state (the replenishment schedule, `t_accept`) restarts too: the
+    /// first request after a restart waits a fresh jitter (DEC-461).
     pub fn initialize_from_storage(&mut self, now: u64) -> CallResult<InitOutcome> {
         // Step 0 — this is a one-shot boot step (AR6 / architecture §3.6). A
         // second call would rebuild over live state: `insert_at` would overwrite
@@ -97,7 +101,7 @@ impl<
             );
         }
 
-        let before = self.head_mark();
+        let before = self.begin_call(now);
 
         // Step 1 — the durable footprint, read exactly once.
         //
@@ -191,7 +195,10 @@ impl<
             } else {
                 InitOutcome::StartedCollecting
             };
-            return (outcome, self.settle_call(before, now, Creation::Open));
+            return (
+                outcome,
+                self.settle_call(before, now, Creation::Open, false),
+            );
         }
 
         // Step 4 — FR8 tentative re-establishment.
@@ -253,7 +260,10 @@ impl<
         } else {
             InitOutcome::ResumedCollecting
         };
-        (outcome, self.settle_call(before, now, Creation::Open))
+        (
+            outcome,
+            self.settle_call(before, now, Creation::Open, false),
+        )
     }
 
     /// Parses `bytes` and trims it to the block's own structurally recovered
