@@ -150,23 +150,15 @@ pub(super) fn run_rules(
 /// #1 off the slots; it also guarantees `H ≥ 3`, so the `h > 1` filter only
 /// keeps a `% 0` out of an unlocked caller's path.
 pub(super) fn slot_rule(block: &BlockView<'_>, h: Option<u32>) -> Result<(), ValidationReason> {
-    let Some(h) = h.filter(|&h| h > 1) else {
-        return Ok(());
-    };
-    if block.sequence() % h != h - 1 {
+    if !is_clean_slot(block.sequence(), h) {
         return Ok(());
     }
     let clean = match block.payload_type() {
         // A twin fact block's drop carries no obligation either (FR71, D8).
         PAYLOAD_TYPE_APPROVAL | PAYLOAD_TYPE_TWIN_FACT => true,
-        PAYLOAD_TYPE_TRANSACTION => block.transactions().is_some_and(|txs| {
-            txs.iter().all(|tx| {
-                tx.as_registration().is_none()
-                    && tx
-                        .as_complex()
-                        .is_none_or(|cx| cx.outputs().all(|output| output.as_utxo().is_none()))
-            })
-        }),
+        PAYLOAD_TYPE_TRANSACTION => block
+            .transactions()
+            .is_some_and(|txs| txs.iter().all(|tx| is_clean_transaction(&tx))),
         _ => false,
     };
     if clean {
@@ -174,6 +166,22 @@ pub(super) fn slot_rule(block: &BlockView<'_>, h: Option<u32>) -> Result<(), Val
     } else {
         Err(ValidationReason::SlotNotClean)
     }
+}
+
+/// DEC-265: whether a block at `sequence` must be clean under the horizon
+/// `h` — `sequence ≡ H − 1 (mod H)`. No locked `H`, no slot.
+pub(super) fn is_clean_slot(sequence: u32, h: Option<u32>) -> bool {
+    h.filter(|&h| h > 1).is_some_and(|h| sequence % h == h - 1)
+}
+
+/// DEC-265, per transaction: no registration and no UTXO output. The one
+/// predicate behind [`slot_rule`], the creator's FR45 condition (3) and
+/// FR13's condition (f) (Story 8.3).
+pub(super) fn is_clean_transaction(tx: &TransactionView<'_>) -> bool {
+    tx.as_registration().is_none()
+        && tx
+            .as_complex()
+            .is_none_or(|cx| cx.outputs().all(|output| output.as_utxo().is_none()))
 }
 
 impl<

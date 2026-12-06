@@ -70,6 +70,8 @@ fn init_sets_expected_defaults() {
         node_info,
         vote_engine,
         last_parent_request_emit_timestamp,
+        t_accept,
+        next_obligation,
         active_chain_head_idx,
         tentative_config_block_idx,
         snake_chain_tail_idx,
@@ -103,6 +105,8 @@ fn init_sets_expected_defaults() {
     // All-zero vote order is headed by node 0 (bootstrap rule).
     assert_eq!(vote_engine.top_creator(), Some(0));
     assert_eq!(*last_parent_request_emit_timestamp, 0);
+    assert_eq!(*t_accept, T_ACCEPT_UNSET, "Story 8.3: no head accepted yet");
+    assert!(next_obligation.is_none());
     assert_eq!(*active_chain_head_idx, NONE_REF);
     assert_eq!(*tentative_config_block_idx, NONE_REF);
     assert_eq!(*snake_chain_tail_idx, NONE_REF);
@@ -214,6 +218,8 @@ fn init_is_equivalent_to_new() {
         node_info,
         vote_engine,
         last_parent_request_emit_timestamp,
+        t_accept,
+        next_obligation,
         active_chain_head_idx,
         tentative_config_block_idx,
         snake_chain_tail_idx,
@@ -242,6 +248,8 @@ fn init_is_equivalent_to_new() {
         node_info: spec_node_info,
         vote_engine: spec_vote_engine,
         last_parent_request_emit_timestamp: spec_last_parent_request_emit_timestamp,
+        t_accept: spec_t_accept,
+        next_obligation: spec_next_obligation,
         active_chain_head_idx: spec_active_chain_head_idx,
         tentative_config_block_idx: spec_tentative_config_block_idx,
         snake_chain_tail_idx: spec_snake_chain_tail_idx,
@@ -282,6 +290,8 @@ fn init_is_equivalent_to_new() {
     assert_eq!(active_open_run, spec_active_open_run);
     assert_eq!(reentry_due, spec_reentry_due);
     assert_eq!(reevaluation_due, spec_reevaluation_due);
+    assert_eq!(t_accept, spec_t_accept);
+    assert_eq!(next_obligation, spec_next_obligation);
     assert!(redissemination == spec_redissemination);
     // The mempool has no `PartialEq`; both sides are its own in-place `init`
     // with the same sub-seed and node id, so its observable state compares.
@@ -778,7 +788,7 @@ fn process_genesis_block_zero_has_the_tier1_genesis_shape() {
     for block in [&block_zero, &block_one] {
         assert!(
             joiner
-                .tier1_admit(&block.view(), &block.view().hash(), 0)
+                .tier1_admit(&block.view(), &block.view().hash())
                 .is_ok()
         );
     }

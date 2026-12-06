@@ -9,9 +9,9 @@
 //! detection, ancestry recovery, and bounded full-retention. The FR9 status
 //! enum and transition map are Story 4.2's deliverable: `flags` reserves the
 //! bits (see below) but this module does not interpret or validate status
-//! transitions. `chain_heads.rs` (Story 4.4) owns tip-tracking, eviction,
-//! and the chain-head arrival-timestamp retention FR18 requires (see the
-//! note on that below); `BlockTable::insert` never evicts or overwrites a
+//! transitions. `chain_heads.rs` (Story 4.4) owns tip-tracking and eviction
+//! (no arrival timestamps: see the note below); `BlockTable::insert` never
+//! evicts or overwrites a
 //! non-empty slot — a full table is a terminal [`BlockTableError::Full`].
 //!
 //! **Ancestry identity is immutable once inserted — only deleted and
@@ -37,19 +37,11 @@
 //! `BlockTable`'s first deletion path lands in Story 4.4 alongside
 //! `chain_heads.rs`'s eviction (FR19 chain_heads-eviction).
 //!
-//! **Chain-head arrival timestamp deferred to Story 4.4.** FR18 requires
-//! retaining the local wall-clock arrival timestamp "at least for every
-//! chain head block" and permits (but does not require) retaining it "for
-//! every block... if its storage budget allows." Story 4.1 initially added
-//! an `arrival_timestamp: u64` to every `BlockEntry`, but that widens each
-//! entry from 76 B to 88 B padded — at `MAX_BLOCKS = 600` that is +7.2 KB,
-//! which is immaterial against the Schnorr backend's ~67-77 KB SRAM margin
-//! (architecture §7.3) but eats meaningfully into the BLS backend's already
-//! tight ~7-17 KB margin. `chain_heads.rs`'s `ChainHeadEntry` (Story 4.4,
-//! architecture §6.3) is a 40-entry table, not 600 — adding the same field
-//! there costs ~320 B, not ~7.2 KB. Since FR18's actual minimum is
-//! head-scoped, not per-block, Story 4.1 does not add the field at all;
-//! Story 4.4 adds it to `ChainHeadEntry` instead.
+//! **No per-block arrival timestamp.** A `u64` per `BlockEntry` would cost
+//! +7.2 KB at `MAX_BLOCKS = 600`. FR18 keeps only the active head's local
+//! acceptance time, one `Blockchain` field (Story 8.3, DEC-444; the
+//! head-scoped stamp Story 4.4 put in `ChainHeadEntry` was never read and is
+//! gone).
 
 use crate::staged_validation::BlockStatus;
 use moonblokz_chain_types::{BlockView, PAYLOAD_TYPE_TWIN_FACT, TwinFactView};

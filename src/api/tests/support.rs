@@ -384,7 +384,7 @@ fn no_support_after_the_head_advanced_past_the_horizon() {
     for (i, slot) in descendants.iter_mut().enumerate() {
         let seq = 7 + i as u32;
         let block = if seq == 14 {
-            pl.build_evidence_block(pl.active_chain_head_idx, 0)
+            pl.build_evidence_block(pl.active_chain_head_idx)
                 .expect("complete")
         } else {
             let template = tx_block(seq, prev_hash, 0, votes_to(seq, 0, 1, 500 + seq as u64));
@@ -441,7 +441,7 @@ fn the_ring_survives_a_re_entry() {
     assert!(support_for(&mut l, &x).is_some());
     let lost = slot(&l, &x);
     l.delete_subtree_with_followup(lost);
-    let _ = l.reenter_collecting(0);
+    let _ = l.reenter_collecting();
     assert!(l.is_ready(), "the re-entry reached Ready again");
     assert_eq!(head_of(&l).0, 5, "on a lower head");
     assert_eq!(l.non_conflict.floor(), 5);
@@ -1252,7 +1252,7 @@ fn only_accepted_supports_are_cached_and_the_cache_survives_a_re_entry() {
     assert_eq!(intake(&mut r, &accepted), ReceiveSupportOutcome::Accepted);
     let x_idx = slot(&r, &x);
     r.delete_subtree_with_followup(x_idx);
-    let _ = r.reenter_collecting(0);
+    let _ = r.reenter_collecting();
     assert_eq!(
         intake(&mut r, &accepted),
         ReceiveSupportOutcome::Rejected,

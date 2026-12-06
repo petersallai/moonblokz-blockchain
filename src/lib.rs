@@ -34,7 +34,6 @@ pub(crate) mod blocks;
 pub(crate) mod branch_value;
 pub(crate) mod chain_heads;
 pub(crate) mod creator;
-pub(crate) mod emit_scratch;
 pub(crate) mod intake;
 pub(crate) mod lifecycle;
 pub(crate) mod node_info;
@@ -47,10 +46,10 @@ pub(crate) mod staged_validation;
 pub(crate) mod uninit;
 
 pub use api::{
-    BalanceQueryError, BlockQueryError, Blockchain, CallResult, GenesisBlocks, GenesisRejectReason,
-    InitOutcome, LifecyclePhase, LocalTransactionOutcome, NextCall, ParentRecoveryRequest,
-    ReceiveBlockOutcome, ReceiveSupportOutcome, ReceiveTransactionOutcome, RejectReason,
-    TickOutcome, TransactionState, TxStateQueryError,
+    BalanceQueryError, BlockQueryError, Blockchain, CallResult, CreatedBlock, GenesisBlocks,
+    GenesisRejectReason, InitOutcome, LifecyclePhase, LocalTransactionOutcome, NextCall,
+    ParentRecoveryRequest, ReceiveBlockOutcome, ReceiveSupportOutcome, ReceiveTransactionOutcome,
+    RejectReason, TickOutcome, TransactionState, TxStateQueryError,
 };
 pub use approval::{SupportMessage, SupportView};
 

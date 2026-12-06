@@ -831,7 +831,7 @@ fn a_reentry_clears_the_mempool() {
     let (mut bc, _) = faulty_utxo_genesis();
     let t = zero_transfer(3, TEST_TRANSFER_FEE);
     assert_eq!(submit(&mut bc, t.as_bytes()), O::AcceptedToMempool);
-    let _ = bc.reenter_collecting(0);
+    let _ = bc.reenter_collecting();
     assert!(bc.is_ready(), "the spine returned to Ready");
     assert_eq!(bc.mempool.entry_count(), 0);
     assert_eq!(bc.mempool.byte_usage(), 0);
@@ -882,7 +882,7 @@ fn the_drive_is_deterministic() {
             assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
         }
         let after_restore = (pool_snapshot(&bc), fees_of(&bc), bc.mempool.byte_usage());
-        let _ = bc.reenter_collecting(0);
+        let _ = bc.reenter_collecting();
         (after_restore, bc.mempool.entry_count())
     };
     assert_eq!(restore(), restore());
@@ -1138,7 +1138,7 @@ fn one_pass_per_call() {
     assert_eq!(counted(&FR15_PASSES) - before, 1, "the flag was consumed");
 
     bc.reevaluation_due = true;
-    let _ = bc.reenter_collecting(0);
+    let _ = bc.reenter_collecting();
     assert!(!bc.reevaluation_due, "a re-entry has nothing to re-judge");
 }
 

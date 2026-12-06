@@ -66,13 +66,12 @@ impl<
     /// entry is inserted with that `parent_ref` (or `NONE_REF` when unresolved).
     /// After insertion the chain_heads mutation events (i) new-block admission
     /// and (ii) tail-pointing parent admission run, tracking the tip and
-    /// scheduling parent-recovery for a missing ancestor. `now` stamps the head
-    /// arrival timestamp (FR18) and drives the bootstrap `last_request_timestamp`.
+    /// scheduling parent-recovery for a missing ancestor (a new Stored head's
+    /// `last_request_timestamp` is `0`, so the next tick requests at once).
     pub(crate) fn tier1_admit(
         &mut self,
         block: &BlockView,
         hash: &[u8; 32],
-        now: u64,
     ) -> Result<u32, AdmitError> {
         // Single-genesis guard (Story 5.1, deferred from the Story-4.4 review).
         // There is structurally exactly one genesis anchor. A distinct `sequence
@@ -91,17 +90,7 @@ impl<
             return Err(AdmitError::Rejected(Tier1Failure::DuplicateGenesis));
         }
 
-        // FR9: enforceable, not merely declared — a tentative must not reject.
-        let block_size_limit = self.enforceable_block_size_limit();
-        tier1_gate(
-            block,
-            &self.node_zero_public_key,
-            block_size_limit,
-            self.enforceable_max_utxo_outputs(),
-            self.enforceable_active_chain_length(),
-            &self.crypto,
-        )
-        .map_err(AdmitError::Rejected)?;
+        self.tier1_gate_enforceable(block)?;
 
         // DEC-270 (Story 6.10): the first block #0 — `tier1_gate` has pinned its
         // FR54 shape, so its creator is node #0 — must carry the trust anchor's
@@ -189,6 +178,60 @@ impl<
             }
         }
 
+        self.admit_resolved(block, hash, parent, prev_hash, signature_verified)
+    }
+
+    /// The Tier 1 gate under the enforceable limits (FR9: a tentative
+    /// configuration must not reject).
+    fn tier1_gate_enforceable(&self, block: &BlockView) -> Result<(), AdmitError> {
+        tier1_gate(
+            block,
+            &self.node_zero_public_key,
+            self.enforceable_block_size_limit(),
+            self.enforceable_max_utxo_outputs(),
+            self.enforceable_active_chain_length(),
+            &self.crypto,
+        )
+        .map_err(AdmitError::Rejected)
+    }
+
+    /// Story 8.3 D4 (DEC-446): admits the block this node has just built on
+    /// the active head through the core every inbound block takes — Tier 1,
+    /// then [`Self::admit_resolved`] (the slot, the entry, the head-extension
+    /// step, the write, the commit, promotion, `chain_heads`). Only in Ready,
+    /// with the block's parent the active head. It skips what an inbound
+    /// block needs and an own block does not: FR11's duplicate lookup (the
+    /// block is new), the creator-signature verification (the creation root
+    /// requires the local node's registered key to be its signing key, so
+    /// the signature it just made is the one peers verify), the run rules (a
+    /// head extension's step judges them) — and, at the root, support and
+    /// FR13. `Ok(idx)` with the block promoted when `idx` is the active head
+    /// afterwards; otherwise it stays Stored (`Extension::Local`).
+    pub(super) fn admit_created(
+        &mut self,
+        block: &BlockView,
+        hash: &[u8; 32],
+    ) -> Result<u32, AdmitError> {
+        self.tier1_gate_enforceable(block)?;
+        let prev_hash: [u8; 32] = block.previous_hash().try_into().unwrap_or([0; 32]);
+        let head = self.active_chain_head_idx;
+        self.admit_resolved(block, hash, Some(head), prev_hash, true)
+    }
+
+    /// The shared admission core (NFR5, DEC-019, DEC-446) of a block that
+    /// passed its pre-checks, with its parent resolved: the slot, the FR8
+    /// tentative load, the entry, the Ready head-extension step or a side
+    /// block's Tier 2, the durable write, the commit, `chain_heads` and
+    /// promotion. `signature_verified` marks the entry, so the per-block step
+    /// does not verify the creator signature again.
+    fn admit_resolved(
+        &mut self,
+        block: &BlockView,
+        hash: &[u8; 32],
+        parent: Option<u32>,
+        prev_hash: [u8; 32],
+        signature_verified: bool,
+    ) -> Result<u32, AdmitError> {
         // Peek the slot; the entry and the durable write both land there
         // (`persist` reconstructs the owned `Block` the storage seam takes).
         let idx = self.blocks.next_free_index().ok_or(AdmitError::TableFull)?;
@@ -389,14 +432,8 @@ impl<
 
         // FR19 chain_heads mutation events (i) + (ii).
         let active_head = self.active_chain_head_idx;
-        self.chain_heads.on_block_admitted(
-            &mut self.blocks,
-            idx,
-            parent,
-            prev_hash,
-            now,
-            active_head,
-        );
+        self.chain_heads
+            .on_block_admitted(&mut self.blocks, idx, parent, prev_hash, active_head);
 
         if let Some(advance) = promote {
             self.promote_head_extension(
@@ -475,11 +512,12 @@ impl<
             );
         }
 
+        let before = self.head_mark();
         let window = self.active_snake_chain_window().ok();
         // Read before the Collecting branch below, which can reach Ready
         // inside this same call (AC4).
         let was_ready = self.lifecycle_phase == LifecyclePhase::Ready;
-        let (mut outcome, admitted) = classify_block(self, &block, window, now);
+        let (mut outcome, admitted) = classify_block(self, &block, window);
         // Story 6.4 AC3: the admitted block's key, so the support evaluation at
         // the end re-finds it — the drive or a switch may have deleted it.
         let admitted_key = admitted
@@ -532,14 +570,14 @@ impl<
         // `chain_heads` and the active chain under them.
         if outcome == ReceiveBlockOutcome::AcceptedSilently && self.is_ready() && !self.reentry_due
         {
-            self.compare_and_switch([admitted, driver_best], now);
+            self.compare_and_switch([admitted, driver_best]);
         }
         // Story 6.7 AC8: an evidence check whose vote projection could not
         // restore the engine (a transient read fault) left it unusable; the
         // re-entry runs here, at the root, after the step and any switch.
         if self.reentry_due {
             self.reentry_due = false;
-            self.reenter_after_failed_restore(now);
+            self.reenter_after_failed_restore();
         }
         // Story 7.5 D1 (DEC-371): FR15 once per call, at the root, when FR32
         // step (3) ran in it — after every extension, switch and restore, on
@@ -567,6 +605,6 @@ impl<
         {
             outcome = ReceiveBlockOutcome::AcceptedAndSendReDisseminatedTx(hash);
         }
-        (outcome, self.next_parent_recovery_call())
+        (outcome, self.settle_call(before, now, Creation::Open))
     }
 }

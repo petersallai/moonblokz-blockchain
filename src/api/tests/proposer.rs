@@ -73,7 +73,7 @@ fn plant_on_chain<S: StorageTrait>(bc: &mut Chain16<S>, block: &Block, stored: b
 fn node_four_evidence() -> Block {
     let (_, mut l, _, d, d_idx) = proposer_chain(4);
     accumulate(&mut l, &d, d_idx, 2);
-    l.build_evidence_block(d_idx, 0).expect("evidence")
+    l.build_evidence_block(d_idx).expect("evidence")
 }
 
 /// AC9 test 1 — the subgroup at open equals the hand recomputation, in
@@ -199,7 +199,7 @@ fn open_refuses_past_the_horizon() {
         prev = next;
     }
     let evidence = l
-        .build_evidence_block(l.active_chain_head_idx, 0)
+        .build_evidence_block(l.active_chain_head_idx)
         .expect("complete");
     // Head 13: `p + H = 14 > 13`, the last head that opens.
     assert_eq!(head_of(&l).0, 13);
@@ -224,7 +224,7 @@ fn open_refuses_past_the_horizon() {
 fn a_second_open_replaces_the_first() {
     let (mut g, mut l, _, d, d_idx) = proposer_chain(5);
     accumulate(&mut l, &d, d_idx, 2);
-    let evidence = l.build_evidence_block(d_idx, 0).expect("complete");
+    let evidence = l.build_evidence_block(d_idx).expect("complete");
     assert_eq!(evidence.view().sequence(), 7);
     assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
     for node in [&mut g, &mut l] {
@@ -393,7 +393,7 @@ fn a_dead_accumulator_is_cleared() {
 
     let (_, mut l, _, _, d_idx) = proposer_chain(5);
     assert!(l.open_approval(d_idx));
-    l.reenter_collecting(0);
+    l.reenter_collecting();
     assert!(l.approval.deviation().is_none(), "re-entry to collecting");
 }
 
@@ -476,7 +476,7 @@ fn an_unverified_u_block_does_not_stop_the_accumulator() {
 fn the_own_evidence_releases_the_accumulator() {
     let (_, mut l, _, d, d_idx) = proposer_chain(5);
     accumulate(&mut l, &d, d_idx, 2);
-    let e = l.build_evidence_block(d_idx, 0).expect("evidence");
+    let e = l.build_evidence_block(d_idx).expect("evidence");
     assert!(l.approval_live(), "building releases nothing");
     assert_eq!(receive(&mut l, &e), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&l), (7, e.view().hash()));
@@ -598,7 +598,7 @@ fn the_evidence_block_carries_the_approval() {
         );
     }
     let before = engine_votes(&l);
-    let e = l.build_evidence_block(d_idx, 0).expect("evidence");
+    let e = l.build_evidence_block(d_idx).expect("evidence");
     assert_eq!(engine_votes(&l), before, "the engine is byte-identical");
 
     // (a) framing, (c) the header.
@@ -711,7 +711,7 @@ fn the_late_list_is_truncated_to_the_room() {
     let (_, mut l, _, d, d_idx) = proposer_chain(2);
     accumulate(&mut l, &d, d_idx, 2);
     let u = d.view().first_voted_node();
-    let full = l.build_evidence_block(d_idx, 0).expect("untruncated");
+    let full = l.build_evidence_block(d_idx).expect("untruncated");
     assert_eq!(
         evidence_of(&full, 2).late.len(),
         3,
@@ -722,7 +722,7 @@ fn the_late_list_is_truncated_to_the_room() {
     let fixed = moonblokz_chain_types::approval_fixed_size(3, 2);
     let with_room = |l: &mut SupportChain, room: usize| {
         crate::approval::test_seams::PAYLOAD_ROOM.with(|cell| cell.set(room));
-        let e = l.build_evidence_block(d_idx, 0);
+        let e = l.build_evidence_block(d_idx);
         crate::approval::test_seams::PAYLOAD_ROOM.with(|cell| cell.set(usize::MAX));
         e
     };
@@ -753,7 +753,7 @@ fn the_sibling_case_builds_the_direct_case_block() {
     let (_, mut direct, _, d, direct_idx) = proposer_chain(2);
     accumulate(&mut direct, &d, direct_idx, 1);
     assert!(
-        direct.build_evidence_block(direct_idx, 0).is_none(),
+        direct.build_evidence_block(direct_idx).is_none(),
         "below r_eff"
     );
     let member = direct.approval.members()[1];
@@ -761,13 +761,13 @@ fn the_sibling_case_builds_the_direct_case_block() {
         intake(&mut direct, &support_by(member, 2, 6, d.view().hash())),
         ReceiveSupportOutcome::Accepted
     );
-    let expected = direct.build_evidence_block(direct_idx, 0).expect("direct");
+    let expected = direct.build_evidence_block(direct_idx).expect("direct");
 
     let (mut g, mut l, _, sibling_d, d_idx, _) = sibling_proposer();
     assert_eq!(sibling_d.view().hash(), d.view().hash());
     accumulate(&mut l, &sibling_d, d_idx, 2);
     let before = engine_votes(&l);
-    let e = l.build_evidence_block(d_idx, 0).expect("sibling");
+    let e = l.build_evidence_block(d_idx).expect("sibling");
     assert_eq!(engine_votes(&l), before, "the engine stays at y");
     assert_ne!(
         engine_votes(&l),
@@ -895,7 +895,7 @@ fn a_run_ends_by_the_bound_complete_or_not() {
         assert_eq!(head_of(&l).0, 13);
         assert!(l.approval_live(), "still inside the bound");
         let tip = l.active_chain_head_idx;
-        let evidence = l.build_evidence_block(tip, 0);
+        let evidence = l.build_evidence_block(tip);
         assert_eq!(evidence.is_some(), complete);
         if let Some(e) = evidence {
             assert_eq!(e.view().sequence(), 14, "p + H");
@@ -935,7 +935,7 @@ fn an_evidence_over_an_obligated_drop_is_refused() {
         ApprovalStep::Replay,
         "the replay comes first"
     );
-    let e = l.build_evidence_block(d_idx, 0).expect("built regardless");
+    let e = l.build_evidence_block(d_idx).expect("built regardless");
     assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(
         receive(&mut g, &e),
@@ -971,7 +971,7 @@ fn the_rewind_restores_or_reenters_collecting() {
     let before = engine_votes(&l);
     l.storage.failing_slot = d_idx;
     l.storage.reads_left.set(1);
-    assert!(l.build_evidence_block(tip, 0).is_none());
+    assert!(l.build_evidence_block(tip).is_none());
     assert_eq!(engine_votes(&l), before);
     assert_eq!(
         l.storage.attempts.get(),
@@ -983,7 +983,7 @@ fn the_rewind_restores_or_reenters_collecting() {
     l.storage.failing_slot = NONE_REF;
     let before = engine_votes(&l);
     assert!(
-        l.build_evidence_block(tip, 0).is_some(),
+        l.build_evidence_block(tip).is_some(),
         "the fault was transient"
     );
     assert_eq!(engine_votes(&l), before);
@@ -992,14 +992,14 @@ fn the_rewind_restores_or_reenters_collecting() {
     let (mut l, _, tip) = failing_proposer();
     l.storage.failing_slot = tip;
     l.storage.reads_left.set(1);
-    assert!(l.build_evidence_block(tip, 0).is_none());
+    assert!(l.build_evidence_block(tip).is_none());
     assert!(!l.is_ready(), "re-entered collecting");
     assert!(l.approval.deviation().is_none());
 
     // A tip that is not the head in the direct case: refused up front.
     let (mut l, d_idx, _) = failing_proposer();
     let (before, reads) = (engine_votes(&l), l.storage.reads.get());
-    assert!(l.build_evidence_block(d_idx, 0).is_none());
+    assert!(l.build_evidence_block(d_idx).is_none());
     assert_eq!(engine_votes(&l), before);
     assert_eq!(
         l.storage.reads.get() - reads,
@@ -1025,7 +1025,7 @@ fn a_failed_sibling_application_restores_the_engine() {
     l.storage.failing_slot = d_idx;
     // `d`'s read before the application: the builder's header read.
     l.storage.reads_left.set(1);
-    assert!(l.build_evidence_block(d_idx, 0).is_none());
+    assert!(l.build_evidence_block(d_idx).is_none());
     assert_eq!(engine_votes(&l), before);
     assert!(l.is_ready());
     assert_eq!(
@@ -1061,7 +1061,7 @@ fn the_evidence_is_replay_deterministic() {
             l.approval_step(6, Ok(TailObligation::None), 10, 20),
             l.approval_step(6, Err(TailUnreadable), 10, 20),
         ];
-        let e = l.build_evidence_block(d_idx, 30).expect("evidence");
+        let e = l.build_evidence_block(d_idx).expect("evidence");
         (e.serialized_bytes().to_vec(), steps)
     }
     assert_eq!(run(), run());
@@ -1174,7 +1174,7 @@ fn a_sibling_branch_with_a_wrong_vote_header_is_not_applied() {
     let d_idx = l.blocks.find(6, &d.view().hash()).expect("d");
     accumulate(&mut l, &d, d_idx, 2);
     let before = engine_votes(&l);
-    assert!(l.build_evidence_block(d_idx, 0).is_none());
+    assert!(l.build_evidence_block(d_idx).is_none());
     assert_eq!(engine_votes(&l), before);
     assert!(l.is_ready());
 }
@@ -1216,7 +1216,7 @@ fn evidence_naming_seven() -> Block {
     assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
     let d_idx = l.blocks.find(7, &d.view().hash()).expect("d");
     accumulate(&mut l, &d, d_idx, 3); // `r_eff = 3` of `m = 4`
-    l.build_evidence_block(d_idx, 0).expect("evidence")
+    l.build_evidence_block(d_idx).expect("evidence")
 }
 
 /// ADR-015 with a `required_support`: the `m` smallest node values.
@@ -1294,7 +1294,7 @@ fn the_subgroup_keeps_the_m_smallest_node_values() {
         ReceiveSupportOutcome::Accepted
     );
     let e = l
-        .build_evidence_block(d_idx, 0)
+        .build_evidence_block(d_idx)
         .expect("one signer completes it");
     let ev = evidence_of(&e, 1);
     assert_eq!((ev.m, ev.bitmap.as_slice()), (1, &[0b1][..]));
@@ -1400,15 +1400,15 @@ fn the_builder_refuses_a_resolved_or_off_branch_tip() {
     accumulate(&mut l, &d, d_idx, 2);
     let u = u_block(&blocks, &[&d]);
     assert_eq!(receive(&mut l, &u), ReceiveBlockOutcome::AcceptedSilently);
-    assert!(l.build_evidence_block(d_idx, 0).is_none(), "resolved at p");
+    assert!(l.build_evidence_block(d_idx).is_none(), "resolved at p");
 
     let (_, mut l, _, d, d_idx, y) = sibling_proposer();
     accumulate(&mut l, &d, d_idx, 2);
     let y_idx = l.blocks.find(6, &y.view().hash()).expect("y");
     let parent = l.blocks.get(d_idx).expect("d").parent_ref();
-    assert!(l.build_evidence_block(y_idx, 0).is_none(), "y's branch");
-    assert!(l.build_evidence_block(parent, 0).is_none(), "below p");
-    assert!(l.build_evidence_block(d_idx, 0).is_some(), "the control");
+    assert!(l.build_evidence_block(y_idx).is_none(), "y's branch");
+    assert!(l.build_evidence_block(parent).is_none(), "below p");
+    assert!(l.build_evidence_block(d_idx).is_some(), "the control");
 
     let (mut g, mut l, _, d, d_idx) = proposer_chain(5);
     accumulate(&mut l, &d, d_idx, 2);
@@ -1426,7 +1426,7 @@ fn the_builder_refuses_a_resolved_or_off_branch_tip() {
     let head = l.active_chain_head_idx;
     assert_eq!(head, d_idx, "the head stays d");
     assert!(
-        l.build_evidence_block(head, 0).is_some(),
+        l.build_evidence_block(head).is_some(),
         "the proposer's own branch"
     );
     assert_eq!(engine_votes(&l), before);
@@ -1465,7 +1465,7 @@ fn long_sibling<S: StorageTrait>(storage: S) -> (Chain16<S>, Block, u32, u32) {
 fn a_longer_sibling_branch_builds_and_restores() {
     let (mut l, d7, _, d7_idx) = long_sibling(local_storage(2));
     let before = engine_votes(&l);
-    let e = l.build_evidence_block(d7_idx, 0).expect("evidence on d7");
+    let e = l.build_evidence_block(d7_idx).expect("evidence on d7");
     assert_eq!(engine_votes(&l), before);
     let (_, mut direct, _, d, d_idx) = proposer_chain(2);
     assert_eq!(
@@ -1474,13 +1474,13 @@ fn a_longer_sibling_branch_builds_and_restores() {
     );
     accumulate(&mut direct, &d, d_idx, 2);
     let tip = direct.active_chain_head_idx;
-    let expected = direct.build_evidence_block(tip, 0).expect("direct");
+    let expected = direct.build_evidence_block(tip).expect("direct");
     assert_eq!(e.serialized_bytes(), expected.serialized_bytes());
 
     let (mut l, _, _, d7_idx) = long_sibling(failing_storage(2));
     let before = engine_votes(&l);
     l.storage.failing_slot = d7_idx;
-    assert!(l.build_evidence_block(d7_idx, 0).is_none());
+    assert!(l.build_evidence_block(d7_idx).is_none());
     assert_eq!(l.storage.attempts.get(), 1, "the application of d7");
     assert_eq!(engine_votes(&l), before);
     assert!(l.is_ready());
@@ -1488,7 +1488,7 @@ fn a_longer_sibling_branch_builds_and_restores() {
     let (mut l, _, _, d7_idx) = long_sibling(failing_storage(2));
     l.storage.failing_slot = d7_idx;
     l.storage.reads_left.set(1);
-    assert!(l.build_evidence_block(d7_idx, 0).is_none());
+    assert!(l.build_evidence_block(d7_idx).is_none());
     // The second read (the undo) fails; the re-entry reads it again, and
     // its spine may reach Ready again in the same call (DEC-205), so the
     // re-entry shows in the cleared accumulator.
@@ -1518,7 +1518,7 @@ fn a_missing_block_above_the_parent_refuses_up_front() {
     l.blocks.delete(d7_idx);
     let (before, reads) = (engine_votes(&l), l.storage.reads.get());
     let head = l.active_chain_head_idx;
-    assert!(l.build_evidence_block(head, 0).is_none());
+    assert!(l.build_evidence_block(head).is_none());
     assert_eq!(engine_votes(&l), before);
     assert_eq!(l.storage.reads.get() - reads, 1, "the header read only");
 }

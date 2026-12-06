@@ -1153,7 +1153,7 @@ fn evidence_fork() -> (SupportChain, [Block; 6], Block, Block, Block) {
     assert_eq!(g.vote_engine.top_creator(), Some(1));
     let n6 = normal_after(&g, &blocks[5], 1, 60);
     accumulate(&mut l, &d6, d_idx, 2);
-    let e7 = l.build_evidence_block(d_idx, 0).expect("the evidence");
+    let e7 = l.build_evidence_block(d_idx).expect("the evidence");
     assert!(v(&d6) < v(&n6), "the deviation is below the normal block");
     assert!(
         v(&d6) + block_value::<16>(&e7.view()) > v(&n6),

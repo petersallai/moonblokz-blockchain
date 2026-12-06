@@ -73,7 +73,9 @@ mod acquisition;
 mod admission;
 mod calls;
 mod chain_config;
+mod creation;
 use chain_config::{ChainInfoSnapshot, exposed_currency};
+use creation::{Creation, T_ACCEPT_UNSET};
 mod duplicate;
 mod evidence;
 mod fact;
@@ -92,10 +94,10 @@ mod window;
 
 use evidence::{deviation_sum, is_late, late_room, run_after, run_before, run_rules, slot_rule};
 pub use outcomes::{
-    BalanceQueryError, BlockQueryError, CallResult, GenesisBlocks, GenesisRejectReason,
-    InitOutcome, LocalTransactionOutcome, NextCall, ParentRecoveryRequest, ReceiveBlockOutcome,
-    ReceiveSupportOutcome, ReceiveTransactionOutcome, RejectReason, RestartRejectReason,
-    TickOutcome, TransactionState, TxStateQueryError,
+    BalanceQueryError, BlockQueryError, CallResult, CreatedBlock, GenesisBlocks,
+    GenesisRejectReason, InitOutcome, LocalTransactionOutcome, NextCall, ParentRecoveryRequest,
+    ReceiveBlockOutcome, ReceiveSupportOutcome, ReceiveTransactionOutcome, RejectReason,
+    RestartRejectReason, TickOutcome, TransactionState, TxStateQueryError,
 };
 use step::{VoteRun, currency_delta, fees_and_utxo_outputs, is_fr36_exempt, replay_reward};
 
@@ -702,6 +704,20 @@ pub struct Blockchain<
     // Story 8.4 folds this (and the tick deadline) into the full `SchedulerState`
     // (architecture §6.7).
     last_parent_request_emit_timestamp: u64,
+
+    // FR45 / DEC-444 (Story 8.3): the active head's local acceptance time —
+    // the `now` of the root call in which the head (slot and hash) last
+    // changed; `T_ACCEPT_UNSET` until a root with a clock has seen the head
+    // (genesis takes none). The origin of trigger (b), `t_accept + ID 1`
+    // (Story 8.4 measures pacing and 8.5 the grace schedule from it). 8 B.
+    t_accept: u64,
+    // DEC-448 (Story 8.3): the essential-state obligation the next block on
+    // the active head owes, exact (one read only for a `Utxo`-class drop).
+    // It depends on the head alone, so it is computed where `t_accept` is
+    // recorded; `None` outside Ready or when it could not be computed — then
+    // nothing is created and the next state-changing call computes it again.
+    // 1 B (`TailObligation`'s niche).
+    next_obligation: Option<TailObligation>,
 
     // FR19/§6.4: the active-chain head as a block-table index (`NONE_REF` = no
     // active head yet). Genesis admission (Story 4.4 event (i)) sets it; the

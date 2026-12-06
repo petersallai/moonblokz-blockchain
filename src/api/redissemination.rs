@@ -13,6 +13,7 @@
 //! every mempool transaction.
 
 use super::duplicate::inclusion_floor;
+use super::evidence::{is_clean_slot, is_clean_transaction};
 use super::step::transaction_fee;
 use super::*;
 use ReceiveTransactionOutcome as O;
@@ -27,7 +28,7 @@ fn is_carry_forward(tx: &TransactionView<'_>) -> bool {
 
 /// The UTXO outputs `tx` creates (the FR6 / FR45 per-block cap counts them,
 /// DEC-360).
-fn utxo_outputs(tx: &TransactionView<'_>) -> usize {
+pub(super) fn utxo_outputs(tx: &TransactionView<'_>) -> usize {
     tx.as_complex().map_or(0, |cx| {
         cx.outputs()
             .filter(|output| output.as_utxo().is_some())
@@ -56,13 +57,16 @@ pub(super) struct Bound<'a> {
     has_registration: bool,
     has_complex: bool,
     sequence: u32,
+    /// The block sits at a DEC-265 clean slot (FR13 (f)).
+    clean_slot: bool,
 }
 
 impl<'a> Bound<'a> {
     /// The bound of `block`, or `None` when it cannot trigger FR13: not a
     /// transaction block, or one without an ordinary transaction (a block of
-    /// carry-forwards only is replay content).
-    pub(super) fn of(block: &BlockView<'a>) -> Option<Self> {
+    /// carry-forwards only is replay content). `h` is the verification
+    /// horizon the clean slots are counted by.
+    pub(super) fn of(block: &BlockView<'a>, h: Option<u32>) -> Option<Self> {
         let txs = block.transactions()?;
         let mut cheapest: Option<(u64, usize)> = None;
         let (mut payload, mut carry_forwards, mut fixed_outputs) = (0usize, 0usize, 0usize);
@@ -91,6 +95,7 @@ impl<'a> Bound<'a> {
             has_registration,
             has_complex,
             sequence: block.sequence(),
+            clean_slot: is_clean_slot(block.sequence(), h),
         })
     }
 
@@ -108,7 +113,9 @@ impl<'a> Bound<'a> {
     ///    beside a complex transaction);
     /// 5. its turn under the per-block UTXO-output cap: the carry-forwards'
     ///    outputs, those of the transactions ahead of it (as in 2) and its own
-    ///    stay within `max_outputs`.
+    ///    stay within `max_outputs`;
+    /// 6. at a clean slot, it is clean (FR13 (f), DEC-265: the creator's FR45
+    ///    condition (3) skipped it otherwise).
     ///
     /// Whether it is still valid on the post-state is the caller's check
     /// (DEC-379). Pure: [`moonblokz_mempool::Mempool::choose_eligible`] calls
@@ -130,6 +137,9 @@ impl<'a> Bound<'a> {
         if (candidate.as_registration().is_some() && self.has_complex)
             || (candidate.as_complex().is_some() && self.has_registration)
         {
+            return false;
+        }
+        if self.clean_slot && !is_clean_transaction(candidate) {
             return false;
         }
         let (mut ahead, mut ahead_outputs) = (0usize, 0usize);
@@ -192,7 +202,7 @@ impl<
     /// The block's view is the caller's: no read (DEC-136).
     #[inline(never)]
     pub(super) fn choose_redissemination(&mut self, block: &BlockView<'_>) -> Option<[u8; 32]> {
-        let bound = Bound::of(block)?;
+        let bound = Bound::of(block, self.verification_horizon())?;
         let idx = self.blocks.find(block.sequence(), &block.hash())?;
         if !self.blocks.get(idx)?.is_on_active_chain() {
             return None;

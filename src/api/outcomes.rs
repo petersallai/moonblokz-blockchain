@@ -82,9 +82,9 @@ pub enum GenesisRejectReason {
 /// `process_genesis`'s `Result`, so there is no `Rejected` variant here — this
 /// is a plain product of the two success blocks, not a single-outcome enum.
 ///
-/// Walking-skeleton (Story 1.4) scope: **owned** [`Block`] values. The
-/// architectural `BlockView<'a>` borrow form arrives once `EmitScratch` exists
-/// (Story 4.3 / 8.3 per architecture §6.2).
+/// **Owned** [`Block`] values: genesis runs once, before any other call, so the
+/// two blocks cost no standing buffer (no blockchain-owned emit buffer exists,
+/// DEC-447).
 pub struct GenesisBlocks {
     pub block_zero: Block,
     pub block_one: Block,
@@ -244,12 +244,11 @@ pub enum TxStateQueryError {
 /// Epic 4 realizes the three terminal variants; Story 6.4 adds
 /// [`Self::AcceptedAndSendSupport`], which carries an **owned**
 /// [`SupportMessage`] (D4), and Story 7.5 [`Self::AcceptedAndSendReDisseminatedTx`],
-/// which carries a transaction hash (DEC-316), so the enum still has no
-/// lifetime. The remaining `AcceptedAndSend*` addendum variant of architecture
-/// §3.2, `AcceptedAndSendBlock(BlockView<'_>)`, is added with its payload type
-/// by Epic 8; that borrowing variant introduces the `<'a>` lifetime when it
-/// lands. One component per call (FR10): when support is due, the FR13
-/// addendum is dropped, not deferred (DEC-378).
+/// which carries a transaction hash (DEC-316), so the enum has no lifetime. A
+/// created block is never an intake outcome: it is
+/// [`TickOutcome::SendCreatedBlock`] (DEC-406, DEC-447). One component per
+/// call (FR10): when support is due, the FR13 addendum is dropped, not
+/// deferred (DEC-378).
 ///
 /// **FR19 parent recovery is emitted from the tick, not here.** The architecture
 /// §3.2 sketch also lists `AcceptedAndSendParentRecoveryRequest`, and Story 4.3
@@ -365,11 +364,12 @@ impl ParentRecoveryRequest {
     }
 }
 
-/// Single-outcome result of [`Blockchain::on_tick`] (AR4). Epic 4 realizes the
-/// FR19/FR46 parent-recovery slice of the scheduler; Story 8.4 extends this enum
-/// with the block-creation (FR45), grace-period (FR47), and mempool-replenishment
-/// (FR43) tick effects, folding the module-scope `last_parent_request_emit_timestamp`
-/// and the tick deadline into the full `SchedulerState` (architecture §6.7).
+/// Single-outcome result of [`Blockchain::on_tick`] (AR4): the FR19/FR46
+/// parent-recovery request (Epic 4) and the FR45 created block (Story 8.3).
+/// Story 8.4 adds the remaining tick effects and their one-per-call
+/// precedence (DEC-409), folding the module-scope
+/// `last_parent_request_emit_timestamp` and the creation instant into the full
+/// `SchedulerState` (architecture §6.7).
 #[cfg_attr(test, derive(Debug))]
 #[derive(PartialEq, Eq)]
 pub enum TickOutcome {
@@ -377,4 +377,18 @@ pub enum TickOutcome {
     Idle,
     /// FR19 — emit a single parent-recovery request for the selected Stored head.
     SendParentRecoveryRequest(ParentRecoveryRequest),
+    /// FR45 — broadcast the block this node just created, admitted and made
+    /// its active head. Read it through [`Blockchain::created_block`]; every
+    /// created block kind uses this variant (DEC-447).
+    SendCreatedBlock(CreatedBlock),
+}
+
+/// A reference to a block this node created and stored (DEC-447): its
+/// block-table slot and its hash, so a slot reused since then is never read
+/// as the created block ([`Blockchain::created_block`] answers `None`).
+#[cfg_attr(test, derive(Debug))]
+#[derive(PartialEq, Eq)]
+pub struct CreatedBlock {
+    pub(super) idx: u32,
+    pub(super) hash: [u8; 32],
 }

@@ -243,8 +243,13 @@ pub(super) fn w6_storage() -> W6Storage {
 }
 
 /// A [`W6Chain`] durably locked on its configuration (`W = 6`, `H = 3`),
-/// Collecting.
+/// Collecting, as local node #5 (holding node #0's key: it never creates).
 pub(super) fn new_w6_chain() -> W6Chain {
+    new_w6_chain_as(5)
+}
+
+/// [`new_w6_chain`] as the local node `local` (node #0's key either way).
+pub(super) fn new_w6_chain_as(local: u32) -> W6Chain {
     let (crypto, _, _) = test_backends();
     let storage = w6_storage();
     // This harness's own capacities, not `TestChain`'s: its window is 6.
@@ -260,7 +265,7 @@ pub(super) fn new_w6_chain() -> W6Chain {
         crypto,
         storage,
         chain_config,
-        5,
+        local,
         node_zero,
         crate::test_seed(0),
     );
@@ -578,7 +583,7 @@ pub(super) fn admit_anchor_on(
 ) -> [u8; 32] {
     let cfg = chain_config_block_mined(seq, prev, builder, mined);
     let hash = cfg.view().hash();
-    bc.tier1_admit(&cfg.view(), &hash, 0)
+    bc.tier1_admit(&cfg.view(), &hash)
         .expect("chain-config anchor admitted");
     hash
 }
@@ -598,7 +603,7 @@ pub(super) fn uncapped_fee_config_builder() -> ChainConfigPayloadBuilder {
 pub(super) fn admit_chain_config_anchor(bc: &mut TestChain, seq: u32, prev: [u8; 32]) -> [u8; 32] {
     let cfg = chain_config_anchor_block(seq, prev);
     let hash = cfg.view().hash();
-    bc.tier1_admit(&cfg.view(), &hash, 0)
+    bc.tier1_admit(&cfg.view(), &hash)
         .expect("chain-config anchor admitted");
     hash
 }
@@ -917,7 +922,7 @@ pub(super) fn sign_inputs(cx: &mut moonblokz_chain_types::ComplexTransaction, si
 }
 
 pub(super) fn admit(bc: &mut TestChain, block: &Block) -> u32 {
-    bc.tier1_admit(&block.view(), &block.view().hash(), 0)
+    bc.tier1_admit(&block.view(), &block.view().hash())
         .expect("block admitted")
 }
 
@@ -1278,14 +1283,15 @@ pub(super) fn step_reason<S: StorageTrait>(
     reason
 }
 
-/// A backend that can fail reads of one slot and every block write.
-pub(super) struct FaultyStorage {
-    inner: MemoryBackend<{ 8 * MAX_BLOCK_SIZE + 8000 }>,
+/// A backend that can fail reads of one slot and every block write, over
+/// the test backend `B` (the eight-slot one by default).
+pub(super) struct FaultyStorage<B: StorageTrait = MemoryBackend<{ 8 * MAX_BLOCK_SIZE + 8000 }>> {
+    pub(super) inner: B,
     pub(super) failing_read_slot: u32,
     pub(super) fail_saves: bool,
 }
 
-impl StorageTrait for FaultyStorage {
+impl<B: StorageTrait> StorageTrait for FaultyStorage<B> {
     fn init(
         &mut self,
         private_key: [u8; PRIVATE_KEY_SIZE],
@@ -1696,7 +1702,7 @@ pub(super) fn status_of<S: StorageTrait>(bc: &Chain16<S>, block: &Block) -> Opti
 pub(super) fn valued_w6() -> (W6Chain, [Block; 6]) {
     let mut bc = new_w6_chain();
     for below in w6_below() {
-        bc.tier1_admit(&below.view(), &below.view().hash(), 0)
+        bc.tier1_admit(&below.view(), &below.view().hash())
             .expect("a block below the window admitted");
     }
     let anchor = revalue(
@@ -1714,7 +1720,7 @@ pub(super) fn valued_w6() -> (W6Chain, [Block; 6]) {
     });
     let [b101, b102, b103, b104, b105] = rest;
     for blk in [&anchor, &b101, &b102, &b103, &b104, &b105] {
-        bc.tier1_admit(&blk.view(), &blk.view().hash(), 0)
+        bc.tier1_admit(&blk.view(), &blk.view().hash())
             .expect("admitted");
     }
     bc.drive_dominant_chain_acquisition();
@@ -2006,7 +2012,7 @@ pub(super) fn local_node<S: StorageTrait>(local: u32, storage: S) -> Chain16<S> 
 }
 
 /// Room for the longer chains of these tests (16 slots).
-type SupportStorage = MemoryBackend<{ 16 * MAX_BLOCK_SIZE + 8000 }>;
+pub(super) type SupportStorage = MemoryBackend<{ 16 * MAX_BLOCK_SIZE + 8000 }>;
 
 pub(super) fn local_storage(local: u32) -> SupportStorage {
     let mut storage = SupportStorage::new();

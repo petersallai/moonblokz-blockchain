@@ -889,14 +889,14 @@ fn ready_has_no_trust_zone() {
 fn missing_block_repairs_the_index_and_deletes_nothing() {
     let mut bc = new_test_chain();
     let genesis = genesis_zero_block(1_000);
-    bc.tier1_admit(&genesis.view(), &genesis.view().hash(), 0)
+    bc.tier1_admit(&genesis.view(), &genesis.view().hash())
         .expect("genesis admitted");
     let b1 = transfer_block(1, genesis.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 0);
-    bc.tier1_admit(&b1.view(), &b1.view().hash(), 0)
+    bc.tier1_admit(&b1.view(), &b1.view().hash())
         .expect("b1 admitted");
     let b2 = transfer_block(2, b1.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 0);
     let bi2 = bc
-        .tier1_admit(&b2.view(), &b2.view().hash(), 0)
+        .tier1_admit(&b2.view(), &b2.view().hash())
         .expect("b2 admitted");
     // The defect: b2 names a slot that holds no block.
     let freed = bc.blocks.next_free_index().expect("free");
