@@ -117,14 +117,14 @@ pub(crate) enum SnakeChainWindowError {
 }
 
 /// Outcome of the internal FR9 Tier 1 admission entry point
-/// [`Blockchain::tier1_admit`]. Story 4.3's `receive_block` intake surface
+/// [`Blockchain::admit_inbound`]. Story 4.3's `receive_block` intake surface
 /// maps each variant to the single-outcome `ReceiveBlockOutcome`:
 /// `Rejected(Tier1Failure)` → `Rejected(RejectReason)`, success →
 /// `AcceptedSilently`. `TableFull` / `StorageSaveFailed` are capacity/IO
 /// failures, not FR16 exact evidence — mapped to `Rejected(Unstorable)`.
 /// There is no `AlreadyPresent`: FR11 de-duplication is owned by the intake
 /// dispatcher (`classify_block`) which classifies a known block as
-/// `DuplicateKnown` *before* calling `tier1_admit`, so admission never sees a
+/// `DuplicateKnown` *before* calling `admit_inbound`, so admission never sees a
 /// duplicate.
 #[cfg_attr(test, derive(Debug))]
 #[derive(PartialEq, Eq)]

@@ -54,7 +54,7 @@ impl<
     ///
     /// **The caller owns FR11 de-duplication.** `classify_block` runs the
     /// authoritative `(sequence, hash)` check and classifies a known block as
-    /// `DuplicateKnown` *before* calling `tier1_admit`, so admission never sees
+    /// `DuplicateKnown` *before* calling `admit_inbound`, so admission never sees
     /// a duplicate and never re-hashes or re-scans the tree for one — the
     /// dominant mesh-rebroadcast re-arrival is filtered off the crypto path by
     /// the dispatcher, not by a second guard here (no redundant self-defense;

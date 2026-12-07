@@ -206,7 +206,7 @@ impl<
         // A node that shut down before the durable lock held its configuration
         // only tentatively, and the tentative is not persisted. Nothing in the
         // rebuild path re-loads it, because the rebuild deliberately does not go
-        // through `tier1_admit`. Without this the restarted node would hold no
+        // through `tier1_admit_at`. Without this the restarted node would hold no
         // configuration at all, the FR2 gate would refuse, and it could not
         // converge until some *new* chain-config block happened to arrive —
         // while a fresh node fed the same blocks would adopt one immediately.
@@ -227,7 +227,7 @@ impl<
         // restart that restored the lock in step 2 never reaches them — and the
         // FR17 intake gate that would otherwise catch a post-lock mismatching
         // config block is bypassed too, because the rebuild does not go through
-        // `tier1_admit`. Without this, AC9's convergence argument is only half
+        // `tier1_admit_at`. Without this, AC9's convergence argument is only half
         // true: a mismatching config block or an FR9-oversized block that is
         // *off* the candidate chain is never re-condemned and occupies a slot in
         // the bounded table forever. On the candidate chain the FR3/FR6 pass plus
@@ -311,7 +311,7 @@ impl<
     /// nothing back to storage, because the bytes are already there.
     ///
     /// **No Tier-1 re-run.** Every byte in a slot got there through
-    /// `tier1_admit`, which persists only after the gate passes, so each block
+    /// `tier1_admit_at`, which persists only after the gate passes, so each block
     /// was already verified under exactly those rules. Re-verifying N Schnorr
     /// signatures at boot would buy nothing the FR6 pass does not redo for the
     /// candidate it actually adopts.
@@ -371,7 +371,7 @@ impl<
             let hash = view.hash();
             let sequence = view.sequence();
 
-            // The single-genesis rule, which lives in `tier1_admit` and is
+            // The single-genesis rule, which lives in `tier1_admit_at` and is
             // therefore bypassed by this path. Pass 1 de-duplicates on
             // `(sequence, hash)`, so two *distinct* sequence-0 blocks would both
             // insert and pass 3 would anoint whichever sat at the lower slot —

@@ -154,7 +154,7 @@ pub(crate) enum Tier1Failure {
     /// FR9 Tier 1 case (2) (Story 6.2 D6, DEC-157): in ready state, the block
     /// creator signature fails against a key that is the same on every branch
     /// that can connect (node #0, or a node seeded at or below `S_tail`).
-    /// Produced in `Blockchain::tier1_admit`, which holds the key state.
+    /// Produced in `Blockchain::tier1_admit_at`, which holds the key state.
     CreatorSignatureInvalid,
     /// FR6 no-self-vote: a transaction's `initializer` equals its `vote`
     /// (outside the permanent node-#0 and block-#0 exceptions).
@@ -194,7 +194,7 @@ pub(crate) enum Tier1Failure {
     ///
     /// Exact evidence of invalidity, so the block does not enter durable storage
     /// and no tentative configuration remains loaded (FR8). Produced in
-    /// `Blockchain::tier1_admit` rather than the state-free `tier1_gate`: only
+    /// `Blockchain::tier1_admit_at` rather than the state-free `tier1_gate`: only
     /// the configuration module parses content (FR56), and reaching it needs
     /// `&mut self` for the load.
     ///
@@ -211,9 +211,9 @@ pub(crate) enum Tier1Failure {
     /// distinct genesis is rejected as exact evidence (FR16) rather than admitted
     /// — admitting it would either reseat the anchor (the Story-4.4 defect) or
     /// create a perpetual-recovery `sequence == 0` Stored orphan. Produced in
-    /// `Blockchain::tier1_admit` (it needs `active_chain_head_idx`, so it cannot
+    /// `Blockchain::tier1_admit_at` (it needs `active_chain_head_idx`, so it cannot
     /// live in the state-free `tier1_gate`). Authenticity is the next check in
-    /// `tier1_admit`: the first block #0's creator signature against the trust
+    /// `tier1_admit_at`: the first block #0's creator signature against the trust
     /// anchor (DEC-270, Story 6.10).
     DuplicateGenesis,
     /// FR54 / DEC-269 (Story 6.10): a `sequence == 0` block that is not exactly
@@ -226,7 +226,7 @@ pub(crate) enum Tier1Failure {
     /// run below it (another creator, a non-override header, a misplaced
     /// evidence block, the run bound) or the FR48 clean slot once the
     /// configuration is locked (the slot rule also when the ancestry cannot be
-    /// read). Produced in `tier1_admit` from the block and its ancestry, before
+    /// read). Produced in `tier1_admit_at` from the block and its ancestry, before
     /// the write.
     DeviationRun,
 }
@@ -292,7 +292,7 @@ fn verify_possession_bytes<C: CryptoTrait>(
 /// admissible at `Stored`), or the first exact-evidence [`Tier1Failure`].
 ///
 /// Stateless over passed-in references — no argument is mutated.
-#[allow(dead_code)] // consumed by `Blockchain::tier1_admit` (api/admission.rs).
+#[allow(dead_code)] // consumed by `Blockchain::tier1_admit_at` (api/admission.rs).
 pub(crate) fn tier1_gate<C: CryptoTrait>(
     block: &BlockView,
     node_zero_public_key: &[u8; PUBLIC_KEY_SIZE],

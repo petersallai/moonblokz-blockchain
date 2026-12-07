@@ -8,7 +8,7 @@
 //! 1. the FR11 `(sequence, block_hash)` duplicate check (Story 4.1 index),
 //! 2. the FR60 out-of-snake-chain-window discard (ready state only),
 //! 3. the FR17 chain-config content-mismatch silent-discard (durable-locked),
-//! 4. the Story 4.2 Tier 1 admission gate ([`Blockchain::tier1_admit`]).
+//! 4. the Story 4.2 Tier 1 admission gate ([`Blockchain::admit_inbound`]).
 //!
 //! The dispatcher owns no state: it operates on the passed `&mut Blockchain`
 //! (to reach the block-tree, chain-config, and Tier 1 admission) plus the
