@@ -317,12 +317,14 @@ fn fr2_active_length_triggers_at_w() {
     );
 }
 
-/// AC3 — selection takes the highest tip sequence; a same-sequence tie is
-/// broken by the lowest tip hash (hash-only, in-memory). Built via
-/// `tier1_admit` (which does not run the FR2 hook), so the multi-head tree can
-/// be assembled before evaluating.
+/// AC3, DEC-464 — candidates of one tree compete by the FR21 order: branch
+/// value, then tip size, then the lowest tip hash. A tie in value and size
+/// goes to the lower hash, a longer branch worth more wins, and a heavier
+/// short branch beats a longer lighter one. Built via `tier1_admit` (which
+/// does not run the FR2 hook), so the multi-head tree can be assembled before
+/// evaluating.
 #[test]
-fn fr2_selection_highest_sequence_then_lowest_hash() {
+fn fr2_selection_in_one_tree_follows_the_fr21_order() {
     let mut bc = new_test_chain();
     let g = genesis_zero_block(1_007);
     bc.tier1_admit(&g.view(), &g.view().hash())
@@ -350,15 +352,91 @@ fn fr2_selection_highest_sequence_then_lowest_hash() {
         Some(lower),
         "same-sequence tie → lower tip hash wins"
     );
-    // Extend branch A to seq 3 → the higher sequence now outranks the tie.
-    let c = salted_linked_block(3, a_hash, 3);
+    // Extend branch A to seq 3 with a block worth 1 → A's branch now
+    // outvalues B's.
+    let c = revalue(&salted_linked_block(3, a_hash, 3), 1);
     let c_idx = bc
         .tier1_admit(&c.view(), &c.view().hash())
         .expect("C admitted");
     assert_eq!(
         bc.evaluate_stopping_condition(),
         Some(c_idx),
-        "highest tip sequence wins over the lower-sequence tie"
+        "the branch worth more wins"
+    );
+    // A seq-2 sibling worth 2 outvalues the longer branch worth 1.
+    let d = revalue(&salted_linked_block(2, gh, 5), 2);
+    let d_idx = bc
+        .tier1_admit(&d.view(), &d.view().hash())
+        .expect("D admitted");
+    assert_eq!(
+        bc.evaluate_stopping_condition(),
+        Some(d_idx),
+        "a heavier short branch beats a longer lighter one"
+    );
+}
+
+/// DEC-464 — a restart resumes on the heavier branch. The side branch
+/// forks at #103, inside the FR58 bound of the head #105, and is lighter
+/// but longer: its tip #106 lies `H` blocks above the fork. Picked by tip
+/// sequence, it would be adopted, and its Ready entry would reclaim the
+/// heavier branch, whose fork point then lies `H` below the head; ranked
+/// by value inside the tree, the restart resumes on #105 and keeps the
+/// side branch.
+#[test]
+fn fr2_restart_resumes_on_the_heavier_branch() {
+    let (mut bc, [_, _, b102, _, _, b105]) = valued_w6();
+    let mut prev = b102.view().hash();
+    let side: [Block; 3] = core::array::from_fn(|i| {
+        let blk = revalue(&salted_linked_block(103 + i as u32, prev, 6), 1);
+        prev = blk.view().hash();
+        blk
+    });
+    // Dropping the chain-config anchor #100 needs a chain-config block.
+    let c106 = revalue(&w6_config_anchor_block(106, prev), 1);
+    for blk in side.iter().chain([&c106]) {
+        assert_eq!(
+            bc.receive_block(blk.view(), 0).0,
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    let head = |bc: &W6Chain| {
+        *bc.blocks
+            .get(bc.active_chain_head_idx)
+            .expect("a head")
+            .hash()
+    };
+    assert_eq!(
+        head(&bc),
+        b105.view().hash(),
+        "the lighter branch wins no switch"
+    );
+
+    let storage = bc.storage;
+    let crypto = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("key");
+    let chain_config = empty_chain_config(W6Chain::BUILD_LIMITS);
+    let node_zero = *crypto.public_key().serialize();
+    let mut slot = core::mem::MaybeUninit::uninit();
+    W6Chain::init(
+        &mut slot,
+        crypto,
+        storage,
+        chain_config,
+        5,
+        node_zero,
+        crate::test_seed(0),
+    );
+    // SAFETY: `init` returned, so every field of `slot` is initialized.
+    let mut restarted = unsafe { slot.assume_init() };
+    restarted.initialize_from_storage(500);
+    assert!(restarted.is_ready());
+    assert_eq!(
+        head(&restarted),
+        b105.view().hash(),
+        "resumed on the heavier branch"
+    );
+    assert!(
+        slot_of(&restarted, 106, &c106.view().hash()).is_some(),
+        "the lighter side branch is kept"
     );
 }
 
@@ -414,8 +492,10 @@ fn fr2_anchored_genesis_does_not_preempt_higher_branch() {
         "genesis is the placeholder anchor"
     );
     // Block #1 names the configuration, so the genesis branch is itself a
-    // qualifying candidate (Story 5.13) — the one that must not win.
-    let cfg = w6_config_anchor_block(1, g.view().hash());
+    // qualifying candidate (Story 5.13) — the one that must not win. It is
+    // worth more than the other branch, but two trees share no base, so
+    // their values do not compare (DEC-464).
+    let cfg = revalue(&w6_config_anchor_block(1, g.view().hash()), 50);
     bc.tier1_admit(&cfg.view(), &cfg.view().hash())
         .expect("config admitted");
     // A separate non-genesis branch of length W + H = 9 (#97 → tip 105),
