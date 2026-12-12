@@ -98,41 +98,42 @@ fn an_honest_fork_switches() {
 }
 
 /// AC3 / D3 — a held candidate drops out and the next-ranked one is
-/// compared. Built in collecting so neither side head is switched to on
-/// arrival: at the Ready entry FR2 picks `d3` (the lowest tip hash), the
-/// driver's best is node #0's forged twin `x` (5000), which the hold keeps,
-/// and `a3` (node #1, 1100) is no candidate of that comparison. One
-/// comparison of both then skips `x` and switches to `a3`.
+/// compared. The node is Ready on `d3` (node #0's deviation on `a2`, worth
+/// 0); node #0's forged twin `x` (5000) and node #1's `a3` (1100) are
+/// admitted and connected without a comparison (`tier1_admit` judges and
+/// values a side block but compares nothing), so one comparison meets both.
+/// A comparison of `x` alone holds it, with its signature verified and
+/// marked; one comparison of both then skips `x` and switches to `a3`. Before DEC-464 this state was a collecting node's
+/// Ready entry; FR2 now picks the tree's best candidate itself.
 #[test]
 fn a_held_twin_yields_to_the_next_ranked_candidate() {
     let (_, b0, b1) = ready_genesis(16);
     let a2 = alt(2, b1.view().hash(), 0, 0, 1, 7, true);
     let a3 = alt(3, a2.view().hash(), 1, 1, 0, 8, false);
-    let (d3, x) = (100..2000)
-        .find_map(|salt| {
-            let d3 = node_zero_on_a2(&a2, salt);
-            let x = revalue(&node_zero_on_a2(&a2, salt + 5000), 5000);
-            let lowest = d3.view().hash() < a3.view().hash() && d3.view().hash() < x.view().hash();
-            lowest.then_some((d3, x))
-        })
-        .expect("a d3 with the lowest tip hash");
+    let d3 = node_zero_on_a2(&a2, 100);
+    let x = revalue(&node_zero_on_a2(&a2, 5100), 5000);
     let mut bc = new_unconfigured_test_chain();
-    for blk in [&x, &a3, &d3, &a2, &b1, &b0] {
+    for blk in [&d3, &a2, &b1, &b0] {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
     assert!(bc.is_ready());
-    assert_eq!(
-        head_of(&bc),
-        (3, d3.view().hash()),
-        "x held at the Ready entry"
-    );
+    assert_eq!(head_of(&bc), (3, d3.view().hash()));
+    for blk in [&x, &a3] {
+        bc.tier1_admit(&blk.view(), &blk.view().hash())
+            .expect("admitted");
+    }
+    let (xi, a3i) = (slot(&bc, &x), slot(&bc, &a3));
+    for blk in [&x, &a3] {
+        assert_eq!(status_of(&bc, blk), Some(BlockStatus::Connected));
+    }
+    bc.compare_and_switch([Some(xi), None]);
+    assert_eq!(head_of(&bc), (3, d3.view().hash()), "x held");
     assert_eq!(status_of(&bc, &x), Some(BlockStatus::Connected));
     assert_eq!(
         verified(&bc, &x),
         Some(true),
-        "stored unverified while collecting, verified and marked by the hold's check"
+        "its signature verified and marked"
     );
-    let (xi, a3i) = (slot(&bc, &x), slot(&bc, &a3));
     assert_eq!(
         bc.switch_target([Some(xi), Some(a3i)]),
         Some(xi),
@@ -321,66 +322,48 @@ fn an_index_fault_holds() {
     assert!(bc.twin_held(xi));
 }
 
-/// AC2 / P1 (code review) — a forged sibling of the active block's creator
-/// (node #0's header, another key) stored unverified while collecting: at
-/// the Ready entry the driver's best is that forgery; the twin check
-/// verifies it once, finds it invalid under the shared-prefix key, and
-/// deletes it as exact evidence (FR16). No switch, no walk, no second
-/// verification.
+/// AC2 / P1 (code review) — a forged twin stored unverified: node #1's
+/// header on `a2`, signed with another key. Node #1 was registered inside
+/// the window, so its key is not branch-independent and intake stores the
+/// side block without verifying it (DEC-157). It outranks `a3`, so the
+/// comparison's twin check verifies it once, finds it invalid under the
+/// shared-prefix key, and deletes it as exact evidence (FR16). No switch,
+/// no walk, no second verification. Before DEC-464 this was a collecting
+/// node's Ready entry; FR2 now picks such a forgery itself, and the FR3
+/// pass refuses it.
 #[test]
 fn a_forged_sibling_is_deleted_by_the_twin_check() {
-    let (_, b0, b1) = ready_genesis(16);
-    let a2 = alt(2, b1.view().hash(), 0, 0, 1, 7, true);
-    let (d3, forged) = (100..2000)
-        .find_map(|salt| {
-            let d3 = node_zero_on_a2(&a2, salt);
-            let forged = headed(3, a2.view().hash(), 0, 0x42, 5000, 0, 0, |b| {
-                votes_for(3, 1, 1, salt + 5000)(b)
-            });
-            (d3.view().hash() < forged.view().hash()).then_some((d3, forged))
-        })
-        .expect("a d3 with the lower tip hash");
+    let (mut bc, _, a2, a3) = two_creator_chain();
+    let forged = headed(3, a2.view().hash(), 1, 0x42, 5000, 1, 0, |b| {
+        votes_for(3, 1, 1, 5000)(b)
+    });
     let count = || BLOCK_SIGNATURE_VERIFICATIONS.with(|c| c.get());
-    // The Ready entry's verifications on the same chain without the forgery.
-    let control = {
-        let mut bc = new_unconfigured_test_chain();
-        for blk in [&d3, &a2, &b1] {
-            assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
-        }
-        let before = count();
-        assert_eq!(receive(&mut bc, &b0), ReceiveBlockOutcome::AcceptedSilently);
-        count() - before
-    };
-    let mut bc = new_unconfigured_test_chain();
-    for blk in [&forged, &d3, &a2, &b1] {
-        assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
-    }
     let before = count();
-    assert_eq!(receive(&mut bc, &b0), ReceiveBlockOutcome::AcceptedSilently);
-    assert!(bc.is_ready());
-    assert_eq!(head_of(&bc), (3, d3.view().hash()));
+    receive(&mut bc, &forged);
+    assert_eq!(head_of(&bc), (3, a3.view().hash()));
     assert!(attempted(&bc, &forged), "deleted");
-    assert_eq!(count() - before, control + 1, "the forgery verified once");
+    assert_eq!(count() - before, 1, "the forgery verified once");
 }
 
-/// AC3 — the restart comparison holds too: FR2 resumes on `a3` (the lower
-/// tip hash) and the driver's best, the larger twin, is not switched to.
-/// Which twin a restart resumes on is FR2's choice (the lowest tip hash at
-/// the highest sequence), not the first-adopted one: the operating model's
-/// "until a restart" (§7.9).
+/// AC3, DEC-464 — which twin a restart resumes on is FR2's choice, not the
+/// first-adopted one (the operating model's "until a restart", §7.9). The
+/// twins are worth the same and FR2 ranks one tree by the FR21 order, so
+/// the larger twin `x` wins over `a3`, which stays as its sibling.
 #[test]
-fn the_restart_comparison_holds_a_twin() {
+fn a_restart_resumes_on_the_fr21_best_twin() {
     let (mut bc, _, a2, a3) = two_creator_chain();
-    let x = (40..400)
-        .map(|salt| twin_of_a3(&a2, salt))
-        .find(|x| x.view().hash() > a3.view().hash())
-        .expect("a twin with a higher hash");
+    let x = twin_of_a3(&a2, 40);
     assert_eq!(receive(&mut bc, &x), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(
+        head_of(&bc),
+        (3, a3.view().hash()),
+        "held before the restart"
+    );
     let mut restarted = restart(bc);
     let (outcome, _) = restarted.initialize_from_storage(0);
     assert_eq!(outcome, InitOutcome::ResumedReady);
-    assert_eq!(head_of(&restarted), (3, a3.view().hash()));
-    assert_eq!(status_of(&restarted, &x), Some(BlockStatus::Connected));
+    assert_eq!(head_of(&restarted), (3, x.view().hash()));
+    assert_eq!(status_of(&restarted, &a3), Some(BlockStatus::Connected));
 }
 
 /// AR16 (FR63): one stream — a twin, an extension of the active head, and

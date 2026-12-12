@@ -351,18 +351,19 @@ fn fr2_segment_naming_no_configuration_is_not_a_candidate() {
 fn fr8_ready_locks_durably_and_deletes_disagreeing_config_subtrees() {
     let mut bc = new_unconfigured_test_chain();
     let genesis = genesis_zero_block(1_000);
-    // Main branch: #0 → cfg A (#1) → cfg A (#2) → cfg A (#3), tip sequence 3.
-    // Three blocks carrying *identical* content, which AC3 permits and in
-    // fact requires: every in-scope config block must be byte-identical to
-    // the tentative. They are chain-config blocks rather than transfers
-    // because the candidate is genesis-anchored, where there is no pre-seed
-    // trust zone — a transfer between unregistered nodes would fail FR6 as an
-    // unseeded actor, and this test is not about that.
+    // Main branch: #0 → cfg A (#1) → cfg A (#2) → node #0's registration
+    // (#3). The two config blocks carry *identical* content, which AC3
+    // permits and in fact requires: every in-scope config block must be
+    // byte-identical to the tentative. No transfer: the candidate is
+    // genesis-anchored, where there is no pre-seed trust zone — a transfer
+    // between unregistered nodes would fail FR6 as an unseeded actor, and
+    // this test is not about that.
     let cfg_a = chain_config_anchor_block(1, genesis.view().hash());
     let main_2 = chain_config_anchor_block(2, cfg_a.view().hash());
-    let main_3 = chain_config_anchor_block(3, main_2.view().hash());
-    // Side branch off the genesis: cfg B (#1') → tx (#2'). Tip sequence 2, so
-    // FR2 selection prefers the main branch's higher tip. The side branch is
+    let main_3 = register(3, main_2.view().hash(), 1, 0x31);
+    // Side branch off the genesis: cfg B (#1') → tx (#2'). Both branches are
+    // worth 0, so FR2 prefers the main branch's larger tip, the registration
+    // (DEC-464: one tree, the FR21 order). The side branch is
     // never validated (it is not the candidate), so its transfer block's
     // unseeded actors are irrelevant — it is here to prove the cleanup is
     // transitive and follows up on `chain_heads`.
@@ -652,7 +653,7 @@ fn fr8_commitment_ignores_now() {
         let cfg_b = chain_config_block_from(1, genesis.view().hash(), &mut alt_config_builder());
         let side = linked_transfer_block(2, cfg_b.view().hash());
         let main_2 = chain_config_anchor_block(2, cfg_a.view().hash());
-        let main_3 = chain_config_anchor_block(3, main_2.view().hash());
+        let main_3 = register(3, main_2.view().hash(), 1, 0x31);
         for (step, block) in [&cfg_a, &main_2, &main_3, &cfg_b, &side, &genesis]
             .into_iter()
             .enumerate()
@@ -699,9 +700,10 @@ fn fr8_lock_is_arrival_order_independent() {
         let cfg_b = chain_config_block_from(1, genesis.view().hash(), &mut alt_config_builder());
         let side = linked_transfer_block(2, cfg_b.view().hash());
         let main_2 = chain_config_anchor_block(2, cfg_a.view().hash());
-        let main_3 = chain_config_anchor_block(3, main_2.view().hash());
+        let main_3 = register(3, main_2.view().hash(), 1, 0x31);
         // Only the order of the two *config* blocks differs; the main branch
-        // is the FR2 winner either way (tip sequence 3 against 2).
+        // is the FR2 winner either way (both worth 0, its tip the larger:
+        // DEC-464's FR21 order inside one tree).
         let order: [&Block; 6] = if config_a_first {
             [&cfg_a, &cfg_b, &side, &main_2, &main_3, &genesis]
         } else {
