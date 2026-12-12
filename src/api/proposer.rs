@@ -446,11 +446,15 @@ impl<
     /// Only own blocks count (code review, 2026-12-12): the run rules admit
     /// above `d` only its creator's blocks, and a side block's Tier 2 judges
     /// them (Story 6.7 D4), but a walk fault at intake keeps another node's
-    /// block Stored there unjudged (as in `holds_own_evidence`); the evidence
-    /// built on it would release the accumulator and be deleted with it, the
-    /// package lost. The own blocks form one chain (DEC-275: no own twins), so
-    /// the highest is unique. An unreadable header gives `None` — building on
-    /// a lower own block could twin the unread one.
+    /// block Stored there unjudged (as in `holds_own_evidence`). Taken as the
+    /// tip, the builder refuses it (its projection of `d ..= tip` admits only
+    /// the local node's blocks), so the evidence term stays armed, every
+    /// build is refused and the ordinary block is starved while that block
+    /// stays Stored. The own blocks form one chain (DEC-275: no own twins), so
+    /// the highest is unique. An unreadable header of any block above `d`
+    /// gives `None` — building on a lower own block could twin the unread one.
+    /// A Stored own tip is Story 9.2's (deferred-work): no own block other
+    /// than the evidence is above `d` before its replays.
     pub(super) fn evidence_run_tip(
         &self,
         d_idx: u32,

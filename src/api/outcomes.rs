@@ -386,8 +386,9 @@ impl ParentRecoveryRequest {
 /// the FR46 precedence (Story 8.4, DEC-409, DEC-458): the FR9 pacing release,
 /// a created block, the parent-recovery request, the replenishment request
 /// (Story 8.5 adds support between the created block and the request). A
-/// behaviour due but not taken in this call is reported through
-/// `NextCall::At(t)`, its own instant `t ≤ now`, which calls back at once.
+/// behaviour due but not taken in this call keeps its term armed, so the
+/// `NextCall` is `At(t)` with `t ≤ now`, which calls back at once; a locally
+/// refused one waits for the next state-changing call (DEC-452).
 #[cfg_attr(test, derive(Debug))]
 #[derive(PartialEq, Eq)]
 pub enum TickOutcome {

@@ -24,8 +24,11 @@ pub(super) struct Pacing {
 
 /// What the tick's release did (AC4).
 pub(super) enum Release {
-    /// Nothing held is due, or the released candidate was invalid and is
-    /// gone: the next behaviour may run.
+    /// Nothing held is due, the released candidate was invalid and is gone,
+    /// or the release ended unrelayed: a re-entry is due (the next behaviour
+    /// waits for it), or a switch in the same call moved the head away (a
+    /// side branch left pending by a local failure connected and outranked
+    /// it; the creation waits for the next call, code review RD-A).
     None,
     /// The released block became, and stayed, the active head: relay it.
     Relayed(StoredBlock),
@@ -164,10 +167,10 @@ impl<
     /// too; none is produced before Story 9.5. A child that already has a
     /// stored child of its own is not held (code review RD1): the network has
     /// built on it, so the continuation promotes it, and a node catching up
-    /// waits only at the last block it recovered. Honest nodes build on a
-    /// small block only after its release, so only consecutive creators
-    /// acting together can lift a hold early; Tier 1 does not check the
-    /// child's creator rank, so the lift is a pacing shortcut, never a
+    /// waits only at the last block it recovered. Any Tier-1-admissible
+    /// child lifts the hold — Tier 1 does not check its creator rank, so one
+    /// node can — and an honest next creator, releasing the block earlier by
+    /// propagation skew, may too; the lift is a pacing shortcut, never a
     /// validity verdict — the continuation judges the block in full.
     pub(super) fn is_held_child(&self, idx: u32, pacing: Pacing) -> bool {
         let head = self.active_chain_head_idx;

@@ -355,9 +355,9 @@ fn unjudged_child<S: StorageTrait>(bc: &mut Chain16<S>, block: &Block, parent: u
 
 /// Code review (2026-12-12), DEC-200's sibling case — another node's block
 /// held unjudged above `d` (the run rules would refuse it) is not the run's
-/// tip, though it is higher: the evidence is built on `d`. Built on that
-/// block, the evidence would release the accumulator (`holds_own_evidence`)
-/// and be deleted with it once it is judged, losing the package.
+/// tip, though it is higher: the evidence is built on `d`. Taken as the
+/// tip, the builder would refuse it, and the armed evidence term would
+/// starve the ordinary block while it stays Stored.
 #[test]
 fn an_unjudged_foreign_block_above_d_does_not_carry_the_sibling_evidence() {
     let (g, mut l, _, d, d_idx, y) = sibling_proposer();
@@ -381,7 +381,9 @@ fn an_unjudged_foreign_block_above_d_does_not_carry_the_sibling_evidence() {
 /// Code review (2026-12-12), DEC-200's sibling case — an own block and
 /// another node's unjudged block at the same height above `d`: the own block
 /// is the run's tip whatever their slots (the foreign one sits in the higher
-/// slot, which the former sequence-then-slot choice would have taken).
+/// slot, which the former sequence-then-slot choice would have taken). This
+/// pins the selection only: the own block is Stored here, and emitting on a
+/// Stored own tip is Story 9.2's (code review RD-B, deferred-work).
 #[test]
 fn the_sibling_run_tip_is_the_own_block_at_a_tied_height() {
     let (g, mut l, _, d, d_idx, _) = sibling_proposer();

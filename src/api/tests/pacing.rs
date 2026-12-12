@@ -595,6 +595,63 @@ fn an_unreadable_held_rank_refuses_the_release() {
     assert_eq!(relayed(&bc, &outcome), Some(best.view().hash()));
 }
 
+/// AC5, code review follow-up RD-A — a switch in the release's own call
+/// moves the head away from the released block: node #4's deviation `x` is
+/// held; the top's `q2` (with its child `q3`, so not held, RD1) failed its
+/// continuation step on a read and stayed Stored. Once `x` is released,
+/// `q2`'s branch is a pending side head, which the release's pass connects
+/// and FR22 switches to (heavier, another creator: no FR70 hold). Nothing is
+/// relayed and nothing is created in that call — creation would read the
+/// old head's acceptance and obligation (due at once from `T0`) — though
+/// node #1 (credited by `q2` and `q3`) tops `q3`'s order with a transfer
+/// pending; the creation comes one ID 1 after `q3`'s acceptance, on `q3`.
+#[test]
+fn a_switch_in_the_releases_call_defers_the_creation() {
+    let storage = FaultyStorage {
+        inner: local_storage(1),
+        failing_read_slot: NONE_REF,
+        fail_saves: false,
+    };
+    let (mut g, mut l, blocks) = support_chain_on(1, storage, 16, |_| {});
+    clock(&mut l);
+    let pending = transfer_by(0, 1, 1, 500, 5, TEST_TRANSFER_FEE, 1, 1);
+    let tx = TransactionView::from_bytes(pending.as_bytes()).expect("a transaction");
+    let _ = l.receive_transaction(tx, T0);
+    let x = deviation_after(&g, &blocks[5], 4, 61);
+    let q2 = top_credits(&g, &blocks[5], &[1], 71);
+    assert_eq!(receive(&mut g, &q2), ReceiveBlockOutcome::AcceptedSilently);
+    let q3 = top_credits(&g, &q2, &[1], 81);
+    assert_eq!(l.receive_block(x.view(), T0 + 10).0, deferred(I - 10));
+    let _ = l.receive_block(q2.view(), T0 + 20);
+    l.storage.failing_read_slot = slot(&l, &q2);
+    let _ = l.receive_block(q3.view(), T0 + 30);
+    l.storage.failing_read_slot = NONE_REF;
+    assert_eq!(
+        status_of(&l, &q2),
+        Some(BlockStatus::Stored),
+        "its promotion failed"
+    );
+    let (outcome, next) = l.on_tick(T0 + I);
+    let next = instant(next);
+    assert_eq!(head_of(&l), (7, q3.view().hash()), "switched past x");
+    assert_eq!(status_of(&l, &x), Some(BlockStatus::Connected));
+    assert!(
+        !matches!(
+            outcome,
+            TickOutcome::SendCreatedBlock(_) | TickOutcome::RelayReleasedBlock(_)
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(next, Some(T0 + 2 * I), "trigger (b) from q3's acceptance");
+    let (outcome, _) = l.on_tick(T0 + 2 * I);
+    let TickOutcome::SendCreatedBlock(created) = outcome else {
+        panic!("the creation: {outcome:?}");
+    };
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    let view = l.stored_block(&created, &mut buf).expect("readable");
+    assert_eq!(view.previous_hash(), &q3.view().hash()[..], "on q3");
+}
+
 /// AC3 (code review RD4) — the intake's whole step includes the FR37 vote
 /// step, run and undone: a held block's apply that refuses on its own
 /// content (an accumulated-vote overflow) is exact evidence — inverted,

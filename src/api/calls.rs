@@ -40,29 +40,29 @@ impl<
     /// the approval evidence, then an FR45 ordinary block
     /// ([`TickOutcome::SendCreatedBlock`], DEC-406, DEC-459); [(3) Story 8.5's
     /// support]; (4) the FR19 parent-recovery request; (5) the FR46
-    /// replenishment request. A behaviour due but not taken returns through
-    /// `NextCall::At(t)` with its own instant `t ≤ now`, which calls back at
-    /// once (code review RD9). A release or an admission runs the per-block step,
+    /// replenishment request. A behaviour due but not taken in this call
+    /// keeps its term armed, so the `NextCall` is `At(t)` with `t ≤ now` (the
+    /// earliest due term's instant), which calls back at once (code review
+    /// RD9); a locally refused one is not returned before the next
+    /// state-changing call (DEC-452). A release or an admission runs the per-block step,
     /// so this is a root as `receive_block` is: a re-entry the step asked for
     /// runs here (DEC-390), then FR15 if mempool entries expired (DEC-371).
     /// Nothing is created after a release that moved the head in the same
     /// call: creation reads that head's `t_accept` and obligation, which
-    /// `settle_call` records, so it runs on the next call (AC5). A release
-    /// that emitted nothing left the head where it was — nothing due, an
-    /// invalid candidate deleted, a local failure — and passes on to
-    /// creation, so a persistent local fault cannot spin the tick on the
+    /// `settle_call` records, so it runs on the next call (AC5) — whether the
+    /// release relayed it or a switch in the same call moved the head away
+    /// (a side branch left pending by a local failure connects in the
+    /// release's pass and may outrank it, code review follow-up RD-A). A
+    /// release that emitted nothing and left the head where it was —
+    /// nothing due, an invalid candidate deleted, a local failure — passes on
+    /// to creation, so a persistent local fault cannot spin the tick on the
     /// creation term (code review P1).
     pub fn on_tick(&mut self, now: u64) -> CallResult<TickOutcome> {
         debug_assert!(!self.reevaluation_due, "consumed at every root");
         let before = self.begin_call(now);
         let release = self.release_tick(now);
         let created = match release {
-            Release::None | Release::Refused if !self.reentry_due => {
-                // A release that moves the head ends `Relayed` or in the
-                // re-entry: the continuation promotes no child of a held block
-                // (code review RD1), FR22 ranks as the release picked, and a
-                // deletion moves no head.
-                debug_assert!(self.head_mark() == before, "creation on a moved head");
+            Release::None | Release::Refused if !self.reentry_due && self.head_mark() == before => {
                 self.create_own_block(now)
             }
             _ => Err(Creation::Open),
