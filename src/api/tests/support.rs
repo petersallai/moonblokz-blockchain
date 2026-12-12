@@ -403,19 +403,11 @@ fn no_support_after_the_head_advanced_past_the_horizon() {
             ReceiveBlockOutcome::AcceptedSilently
         );
     }
-    // Story 8.4 D3 (DEC-456): the descendants are small, so the continuation
-    // leaves them to the FR9 release — `x` is the head when its support is
-    // decided, inside the switch bound, and it is endorsed; the releases then
-    // carry the head past `p + H`, and a later copy of `x` is a duplicate.
-    assert!(support_for(&mut l, &x).is_some());
-    assert_eq!(
-        head_of(&l),
-        (6, x.view().hash()),
-        "the descendants are held"
-    );
-    release_held(&mut l);
-    assert_eq!(head_of(&l).0, 14, "the releases promoted the descendants");
-    assert_eq!(receive(&mut l, &x), ReceiveBlockOutcome::DuplicateKnown);
+    // Code review RD1: every descendant but the last has a stored child, so
+    // none is held, and the last is the approval evidence: the continuation
+    // promotes them all before the support is decided (6.4 AC9).
+    assert_eq!(support_for(&mut l, &x), None);
+    assert_eq!(head_of(&l).0, 14, "the drive promoted the descendants");
     set_grace_admits(false);
 }
 

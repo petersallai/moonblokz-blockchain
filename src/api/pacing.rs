@@ -30,10 +30,24 @@ pub(super) enum Release {
     None,
     /// The released block became, and stayed, the active head: relay it.
     Relayed(StoredBlock),
-    /// The re-judge failed locally: the candidate stays Stored and the
-    /// release is not asked for again before the next state-changing call
-    /// (the DEC-452 rule), so a persistent fault cannot loop the tick.
+    /// The re-judge, or the rank read that picks the candidate, failed
+    /// locally: the candidate stays Stored and the release term is not
+    /// returned before the next state-changing call (the DEC-452 rule); the
+    /// tick passes on to creation, so a persistent fault cannot loop it.
     Refused,
+}
+
+/// The FR37 vote step's verdict on a block about to be held (code review
+/// RD4): the step's last fallible check, run and undone at intake so the hold
+/// stores no block the whole step refuses (DEC-019).
+pub(super) enum HeldVotes {
+    /// The apply and its exact undo both ran: the block is held as valid.
+    Valid,
+    /// A read failed, the engine is unparameterized, or its result is not
+    /// trusted: held without the mark, judged in full at the release.
+    Local,
+    /// The apply refused on the block's own content: exact evidence.
+    Invalid,
 }
 
 /// An ordinary transaction (AC3): a node transfer, a registration, or a
@@ -112,10 +126,47 @@ impl<
         (now < release).then(|| release - now)
     }
 
+    /// RD4 — runs the FR37 vote step of the block at `idx`, judged `Valid` by
+    /// the derive half and about to be held, then its exact undo, so the
+    /// engine is as it was and the caller inverts the derive. Its errors are
+    /// classified as the commit's (`is_evidence`); a failed undo leaves the
+    /// engine untrusted and escalates, as a failed switch undo does
+    /// (DEC-205).
+    pub(super) fn judge_held_votes(
+        &mut self,
+        block: &BlockView<'_>,
+        idx: u32,
+        derivation: &BlockDerivation,
+    ) -> HeldVotes {
+        let (liveness, hold_exit) = (derivation.liveness, derivation.hold_exit);
+        match self.run_vote_step(block, idx, false, liveness, hold_exit) {
+            VoteRun::Ran(Ok(())) => {}
+            VoteRun::Ran(Err(e)) if is_evidence(&ProcessingError::Vote(e)) => {
+                return HeldVotes::Invalid;
+            }
+            VoteRun::Ran(Err(_)) | VoteRun::Unread => return HeldVotes::Local,
+            VoteRun::Faulted => {
+                self.reentry_due |= self.is_ready();
+                return HeldVotes::Local;
+            }
+        }
+        match self.run_vote_step(block, idx, true, liveness, hold_exit) {
+            VoteRun::Ran(Ok(())) => HeldVotes::Valid,
+            VoteRun::Ran(Err(_)) | VoteRun::Unread | VoteRun::Faulted => {
+                self.reentry_due |= self.is_ready();
+                HeldVotes::Local
+            }
+        }
+    }
+
     /// AC4 — a Stored child of the active head held by its content, from RAM
     /// (payload type and length). A carry-forward-only child also matches —
     /// RAM does not hold the transaction types — and waits for the release
-    /// too; none is produced before Story 9.5.
+    /// too; none is produced before Story 9.5. A child that already has a
+    /// stored child of its own is not held (code review RD1): the network has
+    /// built on it, so the continuation promotes it, and a node catching up
+    /// waits only at the last block it recovered. Only consecutive creators
+    /// acting together can build on a block before its release elsewhere.
     pub(super) fn is_held_child(&self, idx: u32, pacing: Pacing) -> bool {
         let head = self.active_chain_head_idx;
         self.blocks.get(idx).is_some_and(|entry| {
@@ -127,6 +178,10 @@ impl<
                     pacing.limit,
                     pacing.percent,
                 )
+        }) && !(0..MAX_BLOCKS as u32).any(|other| {
+            self.blocks
+                .get(other)
+                .is_some_and(|e| e.parent_ref() == idx)
         })
     }
 
@@ -160,7 +215,13 @@ impl<
             return Release::None;
         }
         let Some(child) = self.best_stored_child(true) else {
-            return Release::None;
+            // A held child whose rank cannot be read is a local failure, not
+            // "nothing held": the release term would otherwise stay due.
+            return if self.release_call(now).is_some() {
+                Release::Refused
+            } else {
+                Release::None
+            };
         };
         let Some(hash) = self.blocks.get(child).map(|entry| *entry.hash()) else {
             return Release::None;
@@ -189,8 +250,10 @@ impl<
             }
         }
         // DEC-447 / DEC-456: only a block that is the active head at the end
-        // of the call is relayed.
-        if self.active_chain_head_idx == child
+        // of the call is relayed — not one a re-entry the call ends in may
+        // move away.
+        if !self.reentry_due
+            && self.active_chain_head_idx == child
             && self
                 .blocks
                 .get(child)

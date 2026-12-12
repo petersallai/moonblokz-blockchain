@@ -452,7 +452,9 @@ struct Projection {
     /// Story 8.4 D7 (DEC-460): the block is the local node's own approval
     /// evidence, whose aggregate it built from supports it verified one by
     /// one; the evidence check skips the aggregate verification (step 4) and
-    /// keeps steps 1–3. Set only by the own admission.
+    /// keeps steps 1–3. Set only by the own admission, as a head extension;
+    /// an own evidence admitted as a side block carries bit 6 instead, so a
+    /// switch replay skips its check (code review RD2).
     own_aggregate: bool,
 }
 

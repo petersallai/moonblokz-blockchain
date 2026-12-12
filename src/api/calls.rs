@@ -44,14 +44,26 @@ impl<
     /// `NextCall::At(now)`. A release or an admission runs the per-block step,
     /// so this is a root as `receive_block` is: a re-entry the step asked for
     /// runs here (DEC-390), then FR15 if mempool entries expired (DEC-371).
-    /// Nothing is created after a release in the same call: creation reads
-    /// the head the release has just moved, on the next call.
+    /// Nothing is created after a release that moved the head in the same
+    /// call: creation reads that head's `t_accept` and obligation, which
+    /// `settle_call` records, so it runs on the next call (AC5). A release
+    /// that emitted nothing left the head where it was — nothing due, an
+    /// invalid candidate deleted, a local failure — and passes on to
+    /// creation, so a persistent local fault cannot spin the tick on the
+    /// creation term (code review P1).
     pub fn on_tick(&mut self, now: u64) -> CallResult<TickOutcome> {
         debug_assert!(!self.reevaluation_due, "consumed at every root");
         let before = self.begin_call(now);
         let release = self.release_tick(now);
         let created = match release {
-            Release::None if !self.reentry_due => self.create_own_block(now),
+            Release::None | Release::Refused if !self.reentry_due => {
+                // A release that moves the head ends `Relayed` or in the
+                // re-entry: the continuation promotes no child of a held block
+                // (code review RD1), FR22 ranks as the release picked, and a
+                // deletion moves no head.
+                debug_assert!(self.head_mark() == before, "creation on a moved head");
+                self.create_own_block(now)
+            }
             _ => Err(Creation::Open),
         };
         if self.reentry_due {

@@ -1801,6 +1801,7 @@ fn a_linked_block_at_the_sequence_ceiling_is_refused_unstored() {
 // ===================================================================
 
 use super::creation::{INTERVAL, PARKED};
+use super::pacing::instant;
 
 /// Node #0's evaluable self-transfer of nothing on the founder chain, voting
 /// for itself (valid while it is the only node), anchored at `anchor`.
@@ -2025,4 +2026,24 @@ fn the_release_and_the_replenishment_run_at_the_sequence_ceiling() {
         bc.on_tick(at.max(released)).0,
         TickOutcome::SendMempoolReplenishmentRequest
     );
+    // Code review P10: no evidence term past the last sequence, and the
+    // parent recovery still runs at the ceiling.
+    assert_eq!(bc.evidence_tip(released), None);
+    let orphan = w6_extension_at(CEILING_BASE, &bc, u32::MAX - 1, [9; 32]);
+    // An orphan sibling of the ceiling head (its parent unknown).
+    let (outcome, next) = bc.receive_block(orphan.view(), released);
+    assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
+    let due = instant(next).expect("the recovery is armed");
+    let mut now = due.max(released);
+    let mut sent = false;
+    for _ in 0..3 {
+        let (outcome, n) = bc.on_tick(now);
+        let n = instant(n);
+        if matches!(outcome, TickOutcome::SendParentRecoveryRequest(_)) {
+            sent = true;
+            break;
+        }
+        now = n.map_or(now, |at| at.max(now));
+    }
+    assert!(sent, "the parent recovery fires at the ceiling");
 }

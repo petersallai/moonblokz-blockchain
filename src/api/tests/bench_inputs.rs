@@ -883,6 +883,14 @@ fn bench_node(storage: BenchStorage) -> BenchChain {
     unsafe { slot.assume_init() }
 }
 
+/// The clock record `i` is replayed at — the RP2040 bench's own
+/// (`moonblokz-node-rp2040/src/bin/bench.rs`, Story 8.4 review P5): one step
+/// of 2^32 ms per record, past any FR9 wait (ID 1 is a `u32` of ms), so no
+/// block is paced and the expected outcomes are the unpaced ones.
+fn virtual_now(i: usize) -> u64 {
+    (i as u64 + 1) << 32
+}
+
 fn block_code(outcome: &ReceiveBlockOutcome) -> u8 {
     use ReceiveBlockOutcome as O;
     match outcome {
@@ -958,7 +966,7 @@ fn self_check(inputs: &Inputs) -> String {
                     .ok()
                     .expect("storage initializes");
                 let mut fresh = bench_node(storage);
-                let code = restart_code(&fresh.initialize_from_storage(0).0);
+                let code = restart_code(&fresh.initialize_from_storage(virtual_now(i)).0);
                 assert_eq!(
                     code, 1,
                     "record {i} ({label}): an erased store starts Collecting"
@@ -969,13 +977,13 @@ fn self_check(inputs: &Inputs) -> String {
             KIND_RESTART => {
                 let old = node.take().expect("a node to restart");
                 let mut fresh = bench_node(old.storage);
-                let code = restart_code(&fresh.initialize_from_storage(0).0);
+                let code = restart_code(&fresh.initialize_from_storage(virtual_now(i)).0);
                 node = Some(fresh);
                 code
             }
             KIND_BLOCK => {
                 let view = BlockView::from_bytes(payload).ok().expect("a block");
-                block_code(&node.as_mut().expect("ERASE first").receive_block(view, 0).0)
+                block_code(&node.as_mut().expect("ERASE first").receive_block(view, virtual_now(i)).0)
             }
             KIND_TX => {
                 let view = TransactionView::from_bytes(payload).expect("a transaction");
@@ -983,7 +991,7 @@ fn self_check(inputs: &Inputs) -> String {
                     &node
                         .as_mut()
                         .expect("ERASE first")
-                        .receive_transaction(view, 0)
+                        .receive_transaction(view, virtual_now(i))
                         .0,
                 )
             }
@@ -992,7 +1000,7 @@ fn self_check(inputs: &Inputs) -> String {
                 match node
                     .as_mut()
                     .expect("ERASE first")
-                    .receive_support(view, 0)
+                    .receive_support(view, virtual_now(i))
                     .0
                 {
                     ReceiveSupportOutcome::Accepted => 1,

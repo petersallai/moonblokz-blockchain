@@ -1132,15 +1132,17 @@ fn one_pass_per_call() {
     }
     assert_eq!(counted(&FR15_PASSES), before, "orphans change no chain");
     assert!(accepted(&receive(&mut bc, &b4)));
-    // Story 8.4 D3: the small orphans wait for the FR9 release.
-    assert_eq!(head_of(&bc).0, 4, "one block promoted");
+    // Code review RD1: b5 has a stored child, so the continuation promotes
+    // it with b4 in this one root; only the last, b6, waits for the FR9
+    // release.
+    assert_eq!(head_of(&bc).0, 5, "two blocks promoted");
     assert_eq!(counted(&FR15_PASSES) - before, 1, "one pass");
     assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::DuplicateKnown);
     assert_eq!(counted(&FR15_PASSES) - before, 1, "the flag was consumed");
-    // Each release tick is a root of its own: one pass each.
-    assert_eq!(release_held(&mut bc), 2);
-    assert_eq!(head_of(&bc).0, 6, "both released");
-    assert_eq!(counted(&FR15_PASSES) - before, 3, "one pass per root");
+    // The release tick is a root of its own: one pass.
+    assert_eq!(release_held(&mut bc), 1);
+    assert_eq!(head_of(&bc).0, 6, "released");
+    assert_eq!(counted(&FR15_PASSES) - before, 2, "one pass per root");
 
     bc.reevaluation_due = true;
     let _ = bc.reenter_collecting();

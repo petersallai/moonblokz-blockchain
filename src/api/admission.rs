@@ -1,6 +1,7 @@
 //! FR9 Tier 1 admission and `receive_block`, the block-intake entry point
 //! (Stories 4.2, 4.4).
 
+use super::pacing::HeldVotes;
 use super::*;
 
 /// Where a block entering [`Blockchain::admit_resolved`] comes from (Story
@@ -11,7 +12,8 @@ enum Source {
     /// (`None` for the fixtures' clockless admission).
     Inbound { pace_now: Option<u64> },
     /// Built by the local node: never paced; its own approval evidence skips
-    /// the aggregate verification (D7, DEC-460).
+    /// the aggregate verification (D7, DEC-460), and as a side block carries
+    /// bit 6 for the switch replay (code review RD2).
     Own,
 }
 
@@ -240,10 +242,12 @@ impl<
     }
 
     /// Story 8.3 D4 (DEC-446): admits the block this node has just built on
-    /// the active head through the core every inbound block takes — Tier 1,
-    /// then [`Self::admit_resolved`] (the slot, the entry, the head-extension
-    /// step, the write, the commit, promotion, `chain_heads`). Only in Ready,
-    /// with the block's parent the active head. It skips what an inbound
+    /// `parent` through the core every inbound block takes — Tier 1, then
+    /// [`Self::admit_resolved`] (the slot, the entry, the head-extension step
+    /// or a side block's Tier 2, the write, the commit, promotion,
+    /// `chain_heads`). Only in Ready; `parent` is the active head, or for the
+    /// approval evidence in DEC-200's sibling case the tip of the local
+    /// node's own run (code review RD2), which makes it a side block. It skips what an inbound
     /// block needs and an own block does not: FR11's duplicate lookup (the
     /// block is new), the creator-signature verification (the creation root
     /// requires the local node's registered key to be its signing key, so
@@ -255,11 +259,11 @@ impl<
         &mut self,
         block: &BlockView,
         hash: &[u8; 32],
+        parent: u32,
     ) -> Result<u32, AdmitError> {
         self.tier1_gate_enforceable(block)?;
         let prev_hash: [u8; 32] = block.previous_hash().try_into().unwrap_or([0; 32]);
-        let head = self.active_chain_head_idx;
-        self.admit_resolved(block, hash, Some(head), prev_hash, true, Source::Own)
+        self.admit_resolved(block, hash, Some(parent), prev_hash, true, Source::Own)
             .map(|(idx, _)| idx)
     }
 
@@ -385,10 +389,18 @@ impl<
         {
             let wait = pace_now.and_then(|now| self.pace_wait(block, now));
             match self.judge_head_extension(block, idx, self.snake_chain_tail_idx, own) {
-                Extension::Valid { .. } if wait.is_some() => {
+                Extension::Valid { derivation, .. } if wait.is_some() => {
+                    let votes = self.judge_held_votes(block, idx, &derivation);
                     self.invert_transactions(block, idx, usize::MAX);
+                    match votes {
+                        HeldVotes::Valid => held_valid = true,
+                        HeldVotes::Local => {}
+                        HeldVotes::Invalid => {
+                            self.blocks.delete(idx);
+                            return Err(AdmitError::InvalidExtension);
+                        }
+                    }
                     held = wait;
-                    held_valid = true;
                 }
                 Extension::Valid {
                     advance,
@@ -433,9 +445,13 @@ impl<
         // The signatures-accepted flag goes into the block's own write, and only
         // with a known verdict (DEC-420): set exactly for a Ready direct extension
         // judged `Extension::Valid`; a Collecting, orphan, `Local` or side block
-        // is stored clear and is verified in full by the next FR3 pass.
+        // is stored clear and is verified in full by the next FR3 pass. The one
+        // side block set is the local node's own evidence, whose aggregate it
+        // built from supports it verified (code review RD2, D7): a switch
+        // replay skips its evidence check.
+        let own_side = own && side_judged;
         if self
-            .persist(idx, block, extension.is_some() || held_valid)
+            .persist(idx, block, extension.is_some() || held_valid || own_side)
             .is_err()
         {
             // The durable write is the one step after the load that can still
@@ -453,7 +469,7 @@ impl<
             self.blocks.delete(idx);
             return Err(AdmitError::StorageSaveFailed);
         }
-        if held_valid {
+        if held_valid || own_side {
             self.blocks.mark_signatures_accepted(idx);
         }
 

@@ -336,8 +336,9 @@ pub enum RejectReason {
     /// block may be perfectly valid but could not be stored. `TableFull`
     /// becomes unreachable once Story 4.4 `chain_heads` eviction lands.
     ///
-    /// No retry state is kept (DEC-463): the call changed nothing and its
-    /// `NextCall` is the one before it. The block is obtained again by relay
+    /// No retry state is kept (DEC-463): the block leaves no state behind,
+    /// and the call's `NextCall` is computed as at any root (`settle_call`).
+    /// The block is obtained again by relay
     /// — the caller reports nothing to the radio that marks the message seen,
     /// so a later copy reaches [`Blockchain::receive_block`] again — or by
     /// parent recovery once a descendant names it.

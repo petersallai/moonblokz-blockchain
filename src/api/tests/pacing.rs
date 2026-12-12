@@ -442,24 +442,45 @@ fn a_full_sibling_is_promoted_and_the_held_one_connected() {
     assert_eq!(instant(next), Some(PARKED), "no release term");
 }
 
-/// AC4 (D3) — the released block's own small Stored child is held again,
-/// from the release (`origin = now`), and released by a later tick.
+/// AC4 (D3), code review RD1 — a held child whose own child arrives is held
+/// no longer: the network has built on it, so the continuation promotes it
+/// (unrelayed, DEC-456) and its child, now the head's small child, is held
+/// from that acceptance; a later tick releases it.
 #[test]
-fn a_released_blocks_small_child_is_held_again_from_the_release() {
+fn a_held_block_with_a_stored_child_is_promoted_by_the_continuation() {
     let (mut bc, b1) = paced();
     let x = small(2, b1.view().hash(), 7);
     let y = small(3, x.view().hash(), 8);
     assert_eq!(bc.receive_block(x.view(), T0 + 10).0, deferred(I - 10));
+    let (outcome, next) = bc.receive_block(y.view(), T0 + 20);
+    assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(
-        bc.receive_block(y.view(), T0 + 20).0,
-        ReceiveBlockOutcome::AcceptedSilently,
-        "a child of a Stored block is no head extension"
+        head_of(&bc),
+        (2, x.view().hash()),
+        "x promoted, not relayed"
     );
+    assert_eq!(status_of(&bc, &y), Some(BlockStatus::Stored), "y held");
+    assert_eq!(instant(next), Some(T0 + 20 + I), "from x's acceptance");
+    let (outcome, _) = bc.on_tick(T0 + 20 + I);
+    assert_eq!(relayed(&bc, &outcome), Some(y.view().hash()));
+}
+
+/// AC4 (D3) — a block released by a tick is the head from that instant: a
+/// small child arriving after it is held from the release.
+#[test]
+fn a_released_blocks_small_child_is_held_from_the_release() {
+    let (mut bc, b1) = paced();
+    let x = small(2, b1.view().hash(), 7);
+    let y = small(3, x.view().hash(), 8);
+    assert_eq!(bc.receive_block(x.view(), T0 + 10).0, deferred(I - 10));
     let released = T0 + I;
     let (outcome, next) = bc.on_tick(released);
     assert_eq!(relayed(&bc, &outcome), Some(x.view().hash()));
-    assert_eq!(status_of(&bc, &y), Some(BlockStatus::Stored), "held again");
-    assert_eq!(instant(next), Some(released + I));
+    assert!(instant(next).is_some_and(|at| at >= released));
+    assert_eq!(
+        bc.receive_block(y.view(), released + 10).0,
+        deferred(I - 10)
+    );
     let (outcome, _) = bc.on_tick(released + I);
     assert_eq!(relayed(&bc, &outcome), Some(y.view().hash()));
 }
@@ -484,23 +505,139 @@ fn a_restart_takes_a_held_block_like_a_fresh_join() {
     assert_eq!(bc.release_call(r), None);
 }
 
-/// AC4 (DEC-456) — the tick relays only a block that is the active head at
-/// the end of the call: here the continuation goes on to the released
-/// block's full child, which becomes the head, so nothing is relayed.
+/// AC4 (DEC-456, code review P4) — the tick relays only a block that is the
+/// active head at the end of the call: a release in a call that ends in the
+/// failed-restore re-entry (DEC-205, which may move the head away) is not
+/// relayed, and nothing is created in it. The re-entry is armed directly —
+/// the faults that arm it are the vote restore's, pinned by Story 6.7.
 #[test]
-fn a_released_block_that_is_not_the_head_at_the_end_is_not_relayed() {
-    let (mut bc, b1) = two_transfer_chain();
+fn a_release_in_a_call_ending_in_a_re_entry_is_not_relayed() {
+    let (mut bc, b1) = paced();
     let x = small(2, b1.view().hash(), 7);
-    let c = full(3, x.view().hash(), 8);
     assert_eq!(bc.receive_block(x.view(), T0 + 10).0, deferred(I - 10));
-    assert_eq!(
-        bc.receive_block(c.view(), T0 + 20).0,
-        ReceiveBlockOutcome::AcceptedSilently
-    );
+    bc.reentry_due = true;
     let (outcome, _) = bc.on_tick(T0 + I);
     assert_eq!(outcome, TickOutcome::Idle);
-    assert_eq!(head_of(&bc), (3, c.view().hash()));
-    assert_eq!(status_of(&bc, &x), Some(BlockStatus::Active));
+    assert!(!bc.reentry_due, "the re-entry ran");
+    assert!(bc.is_ready());
+}
+
+/// AC4 (code review P1) — a release the re-judge refuses locally, and keeps
+/// refusing, does not spin the tick while the creation term is due at the
+/// same instant: the tick passes on to creation, whose own local failure
+/// then suppresses its term too (DEC-452), and a driver following
+/// `NextCall` comes to rest. Story 6.4's chain as node #1, the creator at
+/// #6 with a pending transfer, and proposer 4's small `d6` held; the engine
+/// then loses its FR37 parameters (same values, so the order is unchanged):
+/// every vote effect answers `NotParameterized`, a local fault.
+#[test]
+fn a_persistently_refused_release_does_not_spin_the_tick() {
+    let (g, mut l, blocks) = support_chain_on(1, local_storage(1), 16, |_| {});
+    clock(&mut l);
+    let pending = transfer_by(0, 1, 1, 500, 5, TEST_TRANSFER_FEE, 1, 1);
+    let tx = TransactionView::from_bytes(pending.as_bytes()).expect("a transaction");
+    let _ = l.receive_transaction(tx, T0);
+    let d6 = deviation_after(&g, &blocks[5], 4, 61);
+    assert_eq!(l.receive_block(d6.view(), T0 + 10).0, deferred(I - 10));
+    let votes = engine_votes(&l);
+    l.vote_engine = VoteEngine::new();
+    for (node, vote) in votes.iter().enumerate() {
+        l.vote_engine
+            .set_accumulated_vote_for_test(node as u32, *vote);
+    }
+    let now = T0 + I;
+    assert_eq!(
+        l.creation_instant(now, Creation::Open),
+        Some(now),
+        "the creation is due with the release"
+    );
+    let mut calls = 0;
+    let mut next = Some(now);
+    while let Some(at) = next.filter(|&at| at <= now) {
+        let (outcome, n) = l.on_tick(at.max(now));
+        assert!(relayed(&l, &outcome).is_none(), "still refused");
+        next = instant(n);
+        calls += 1;
+        assert!(calls <= 2, "the tick spins: {outcome:?} then {next:?}");
+    }
+    assert_eq!(status_of(&l, &d6), Some(BlockStatus::Stored), "kept");
+}
+
+/// AC4 (code review P2) — of two held siblings, one whose rank read fails:
+/// the release picks nothing and reports a local refusal, not "nothing
+/// held", so its term is not returned again before the next state-changing
+/// call; both stay held, and a later call releases the best.
+#[test]
+fn an_unreadable_held_rank_refuses_the_release() {
+    let (mut bc, b1) = faulty_genesis(16);
+    clock(&mut bc);
+    let x1 = small(2, b1.view().hash(), 7);
+    let x2 = small(2, b1.view().hash(), 8);
+    assert_eq!(bc.receive_block(x1.view(), T0 + 10).0, deferred(I - 10));
+    assert_eq!(bc.receive_block(x2.view(), T0 + 20).0, deferred(I - 20));
+    bc.storage.failing_read_slot = slot(&bc, &x1);
+    assert!(matches!(
+        bc.release_tick(T0 + I),
+        crate::api::pacing::Release::Refused
+    ));
+    let (outcome, next) = bc.on_tick(T0 + I);
+    assert_eq!(relayed(&bc, &outcome), None);
+    assert_ne!(instant(next), Some(T0 + I), "no release call at once");
+    assert_eq!(status_of(&bc, &x1), Some(BlockStatus::Stored));
+    assert_eq!(status_of(&bc, &x2), Some(BlockStatus::Stored));
+    bc.storage.failing_read_slot = NONE_REF;
+    let best = if x1.view().hash() < x2.view().hash() {
+        &x1
+    } else {
+        &x2
+    };
+    let (outcome, _) = bc.on_tick(T0 + I);
+    assert_eq!(relayed(&bc, &outcome), Some(best.view().hash()));
+}
+
+/// AC3 (code review RD4) — the intake's whole step includes the FR37 vote
+/// step, run and undone: a held block's apply that refuses on its own
+/// content (an accumulated-vote overflow) is exact evidence — inverted,
+/// not stored, `Rejected(InvalidEvidence)`; a valid held block leaves the
+/// engine as it was.
+#[test]
+fn a_held_blocks_vote_step_runs_and_is_undone_at_intake() {
+    let (mut bc, b1) = paced();
+    let x = small(2, b1.view().hash(), 7);
+    let before = engine_votes(&bc);
+    assert_eq!(bc.receive_block(x.view(), T0 + 10).0, deferred(I - 10));
+    assert_eq!(engine_votes(&bc), before, "applied, then undone");
+    assert_eq!(accepted(&bc, &x), Some(true));
+
+    // Node #0, creator and top, at `V`: its interest still fits — the header
+    // check (the derive half) grows only that — but the apply then adds the
+    // `vote_scale` credit `x`'s transfer names it for, before the creator
+    // reset, and overflows.
+    let big = u32::MAX - 1_500;
+    let (mut bc, b1) = paced();
+    bc.vote_engine.set_accumulated_vote_for_test(0, big);
+    let before = engine_votes(&bc);
+    let (mut replica, _) = paced();
+    replica.vote_engine.set_accumulated_vote_for_test(0, big);
+    let x = resign(
+        &tx_block(2, b1.view().hash(), 0, votes_for(2, 0, 1, 7)),
+        0,
+        vote_snapshot(big),
+        1,
+    );
+    assert_eq!(step_reason(&mut bc, &x), None, "the derive half passes");
+    let (outcome, next) = bc.receive_block(x.view(), T0 + 10);
+    assert_eq!(
+        outcome,
+        ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
+    );
+    assert_eq!(status_of(&bc, &x), None, "not stored");
+    assert_eq!(engine_votes(&bc), before);
+    assert!(
+        bc.node_info == replica.node_info,
+        "the derivation was inverted"
+    );
+    assert_eq!(instant(next), Some(PARKED), "nothing to release");
 }
 
 // --- AC5: the one-per-call precedence -----------------------------------------
@@ -525,9 +662,42 @@ fn a_release_comes_before_a_creation() {
     assert_eq!(instant(next), Some(T0 + I), "both due at T0 + ID 1");
     assert_eq!(l.creation_instant(T0 + 10, Creation::Open), Some(T0 + I));
 
-    let (outcome, _) = l.on_tick(T0 + I);
+    let (outcome, next) = l.on_tick(T0 + I);
     assert_eq!(relayed(&l, &outcome), Some(d6.view().hash()));
     assert_eq!(head_of(&l), (6, d6.view().hash()));
+    // Code review P8: the call's `NextCall` is the registry on the new head
+    // — node #1 does not top the order at #7, so nothing is armed.
+    assert_eq!(l.creation_instant(T0 + I, Creation::Open), None);
+    assert_eq!(instant(next), Some(PARKED));
+}
+
+/// AC5 (code review P8) — after a release the creation reads the new head,
+/// on the next call: node #0's pending transfer, its held block `x` (no
+/// creation while its own child is held, DEC-451), the release at
+/// `T0 + ID 1` returns the creation term from `x`'s acceptance, and the
+/// call at that instant builds on `x`.
+#[test]
+fn after_a_release_the_creation_builds_on_the_new_head_next_call() {
+    let (mut bc, b1) = paced();
+    let pending = transfer_by(0, 1, 0, 99, 1, TEST_TRANSFER_FEE, 0, 1);
+    let tx = TransactionView::from_bytes(pending.as_bytes()).expect("a transaction");
+    let _ = bc.receive_transaction(tx, T0);
+    let x = small(2, b1.view().hash(), 7);
+    assert_eq!(bc.receive_block(x.view(), T0 + 10).0, deferred(I - 10));
+    let (outcome, next) = bc.on_tick(T0 + I);
+    assert_eq!(relayed(&bc, &outcome), Some(x.view().hash()));
+    assert_eq!(instant(next), Some(T0 + 2 * I), "trigger (b) from x");
+    let (outcome, _) = bc.on_tick(T0 + 2 * I);
+    let TickOutcome::SendCreatedBlock(created) = outcome else {
+        panic!("the creation: {outcome:?}");
+    };
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    let view = bc.stored_block(&created, &mut buf).expect("readable");
+    assert_eq!(
+        view.previous_hash(),
+        &x.view().hash()[..],
+        "on the new head"
+    );
 }
 
 /// AC5 — a creation and a parent recovery due together: the block, with the

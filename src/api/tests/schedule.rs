@@ -298,6 +298,73 @@ fn an_obligated_run_arms_no_evidence_call() {
     assert_ne!(instant(next), Some(now), "no evidence call");
 }
 
+/// AC6, code review RD2 — DEC-200's sibling case: proposer 2's complete
+/// package on `d`, held off the active chain under node 5's heavier `y@6`.
+/// The tick builds the evidence on `d` (the run's tip), admits it under `d`
+/// as a side block with bit 6 (D7 for the switch replay), and runs FR22 in
+/// the same call: the evidence makes `d`'s branch the heavier, the switch
+/// replays it without verifying the aggregate, and it is emitted as the
+/// active head. The next tick has nothing to do.
+#[test]
+fn the_sibling_cases_evidence_is_admitted_under_its_tip_and_switched_to() {
+    let (_, mut l, _, d, d_idx, y) = sibling_proposer();
+    l.replenishment_at = PARKED;
+    accumulate(&mut l, &d, d_idx, 2);
+    let now = 7_777_777;
+    assert_eq!(head_of(&l), (6, y.view().hash()));
+    assert_eq!(l.evidence_tip(now), Some(d_idx), "the run's tip is d");
+    let aggregates = counted(&AGGREGATE_VERIFICATIONS);
+    let (outcome, next) = l.on_tick(now);
+    let TickOutcome::SendCreatedBlock(created) = outcome else {
+        panic!("the evidence block: {outcome:?}");
+    };
+    assert_eq!(
+        counted(&AGGREGATE_VERIFICATIONS),
+        aggregates,
+        "neither the admission nor the switch replay verifies the own aggregate"
+    );
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    let view = l.stored_block(&created, &mut buf).expect("readable");
+    let e = Block::from_bytes(view.serialized_bytes())
+        .ok()
+        .expect("a block");
+    assert_eq!(e.view().payload_type(), PAYLOAD_TYPE_APPROVAL);
+    assert_eq!(e.view().previous_hash(), &d.view().hash()[..], "on d");
+    assert_eq!(head_of(&l), (7, e.view().hash()), "switched to d's branch");
+    assert_eq!(status_of(&l, &y), Some(BlockStatus::Connected));
+    let e_idx = slot(&l, &e);
+    assert!(l.blocks.get(e_idx).expect("e").is_signatures_accepted());
+    assert!(!l.approval_live(), "released");
+    assert_ne!(instant(next), Some(now), "no evidence call is left");
+    assert_eq!(l.on_tick(now).0, TickOutcome::Idle);
+}
+
+/// AC6, code review RD3 (premise checked) — an accumulator the reads kill (a
+/// validated `u` block at `p`) while its RAM half is still live arms no
+/// evidence call: `evidence_tip` reads both halves (`approval_step` →
+/// `approval_live`), so no root returns `At(now)` for it and the tick
+/// builds nothing for it.
+#[test]
+fn an_accumulator_the_reads_kill_arms_no_evidence_call() {
+    let (_, mut l, blocks, d, d_idx) = proposer_chain(4);
+    l.replenishment_at = PARKED;
+    accumulate(&mut l, &d, d_idx, 2);
+    let now = 7_777_777;
+    assert_eq!(l.evidence_tip(now), Some(d_idx), "the control");
+    let u = u_block(&blocks, &[&d]);
+    let (outcome, next) = l.receive_block(u.view(), now);
+    assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(l.approval_live_ram(), Some(d_idx), "the RAM half is live");
+    assert!(!l.approval_live(), "the reads are not");
+    assert_eq!(l.evidence_tip(now), None);
+    assert_ne!(instant(next), Some(now), "no evidence call");
+    let stored = l.blocks.len();
+    let (outcome, next) = l.on_tick(now);
+    assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
+    assert_eq!(l.blocks.len(), stored, "nothing built");
+    assert_ne!(instant(next), Some(now));
+}
+
 // --- AC7: the replenishment request ------------------------------------------------
 
 /// AC7 (M13, M9) — below the threshold the first request waits the seeded
@@ -503,6 +570,24 @@ fn the_snapshot_lists_the_includable_set_in_fr45_order() {
     assert_eq!(&short[..], &expected[..2]);
 }
 
+/// AC7 (code review P9) — an expired entry is left out of the snapshot: on
+/// the full `W = 6` window after #6, the next block #7 cannot include a
+/// transfer anchored at #0 (`0 < 7 − 6`), and can include one at #1.
+#[test]
+fn the_snapshot_excludes_an_expired_entry() {
+    let (mut bc, b5) = full_w6_genesis();
+    let b6 = snapshot_block(&bc, 6, b5.view().hash());
+    assert_eq!(receive(&mut bc, &b6), ReceiveBlockOutcome::AcceptedSilently);
+    let gone = transfer_by(0, 1, 0, 5, 0, 1, 0, 0);
+    let kept = transfer_by(0, 1, 0, 5, 1, 1, 0, 0);
+    // Put after the head moved: step (3) ran before they were in the pool.
+    put(&mut bc, gone.as_bytes(), false, false);
+    put(&mut bc, kept.as_bytes(), false, false);
+    let mut out = [0u32; REPLENISHMENT_SNAPSHOT_MAX];
+    let n = bc.replenishment_snapshot(&mut out);
+    assert_eq!(&out[..n], &[crc32_ieee(&hash_of(kept.as_bytes()))]);
+}
+
 /// AC7 — the snapshot is empty outside Ready.
 #[test]
 fn the_snapshot_is_empty_outside_ready() {
@@ -573,19 +658,18 @@ fn a_fixed_event_sequence_replays_identically() {
         bc.replenishment_at = u64::MAX;
         let x = small(2, b1.view().hash(), 7);
         let (o, n) = bc.receive_block(x.view(), T0 + 10);
-        log.push(std::format!("{o:?} {:?}", instant(n)));
+        let mut next = instant(n);
+        log.push(std::format!("{o:?} {next:?}"));
         let mut now = T0 + 10;
+        // The driver's loop: each call at the instant the previous one named.
         for _ in 0..4 {
-            let Some(at) = instant(bc.on_tick(now).1) else {
+            let Some(at) = next else {
                 break;
             };
             now = at.max(now);
             let (o, n) = bc.on_tick(now);
-            log.push(std::format!(
-                "{now} {o:?} {:?} {:?}",
-                relayed(&bc, &o),
-                instant(n)
-            ));
+            next = instant(n);
+            log.push(std::format!("{now} {o:?} {:?} {next:?}", relayed(&bc, &o)));
         }
 
         let (_, mut l, _, d, d_idx) = proposer_chain(4);
@@ -621,6 +705,11 @@ fn no_request_timestamp_is_written_as_zero() {
         TickOutcome::SendParentRecoveryRequest(_)
     ));
     assert_eq!(bc.last_parent_request_emit_timestamp, 0, "nothing emitted");
+    assert_eq!(
+        bc.chain_heads.last_request_timestamp_of(slot(&bc, &orphan)),
+        Some(0),
+        "never requested"
+    );
     let (outcome, _) = bc.on_tick(first);
     assert!(
         matches!(outcome, TickOutcome::SendParentRecoveryRequest(_)),
@@ -628,6 +717,11 @@ fn no_request_timestamp_is_written_as_zero() {
     );
     assert_eq!(bc.last_parent_request_emit_timestamp, first);
     assert_ne!(bc.last_parent_request_emit_timestamp, 0);
+    assert_eq!(
+        bc.chain_heads.last_request_timestamp_of(slot(&bc, &orphan)),
+        Some(first),
+        "the per-head stamp too"
+    );
 }
 
 /// AC7 (M7) — a root that ends outside Ready clears a scheduled request, so

@@ -260,6 +260,7 @@ impl<
     /// Signs into `out`, the caller's one block slot (Story 8.4 AC6, the
     /// creation path's single block-sized value); `None` leaves `out`
     /// unspecified.
+    #[inline(never)]
     pub(super) fn build_evidence_into(&mut self, tip_idx: u32, out: &mut Block) -> Option<()> {
         let d_idx = self.approval_live_ram()?;
         let (_, u, cv_d) = self.header_votes_at(d_idx)?;
@@ -465,8 +466,11 @@ impl<
 
     /// The tick's created-block arm (precedence (2), DEC-458): the approval
     /// evidence when [`Self::evidence_tip`] says so, else the FR45 ordinary
-    /// block ([`Self::create_block`]). `Ok` only for a block that became the
-    /// active head.
+    /// block ([`Self::create_block`]). `evidence_tip` reads the accumulator's
+    /// liveness in full (`approval_step` → `approval_live`, both halves), so
+    /// an accumulator a peer's evidence or a `u` block at `p` killed arms no
+    /// evidence call and never starves the ordinary block. `Ok` only for a
+    /// block that became the active head.
     pub(super) fn create_own_block(&mut self, now: u64) -> Result<StoredBlock, Creation> {
         match self.evidence_tip(now) {
             Some(tip) => self.emit_evidence(tip),
@@ -475,9 +479,15 @@ impl<
     }
 
     /// Builds the approval evidence on `tip` into the one block slot and
-    /// admits it through the own core (DEC-446), whose evidence check skips
-    /// the aggregate (D7). Any failure is [`Creation::Refused`]: no creation
-    /// call before the next state-changing call (DEC-452).
+    /// admits it through the own core (DEC-446) under `tip`, whose evidence
+    /// check skips the aggregate (D7). In DEC-200's sibling case `tip` is
+    /// off the active chain: the evidence is a side block (bit 6, so a switch
+    /// replay skips its check) and the FR22 comparison runs here, so it is
+    /// emitted only if it ends as the active head (DEC-447, code review RD2);
+    /// a side block that stays lighter is kept, releases the accumulator
+    /// (`holds_own_evidence`), and nothing is emitted. A failure is
+    /// [`Creation::Refused`]: no creation call before the next
+    /// state-changing call (DEC-452).
     #[inline(never)]
     fn emit_evidence(&mut self, tip: u32) -> Result<StoredBlock, Creation> {
         let mut block = super::creation::unbuilt_block();
@@ -485,9 +495,22 @@ impl<
             .ok_or(Creation::Refused)?;
         let view = block.view();
         let hash = view.hash();
-        match self.admit_created(&view, &hash) {
-            Ok(idx) if idx == self.active_chain_head_idx => Ok(StoredBlock { idx, hash }),
-            _ => Err(Creation::Refused),
+        let idx = self
+            .admit_created(&view, &hash, tip)
+            .map_err(|_| Creation::Refused)?;
+        let side = self
+            .blocks
+            .get(idx)
+            .is_some_and(|entry| entry.status() == BlockStatus::Connected);
+        if side && !self.reentry_due {
+            self.compare_and_switch([Some(idx), None]);
+        }
+        if !self.reentry_due && idx == self.active_chain_head_idx {
+            Ok(StoredBlock { idx, hash })
+        } else if side {
+            Err(Creation::Open)
+        } else {
+            Err(Creation::Refused)
         }
     }
 

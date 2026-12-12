@@ -1432,6 +1432,15 @@ pub(super) fn faulty_utxo_genesis() -> (Chain16<FaultyStorage>, Block) {
 
 /// [`faulty_utxo_genesis`] on the construction seed `test_seed(seed)`.
 pub(super) fn faulty_utxo_genesis_seeded(seed: u64) -> (Chain16<FaultyStorage>, Block) {
+    faulty_utxo_genesis_with(seed, window_config_builder(16))
+}
+
+/// [`faulty_utxo_genesis_seeded`] on the override set `builder` (`W = 16`
+/// and whatever else it adds).
+pub(super) fn faulty_utxo_genesis_with(
+    seed: u64,
+    builder: ChainConfigPayloadBuilder,
+) -> (Chain16<FaultyStorage>, Block) {
     let crypto = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("key");
     let chain_config = empty_chain_config(TestChain::BUILD_LIMITS);
     let node_zero = *crypto.public_key().serialize();
@@ -1453,7 +1462,7 @@ pub(super) fn faulty_utxo_genesis_seeded(seed: u64) -> (Chain16<FaultyStorage>, 
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     let mut bc = unsafe { slot.assume_init() };
     let genesis = bc
-        .process_genesis(CURRENCY, window_config_builder(16).content())
+        .process_genesis(CURRENCY, builder.content())
         .ok()
         .expect("genesis");
     let reg = register(2, genesis.block_one.view().hash(), 1, 0x31);

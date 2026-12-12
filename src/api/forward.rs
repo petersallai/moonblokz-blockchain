@@ -142,7 +142,8 @@ impl<
     /// half of the per-block step. On `Valid` its invertible effects are
     /// applied; otherwise the derived state is as it was (D1). `idx` is the
     /// block's slot, already holding its entry. `own_aggregate`: the block is
-    /// the local node's own approval evidence (Story 8.4 D7).
+    /// the local node's own approval evidence, at its admission (Story 8.4
+    /// D7).
     pub(super) fn judge_head_extension(
         &mut self,
         view: &BlockView<'_>,

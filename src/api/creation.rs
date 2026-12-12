@@ -118,8 +118,9 @@ impl<
         MEMPOOL_MAX_ENTRIES,
     >
 {
-    /// The block [`TickOutcome::SendCreatedBlock`] names, read into `buf`
-    /// (DEC-447): `None` when its slot no longer holds that block (it was
+    /// The block [`TickOutcome::SendCreatedBlock`] or
+    /// [`TickOutcome::RelayReleasedBlock`] names, read into `buf` (DEC-447,
+    /// DEC-457): `None` when its slot no longer holds that block (it was
     /// deleted, or the slot reused) or the read failed — the caller drops the
     /// outcome (the DEC-378 precedent). One read; nothing changes.
     pub fn stored_block<'b>(
@@ -261,7 +262,7 @@ impl<
         self.assemble(head, s, now, &mut block)?;
         let view = block.view();
         let hash = view.hash();
-        match self.admit_created(&view, &hash) {
+        match self.admit_created(&view, &hash, head) {
             Ok(idx) if idx == self.active_chain_head_idx => Ok(StoredBlock { idx, hash }),
             // `Extension::Local`: stored under the head, not emitted (DEC-451
             // then refuses a second child).
