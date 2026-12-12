@@ -983,7 +983,13 @@ fn self_check(inputs: &Inputs) -> String {
             }
             KIND_BLOCK => {
                 let view = BlockView::from_bytes(payload).ok().expect("a block");
-                block_code(&node.as_mut().expect("ERASE first").receive_block(view, virtual_now(i)).0)
+                block_code(
+                    &node
+                        .as_mut()
+                        .expect("ERASE first")
+                        .receive_block(view, virtual_now(i))
+                        .0,
+                )
             }
             KIND_TX => {
                 let view = TransactionView::from_bytes(payload).expect("a transaction");
