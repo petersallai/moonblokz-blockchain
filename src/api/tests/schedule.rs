@@ -339,6 +339,64 @@ fn the_sibling_cases_evidence_is_admitted_under_its_tip_and_switched_to() {
     assert_eq!(l.on_tick(now).0, TickOutcome::Idle);
 }
 
+/// `block` held in `bc` as a Stored child of `parent` that no rule has
+/// judged — what a walk fault at intake leaves (Tier 2's run rules read the
+/// ancestry, so an unreadable one keeps the block Stored for a later
+/// judgement, Story 6.7 D4). Its bytes read back. Returns its slot.
+fn unjudged_child<S: StorageTrait>(bc: &mut Chain16<S>, block: &Block, parent: u32) -> u32 {
+    let view = block.view();
+    let mut entry = BlockEntry::new(view.hash(), parent, view.sequence());
+    entry.set_payload_type(view.payload_type());
+    entry.set_len(block.len() as u32);
+    let idx = bc.blocks.insert(entry).expect("a free slot");
+    bc.storage.save_block(idx, block, false).ok().expect("save");
+    idx
+}
+
+/// Code review (2026-12-12), DEC-200's sibling case — another node's block
+/// held unjudged above `d` (the run rules would refuse it) is not the run's
+/// tip, though it is higher: the evidence is built on `d`. Built on that
+/// block, the evidence would release the accumulator (`holds_own_evidence`)
+/// and be deleted with it once it is judged, losing the package.
+#[test]
+fn an_unjudged_foreign_block_above_d_does_not_carry_the_sibling_evidence() {
+    let (g, mut l, _, d, d_idx, y) = sibling_proposer();
+    let foreign = normal_after(&g, &d, 3, 9);
+    unjudged_child(&mut l, &foreign, d_idx);
+    assert_eq!(head_of(&l), (6, y.view().hash()), "still on y");
+    l.replenishment_at = PARKED;
+    accumulate(&mut l, &d, d_idx, 2);
+    let now = 7_777_777;
+    assert_eq!(l.evidence_tip(now), Some(d_idx), "the run's tip is d");
+    let (outcome, _) = l.on_tick(now);
+    let TickOutcome::SendCreatedBlock(created) = outcome else {
+        panic!("the evidence block: {outcome:?}");
+    };
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    let view = l.stored_block(&created, &mut buf).expect("readable");
+    assert_eq!(view.payload_type(), PAYLOAD_TYPE_APPROVAL);
+    assert_eq!(view.previous_hash(), &d.view().hash()[..], "on d");
+}
+
+/// Code review (2026-12-12), DEC-200's sibling case — an own block and
+/// another node's unjudged block at the same height above `d`: the own block
+/// is the run's tip whatever their slots (the foreign one sits in the higher
+/// slot, which the former sequence-then-slot choice would have taken).
+#[test]
+fn the_sibling_run_tip_is_the_own_block_at_a_tied_height() {
+    let (g, mut l, _, d, d_idx, _) = sibling_proposer();
+    let own = normal_after(&g, &d, l.local_node_id, 11);
+    let foreign = normal_after(&g, &d, 3, 9);
+    let own_idx = unjudged_child(&mut l, &own, d_idx);
+    let foreign_idx = unjudged_child(&mut l, &foreign, d_idx);
+    assert!(
+        foreign_idx > own_idx,
+        "the foreign block wins a slot tie-break"
+    );
+    let (tip, _) = l.evidence_run_tip(d_idx, 6).expect("a tip");
+    assert_eq!(tip, own_idx);
+}
+
 /// AC6, code review RD3 (premise checked) — an accumulator the reads kill (a
 /// validated `u` block at `p`) while its RAM half is still live arms no
 /// evidence call: `evidence_tip` reads both halves (`approval_step` →

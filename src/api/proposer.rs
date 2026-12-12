@@ -440,10 +440,18 @@ impl<
 
     /// The tip of the run on `d` at `d_idx` (sequence `p`) and the obligation
     /// of its next extension: the active head and the recorded obligation in
-    /// the direct case; in DEC-200's sibling case the highest block on `d`'s
-    /// branch, its obligation computed (a RAM walk, one read for a `Utxo`
-    /// drop).
-    fn evidence_run_tip(
+    /// the direct case; in DEC-200's sibling case the highest of the local
+    /// node's own blocks on `d`'s branch, its obligation computed (a RAM walk,
+    /// one header read per block above `d`, one read for a `Utxo` drop).
+    /// Only own blocks count (code review, 2026-12-12): the run rules admit
+    /// above `d` only its creator's blocks, and a side block's Tier 2 judges
+    /// them (Story 6.7 D4), but a walk fault at intake keeps another node's
+    /// block Stored there unjudged (as in `holds_own_evidence`); the evidence
+    /// built on it would release the accumulator and be deleted with it, the
+    /// package lost. The own blocks form one chain (DEC-275: no own twins), so
+    /// the highest is unique. An unreadable header gives `None` — building on
+    /// a lower own block could twin the unread one.
+    pub(super) fn evidence_run_tip(
         &self,
         d_idx: u32,
         p: u32,
@@ -452,9 +460,17 @@ impl<
             let obligation = self.next_obligation.ok_or(TailUnreadable);
             return Some((self.active_chain_head_idx, obligation));
         }
-        let tip = (0..MAX_BLOCKS as u32)
-            .filter(|&idx| self.ancestor_at(idx, p).ok().flatten() == Some(d_idx))
-            .max_by_key(|&idx| self.blocks.get(idx).map_or(0, |entry| entry.sequence()))?;
+        let mut tip = (p, d_idx);
+        for idx in 0..MAX_BLOCKS as u32 {
+            if idx == d_idx || self.ancestor_at(idx, p).ok().flatten() != Some(d_idx) {
+                continue;
+            }
+            let sequence = self.blocks.get(idx)?.sequence();
+            if self.header_at(idx)?.0 == self.local_node_id && sequence > tip.0 {
+                tip = (sequence, idx);
+            }
+        }
+        let tip = tip.1;
         let w = self.active_chain_length()?;
         let obligation = match self.dropped_by_extension(tip, self.snake_chain_tail_idx, w) {
             Ok(None) => Ok(TailObligation::None),
