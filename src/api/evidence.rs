@@ -506,7 +506,13 @@ impl<
             }
         }
 
-        // 4. The aggregate, in its own frame (D6).
+        // 4. The aggregate, in its own frame (D6) — not for the local node's
+        // own evidence (Story 8.4 D7, DEC-460): every contribution was
+        // verified at intake or by the accumulator's deferred check, and a
+        // peer verifies the aggregate in full.
+        if projection.own_aggregate {
+            return Ok(());
+        }
         match self.verify_evidence_aggregate(
             evidence.aggregate(),
             &signers[..count],

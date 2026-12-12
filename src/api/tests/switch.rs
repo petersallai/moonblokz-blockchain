@@ -375,6 +375,8 @@ fn fr22_non_triggers_compare_nothing() {
     for blk in [&a5, &a4] {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
+    // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
+    release_held(&mut bc);
     assert_eq!(head_of(&bc), (5, a5.view().hash()));
     let fi = slot(&bc, &f3);
     let fv = bc.chain_heads.branch_value_of(fi).expect("valued");
@@ -435,10 +437,11 @@ fn fr22_comparison_reads_nothing() {
     assert_eq!(head_of(&bc), (4, a4.view().hash()));
 }
 
-/// AC10.13 (first negative check) — the comparison runs after the
-/// continuation: a fork that outranks the active branch at its intake but
-/// not once the same admission's continuation promotes a pending child
-/// (left Stored by a read fault) does not switch.
+/// AC10.13, the pacing interaction (Story 8.4 D3): the continuation never
+/// promotes a small pending child with no child of its own (left Stored by
+/// a read fault) — the FR9 release does, on the tick — so a fork that
+/// outranks the active branch without it is attempted at its intake. The
+/// negative check itself is [`fr22_compares_after_the_continuation_promotes_a_full_child`].
 #[test]
 fn fr22_compares_after_the_continuation() {
     let (mut bc, mint) = faulty_utxo_genesis();
@@ -467,6 +470,58 @@ fn fr22_compares_after_the_continuation() {
         "a local failure"
     );
     bc.storage.failing_read_slot = NONE_REF;
+
+    // Above `b4` (`I(1000)` = 1 100), below `b4` + `c5` (2 200).
+    let x = valued(4, mint.view().hash(), 1500, 40);
+    assert_eq!(receive(&mut bc, &x), ReceiveBlockOutcome::AcceptedSilently);
+    // Story 8.4 D3 (DEC-456): `c5` is small, so the continuation leaves it
+    // to the FR9 release; the comparison at the end of `x`'s admission sees
+    // `b4` alone (1 100), attempts `x`, whose replay refuses it.
+    assert!(attempted(&bc, &x), "compared against the head without c5");
+    assert_eq!(status_of(&bc, &x), None, "refused at its replay");
+    assert_eq!(status_of(&bc, &c5), Some(BlockStatus::Stored), "held");
+    release_held(&mut bc);
+    assert_eq!(head_of(&bc), (5, c5.view().hash()), "the release");
+    assert_eq!(bc.active_branch_value, v(&b4) + v(&c5));
+}
+
+/// AC10.13 (first negative check), restored by code review P7 — the
+/// comparison runs after the continuation: a fork that outranks the active
+/// branch at its intake but not once the same admission's continuation
+/// promotes a pending child (left Stored by a read fault) does not switch.
+/// ID 20 at 1 % makes `c5` full, so pacing never holds it.
+#[test]
+fn fr22_compares_after_the_continuation_promotes_a_full_child() {
+    let mut builder = window_config_builder(16);
+    builder
+        .add_literal(parameter::BLOCK_FILL_THRESHOLD_PERCENT, &[1])
+        .ok()
+        .expect("a one-byte literal is well-formed");
+    let (mut bc, mint) = faulty_utxo_genesis_with(0, builder);
+    let b4 = real_on(
+        &bc,
+        &tx_block(4, mint.view().hash(), 0, votes_by(4, 1, 0, 5, 7)),
+        1,
+        NODE_ONE_KEY,
+    );
+    assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
+    let tx = utxo_tx(5, &[(3, 1, 40 + CX_FEE)], None, &[Err((1, 40))]);
+    let c5 = resign(
+        &complex_tx_block(5, b4.view().hash(), 0, 0, &[&tx]),
+        0,
+        vote_snapshot(1000),
+        1,
+    );
+    bc.storage.failing_read_slot = slot(&bc, &mint);
+    assert_eq!(receive(&mut bc, &c5), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(
+        status_of(&bc, &c5),
+        Some(BlockStatus::Stored),
+        "a local failure"
+    );
+    bc.storage.failing_read_slot = NONE_REF;
+    let pacing = bc.pacing().expect("configured");
+    assert!(!bc.is_held_child(slot(&bc, &c5), pacing), "c5 is full");
 
     // Above `b4` (`I(1000)` = 1 100), below `b4` + `c5` (2 200).
     let x = valued(4, mint.view().hash(), 1500, 40);
@@ -879,6 +934,8 @@ fn a_verified_block_is_not_verified_again() {
             assert!(bc.blocks.mark_signature_verified(bi));
         }
         assert_eq!(receive(&mut bc, &a2), ReceiveBlockOutcome::AcceptedSilently);
+        // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
+        release_held(&mut bc);
         if marked {
             assert_eq!(head_of(&bc), (3, bad3.view().hash()), "not re-verified");
         } else {

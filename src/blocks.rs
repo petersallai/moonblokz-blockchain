@@ -48,7 +48,7 @@ use moonblokz_chain_types::{BlockView, PAYLOAD_TYPE_TWIN_FACT, TwinFactView};
 
 /// Sentinel value for an unresolved parent reference and for an empty
 /// slot's `sequence` (architecture §6.2). `pub(crate)` so the admission path
-/// (`api::Blockchain::tier1_admit`) can insert a block with an as-yet-
+/// (`api::Blockchain::tier1_admit_at`) can insert a block with an as-yet-
 /// unresolved parent (parent linking / recovery is Story 4.4).
 pub(crate) const NONE_REF: u32 = u32::MAX;
 
@@ -528,7 +528,7 @@ impl<const MAX_BLOCKS: usize, const AVAILABLE_UTXO_BYTES: usize>
     ///
     /// **The caller also keeps `entry.sequence` at most `u32::MAX − 1`**
     /// (FR53, DEC-434), asserted in debug. Every production entry enters here,
-    /// from three sites that each exclude `u32::MAX`: `tier1_admit` (after
+    /// from three sites that each exclude `u32::MAX`: `tier1_admit_at` (after
     /// Tier 1's `SequenceCeiling`), genesis (sequences 0 and 1) and the
     /// restart rebuild (which skips `NONE_REF`). So no entry's `sequence + 1`
     /// overflows, and the code that relates a stored block to its child adds 1

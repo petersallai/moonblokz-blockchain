@@ -790,7 +790,8 @@ impl ApprovalAccumulator {
 }
 
 /// FR29 / FR27 (Story 6.6 AC8) — what the proposer's branch does next.
-// Read by Story 8.4's emission, which has no production caller yet.
+// Read by Story 8.4's evidence emission; the `Replay` / `WaitUntil` arms are
+// Story 9.2's (DEC-459).
 #[cfg_attr(not(test), allow(dead_code))]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) enum ApprovalStep {

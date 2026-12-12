@@ -73,10 +73,12 @@ impl<
         support: SupportView<'_>,
         now: u64,
     ) -> CallResult<ReceiveSupportOutcome> {
+        // Story 8.4 AC2: `Idle` — a refused restart is terminal, its tree
+        // empty: nothing to schedule.
         if self.restart_refused {
             return (ReceiveSupportOutcome::Rejected, NextCall::Idle);
         }
-        let before = self.head_mark();
+        let before = self.begin_call(now);
         let (sequence, key, supporter) = (
             support.deviation_sequence(),
             self.support_dedupe.key(support.tail()),
@@ -91,7 +93,10 @@ impl<
         } else {
             ReceiveSupportOutcome::Rejected
         };
-        (outcome, self.settle_call(before, now, Creation::Open))
+        (
+            outcome,
+            self.settle_call(before, now, Creation::Open, false),
+        )
     }
 
     /// FR26 checks (ii)–(iv) for a support not in the dedupe cache: `None`
@@ -272,7 +277,7 @@ impl<
     /// a side block, while a heavier approval-less sibling is the head): the
     /// release. The creator check keeps out a block stored unjudged (a walk
     /// fault at intake); an unreadable header does not release.
-    fn holds_own_evidence(&self, d_idx: u32, p: u32) -> bool {
+    pub(super) fn holds_own_evidence(&self, d_idx: u32, p: u32) -> bool {
         (0..MAX_BLOCKS as u32).any(|idx| {
             self.blocks.get(idx).is_some_and(|entry| {
                 entry.payload_type() == PAYLOAD_TYPE_APPROVAL

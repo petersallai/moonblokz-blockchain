@@ -30,12 +30,29 @@ fn repay(amount: u64, fee: u32, comment: u64) -> NodeTransfer {
 /// ID 20 at `percent`: at its head #5 node #1 is the creator-order top and
 /// node #5 the second (equal votes, the higher id).
 fn creator_chain(local: u32, percent: u8) -> (SupportChain, SupportChain, [Block; 6]) {
-    support_chain_on(local, local_storage(local), TEST_W, |c| {
+    let (mut g, mut l, blocks) = support_chain_on(local, local_storage(local), TEST_W, |c| {
         c.add_literal(parameter::BLOCK_FILL_THRESHOLD_PERCENT, &[percent])
             .ok()
             .expect("a one-byte literal is well-formed");
-    })
+    });
+    for bc in [&mut g, &mut l] {
+        park_clock(bc);
+    }
+    (g, l, blocks)
 }
+
+/// The creation tests' clock (Story 8.4): the head accepted at 0, and the
+/// FR46 replenishment request scheduled at [`PARKED`] — a future instant the
+/// end-of-root rule keeps while the content is below the threshold — so the
+/// returned `NextCall` shows the creation term. Replenishment has its own
+/// tests (`schedule`).
+pub(super) fn park_clock<S: StorageTrait>(bc: &mut Chain16<S>) {
+    bc.t_accept = 0;
+    bc.replenishment_at = PARKED;
+}
+
+/// The parked replenishment instant ([`park_clock`]).
+pub(super) const PARKED: u64 = u64::MAX - 1;
 
 /// [`creator_chain`] at ID 20's default (80 %): one or two transfers never
 /// reach it, so creation waits for trigger (b).
@@ -57,10 +74,12 @@ fn submit_at<S: StorageTrait>(bc: &mut Chain16<S>, bytes: &[u8], now: u64) -> (O
     bc.receive_transaction(tx, now)
 }
 
+/// The returned instant; `None` for `Idle` and for the parked replenishment
+/// request ([`park_clock`]).
 fn at(next: NextCall) -> Option<u64> {
     match next {
-        NextCall::At(at) => Some(at),
-        NextCall::Idle => None,
+        NextCall::At(at) if at != PARKED => Some(at),
+        NextCall::At(_) | NextCall::Idle => None,
     }
 }
 
@@ -71,7 +90,7 @@ fn tick<S: StorageTrait>(bc: &mut Chain16<S>, now: u64) -> (Option<Block>, NextC
     let block = match outcome {
         TickOutcome::SendCreatedBlock(created) => {
             let mut buf = [0u8; MAX_BLOCK_SIZE];
-            let view = bc.created_block(&created, &mut buf).expect("readable");
+            let view = bc.stored_block(&created, &mut buf).expect("readable");
             Some(
                 Block::from_bytes(view.serialized_bytes())
                     .ok()
@@ -343,21 +362,26 @@ fn the_outcome_resolves_to_the_created_bytes() {
         panic!("a created block");
     };
     let mut buf = [0u8; MAX_BLOCK_SIZE];
-    let view = bc.created_block(&created, &mut buf).expect("held");
+    let view = bc.stored_block(&created, &mut buf).expect("held");
     assert_eq!(view.hash(), created.hash);
     assert_eq!(created.idx, bc.active_chain_head_idx);
-    let stale = CreatedBlock {
+    let stale = StoredBlock {
         idx: created.idx,
         hash: [7; 32],
     };
-    assert!(bc.created_block(&stale, &mut buf).is_none(), "another hash");
+    assert!(bc.stored_block(&stale, &mut buf).is_none(), "another hash");
 }
 
 // --- AC3: the greedy fill -------------------------------------------------------------
 
 /// A registration of `new_node_id` (key from `pk_byte`) by `initializer`,
 /// signed with its fixture key, at `fee`, anchored at #5.
-fn registration_by(initializer: u32, new_node_id: u32, pk_byte: u8, fee: u64) -> Registration {
+pub(super) fn registration_by(
+    initializer: u32,
+    new_node_id: u32,
+    pk_byte: u8,
+    fee: u64,
+) -> Registration {
     let init_signer = Crypto::new([key_of(initializer); PRIVATE_KEY_SIZE])
         .ok()
         .expect("init key");
@@ -588,6 +612,7 @@ fn the_output_cap_skips_without_deferring() {
             .ok()
             .expect("literal");
     });
+    park_clock(&mut bc);
     assert_eq!(bc.enforceable_max_utxo_outputs(), 3);
     let first = complex_at(6, 0, 1, 3, &[Ok(10), Ok(11)]);
     let second = complex_at(6, 0, 1, 2, &[Ok(12), Ok(13)]);
@@ -753,7 +778,9 @@ fn fr13_does_not_run_on_the_own_block() {
 fn creator_and_peer(
     extra: impl FnOnce(&mut ChainConfigPayloadBuilder),
 ) -> (SupportChain, SupportChain) {
-    let (g, l, _) = support_chain_on(1, local_storage(1), TEST_W, extra);
+    let (mut g, mut l, _) = support_chain_on(1, local_storage(1), TEST_W, extra);
+    park_clock(&mut g);
+    park_clock(&mut l);
     (l, g)
 }
 
@@ -849,8 +876,9 @@ fn fr13_agrees_on_a_cap_bound_block() {
 /// (f)).
 #[test]
 fn a_clean_slot_takes_only_clean_candidates() {
-    let (g, mut l, _) = support_chain_on(1, local_storage(1), 14, |_| {});
-    let mut g = g;
+    let (mut g, mut l, _) = support_chain_on(1, local_storage(1), 14, |_| {});
+    park_clock(&mut g);
+    park_clock(&mut l);
     assert_eq!(l.verification_horizon(), Some(7));
     let reg = registration_by(0, 6, key_of(6), 3 * REGISTRATION_SIZE as u64);
     let (_, next) = submit_at(&mut l, reg.as_bytes(), 0);
@@ -887,6 +915,7 @@ fn a_stored_own_child_blocks_a_second_child() {
     bc.process_genesis(CURRENCY, window_horizon_config_builder(TEST_W, 4).content())
         .ok()
         .expect("genesis succeeds");
+    park_clock(&mut bc);
     let mut now = 0;
     for seq in 2..=5 {
         submit_at(&mut bc, own(seq - 1, 0, F, u64::from(seq)).as_bytes(), now);
@@ -909,7 +938,9 @@ fn a_stored_own_child_blocks_a_second_child() {
     now += INTERVAL;
     let (outcome, next) = bc.on_tick(now);
     assert_eq!(outcome, TickOutcome::Idle, "not emitted");
-    assert_eq!(at(next), None, "no creation call after a refused block");
+    // No creation call after a refused block; the stored child is small, so
+    // its FR9 release is armed (Story 8.4), at once.
+    assert_eq!(at(next), Some(now), "the release, no creation call");
     assert_eq!(bc.active_chain_head_idx, head, "the head did not move");
     let child = (0..TEST_MAX_BLOCKS as u32)
         .find(|&idx| bc.blocks.get(idx).is_some_and(|e| e.parent_ref() == head))
@@ -924,13 +955,21 @@ fn a_stored_own_child_blocks_a_second_child() {
     assert_eq!(bc.blocks.len(), 7, "one child only");
 
     bc.storage.failing_read_slot = NONE_REF;
+    // Story 8.4 D3 (DEC-456): the child is a small transaction block, so the
+    // continuation leaves it to the FR9 release; an unrelated block does
+    // not promote it, the tick at the instant does.
     let unrelated = node_transfer_block(9, 3, 8, 7);
     assert!(silent(&receive(&mut bc, &unrelated)));
-    assert_eq!(
-        bc.active_chain_head_idx, child,
-        "promoted by the continuation"
+    assert_eq!(bc.active_chain_head_idx, head, "held by pacing");
+    let release = bc.t_accept + INTERVAL;
+    let (outcome, _) = bc.on_tick(release);
+    assert!(
+        matches!(outcome, TickOutcome::RelayReleasedBlock(ref b) if b.idx == child),
+        "released: {outcome:?}"
     );
+    assert_eq!(bc.active_chain_head_idx, child, "promoted by the release");
     assert!(!in_pool(&bc, first.as_bytes()), "committed with it");
+    now = release;
 
     now += 2 * INTERVAL;
     submit_at(&mut bc, own(6, 0, F, 7).as_bytes(), now);
@@ -954,7 +993,15 @@ fn a_restart_measures_the_interval_from_its_own_instant() {
     let (_, next) = restarted.initialize_from_storage(T0);
     assert!(restarted.is_ready());
     assert_eq!(head_of(&restarted), head, "precondition: same head");
-    assert_eq!(at(next), None, "nothing to create yet");
+    // Story 8.4: only the first replenishment request, jittered from the
+    // restart (DEC-461), then parked for the creation instant below.
+    assert_eq!(
+        at(next),
+        Some(restarted.replenishment_at),
+        "nothing to create yet"
+    );
+    assert!(restarted.replenishment_at <= T0 + 500_000);
+    restarted.replenishment_at = PARKED;
     let (outcome, next) = submit_at(&mut restarted, pay(10, F, 1).as_bytes(), T0 + 5);
     assert_eq!(outcome, O::AcceptedToMempool);
     assert_eq!(at(next), Some(T0 + INTERVAL));

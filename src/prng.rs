@@ -16,8 +16,8 @@
 //! outside) reveals neither the root nor a sibling.
 //!
 //! Labels: `mempool` (FR33 eviction), `support-dedupe` (the FR26 relay-dedupe
-//! salt), `redissemination` (FR13), and `exchange` for FR43 when Story 10.4
-//! builds it. Consensus never reads a seed: the ADR-015 subgroup, the FR38
+//! salt), `redissemination` (FR13), `replenishment` (the FR46 request jitter,
+//! DEC-461), and `exchange` for FR43 when Story 10.4 builds it. Consensus never reads a seed: the ADR-015 subgroup, the FR38
 //! creator order, the FR50 replay order (DEC-201), the FR45 assembly order and
 //! signing are deterministic. The seed is never logged: FR63's initialisation
 //! event (Epic 11's log sink) must carry a fingerprint only.
@@ -63,7 +63,7 @@ mod tests {
     #[test]
     fn sub_seeds_are_pinned() {
         let seed = [0x5Au8; 32];
-        let golden: [(&[u8], &[u8; 64]); 3] = [
+        let golden: [(&[u8], &[u8; 64]); 4] = [
             (
                 b"mempool",
                 b"746049d1c80add7dec3a67f84bbcd208a4958800287c1dc893c8f779abcaf750",
@@ -75,6 +75,10 @@ mod tests {
             (
                 b"redissemination",
                 b"39254e35b0fb62cfcb1b57198d034fff986a452f9d38533524484cf735fc8ffe",
+            ),
+            (
+                b"replenishment",
+                b"c586fd02b17a13f302cf6ecbf3fb6a14c3a0a77b60a8b531936b09c673483acc",
             ),
         ];
         for (label, expected) in golden {
@@ -90,7 +94,9 @@ mod tests {
         let m = derive_subseed(&seed, b"mempool");
         let d = derive_subseed(&seed, b"support-dedupe");
         let r = derive_subseed(&seed, b"redissemination");
+        let p = derive_subseed(&seed, b"replenishment");
         assert!(m != d && d != r && m != r);
+        assert!(p != m && p != d && p != r);
         assert_eq!(m, derive_subseed(&seed, b"mempool"));
         assert_ne!(m, derive_subseed(&[8u8; 32], b"mempool"));
     }

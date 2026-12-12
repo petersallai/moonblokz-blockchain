@@ -141,12 +141,15 @@ impl<
     /// complete context (D3): first the FR48 window gate, then the fallible
     /// half of the per-block step. On `Valid` its invertible effects are
     /// applied; otherwise the derived state is as it was (D1). `idx` is the
-    /// block's slot, already holding its entry.
+    /// block's slot, already holding its entry. `own_aggregate`: the block is
+    /// the local node's own approval evidence, at its admission (Story 8.4
+    /// D7).
     pub(super) fn judge_head_extension(
         &mut self,
         view: &BlockView<'_>,
         idx: u32,
         tail: u32,
+        own_aggregate: bool,
     ) -> Extension {
         let head = self.active_chain_head_idx;
         let Some(head_hash) = self.blocks.get(head).map(|entry| *entry.hash()) else {
@@ -201,6 +204,7 @@ impl<
         };
         let mut projection = Projection {
             counter_tail,
+            own_aggregate,
             ..Projection::COMPLETE
         };
         match self
@@ -302,7 +306,9 @@ impl<
     /// Runs after every Ready admission and after every direct extension.
     ///
     /// Each pass picks one Stored child of the head by the FR21 rank (Story
-    /// 6.1 D9, [`Self::best_stored_child`]), judges it, and either promotes it,
+    /// 6.1 D9, [`Self::best_stored_child`]) — never one FR9 pacing holds,
+    /// whatever the time: only the tick releases those (Story 8.4 D3,
+    /// DEC-456) — judges it, and either promotes it,
     /// deletes it with its descendants (its verdict is final, D2), or stops on
     /// a local failure, leaving it Stored. At most `MAX_BLOCKS` passes. Each
     /// costs O(`MAX_BLOCKS`) child scans (there is no child index), one read of
@@ -315,7 +321,7 @@ impl<
             if self.reentry_due {
                 return;
             }
-            let Some(child) = self.best_stored_child() else {
+            let Some(child) = self.best_stored_child(false) else {
                 return;
             };
             // The child's read copy lives in its own frame, gone before any
@@ -562,12 +568,17 @@ impl<
     /// and retries at a later admission (code review 2026-10-20). Greedy per
     /// level: a heavier deeper subtree is reached by the FR22 comparison at the
     /// end of the admission (Story 6.2) and the FR23 switch (6.3).
-    fn best_stored_child(&self) -> Option<u32> {
+    ///
+    /// `held` picks among the children FR9 pacing holds (the tick's release,
+    /// Story 8.4) or among the others (the continuation, which never releases
+    /// a held child, DEC-456).
+    pub(super) fn best_stored_child(&self, held: bool) -> Option<u32> {
         let head = self.active_chain_head_idx;
+        let pacing = self.pacing();
         let is_candidate = |idx: u32| {
             self.blocks.get(idx).is_some_and(|entry| {
                 entry.parent_ref() == head && entry.status() == BlockStatus::Stored
-            })
+            }) && pacing.is_some_and(|pacing| self.is_held_child(idx, pacing)) == held
         };
         let mut candidates = (0..MAX_BLOCKS as u32).filter(|idx| is_candidate(*idx));
         let first = candidates.next()?;
@@ -609,7 +620,7 @@ impl<
         let Some(view) = self.view_retained(child, &mut buf) else {
             return ChildStep::Local;
         };
-        match self.judge_head_extension(&view, child, tail) {
+        match self.judge_head_extension(&view, child, tail, false) {
             Extension::Valid {
                 advance,
                 derivation,

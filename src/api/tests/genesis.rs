@@ -2,8 +2,8 @@
 
 use super::super::genesis::dedupe_salt;
 use super::*;
-use rand_xoshiro::Xoshiro256PlusPlus;
 use rand_xoshiro::rand_core::SeedableRng;
+use rand_xoshiro::{SplitMix64, Xoshiro256PlusPlus};
 
 /// `init`'s field writes (`blocks` / `chain_heads` filled
 /// element-by-element through the nested tables' own `init`, the
@@ -86,6 +86,8 @@ fn init_sets_expected_defaults() {
         reevaluation_due,
         mempool,
         redissemination,
+        replenishment_at,
+        replenishment_jitter,
     } = &*bc;
 
     assert_eq!(*local_node_id, 7);
@@ -133,6 +135,15 @@ fn init_sets_expected_defaults() {
                 &crate::test_seed(0xDEAD_BEEF),
                 b"redissemination"
             ))
+    );
+    // Story 8.4 (DEC-461): no replenishment request scheduled; the jitter
+    // stream is the `replenishment` sub-seed's.
+    assert_eq!(*replenishment_at, u64::MAX);
+    assert!(
+        *replenishment_jitter
+            == SplitMix64::from_seed(core::array::from_fn(|i| {
+                crate::prng::derive_subseed(&crate::test_seed(0xDEAD_BEEF), b"replenishment")[i]
+            }))
     );
     assert_eq!(mempool.entry_count(), 0, "the mempool starts empty (FR59)");
     assert_eq!(mempool.byte_usage(), 0);
@@ -234,6 +245,8 @@ fn init_is_equivalent_to_new() {
         reevaluation_due,
         mempool,
         redissemination,
+        replenishment_at,
+        replenishment_jitter,
     } = &*built;
     let Blockchain {
         crypto: _,
@@ -264,6 +277,8 @@ fn init_is_equivalent_to_new() {
         reevaluation_due: spec_reevaluation_due,
         mempool: spec_mempool,
         redissemination: spec_redissemination,
+        replenishment_at: spec_replenishment_at,
+        replenishment_jitter: spec_replenishment_jitter,
     } = &spec;
 
     assert_eq!(local_node_id, spec_local_node_id);
@@ -293,6 +308,8 @@ fn init_is_equivalent_to_new() {
     assert_eq!(t_accept, spec_t_accept);
     assert_eq!(next_obligation, spec_next_obligation);
     assert!(redissemination == spec_redissemination);
+    assert_eq!(replenishment_at, spec_replenishment_at);
+    assert!(replenishment_jitter == spec_replenishment_jitter);
     // The mempool has no `PartialEq`; both sides are its own in-place `init`
     // with the same sub-seed and node id, so its observable state compares.
     assert_eq!(mempool.entry_count(), spec_mempool.entry_count());

@@ -1,7 +1,21 @@
 //! FR9 Tier 1 admission and `receive_block`, the block-intake entry point
 //! (Stories 4.2, 4.4).
 
+use super::pacing::HeldVotes;
 use super::*;
+
+/// Where a block entering [`Blockchain::admit_resolved`] comes from (Story
+/// 8.4).
+#[derive(Clone, Copy)]
+enum Source {
+    /// Received: `pace_now` is the root's clock when FR9 pacing applies
+    /// (`None` for the fixtures' clockless admission).
+    Inbound { pace_now: Option<u64> },
+    /// Built by the local node: never paced; its own approval evidence skips
+    /// the aggregate verification (D7, DEC-460), and as a side block carries
+    /// bit 6 for the switch replay (code review RD2).
+    Own,
+}
 
 impl<
     Crypto: CryptoTrait,
@@ -42,7 +56,7 @@ impl<
     ///
     /// **The caller owns FR11 de-duplication.** `classify_block` runs the
     /// authoritative `(sequence, hash)` check and classifies a known block as
-    /// `DuplicateKnown` *before* calling `tier1_admit`, so admission never sees
+    /// `DuplicateKnown` *before* calling `admit_inbound`, so admission never sees
     /// a duplicate and never re-hashes or re-scans the tree for one — the
     /// dominant mesh-rebroadcast re-arrival is filtered off the crypto path by
     /// the dispatcher, not by a second guard here (no redundant self-defense;
@@ -68,11 +82,36 @@ impl<
     /// and (ii) tail-pointing parent admission run, tracking the tip and
     /// scheduling parent-recovery for a missing ancestor (a new Stored head's
     /// `last_request_timestamp` is `0`, so the next tick requests at once).
+    ///
+    /// **FR9 pacing (Story 8.4, DEC-443, DEC-455):** `now` is the root's clock;
+    /// a Ready direct extension that meets the pacing conditions is held
+    /// ([`Self::pace_wait`]) and the remaining wait is returned with the slot.
+    pub(crate) fn admit_inbound(
+        &mut self,
+        block: &BlockView,
+        hash: &[u8; 32],
+        now: u64,
+    ) -> Result<(u32, Option<u64>), AdmitError> {
+        self.tier1_admit_at(block, hash, Some(now))
+    }
+
+    /// [`Self::admit_inbound`] without a clock: never paces. The test
+    /// fixtures' admission (they build chains block by block).
+    #[cfg(test)]
     pub(crate) fn tier1_admit(
         &mut self,
         block: &BlockView,
         hash: &[u8; 32],
     ) -> Result<u32, AdmitError> {
+        self.tier1_admit_at(block, hash, None).map(|(idx, _)| idx)
+    }
+
+    fn tier1_admit_at(
+        &mut self,
+        block: &BlockView,
+        hash: &[u8; 32],
+        pace_now: Option<u64>,
+    ) -> Result<(u32, Option<u64>), AdmitError> {
         // Single-genesis guard (Story 5.1, deferred from the Story-4.4 review).
         // There is structurally exactly one genesis anchor. A distinct `sequence
         // == 0` block (FR11 dedup already filtered an identical one upstream) that
@@ -178,7 +217,14 @@ impl<
             }
         }
 
-        self.admit_resolved(block, hash, parent, prev_hash, signature_verified)
+        self.admit_resolved(
+            block,
+            hash,
+            parent,
+            prev_hash,
+            signature_verified,
+            Source::Inbound { pace_now },
+        )
     }
 
     /// The Tier 1 gate under the enforceable limits (FR9: a tentative
@@ -196,10 +242,12 @@ impl<
     }
 
     /// Story 8.3 D4 (DEC-446): admits the block this node has just built on
-    /// the active head through the core every inbound block takes — Tier 1,
-    /// then [`Self::admit_resolved`] (the slot, the entry, the head-extension
-    /// step, the write, the commit, promotion, `chain_heads`). Only in Ready,
-    /// with the block's parent the active head. It skips what an inbound
+    /// `parent` through the core every inbound block takes — Tier 1, then
+    /// [`Self::admit_resolved`] (the slot, the entry, the head-extension step
+    /// or a side block's Tier 2, the write, the commit, promotion,
+    /// `chain_heads`). Only in Ready; `parent` is the active head, or for the
+    /// approval evidence in DEC-200's sibling case the tip of the local
+    /// node's own run (code review RD2), which makes it a side block. It skips what an inbound
     /// block needs and an own block does not: FR11's duplicate lookup (the
     /// block is new), the creator-signature verification (the creation root
     /// requires the local node's registered key to be its signing key, so
@@ -211,11 +259,12 @@ impl<
         &mut self,
         block: &BlockView,
         hash: &[u8; 32],
+        parent: u32,
     ) -> Result<u32, AdmitError> {
         self.tier1_gate_enforceable(block)?;
         let prev_hash: [u8; 32] = block.previous_hash().try_into().unwrap_or([0; 32]);
-        let head = self.active_chain_head_idx;
-        self.admit_resolved(block, hash, Some(head), prev_hash, true)
+        self.admit_resolved(block, hash, Some(parent), prev_hash, true, Source::Own)
+            .map(|(idx, _)| idx)
     }
 
     /// The shared admission core (NFR5, DEC-019, DEC-446) of a block that
@@ -223,7 +272,9 @@ impl<
     /// tentative load, the entry, the Ready head-extension step or a side
     /// block's Tier 2, the durable write, the commit, `chain_heads` and
     /// promotion. `signature_verified` marks the entry, so the per-block step
-    /// does not verify the creator signature again.
+    /// does not verify the creator signature again. `source` says whether
+    /// FR9 pacing may hold it and whether it is the node's own block (Story
+    /// 8.4); the second value is the FR9 wait of a held block.
     fn admit_resolved(
         &mut self,
         block: &BlockView,
@@ -231,7 +282,12 @@ impl<
         parent: Option<u32>,
         prev_hash: [u8; 32],
         signature_verified: bool,
-    ) -> Result<u32, AdmitError> {
+        source: Source,
+    ) -> Result<(u32, Option<u64>), AdmitError> {
+        let (pace_now, own) = match source {
+            Source::Inbound { pace_now } => (pace_now, false),
+            Source::Own => (None, true),
+        };
         // Peek the slot; the entry and the durable write both land there
         // (`persist` reconstructs the owned `Block` the storage seam takes).
         let idx = self.blocks.next_free_index().ok_or(AdmitError::TableFull)?;
@@ -317,12 +373,35 @@ impl<
         // Story 6.0 AC3 (D2): in Ready, a direct extension of the active head
         // is judged now, against the head's derived state — its verdict is
         // final, so a failing one is never stored.
+        //
+        // Story 8.4 D2 (DEC-455): FR9 pacing comes after the step. A block
+        // that meets the pacing conditions and is valid has its effects
+        // inverted and is held Stored with its signatures accepted (bit 6 and
+        // the DEC-420 flag), so the release repeats only the non-signature
+        // work; one whose step failed locally is held too (no early relay),
+        // without the mark, and is judged in full at the release.
         let mut extension = None;
+        let mut held = None;
+        let mut held_valid = false;
         if self.lifecycle_phase == LifecyclePhase::Ready
             && self.active_chain_head_idx != NONE_REF
             && parent == Some(self.active_chain_head_idx)
         {
-            match self.judge_head_extension(block, idx, self.snake_chain_tail_idx) {
+            let wait = pace_now.and_then(|now| self.pace_wait(block, now));
+            match self.judge_head_extension(block, idx, self.snake_chain_tail_idx, own) {
+                Extension::Valid { derivation, .. } if wait.is_some() => {
+                    let votes = self.judge_held_votes(block, idx, &derivation);
+                    self.invert_transactions(block, idx, usize::MAX);
+                    match votes {
+                        HeldVotes::Valid => held_valid = true,
+                        HeldVotes::Local => {}
+                        HeldVotes::Invalid => {
+                            self.blocks.delete(idx);
+                            return Err(AdmitError::InvalidExtension);
+                        }
+                    }
+                    held = wait;
+                }
                 Extension::Valid {
                     advance,
                     derivation,
@@ -332,8 +411,9 @@ impl<
                     return Err(AdmitError::InvalidExtension);
                 }
                 // No evidence (FR16): the block is admitted as Stored and the
-                // continuation retries it at a later admission.
-                Extension::Local => {}
+                // continuation retries it at a later admission — or, held,
+                // the release.
+                Extension::Local => held = wait,
             }
         }
 
@@ -365,8 +445,15 @@ impl<
         // The signatures-accepted flag goes into the block's own write, and only
         // with a known verdict (DEC-420): set exactly for a Ready direct extension
         // judged `Extension::Valid`; a Collecting, orphan, `Local` or side block
-        // is stored clear and is verified in full by the next FR3 pass.
-        if self.persist(idx, block, extension.is_some()).is_err() {
+        // is stored clear and is verified in full by the next FR3 pass. The one
+        // side block set is the local node's own evidence, whose aggregate it
+        // built from supports it verified (code review RD2, D7): a switch
+        // replay skips its evidence check.
+        let own_side = own && side_judged;
+        if self
+            .persist(idx, block, extension.is_some() || held_valid || own_side)
+            .is_err()
+        {
             // The durable write is the one step after the load that can still
             // fail. Undo the load rather than keep a configuration whose block
             // was never persisted: on the next boot the block is not there, so a
@@ -381,6 +468,9 @@ impl<
             }
             self.blocks.delete(idx);
             return Err(AdmitError::StorageSaveFailed);
+        }
+        if held_valid || own_side {
+            self.blocks.mark_signatures_accepted(idx);
         }
 
         // The vote apply and the commit tail of a judged extension, before
@@ -446,7 +536,7 @@ impl<
         if side_judged && let Some(p) = parent {
             self.connect_judged_side_block(idx, p, block_value::<MAX_NODES>(block), parent_value);
         }
-        Ok(idx)
+        Ok((idx, held))
     }
 
     /// Saves `block` at `idx` through the storage seam, which takes an owned
@@ -505,6 +595,8 @@ impl<
         // transient and self-healing, while this is terminal and needs an
         // operator. `ReceiveBlockOutcome` has no such arm in any case, because
         // FR1 keeps block intake active while Collecting.
+        // Story 8.4 AC2: `Idle` — a refused restart is terminal, its tree
+        // empty: nothing to schedule.
         if self.restart_refused {
             return (
                 ReceiveBlockOutcome::Rejected(RejectReason::Unstorable),
@@ -512,12 +604,12 @@ impl<
             );
         }
 
-        let before = self.head_mark();
+        let before = self.begin_call(now);
         let window = self.active_snake_chain_window().ok();
         // Read before the Collecting branch below, which can reach Ready
         // inside this same call (AC4).
         let was_ready = self.lifecycle_phase == LifecyclePhase::Ready;
-        let (mut outcome, admitted) = classify_block(self, &block, window);
+        let (mut outcome, admitted) = classify_block(self, &block, window, now);
         // Story 6.4 AC3: the admitted block's key, so the support evaluation at
         // the end re-finds it — the drive or a switch may have deleted it.
         let admitted_key = admitted
@@ -605,6 +697,9 @@ impl<
         {
             outcome = ReceiveBlockOutcome::AcceptedAndSendReDisseminatedTx(hash);
         }
-        (outcome, self.settle_call(before, now, Creation::Open))
+        (
+            outcome,
+            self.settle_call(before, now, Creation::Open, false),
+        )
     }
 }

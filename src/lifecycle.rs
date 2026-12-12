@@ -38,13 +38,14 @@
 //!   body, so their gate lands with it.
 //!
 //! FR44 creator-role determination is **not** a public query — it is an Epic-8
-//! internal input to FR45 block creation (phase-gated inside the scheduler); any
+//! internal input to FR45 block creation (phase-gated inside the FR46 deadline
+//! registry, `api/schedule.rs`); any
 //! external visibility is feature-gated introspection (architecture §3.5),
 //! never a public API method.
 //!
 //! Not gated as public-method stubs: mempool replenishment (FR46) is gated
-//! inside the Epic 8 scheduler (its deadline is simply not scheduled while
-//! collecting), and support emission (FR12) inside Epic 6. Block intake
+//! inside the FR46 deadline registry (its deadline is simply not scheduled
+//! outside Ready, Story 8.4), and support emission (FR12) inside Epic 6. Block intake
 //! (FR9 Tier 1 / FR10 / FR16) and outbound parent-recovery (FR19) stay
 //! **active** in collecting per FR1.
 

@@ -365,13 +365,15 @@ fn support_ignores_an_obligation_due_above_the_deviation() {
     set_grace_admits(false);
 }
 
-/// AC9 — `p + H ≤ S_head` after the head advanced in the same call: `x`
-/// arrives after its eight descendants (`H = 8` on these `W = 16`
-/// chains), which the drive promotes behind it, so `x` is out of the
-/// switch bound by the time it is evaluated. Its run admits only its
-/// creator's replays up to `p + H − 1` (Story 6.7 D4), so the eighth
-/// descendant, at `p + H`, is `x`'s evidence: proposer #4 (`pl`) completes
-/// its package and builds it.
+/// AC9 — converted by Story 8.4 D3 (it pinned `p + H ≤ S_head` after the
+/// head advanced in the same call): `x` arrives after its eight descendants
+/// (`H = 8` on these `W = 16` chains). Its run admits only its creator's
+/// replays up to `p + H − 1` (Story 6.7 D4), so the eighth descendant, at
+/// `p + H`, is `x`'s evidence: proposer #4 (`pl`) completes its package and
+/// builds it. The first seven are small but each has a stored child, and an
+/// evidence block never paces, so the continuation promotes all eight
+/// behind `x` (code review RD1): the head is past the horizon before the
+/// support is decided.
 #[test]
 fn no_support_after_the_head_advanced_past_the_horizon() {
     set_grace_admits(true);
@@ -402,6 +404,9 @@ fn no_support_after_the_head_advanced_past_the_horizon() {
             ReceiveBlockOutcome::AcceptedSilently
         );
     }
+    // Code review RD1: every descendant but the last has a stored child, so
+    // none is held, and the last is the approval evidence: the continuation
+    // promotes them all before the support is decided (6.4 AC9).
     assert_eq!(support_for(&mut l, &x), None);
     assert_eq!(head_of(&l).0, 14, "the drive promoted the descendants");
     set_grace_admits(false);

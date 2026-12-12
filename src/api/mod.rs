@@ -61,7 +61,7 @@ use crate::staged_validation::{
     verify_signature_bytes,
 };
 use crate::uninit::field_slot;
-use rand_xoshiro::Xoshiro256PlusPlus;
+use rand_xoshiro::{SplitMix64, Xoshiro256PlusPlus};
 
 // `LifecyclePhase` is owned by `lifecycle.rs` (architecture §4.2) and
 // re-exported here so the crate's public surface (`api::LifecyclePhase`, and in
@@ -75,7 +75,9 @@ mod calls;
 mod chain_config;
 mod creation;
 use chain_config::{ChainInfoSnapshot, exposed_currency};
-use creation::{Creation, T_ACCEPT_UNSET};
+use creation::Creation;
+pub use schedule::REPLENISHMENT_SNAPSHOT_MAX;
+use schedule::T_ACCEPT_UNSET;
 mod duplicate;
 mod evidence;
 mod fact;
@@ -83,9 +85,11 @@ mod forward;
 mod genesis;
 mod mempool_drive;
 mod outcomes;
+mod pacing;
 mod proposer;
 mod redissemination;
 mod restart;
+mod schedule;
 mod step;
 mod support;
 mod switch;
@@ -94,10 +98,10 @@ mod window;
 
 use evidence::{deviation_sum, is_late, late_room, run_after, run_before, run_rules, slot_rule};
 pub use outcomes::{
-    BalanceQueryError, BlockQueryError, CallResult, CreatedBlock, GenesisBlocks,
-    GenesisRejectReason, InitOutcome, LocalTransactionOutcome, NextCall, ParentRecoveryRequest,
-    ReceiveBlockOutcome, ReceiveSupportOutcome, ReceiveTransactionOutcome, RejectReason,
-    RestartRejectReason, TickOutcome, TransactionState, TxStateQueryError,
+    BalanceQueryError, BlockQueryError, CallResult, GenesisBlocks, GenesisRejectReason,
+    InitOutcome, LocalTransactionOutcome, NextCall, ParentRecoveryRequest, ReceiveBlockOutcome,
+    ReceiveSupportOutcome, ReceiveTransactionOutcome, RejectReason, RestartRejectReason,
+    StoredBlock, TickOutcome, TransactionState, TxStateQueryError,
 };
 use step::{VoteRun, currency_delta, fees_and_utxo_outputs, is_fr36_exempt, replay_reward};
 
@@ -113,14 +117,14 @@ pub(crate) enum SnakeChainWindowError {
 }
 
 /// Outcome of the internal FR9 Tier 1 admission entry point
-/// [`Blockchain::tier1_admit`]. Story 4.3's `receive_block` intake surface
+/// [`Blockchain::admit_inbound`]. Story 4.3's `receive_block` intake surface
 /// maps each variant to the single-outcome `ReceiveBlockOutcome`:
 /// `Rejected(Tier1Failure)` → `Rejected(RejectReason)`, success →
 /// `AcceptedSilently`. `TableFull` / `StorageSaveFailed` are capacity/IO
 /// failures, not FR16 exact evidence — mapped to `Rejected(Unstorable)`.
 /// There is no `AlreadyPresent`: FR11 de-duplication is owned by the intake
 /// dispatcher (`classify_block`) which classifies a known block as
-/// `DuplicateKnown` *before* calling `tier1_admit`, so admission never sees a
+/// `DuplicateKnown` *before* calling `admit_inbound`, so admission never sees a
 /// duplicate.
 #[cfg_attr(test, derive(Debug))]
 #[derive(PartialEq, Eq)]
@@ -139,6 +143,9 @@ pub(crate) enum AdmitError {
     InvalidExtension,
     /// The block passed Tier 1 but could not be persisted through the storage
     /// seam — it is not inserted into the tree (storage-first admission).
+    /// No retry state (Story 8.4 D10, DEC-463): the module holds no copy of
+    /// the block, which is re-obtained by relay or by parent recovery once a
+    /// descendant names it.
     StorageSaveFailed,
 }
 
@@ -442,6 +449,13 @@ struct Projection {
     /// Story 6.7 D5: the earliest block `a` of a window-anchored FR3 pass, for
     /// the evidence's window condition `p − W ≥ a`; 0 otherwise.
     anchor: u32,
+    /// Story 8.4 D7 (DEC-460): the block is the local node's own approval
+    /// evidence, whose aggregate it built from supports it verified one by
+    /// one; the evidence check skips the aggregate verification (step 4) and
+    /// keeps steps 1–3. Set only by the own admission, as a head extension;
+    /// an own evidence admitted as a side block carries bit 6 instead, so a
+    /// switch replay skips its check (code review RD2).
+    own_aggregate: bool,
 }
 
 impl Projection {
@@ -455,6 +469,7 @@ impl Projection {
         run_unknown_below: 0,
         counter_tail: u32::MAX,
         anchor: 0,
+        own_aggregate: false,
     };
 }
 
@@ -699,10 +714,10 @@ pub struct Blockchain<
     // FR23 chain-switch walk (Epic 6) and the FR59 restart (Story 5.10).
     vote_engine: VoteEngine<MAX_NODES>,
 
-    // FR19/FR46 module-scope global emit cooldown: wall-clock time of the most
-    // recent parent-recovery request emitted across all heads (`0` = never).
-    // Story 8.4 folds this (and the tick deadline) into the full `SchedulerState`
-    // (architecture §6.7).
+    // FR19/FR46 module-scope global emit cooldown: the monotonic time of the
+    // most recent parent-recovery request emitted across all heads (`0` =
+    // never; ID 9 ≥ 1 keeps a real emission off 0, DEC-462). An input of the
+    // computed deadline registry (Story 8.4, DEC-454), not a stored deadline.
     last_parent_request_emit_timestamp: u64,
 
     // FR45 / DEC-444 (Story 8.3): the active head's local acceptance time —
@@ -824,6 +839,15 @@ pub struct Blockchain<
     // with the node's `redissemination` sub-seed; drawn only for an actual
     // choice (DEC-376), never reseeded (a re-entry included). 32 B.
     redissemination: Xoshiro256PlusPlus,
+    // FR46 (Story 8.4, DEC-461): the next mempool-replenishment request —
+    // `u64::MAX` when none is scheduled (outside Ready, at or above the fill
+    // threshold). The first request after the content drops below the
+    // threshold waits a jitter, then one comes every ID 22. 8 B.
+    replenishment_at: u64,
+    // FR46 (DEC-461, DEC-377): the replenishment jitter stream, seeded with
+    // the node's `replenishment` sub-seed; drawn once per drop below the
+    // threshold. 8 B.
+    replenishment_jitter: SplitMix64,
     // No completeness horizon (Story 6.14 D6, DEC-211, withdrawing DEC-167):
     // a balance entry is a snapshot of its node at its position, so the undo
     // of a seed is identity on the values, and every state below it follows
