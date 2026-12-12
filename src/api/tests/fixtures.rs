@@ -772,7 +772,14 @@ pub(super) fn slot_of(bc: &W6Chain, seq: u32, hash: &[u8; 32]) -> Option<u32> {
 
 /// Receives `block` as a child of the active head; the Story 6.0 forward
 /// extension makes it the new head and, past `W`, advances the tail.
+///
+/// A small block that FR9 pacing would hold at `now` is received at its
+/// release instant instead (Story 8.4).
 pub(super) fn extend_active_head(bc: &mut W6Chain, block: &Block, now: u64) -> u32 {
+    if bc.t_accept == T_ACCEPT_UNSET {
+        bc.t_accept = 0;
+    }
+    let now = now + bc.pace_wait(&block.view(), now).unwrap_or(0);
     let (outcome, _) = bc.receive_block(block.view(), now);
     assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
     let view = block.view();
@@ -1090,8 +1097,94 @@ pub(super) fn seed_currency<S: StorageTrait>(bc: &Chain16<S>, d_idx: u32) -> u64
         .expect("readable")
 }
 
-pub(super) fn receive<S: StorageTrait>(bc: &mut Chain16<S>, block: &Block) -> ReceiveBlockOutcome {
-    bc.receive_block(block.view(), 0).0
+#[allow(clippy::type_complexity)]
+pub(super) fn receive<
+    C: CryptoTrait,
+    S: StorageTrait,
+    Cfg: ChainConfigTrait,
+    const N: usize,
+    const L: u32,
+    const B: usize,
+    const H: usize,
+    const U: usize,
+    const MB: usize,
+    const ME: usize,
+>(
+    bc: &mut Blockchain<C, S, Cfg, N, L, B, H, U, MB, ME>,
+    block: &Block,
+) -> ReceiveBlockOutcome {
+    let now = unpaced_now(bc);
+    bc.receive_block(block.view(), now).0
+}
+
+/// The fixtures' clock (Story 8.4): the active head's FR9 release instant
+/// `t_accept + ID 1`, so a block received now is never held by pacing — the
+/// fixtures build chains from blocks a live node receives at least ID 1
+/// apart. A head no root with a clock has seen yet is taken as accepted at
+/// 0. Pacing's own tests choose their instants.
+#[allow(clippy::type_complexity)]
+pub(super) fn unpaced_now<
+    C: CryptoTrait,
+    S: StorageTrait,
+    Cfg: ChainConfigTrait,
+    const N: usize,
+    const L: u32,
+    const B: usize,
+    const H: usize,
+    const U: usize,
+    const MB: usize,
+    const ME: usize,
+>(
+    bc: &mut Blockchain<C, S, Cfg, N, L, B, H, U, MB, ME>,
+) -> u64 {
+    if bc.t_accept == T_ACCEPT_UNSET {
+        bc.t_accept = 0;
+    }
+    let interval = bc
+        .creation_parameters()
+        .map_or(0, |(_, interval, _)| interval);
+    bc.t_accept.saturating_add(u64::from(interval))
+}
+
+/// Story 8.4 D3 (DEC-456): drives the FR9 release — ticks at each release
+/// instant while the active head has a held child, so the small stored
+/// children the continuation leaves alone are promoted one per tick, as a
+/// live node's timer would. Stops when nothing is held, or when a tick
+/// releases nothing (a local failure). Returns the number of ticks.
+#[allow(clippy::type_complexity)]
+pub(super) fn release_held<
+    C: CryptoTrait,
+    S: StorageTrait,
+    Cfg: ChainConfigTrait,
+    const N: usize,
+    const L: u32,
+    const B: usize,
+    const H: usize,
+    const U: usize,
+    const MB: usize,
+    const ME: usize,
+>(
+    bc: &mut Blockchain<C, S, Cfg, N, L, B, H, U, MB, ME>,
+) -> usize {
+    let mut ticks = 0;
+    for _ in 0..B {
+        let Some(at) = bc.release_call(0) else {
+            break;
+        };
+        let held = (0..B as u32)
+            .filter(|&idx| bc.pacing().is_some_and(|p| bc.is_held_child(idx, p)))
+            .count();
+        let before = (bc.active_chain_head_idx, bc.blocks.len());
+        let _ = bc.on_tick(at.max(bc.t_accept));
+        ticks += 1;
+        let after_held = (0..B as u32)
+            .filter(|&idx| bc.pacing().is_some_and(|p| bc.is_held_child(idx, p)))
+            .count();
+        if before == (bc.active_chain_head_idx, bc.blocks.len()) && held == after_held {
+            break;
+        }
+    }
+    ticks
 }
 
 /// A registration of `new_node_id` by `initializer`, its key from
@@ -1339,6 +1432,15 @@ pub(super) fn faulty_utxo_genesis() -> (Chain16<FaultyStorage>, Block) {
 
 /// [`faulty_utxo_genesis`] on the construction seed `test_seed(seed)`.
 pub(super) fn faulty_utxo_genesis_seeded(seed: u64) -> (Chain16<FaultyStorage>, Block) {
+    faulty_utxo_genesis_with(seed, window_config_builder(16))
+}
+
+/// [`faulty_utxo_genesis_seeded`] on the override set `builder` (`W = 16`
+/// and whatever else it adds).
+pub(super) fn faulty_utxo_genesis_with(
+    seed: u64,
+    builder: ChainConfigPayloadBuilder,
+) -> (Chain16<FaultyStorage>, Block) {
     let crypto = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("key");
     let chain_config = empty_chain_config(TestChain::BUILD_LIMITS);
     let node_zero = *crypto.public_key().serialize();
@@ -1360,7 +1462,7 @@ pub(super) fn faulty_utxo_genesis_seeded(seed: u64) -> (Chain16<FaultyStorage>, 
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     let mut bc = unsafe { slot.assume_init() };
     let genesis = bc
-        .process_genesis(CURRENCY, window_config_builder(16).content())
+        .process_genesis(CURRENCY, builder.content())
         .ok()
         .expect("genesis");
     let reg = register(2, genesis.block_one.view().hash(), 1, 0x31);

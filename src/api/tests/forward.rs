@@ -163,6 +163,8 @@ fn forward_extension_continues_over_a_stored_orphan() {
     assert_eq!(head_of(&bc).0, 1, "the orphan does not move the head");
 
     assert_eq!(receive(&mut bc, &a), ReceiveBlockOutcome::AcceptedSilently);
+    // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
+    release_held(&mut bc);
     assert_eq!(
         head_of(&bc),
         (3, b.view().hash()),
@@ -195,6 +197,8 @@ fn forward_extension_takes_the_lowest_hash_sibling_on_an_equal_rank() {
         assert_eq!(receive(&mut bc, c), ReceiveBlockOutcome::AcceptedSilently);
     }
     assert_eq!(receive(&mut bc, &a), ReceiveBlockOutcome::AcceptedSilently);
+    // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
+    release_held(&mut bc);
     let (low, high) = if c1.view().hash() < c2.view().hash() {
         (&c1, &c2)
     } else {
@@ -293,6 +297,8 @@ fn invalid_stored_child_is_deleted_with_its_descendants() {
         receive(&mut replica, &a),
         ReceiveBlockOutcome::AcceptedSilently
     );
+    // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
+    release_held(&mut bc);
     assert_eq!(head_of(&bc), (2, a.view().hash()), "A stays the head");
     assert!(
         bc.blocks.find(3, &bad.view().hash()).is_none(),
@@ -340,13 +346,16 @@ fn read_failure_at_intake_stores_the_extension_and_retries_it() {
         "bit restored"
     );
 
-    // The fault clears; the next admission — any block — extends it.
+    // The fault clears; the release extends it (Story 8.4 D3: an unrelated
+    // admission no longer does — the stored child is small).
     bc.storage.failing_read_slot = NONE_REF;
     let unrelated = node_transfer_block(9, 3, 8, 7);
     assert_eq!(
         receive(&mut bc, &unrelated),
         ReceiveBlockOutcome::AcceptedSilently
     );
+    // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
+    release_held(&mut bc);
     assert_eq!(bc.active_chain_head_idx, si, "the retry extended the head");
     assert_eq!(bc.blocks.utxo_available(mint_idx, 1), Some(false));
     // Node #1, the top at #4 (I-10, Story 8.2), also earns the fee.
@@ -394,6 +403,8 @@ fn window_extension_past_w_advances_and_binds() {
         receive(&mut bc, &replay),
         ReceiveBlockOutcome::AcceptedSilently
     );
+    // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
+    release_held(&mut bc);
     assert_eq!(head_of(&bc), (6, replay.view().hash()));
     assert_eq!(
         bc.active_snake_chain_window(),
@@ -439,7 +450,7 @@ fn window_classification_failure_changes_nothing() {
         .insert_at(idx, BlockEntry::new(view.hash(), head, view.sequence()));
     bc.snake_chain_tail_idx = idx + 1; // an empty slot
     assert!(matches!(
-        bc.judge_head_extension(&view, idx, bc.snake_chain_tail_idx),
+        bc.judge_head_extension(&view, idx, bc.snake_chain_tail_idx, false),
         Extension::Local
     ));
     bc.snake_chain_tail_idx = real_tail;
@@ -877,6 +888,8 @@ fn ready_has_no_trust_zone() {
     let child = transfer_block(3, a.view().hash(), 7, 0, 1, TEST_TRANSFER_FEE, 0);
     receive(&mut bc, &child);
     receive(&mut bc, &a);
+    // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
+    release_held(&mut bc);
     assert_eq!(head_of(&bc), (2, a.view().hash()));
     assert!(bc.blocks.find(3, &child.view().hash()).is_none());
 }
@@ -1252,6 +1265,8 @@ fn branch_value_follows_direct_and_continuation_extensions() {
     let b4 = alt(4, b3.view().hash(), 0, 0, 7, 9, false);
     assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(receive(&mut bc, &b3), ReceiveBlockOutcome::AcceptedSilently);
+    // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
+    release_held(&mut bc);
     assert_eq!(head_of(&bc), (4, b4.view().hash()));
     assert_eq!((v(&b3), v(&b4)), (1100, 0), "distinct real values");
     assert_eq!(bc.active_branch_value, v(&b2) + v(&b3) + v(&b4));
@@ -1288,6 +1303,8 @@ fn sibling_choice_follows_the_fr21_rank() {
     for blk in [&low, &high, &parent] {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
+    // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
+    release_held(&mut bc);
     assert_eq!(head_of(&bc), (3, high.view().hash()), "value before hash");
     let li = slot(&bc, &low);
     assert_eq!(status_of(&bc, &low), Some(BlockStatus::Connected));
@@ -1320,6 +1337,8 @@ fn sibling_choice_follows_the_fr21_rank() {
     for blk in [&small, &large, &parent] {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
+    // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
+    release_held(&mut bc);
     assert_eq!(head_of(&bc), (3, large.view().hash()), "size before hash");
     // Chosen by rank, not left over by a Tier 3 refusal of `small`.
     assert_eq!(status_of(&bc, &small), Some(BlockStatus::Connected));
@@ -1363,6 +1382,8 @@ fn unreadable_sibling_stops_the_continuation() {
         receive(&mut bc, &unrelated),
         ReceiveBlockOutcome::AcceptedSilently
     );
+    // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
+    release_held(&mut bc);
     assert_eq!(
         head_of(&bc),
         (3, high.view().hash()),

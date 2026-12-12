@@ -40,16 +40,16 @@ pub(crate) mod node_info;
 pub(crate) mod prng;
 pub(crate) mod queries;
 pub(crate) mod reconciliation;
-pub(crate) mod scheduler;
 pub(crate) mod snake_chain;
 pub(crate) mod staged_validation;
 pub(crate) mod uninit;
 
 pub use api::{
-    BalanceQueryError, BlockQueryError, Blockchain, CallResult, CreatedBlock, GenesisBlocks,
-    GenesisRejectReason, InitOutcome, LifecyclePhase, LocalTransactionOutcome, NextCall,
-    ParentRecoveryRequest, ReceiveBlockOutcome, ReceiveSupportOutcome, ReceiveTransactionOutcome,
-    RejectReason, TickOutcome, TransactionState, TxStateQueryError,
+    BalanceQueryError, BlockQueryError, Blockchain, CallResult, GenesisBlocks, GenesisRejectReason,
+    InitOutcome, LifecyclePhase, LocalTransactionOutcome, NextCall, ParentRecoveryRequest,
+    REPLENISHMENT_SNAPSHOT_MAX, ReceiveBlockOutcome, ReceiveSupportOutcome,
+    ReceiveTransactionOutcome, RejectReason, StoredBlock, TickOutcome, TransactionState,
+    TxStateQueryError,
 };
 pub use approval::{SupportMessage, SupportView};
 

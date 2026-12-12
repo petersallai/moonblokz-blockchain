@@ -1,6 +1,7 @@
 //! `on_tick`, the transaction entry points and the read-only queries (FR14,
 //! FR19, FR40-FR44, FR55).
 
+use super::pacing::Release;
 use super::*;
 
 impl<
@@ -33,32 +34,61 @@ impl<
         self.local_node_id
     }
 
-    /// The time-driven root (AR4). First FR45 creation (Story 8.3, DEC-406):
-    /// in Ready, when the local node may create and trigger (a) or (b) holds
-    /// on the exact fill, the block is built, admitted and returned as
-    /// [`TickOutcome::SendCreatedBlock`]. The admission runs the per-block
-    /// step, so this is a root as `receive_block` is: a re-entry the step
-    /// asked for runs here (DEC-390), then FR15 if the admission expired
-    /// mempool entries (DEC-371; FR15 follows step (3), so it runs after the
-    /// creation, not before — every other root that sets its flag consumes
-    /// it). Otherwise the FR19 parent-recovery request, one per call. The
-    /// returned `NextCall` carries both deadlines (AC2); Story 8.4 extends
-    /// this into the full multi-deadline scheduler with its precedence
-    /// (DEC-409).
+    /// The time-driven root (AR4). One outcome per call, in the FR46
+    /// precedence (Story 8.4, DEC-409, DEC-458): (1) the FR9 pacing release
+    /// ([`TickOutcome::RelayReleasedBlock`], DEC-456); (2) a created block —
+    /// the approval evidence, then an FR45 ordinary block
+    /// ([`TickOutcome::SendCreatedBlock`], DEC-406, DEC-459); [(3) Story 8.5's
+    /// support]; (4) the FR19 parent-recovery request; (5) the FR46
+    /// replenishment request. A behaviour due but not taken returns through
+    /// `NextCall::At(now)`. A release or an admission runs the per-block step,
+    /// so this is a root as `receive_block` is: a re-entry the step asked for
+    /// runs here (DEC-390), then FR15 if mempool entries expired (DEC-371).
+    /// Nothing is created after a release that moved the head in the same
+    /// call: creation reads that head's `t_accept` and obligation, which
+    /// `settle_call` records, so it runs on the next call (AC5). A release
+    /// that emitted nothing left the head where it was — nothing due, an
+    /// invalid candidate deleted, a local failure — and passes on to
+    /// creation, so a persistent local fault cannot spin the tick on the
+    /// creation term (code review P1).
     pub fn on_tick(&mut self, now: u64) -> CallResult<TickOutcome> {
         debug_assert!(!self.reevaluation_due, "consumed at every root");
-        let before = self.head_mark();
-        let created = self.create_block(now);
+        let before = self.begin_call(now);
+        let release = self.release_tick(now);
+        let created = match release {
+            Release::None | Release::Refused if !self.reentry_due => {
+                // A release that moves the head ends `Relayed` or in the
+                // re-entry: the continuation promotes no child of a held block
+                // (code review RD1), FR22 ranks as the release picked, and a
+                // deletion moves no head.
+                debug_assert!(self.head_mark() == before, "creation on a moved head");
+                self.create_own_block(now)
+            }
+            _ => Err(Creation::Open),
+        };
         if self.reentry_due {
             self.reentry_due = false;
             self.reenter_after_failed_restore();
         }
         self.reevaluate_if_due();
-        let (outcome, creation) = match created {
-            Ok(block) => (TickOutcome::SendCreatedBlock(block), Creation::Open),
-            Err(creation) => (self.parent_recovery_tick(now), creation),
+        let release_refused = matches!(release, Release::Refused);
+        let (outcome, creation) = match (release, created) {
+            (Release::Relayed(block), _) => {
+                (TickOutcome::RelayReleasedBlock(block), Creation::Open)
+            }
+            (_, Ok(block)) => (TickOutcome::SendCreatedBlock(block), Creation::Open),
+            (_, Err(creation)) => {
+                let outcome = match self.parent_recovery_tick(now) {
+                    TickOutcome::Idle => self.replenishment_tick(now).unwrap_or(TickOutcome::Idle),
+                    request => request,
+                };
+                (outcome, creation)
+            }
         };
-        (outcome, self.settle_call(before, now, creation))
+        (
+            outcome,
+            self.settle_call(before, now, creation, release_refused),
+        )
     }
 
     /// FR19/FR46 parent recovery. First evaluates the FR46 **global emit
@@ -116,26 +146,34 @@ impl<
         tx: TransactionView<'_>,
         now: u64,
     ) -> CallResult<ReceiveTransactionOutcome> {
-        let before = self.head_mark();
+        let before = self.begin_call(now);
         let outcome = if self.is_ready() {
             self.classify_and_admit(tx)
         } else {
             ReceiveTransactionOutcome::NotReady
         };
-        (outcome, self.settle_call(before, now, Creation::Open))
+        (
+            outcome,
+            self.settle_call(before, now, Creation::Open, false),
+        )
     }
 
     /// FR55 local transaction-creation surface (Ready-state-only). While not `Ready`
     /// returns [`LocalTransactionOutcome::NotReady`] (FR55's mandated
-    /// `Rejected(not-ready)`). The `Created` / `Held` / `Rejected` body is
-    /// **Epic 10**; Story 5.1 builds only the gate.
+    /// `Rejected(not-ready)`) with the pending deadline — a Collecting node's
+    /// parent recovery (Story 8.4, deferred-work 587). The `Created` / `Held`
+    /// / `Rejected` body is **Epic 10**; Story 5.1 builds only the gate.
     pub fn submit_local_transaction(
         &mut self,
         _tx: TransactionView<'_>,
-        _now: u64,
+        now: u64,
     ) -> CallResult<LocalTransactionOutcome> {
         if !self.is_ready() {
-            return (LocalTransactionOutcome::NotReady, NextCall::Idle);
+            let before = self.begin_call(now);
+            return (
+                LocalTransactionOutcome::NotReady,
+                self.settle_call(before, now, Creation::Open, false),
+            );
         }
         todo!("FR55 ready-state local transaction creation — Epic 10")
     }

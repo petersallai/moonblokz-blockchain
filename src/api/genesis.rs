@@ -12,6 +12,16 @@ const _: () = assert!(MEMPOOL_SEED_LABEL.len() <= crate::prng::MAX_LABEL);
 /// The FR13 re-dissemination stream's sub-seed label (DEC-310, DEC-377).
 pub(super) const REDISSEMINATION_SEED_LABEL: &[u8] = b"redissemination";
 const _: () = assert!(REDISSEMINATION_SEED_LABEL.len() <= crate::prng::MAX_LABEL);
+/// The FR46 replenishment jitter stream's sub-seed label (DEC-461, DEC-377).
+pub(super) const REPLENISHMENT_SEED_LABEL: &[u8] = b"replenishment";
+const _: () = assert!(REPLENISHMENT_SEED_LABEL.len() <= crate::prng::MAX_LABEL);
+
+/// The FR46 jitter stream: a `SplitMix64` seeded with the first 8 bytes of
+/// the node seed's `replenishment` sub-seed (DEC-461).
+pub(super) fn replenishment_stream(node_seed: &[u8; 32]) -> SplitMix64 {
+    let sub = derive_subseed(node_seed, REPLENISHMENT_SEED_LABEL);
+    SplitMix64::from_seed(core::array::from_fn(|i| sub[i]))
+}
 
 /// The FR26 relay-dedupe salt (DEC-230): the first 8 bytes of the node seed's
 /// `support-dedupe` sub-seed (DEC-377).
@@ -246,6 +256,8 @@ impl<
                 &node_seed,
                 REDISSEMINATION_SEED_LABEL,
             )));
+            (&raw mut (*p).replenishment_at).write(u64::MAX);
+            (&raw mut (*p).replenishment_jitter).write(replenishment_stream(&node_seed));
         }
         // SAFETY: every field of `Self` was written above.
         unsafe { slot.assume_init_mut() }
@@ -312,6 +324,8 @@ impl<
                 &node_seed,
                 REDISSEMINATION_SEED_LABEL,
             )),
+            replenishment_at: u64::MAX,
+            replenishment_jitter: replenishment_stream(&node_seed),
         }
     }
 

@@ -82,7 +82,11 @@ impl<
     /// therefore **restarts rather than resumes** — callers relying on recovery
     /// pacing across a reboot should expect one immediate round.
     ///
-    /// Carries a `NextCall` per AR4 (a state-changing init step).
+    /// Carries a `NextCall` per AR4 (a state-changing init step). Every
+    /// `Rejected(_)` return carries `Idle`: a refused restart is terminal and
+    /// its tree empty — nothing to schedule (Story 8.4 AC2); the FR46 term
+    /// state (the replenishment schedule, `t_accept`) restarts too: the
+    /// first request after a restart waits a fresh jitter (DEC-461).
     pub fn initialize_from_storage(&mut self, now: u64) -> CallResult<InitOutcome> {
         // Step 0 — this is a one-shot boot step (AR6 / architecture §3.6). A
         // second call would rebuild over live state: `insert_at` would overwrite
@@ -97,7 +101,7 @@ impl<
             );
         }
 
-        let before = self.head_mark();
+        let before = self.begin_call(now);
 
         // Step 1 — the durable footprint, read exactly once.
         //
@@ -191,7 +195,10 @@ impl<
             } else {
                 InitOutcome::StartedCollecting
             };
-            return (outcome, self.settle_call(before, now, Creation::Open));
+            return (
+                outcome,
+                self.settle_call(before, now, Creation::Open, false),
+            );
         }
 
         // Step 4 — FR8 tentative re-establishment.
@@ -199,7 +206,7 @@ impl<
         // A node that shut down before the durable lock held its configuration
         // only tentatively, and the tentative is not persisted. Nothing in the
         // rebuild path re-loads it, because the rebuild deliberately does not go
-        // through `tier1_admit`. Without this the restarted node would hold no
+        // through `tier1_admit_at`. Without this the restarted node would hold no
         // configuration at all, the FR2 gate would refuse, and it could not
         // converge until some *new* chain-config block happened to arrive —
         // while a fresh node fed the same blocks would adopt one immediately.
@@ -220,7 +227,7 @@ impl<
         // restart that restored the lock in step 2 never reaches them — and the
         // FR17 intake gate that would otherwise catch a post-lock mismatching
         // config block is bypassed too, because the rebuild does not go through
-        // `tier1_admit`. Without this, AC9's convergence argument is only half
+        // `tier1_admit_at`. Without this, AC9's convergence argument is only half
         // true: a mismatching config block or an FR9-oversized block that is
         // *off* the candidate chain is never re-condemned and occupies a slot in
         // the bounded table forever. On the candidate chain the FR3/FR6 pass plus
@@ -253,7 +260,10 @@ impl<
         } else {
             InitOutcome::ResumedCollecting
         };
-        (outcome, self.settle_call(before, now, Creation::Open))
+        (
+            outcome,
+            self.settle_call(before, now, Creation::Open, false),
+        )
     }
 
     /// Parses `bytes` and trims it to the block's own structurally recovered
@@ -301,7 +311,7 @@ impl<
     /// nothing back to storage, because the bytes are already there.
     ///
     /// **No Tier-1 re-run.** Every byte in a slot got there through
-    /// `tier1_admit`, which persists only after the gate passes, so each block
+    /// `tier1_admit_at`, which persists only after the gate passes, so each block
     /// was already verified under exactly those rules. Re-verifying N Schnorr
     /// signatures at boot would buy nothing the FR6 pass does not redo for the
     /// candidate it actually adopts.
@@ -361,7 +371,7 @@ impl<
             let hash = view.hash();
             let sequence = view.sequence();
 
-            // The single-genesis rule, which lives in `tier1_admit` and is
+            // The single-genesis rule, which lives in `tier1_admit_at` and is
             // therefore bypassed by this path. Pass 1 de-duplicates on
             // `(sequence, hash)`, so two *distinct* sequence-0 blocks would both
             // insert and pass 3 would anoint whichever sat at the lower slot —

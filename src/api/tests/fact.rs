@@ -1380,6 +1380,7 @@ fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
         run_unknown_below: 0,
         counter_tail: u32::MAX,
         anchor,
+        own_aggregate: false,
     };
     let vote_trusted = window_anchored(4);
     let ready = Projection {

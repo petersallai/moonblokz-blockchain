@@ -74,8 +74,11 @@ fn receive_block_genesis_anchors_active_head() {
             .is_some_and(|entry| entry.is_on_active_chain()),
         "the genesis still anchors the active chain"
     );
+    // Story 8.4 (DEC-461): only the first replenishment request (Ready, an
+    // empty mempool), jittered.
+    let replenishment = bc.replenishment_at;
     assert!(
-        matches!(next, NextCall::Idle),
+        matches!(next, NextCall::At(at) if at == replenishment),
         "a fully-connected active chain schedules no parent recovery"
     );
 }

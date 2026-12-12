@@ -1049,6 +1049,13 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
     fn head_at(&self, slot: usize) -> &ChainHeadEntry {
         &self.heads[slot]
     }
+
+    /// The FR19 per-head request stamp of the head entry at `head_idx`.
+    #[cfg(test)]
+    pub(crate) fn last_request_timestamp_of(&self, head_idx: u32) -> Option<u64> {
+        self.slot_of_head(head_idx)
+            .map(|slot| self.heads[slot].last_request_timestamp)
+    }
 }
 
 #[cfg(test)]
