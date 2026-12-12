@@ -41,7 +41,8 @@ impl<
     /// ([`TickOutcome::SendCreatedBlock`], DEC-406, DEC-459); [(3) Story 8.5's
     /// support]; (4) the FR19 parent-recovery request; (5) the FR46
     /// replenishment request. A behaviour due but not taken returns through
-    /// `NextCall::At(now)`. A release or an admission runs the per-block step,
+    /// `NextCall::At(t)` with its own instant `t ≤ now`, which calls back at
+    /// once (code review RD9). A release or an admission runs the per-block step,
     /// so this is a root as `receive_block` is: a re-entry the step asked for
     /// runs here (DEC-390), then FR15 if mempool entries expired (DEC-371).
     /// Nothing is created after a release that moved the head in the same

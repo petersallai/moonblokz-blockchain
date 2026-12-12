@@ -387,7 +387,7 @@ impl ParentRecoveryRequest {
 /// a created block, the parent-recovery request, the replenishment request
 /// (Story 8.5 adds support between the created block and the request). A
 /// behaviour due but not taken in this call is reported through
-/// `NextCall::At(now)`.
+/// `NextCall::At(t)`, its own instant `t ≤ now`, which calls back at once.
 #[cfg_attr(test, derive(Debug))]
 #[derive(PartialEq, Eq)]
 pub enum TickOutcome {
