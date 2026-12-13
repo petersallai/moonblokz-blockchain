@@ -759,3 +759,21 @@ fn a_twin_pair_stored_before_its_parent_arms_once_connected() {
     let now = unpaced_now(&mut bc);
     assert_eq!(bc.creation_instant(now, Creation::Open), Some(now));
 }
+
+/// AC4 — a peer holding `y` verified whose read of `y` fails falls back to
+/// the full verification (a failed read is no match).
+#[test]
+fn a_failed_match_read_verifies_the_proof_in_full() {
+    let (mut bc, _, a2, a3) = failing_two_creator_chain();
+    let y = twin_y(&a2);
+    assert_eq!(receive(&mut bc, &y), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(verified(&bc, &y), Some(true));
+    let fact = fact_on(&bc, &a3, &y, &[0]);
+    bc.storage.failing_slot = slot(&bc, &y);
+    bc.storage.reads_left.set(0);
+    assert_eq!(
+        counted_proofs(|| assert_eq!(fact_reason(&mut bc, &fact), None)),
+        (1, 1),
+        "one failed match read, then the full check"
+    );
+}

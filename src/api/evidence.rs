@@ -102,7 +102,9 @@ pub(super) fn is_late<const MAX_NODES: usize>(
 /// Story 6.7 AC4 rules 1–5 for `block` on a parent whose open run is `run`
 /// (`(p, creator of d)`, or `None`) under the verification horizon `h` (the
 /// locked configuration's; `None` without one, when rules 4 and 5 cannot be
-/// judged and are skipped).
+/// judged and are skipped). The run's content — only due replays and then
+/// the evidence (DEC-484) — needs the position's obligation, so it is
+/// [`Blockchain::check_run_rules`]'s (`RunContent`), not this function's.
 pub(super) fn run_rules(
     block: &BlockView<'_>,
     run: Option<(u32, u32)>,
