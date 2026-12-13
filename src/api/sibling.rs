@@ -49,27 +49,37 @@ impl<
     /// [`Creation::Refused`] (DEC-452).
     pub(super) fn create_sibling(&mut self, now: u64) -> Option<Result<StoredBlock, Creation>> {
         let (d1, anchor, consumed_votes) = self.sibling_due(now)?;
+        Some(self.emit_sibling(d1, anchor, consumed_votes))
+    }
+
+    /// Builds the sibling into the one block slot, admits it under `p − 1`
+    /// through the FR22 comparison and opens the accumulator. Its own frame:
+    /// the block stays out of the tick's created-block frame (the node's
+    /// deepest path, Story 8.6 footprint).
+    #[inline(never)]
+    fn emit_sibling(
+        &mut self,
+        d1: u32,
+        anchor: u32,
+        consumed_votes: u32,
+    ) -> Result<StoredBlock, Creation> {
         let mut block = unbuilt_block();
-        if self
-            .build_sibling_into(d1, consumed_votes, &mut block)
-            .is_none()
-        {
-            return Some(Err(Creation::Refused));
-        }
+        self.build_sibling_into(d1, consumed_votes, &mut block)
+            .ok_or(Creation::Refused)?;
         let view = block.view();
         let hash = view.hash();
-        let Ok(idx) = self.admit_created(&view, &hash, anchor) else {
-            return Some(Err(Creation::Refused));
-        };
+        let idx = self
+            .admit_created(&view, &hash, anchor)
+            .map_err(|_| Creation::Refused)?;
         // FR22 for a side block, as the own evidence in DEC-200's case.
         if !self.reentry_due && idx != self.active_chain_head_idx {
             self.compare_and_switch([Some(idx), None]);
         }
         if self.reentry_due {
-            return Some(Err(Creation::Refused));
+            return Err(Creation::Refused);
         }
         self.open_approval(idx);
-        Some(Ok(StoredBlock { idx, hash }))
+        Ok(StoredBlock { idx, hash })
     }
 
     /// The sibling's preconditions: Ready; a run open at `p` whose opener
