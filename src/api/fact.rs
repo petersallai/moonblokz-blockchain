@@ -471,7 +471,6 @@ impl<
     /// round `k`'s ([`Self::twin_subgroup`]); the comparison only, so the
     /// builder and the check cannot drift (Story 8.6 AC10). Its own frame:
     /// the computed list.
-    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn fact_subgroup_holds(
         &mut self,
@@ -807,10 +806,10 @@ impl<
                     .get(opener)
                     .is_some_and(|e| e.payload_type() == PAYLOAD_TYPE_TWIN_FACT)
             {
-                if creator.is_none() {
-                    creator = self.header_at(y).map(|(c, _)| c);
-                }
-                if let Some(c) = creator
+                // `y`'s creator is read once; a failed read is no approval
+                // for any opener (code review P10).
+                let c = *creator.get_or_insert_with(|| self.header_at(y).map(|(c, _)| c));
+                if let Some(c) = c
                     && self.fact_sequence(opener) == Some((c, twin_sequence, parent_hash, true))
                 {
                     return true;

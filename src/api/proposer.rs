@@ -498,10 +498,11 @@ impl<
     /// send, no block); else the approval evidence when
     /// [`Self::evidence_tip`] says so; else a due twin fact block (DEC-477),
     /// the next block instead of ordinary content; else the FR45 ordinary
-    /// block ([`Self::create_block`]). The evidence lies only inside the own
-    /// run, the other two only outside any run (the creation gate), so they
-    /// never compete. A fact build that fails does not fall through to an
-    /// ordinary block. `evidence_tip` reads the accumulator's liveness in
+    /// block ([`Self::create_block`]). The self-support and the evidence lie
+    /// only inside the own run, the fact block and the ordinary block only
+    /// outside any run (the creation gate), so they never compete. A fact build that fails locally does not fall through
+    /// to an ordinary block (DEC-452); a round with no member at `P`, where
+    /// no fact block is valid, does (DEC-487). `evidence_tip` reads the accumulator's liveness in
     /// full (`approval_step` → `approval_live`, both halves), so an
     /// accumulator a peer's evidence or a `u` block at `p` killed arms no
     /// evidence call and never starves the ordinary block. `Ok` only for a
@@ -516,7 +517,17 @@ impl<
         if let Some((head, f)) = self.creation_gate()
             && let Some(due) = self.due_twin_fact(head, f)
         {
-            return self.emit_twin_fact(head, f, due);
+            match self.emit_twin_fact(head, f, due) {
+                // DEC-487: no valid fact block at this head; the ordinary
+                // block instead, the fact term disarmed for this call.
+                Err(Creation::FactSkipped { .. }) => {}
+                built => return built,
+            }
+            return match self.create_block(now) {
+                Err(Creation::Open) => Err(Creation::FactSkipped { fill_short: false }),
+                Err(Creation::FillShort) => Err(Creation::FactSkipped { fill_short: true }),
+                created => created,
+            };
         }
         self.create_block(now)
     }
@@ -821,7 +832,7 @@ impl<
     /// `obligation` is `tail_obligation` (DEC-330) of the block the branch's next
     /// extension would drop, computed by the caller; `last_emit_ms` is when the
     /// deviation block or the branch's last replay was emitted (the caller's
-    /// state: FR46's fifth tracked deadline, Story 8.4). In order:
+    /// state: the FR29 replay term's, Story 9.2, DEC-459). In order:
     ///
     /// 1. no live accumulator: `Hold`;
     /// 2. an unreadable tail: `Hold` (never taken as no obligation);

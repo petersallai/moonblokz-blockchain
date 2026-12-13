@@ -423,6 +423,7 @@ fn of_two_held_siblings_the_best_is_released_and_the_other_connected() {
     // (Story 8.6, DEC-477, DEC-478).
     let (head, f) = bc.creation_gate().expect("the local node is the top");
     assert!(bc.due_twin_fact(head, f).is_some());
+    assert_eq!(bc.release_call(T0 + I), None, "nothing else to release");
     assert_eq!(instant(next), Some(T0 + I), "the fact term, not a release");
 }
 
@@ -448,6 +449,7 @@ fn a_full_sibling_is_promoted_and_the_held_one_connected() {
     // the head and its fact block is due at once (Story 8.6, DEC-477).
     let (head, at) = bc.creation_gate().expect("the local node is the top");
     assert!(bc.due_twin_fact(head, at).is_some());
+    assert_eq!(bc.release_call(T0 + 20), None, "no release term");
     assert_eq!(instant(next), Some(T0 + 20), "the fact term, not a release");
 }
 

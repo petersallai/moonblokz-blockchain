@@ -192,16 +192,37 @@ fn receive_now<S: StorageTrait>(
 
 /// [`twin_chain`] over [`LongStorage`] (room for the blocks above `a3`).
 fn twin_chain_long() -> Chain16<LongStorage> {
-    let mut storage = LongStorage::new();
-    storage
-        .init([key_of(0); PRIVATE_KEY_SIZE], 0, [0u8; INIT_PARAMS_SIZE])
-        .ok()
-        .expect("the test backend initializes");
-    let mut bc = local_node(0, storage);
-    let genesis = bc
+    twin_chain_long_as(0)
+}
+
+/// [`twin_chain_long`] with the local node `local`; a node other than #0
+/// receives node #0's genesis blocks.
+fn twin_chain_long_as(local: u32) -> Chain16<LongStorage> {
+    let storage = |key: u8| {
+        let mut storage = LongStorage::new();
+        storage
+            .init([key; PRIVATE_KEY_SIZE], 0, [0u8; INIT_PARAMS_SIZE])
+            .ok()
+            .expect("the test backend initializes");
+        storage
+    };
+    let mut g = local_node(0, storage(key_of(0)));
+    let genesis = g
         .process_genesis(CURRENCY, window_config_builder(16).content())
         .ok()
         .expect("genesis succeeds");
+    let mut bc = if local == 0 {
+        g
+    } else {
+        let mut bc = local_node(local, storage(key_of(local)));
+        for block in [&genesis.block_one, &genesis.block_zero] {
+            assert_eq!(
+                receive(&mut bc, block),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+        }
+        bc
+    };
     let a2 = alt(2, genesis.block_one.view().hash(), 0, 0, 1, 7, true);
     let a3 = alt(3, a2.view().hash(), 1, 1, 0, 8, false);
     for block in [&a2, &a3, &twin_y(&a2)] {
@@ -775,5 +796,466 @@ fn a_failed_match_read_verifies_the_proof_in_full() {
         counted_proofs(|| assert_eq!(fact_reason(&mut bc, &fact), None)),
         (1, 1),
         "one failed match read, then the full check"
+    );
+}
+
+// --- RD1: a round with no member falls through (DEC-487) ----------------------------------
+
+/// Code review RD1 (DEC-487) — node #0's twin `a2′` of its own `a2` makes the
+/// conflict `(0, 2, b1)` due at the local top #1, but the window at
+/// `P = b1` holds only node #0's blocks, so the round has no member (I-43
+/// rule 5) and no fact block is valid at `f`. The tick creates the ordinary
+/// block instead; a fill that stays short returns its interval instant, not
+/// `At(now)` on the unchanged state.
+#[test]
+fn a_memberless_round_falls_through_to_the_ordinary_block() {
+    use super::creation::{INTERVAL, at, creator_chain, pay, submit_at};
+    let (_, mut l, [_, b1, a2, ..]) = creator_chain(1, 80);
+    let template = tx_block(2, b1.view().hash(), 0, |b| {
+        b.add_node_transfer(&transfer_tx(2, 1, NODE_ONE_FUNDS - 1))
+            .ok()
+            .expect("add funding");
+    });
+    let twin = resign(&template, 0, a2.view().consumed_votes(), key_of(0));
+    assert_eq!(
+        receive(&mut l, &twin),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    let (head, f) = l.creation_gate().expect("the local node is the top");
+    let due = l.due_twin_fact(head, f).expect("the conflict is due");
+    assert_eq!((due.c, due.s, f), (0, 2, 6));
+    let h = l.verification_horizon().expect("H");
+    assert!(f < 2 + h, "round-capable: f = {f}, H = {h}");
+
+    let (_, next) = submit_at(&mut l, pay(10, TEST_TRANSFER_FEE, 1).as_bytes(), 20);
+    assert_eq!(at(next), Some(20), "the fact term: due at once");
+    let (block, next) = super::creation::tick(&mut l, 20);
+    assert!(block.is_none(), "the fill is short before the interval");
+    assert_eq!(at(next), Some(INTERVAL), "the fact term is not re-armed");
+    let (block, _) = super::creation::tick(&mut l, INTERVAL);
+    let block = block.expect("the ordinary block instead of the fact block");
+    assert_eq!(block.view().sequence(), 6);
+    assert_eq!(block.view().payload_type(), PAYLOAD_TYPE_TRANSACTION);
+    assert_eq!(head_of(&l).1, block.view().hash());
+}
+
+/// Code review P2 — the self-support term reads the accumulator's
+/// liveness in full: once an active evidence names a round at the own fact
+/// block's position (a sibling's round approved, the own block displaced),
+/// the term no longer arms, so a self-support that would be refused cannot
+/// keep pre-empting the tick's other arms.
+#[test]
+fn an_active_evidence_at_the_own_position_ends_the_self_support_term() {
+    let (mut bc, ..) = twin_chain();
+    let e1 = super::creation::tick(&mut bc, 100)
+        .0
+        .expect("the own fact block");
+    assert!(
+        bc.self_support_due(),
+        "precondition: the self-support is due"
+    );
+    let evidence = approval_on(5, e1.view().hash(), 4, &e1, 1000, false);
+    plant(&mut bc, &evidence, true, true);
+    let idx = slot(&bc, &evidence);
+    assert!(bc.blocks.set_on_active_chain(idx, true));
+    assert!(bc.own_twin_round().is_some(), "the RAM half still holds");
+    assert!(!bc.self_support_due(), "the read half ends the round");
+}
+
+// --- RD2 (a): the multi-member round end to end ------------------------------------------
+
+/// The `support_chain` world of [`the_builder_carries_the_checkers_members`]
+/// with the local node `local`: node #1's `a6` active, its twin `y6` held,
+/// the conflict `(1, 6, a5)` whose round 0 at `P = a5` has the members
+/// `{0, 3, 4}`. Returns the node, `a6`, `y6` and the top at `a6`.
+fn multi_member_world(local: u32) -> (SupportChain, Block, Block, u32) {
+    multi_member_world_on(local, false)
+}
+
+/// [`multi_member_world`]; with `y_first` the node receives `y6` instead of
+/// `a6` (a node on `y6`'s side; `a6` is not admitted).
+fn multi_member_world_on(local: u32, y_first: bool) -> (SupportChain, Block, Block, u32) {
+    let (_, mut l, [_, _, _, _, _, a5]) = support_chain(local);
+    let a6 = real_on(
+        &l,
+        &tx_block(6, a5.view().hash(), 0, votes_for(6, 2, 1, 6_100)),
+        1,
+        key_of(1),
+    );
+    let y6 = resign(
+        &tx_block(6, a5.view().hash(), 0, votes_for(6, 4, 1, 6_200)),
+        1,
+        a6.view().consumed_votes(),
+        key_of(1),
+    );
+    let first = if y_first { &y6 } else { &a6 };
+    let now = unpaced_now(&mut l);
+    assert_eq!(
+        l.receive_block(first.view(), now).0,
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    let top = l.vote_engine.top_creator().expect("a top");
+    (l, a6, y6, top)
+}
+
+/// What a node following only its `NextCall` does from its instant: up to
+/// `limit` ticks, each at the later of the instant and `clock` (a past
+/// instant calls back at once); the blocks it sends, with their instants,
+/// and the last `NextCall`'s instant.
+fn follow<S: StorageTrait>(
+    bc: &mut Chain16<S>,
+    mut instant: Option<u64>,
+    clock: u64,
+    limit: usize,
+) -> (std::vec::Vec<(u64, Block)>, Option<u64>) {
+    let mut sent = std::vec::Vec::new();
+    for _ in 0..limit {
+        let Some(at) = instant else {
+            break;
+        };
+        let now = at.max(clock);
+        let (block, after) = super::creation::tick(bc, now);
+        instant = super::creation::at(after);
+        if let Some(block) = block {
+            sent.push((now, block));
+        }
+    }
+    (sent, instant)
+}
+
+/// One run of AC8's event sequence: the proposer (#5, the top at `a6`, not a
+/// member) and the members #3 and #0, all on `a6` with `y6` arriving; the
+/// proposer's every step follows its `NextCall`. Returns every outcome and
+/// `NextCall` instant in order, for AR16, and the three nodes.
+fn twin_round_end_to_end() -> (
+    std::vec::Vec<std::string::String>,
+    [SupportChain; 3],
+    (Block, Block),
+) {
+    use std::format;
+    let mut log = std::vec::Vec::new();
+    let (mut p, _, y6, top) = multi_member_world(5);
+    assert_eq!(top, 5, "the proposer is the top at a6");
+    let (mut q3, ..) = multi_member_world(3);
+    let (mut q0, ..) = multi_member_world(0);
+    // A held transaction: the branch stays frozen during the run (AC2).
+    let tx = super::creation::pay(10, TEST_TRANSFER_FEE, 1);
+    let clock = unpaced_now(&mut p);
+    let (o, next) = super::creation::submit_at(&mut p, tx.as_bytes(), clock);
+    log.push(format!("tx {o:?} {:?}", super::creation::at(next)));
+    let (o, next) = p.receive_block(y6.view(), clock);
+    let next = super::creation::at(next);
+    log.push(format!("y6 {o:?} {next:?}"));
+    assert_eq!(next.map(|at| at <= clock), Some(true), "due at once");
+    let (sent, idle) = follow(&mut p, next, clock, 4);
+    log.push(format!(
+        "p {:?} {idle:?}",
+        sent.iter()
+            .map(|(t, b)| (*t, b.view().hash()))
+            .collect::<std::vec::Vec<_>>()
+    ));
+    assert_eq!(
+        sent.len(),
+        1,
+        "the fact block only: no ordinary block in the run"
+    );
+    let fact = sent.into_iter().next().expect("sent").1;
+    assert_eq!(fact.view().payload_type(), PAYLOAD_TYPE_TWIN_FACT);
+    // AC3 (DEC-281): `f = 7` is a clean slot (`H = 8`); the fact block is
+    // built there and its members admit it.
+    assert!(crate::api::evidence::is_clean_slot(
+        fact.view().sequence(),
+        p.verification_horizon()
+    ));
+    assert_eq!(
+        p.approval.counts(),
+        (3, 2, 0),
+        "the opener is no member: nothing self-signed"
+    );
+    let mut supports = std::vec::Vec::new();
+    for q in [&mut q3, &mut q0] {
+        assert_eq!(
+            q.receive_block(y6.view(), clock).0,
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        let now = unpaced_now(q);
+        let (o, next) = q.receive_block(fact.view(), now);
+        log.push(format!("peer {o:?} {:?}", super::creation::at(next)));
+        let ReceiveBlockOutcome::AcceptedAndSendSupport(support) = o else {
+            panic!("a member supports the round: {o:?}");
+        };
+        supports.push(support);
+    }
+    let mut evidence = None;
+    for (i, support) in supports.iter().enumerate() {
+        let body = body_of(support);
+        let now = clock + 10 + i as u64;
+        let (o, next) = p.receive_support(SupportView::from_bytes(&body).expect("one body"), now);
+        let next = super::creation::at(next);
+        log.push(format!("support {o:?} {next:?}"));
+        let (sent, idle) = follow(&mut p, next, now, 4);
+        log.push(format!(
+            "p {:?} {idle:?}",
+            sent.iter()
+                .map(|(t, b)| (*t, b.view().hash()))
+                .collect::<std::vec::Vec<_>>()
+        ));
+        if i == 0 {
+            assert!(
+                sent.is_empty(),
+                "one support of two: nothing yet, the run frozen"
+            );
+        } else {
+            assert_eq!(sent.len(), 1, "the package complete: the evidence");
+            evidence = sent.into_iter().next().map(|(_, block)| block);
+        }
+    }
+    let evidence = evidence.expect("the evidence");
+    assert_eq!(evidence.view().payload_type(), PAYLOAD_TYPE_APPROVAL);
+    for q in [&mut q3, &mut q0] {
+        let now = unpaced_now(q);
+        let (o, next) = q.receive_block(evidence.view(), now);
+        log.push(format!(
+            "peer evidence {o:?} {:?}",
+            super::creation::at(next)
+        ));
+        assert_eq!(o, ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(head_of(q).1, evidence.view().hash());
+    }
+    (log, [p, q3, q0], (fact, evidence))
+}
+
+/// AC8 (epics AC4; FR63), AC5 — the multi-member round end to end on three
+/// nodes, the proposer following only its `NextCall`: the twin arrives →
+/// `At(now)` → the fact block (the opener is no member: nothing self-signed)
+/// → each member admits it and returns `AcceptedAndSendSupport` → the
+/// proposer's `receive_support` → the second completes the package →
+/// `At(now)` → the evidence → the members admit it. A transaction held all
+/// along makes no ordinary block inside the run; after the evidence the
+/// gate reopens. AR16: the same sequence twice gives identical outcomes and
+/// `NextCall` instants.
+#[test]
+fn the_round_runs_end_to_end_on_next_call() {
+    let (log, [p, ..], (fact, evidence)) = twin_round_end_to_end();
+    assert_eq!(head_of(&p).1, evidence.view().hash());
+    assert_eq!(
+        p.active_open_run, NO_OPEN_RUN,
+        "the run closed: the gate reopens"
+    );
+    // A node on `y6`'s side: `a6` arrives held as `y6`'s twin, the fact
+    // block and the evidence connect above it; the approved round against
+    // the active twin lifts the hold (DEC-474) and FR21 moves the node.
+    let (mut q4, a6, y6, _) = multi_member_world_on(4, true);
+    assert_eq!(head_of(&q4).1, y6.view().hash());
+    for block in [&a6, &fact, &evidence] {
+        let now = unpaced_now(&mut q4);
+        let (o, _) = q4.receive_block(block.view(), now);
+        assert!(
+            matches!(
+                o,
+                ReceiveBlockOutcome::AcceptedSilently
+                    | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+            ),
+            "{o:?}"
+        );
+    }
+    release_held(&mut q4);
+    assert_eq!(
+        head_of(&q4),
+        (8, evidence.view().hash()),
+        "the hold lifted, FR21 moved it"
+    );
+    let (again, ..) = twin_round_end_to_end();
+    assert_eq!(log, again, "AR16: identical outcomes and NextCall instants");
+}
+
+/// AC5 — a ring already holding the round's `(c, s, 0)` before the own fact
+/// block (the node supported the other side's opener first): no
+/// self-support, no term; the run waits for the members' supports.
+#[test]
+fn a_ring_already_holding_the_round_makes_no_self_support() {
+    use crate::approval::RING_KIND_TWIN;
+    let (mut bc, ..) = twin_chain();
+    assert!(bc.non_conflict.insert(RING_KIND_TWIN, 1, 3, 0));
+    let (fact, next) = super::creation::tick(&mut bc, 100);
+    assert!(fact.is_some(), "the fact block is built");
+    assert!(!bc.self_support_due());
+    assert_ne!(super::creation::at(next), Some(100), "no self-support term");
+    let (block, _) = super::creation::tick(&mut bc, 101);
+    assert!(block.is_none());
+    assert_eq!(bc.approval.counts().2, 0, "nothing self-signed");
+}
+
+/// AC5 — a read failure in the self-support evaluation (the fact block's
+/// round key) arms nothing, so it cannot loop; the next state-changing call
+/// after the fault re-arms it.
+#[test]
+fn a_failed_self_support_read_arms_nothing() {
+    let (mut bc, _, a2, _) = failing_two_creator_chain();
+    let y = twin_y(&a2);
+    assert_eq!(receive(&mut bc, &y), ReceiveBlockOutcome::AcceptedSilently);
+    let fact = super::creation::tick(&mut bc, 100)
+        .0
+        .expect("the fact block");
+    assert!(bc.self_support_due(), "precondition");
+    bc.storage.failing_slot = slot(&bc, &fact);
+    bc.storage.reads_left.set(0);
+    assert!(!bc.self_support_due(), "a failed read arms nothing");
+    let (block, next) = super::creation::tick(&mut bc, 101);
+    assert!(block.is_none());
+    assert_ne!(super::creation::at(next), Some(101), "no loop");
+    assert_eq!(bc.approval.counts().2, 0);
+    bc.storage.failing_slot = NONE_REF;
+    assert!(
+        bc.self_support_due(),
+        "the fault gone, the term is due again"
+    );
+}
+
+/// AC3 (M4's boundary pair, both halves built) — on [`long_chain`]`(11)` node
+/// #1's block 5 twinned: `f = 12 = s + H − 1`, the last round-opening
+/// position, so the local top #0 builds a round-opening block (round 0,
+/// members `[0]`), byte-identical to the hand-built one. A peer that does not
+/// hold the twin admits it with the full I-43 check: rule 3 verifies the
+/// proof once (no verified match to skip it).
+#[test]
+fn a_conflict_at_s_plus_h_minus_one_is_built_round_opening() {
+    let (mut bc, _, head_hash) = long_chain(11);
+    let h = bc.verification_horizon().expect("H");
+    assert_eq!(5 + h - 1, 12, "f = s + H − 1");
+    let y5 = real_on(
+        &bc,
+        &alt(5, active_hash(&bc, 4), 1, 1, 1, 905, false),
+        1,
+        NODE_ONE_KEY,
+    );
+    assert_eq!(receive(&mut bc, &y5), ReceiveBlockOutcome::AcceptedSilently);
+    let expected = fact_at(&bc, 11, head_hash, &y5, &[0]);
+    let (block, _) = super::creation::tick(&mut bc, 100);
+    let block = block.expect("the round-opening fact block");
+    assert_eq!(
+        block.view().serialized_bytes(),
+        expected.view().serialized_bytes()
+    );
+    let Some(proof) = moonblokz_chain_types::TwinFactView::from_payload(block.view().payload())
+    else {
+        panic!("a fact block");
+    };
+    assert_eq!((proof.m(), proof.round()), (1, Some(0)));
+    assert_ne!(bc.active_open_run, NO_OPEN_RUN, "a run");
+
+    let (mut peer, ..) = long_chain(11);
+    let mut outcome = None;
+    let counts = counted_proofs(|| outcome = Some(receive(&mut peer, &block)));
+    let outcome = outcome.expect("received");
+    assert!(
+        matches!(outcome, ReceiveBlockOutcome::AcceptedAndSendSupport(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(counts, (1, 0), "rule 3 verified, no match read");
+    assert_eq!(head_of(&peer), (12, block.view().hash()));
+}
+
+/// AC3 — a peer admits the penalty-only form with the full I-43 check and
+/// applies FR72: `c` is reset and the block's filter names it.
+#[test]
+fn a_peer_admits_the_penalty_only_form_and_applies_fr72() {
+    let (mut bc, _, _) = long_chain(11);
+    let y4 = real_on(&bc, &alt(4, active_hash(&bc, 3), 0, 0, 1, 904, false), 0, 1);
+    assert_eq!(receive(&mut bc, &y4), ReceiveBlockOutcome::AcceptedSilently);
+    let block = super::creation::tick(&mut bc, 100)
+        .0
+        .expect("the penalty-only fact block");
+
+    let (mut peer, ..) = long_chain(11);
+    assert!(peer.vote_engine.accumulated_vote_of(0) > 0, "precondition");
+    let mut outcome = None;
+    let counts = counted_proofs(|| outcome = Some(receive(&mut peer, &block)));
+    assert_eq!(outcome, Some(ReceiveBlockOutcome::AcceptedSilently));
+    assert_eq!(counts, (1, 0), "rule 3 verified, no match read");
+    assert_eq!(head_of(&peer), (12, block.view().hash()));
+    let idx = slot(&peer, &block);
+    assert_eq!(
+        peer.blocks.get(idx).expect("held").equivocator_filter(),
+        Some(0)
+    );
+    assert_eq!(peer.vote_engine.accumulated_vote_of(0), 0, "FR72: c reset");
+    assert_eq!(peer.active_open_run, NO_OPEN_RUN, "no run");
+}
+
+/// AC16 (F16, D7; DEC-483, DEC-474) — the cross-side half of the model's
+/// F16 (`blocktreeTwinsAsBuilt` `factTwinsTypedTest`): the opener #0's two
+/// round-opening fact blocks `e1` (proving `y`) and `e2` (proving `z`) at 4;
+/// `e1`'s round is approved by its evidence at 5, and on that side the top
+/// builds `g` at 6, a round-opening fact block proving `e2` (members `[1]`).
+/// Node #1 on the same side admits `g` with the full I-43 check and
+/// supports it; the producer's evidence at 7 closes `g`'s round. A node on
+/// the other side (`e2` active, `e1` held as its twin) receives the
+/// heavier side: the approved round against `e2` lifts the FR70 hold by
+/// conflict key, and FR21 moves the node — the two sides converge.
+#[test]
+fn the_other_side_converges_on_the_fact_proving_fact_round() {
+    let (mut opener, a2, a3, _) = twin_chain();
+    let z = alt(3, a2.view().hash(), 1, 1, 3, 41, false);
+    let e2 = fact_on(&opener, &a3, &z, &[0]);
+    let e1 = super::creation::tick(&mut opener, 100).0.expect("e1");
+    let _ = super::creation::tick(&mut opener, 101);
+    let evidence = super::creation::tick(&mut opener, 102)
+        .0
+        .expect("the evidence");
+
+    // The producer on e1's side builds g proving e2.
+    let mut producer = twin_chain_long();
+    for block in [&e1, &e2, &evidence] {
+        receive_now(&mut producer, block);
+    }
+    let now = unpaced_now(&mut producer);
+    let g = super::creation::tick(&mut producer, now)
+        .0
+        .expect("g, a fact block proving e2");
+    assert_eq!(head_of(&producer), (6, g.view().hash()));
+
+    // Node #1, g's one member, admits it with the full check and supports it.
+    let mut one = twin_chain_long_as(1);
+    for block in [&e1, &e2, &evidence] {
+        receive_now(&mut one, block);
+    }
+    assert_eq!(head_of(&one), (5, evidence.view().hash()));
+    let mut outcome = None;
+    let counts = counted_proofs(|| outcome = Some(receive_now(&mut one, &g).0));
+    let Some(ReceiveBlockOutcome::AcceptedAndSendSupport(support)) = outcome else {
+        panic!("node #1 supports g's round: {outcome:?}");
+    };
+    assert_eq!(
+        counts.0, 0,
+        "e2 held verified at node #1: rule 3 skipped by the match"
+    );
+    let body = body_of(&support);
+    let now = unpaced_now(&mut producer);
+    let (_, next) =
+        producer.receive_support(SupportView::from_bytes(&body).expect("one body"), now);
+    let (sent, _) = follow(&mut producer, super::creation::at(next), now, 4);
+    let approval = sent.into_iter().next().expect("g's evidence").1;
+    assert_eq!(approval.view().payload_type(), PAYLOAD_TYPE_APPROVAL);
+    assert_eq!(head_of(&producer), (7, approval.view().hash()));
+
+    // The other side: e2 active, e1 its held twin.
+    let mut other = twin_chain_long();
+    receive_now(&mut other, &e2);
+    assert_eq!(head_of(&other), (4, e2.view().hash()));
+    for block in [&e1, &evidence, &g] {
+        receive_now(&mut other, block);
+        assert_eq!(
+            head_of(&other).1,
+            e2.view().hash(),
+            "held: no approval against e2 yet"
+        );
+    }
+    receive_now(&mut other, &approval);
+    release_held(&mut other);
+    assert_eq!(
+        head_of(&other),
+        (7, approval.view().hash()),
+        "the hold lifted by conflict key, FR21 moved the node"
     );
 }

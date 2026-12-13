@@ -485,6 +485,15 @@ pub(super) const SMALL_BLOCK_SIZE_LIMIT: u32 = {
         largest = transfer_block;
     }
     let fact_room = HEADER_SIZE + moonblokz_chain_types::twin_fact_size(1);
+    // Story 8.6 (code review P13): the configuration's check 20 takes the
+    // larger of the evidence and the fact term; at `r = 1` the fact term
+    // must be the larger, or the limit below would not admit the evidence.
+    assert!(
+        moonblokz_chain_types::approval_fixed_size(1, 1)
+            + moonblokz_chain_types::APPROVAL_LATE_ENTRY_SIZE
+            <= moonblokz_chain_types::twin_fact_size(1),
+        "the r = 1 fact block outgrows the r = 1 evidence"
+    );
     if fact_room > largest + 5 {
         fact_room as u32
     } else {

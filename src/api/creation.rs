@@ -42,6 +42,15 @@ pub(super) enum Creation {
     /// state-changing call, so a persistent fault cannot turn into a signing
     /// loop (DEC-452).
     Refused,
+    /// Story 8.6 RD1 (DEC-487): the due twin conflict's round has no member
+    /// at `P` (I-43 rule 5), so no fact block is valid at this head; the
+    /// ordinary block was attempted instead and `fill_short` is that
+    /// attempt's [`Creation::FillShort`]. The fact term is not armed again by
+    /// this call, so an unchanged state cannot loop on it.
+    FactSkipped {
+        /// The ordinary attempt stayed below its threshold.
+        fill_short: bool,
+    },
 }
 
 /// Trigger (a): the payload (`2 + Σ len`, FR9's "actually-included payload
@@ -142,7 +151,9 @@ impl<
     /// [`Self::creation_gate`] holds and the bound counts a candidate.
     pub(super) fn creation_instant(&self, now: u64, creation: Creation) -> Option<u64> {
         let (head, s) = self.creation_gate()?;
-        if self.due_twin_fact(head, s).is_some() {
+        if !matches!(creation, Creation::FactSkipped { .. })
+            && self.due_twin_fact(head, s).is_some()
+        {
             return Some(now);
         }
         let (count, bound) = self.fill_bound(s)?;
@@ -151,7 +162,11 @@ impl<
         }
         let (percent, interval, _) = self.creation_parameters()?;
         let limit = self.enforceable_block_size_limit() as usize;
-        if creation == Creation::Open && reaches_threshold(bound, limit, percent) {
+        let open = matches!(
+            creation,
+            Creation::Open | Creation::FactSkipped { fill_short: false }
+        );
+        if open && reaches_threshold(bound, limit, percent) {
             Some(now)
         } else {
             Some(self.t_accept.saturating_add(u64::from(interval)))

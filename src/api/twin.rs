@@ -116,8 +116,10 @@ impl<
         best.map(|(due, _)| due)
     }
 
-    /// FR71 in the tick's created-block arm (DEC-477): settles the conflict's
-    /// twin — `Yes` marks bit 5 when verified now; `Forged` deletes it with
+    /// FR71 in the tick's created-block arm (DEC-477): at a round-capable
+    /// `f`, first the round's members — none at `P` means no fact block is
+    /// valid here, [`Creation::FactSkipped`] (DEC-487), before any read of the
+    /// twin; then settles the conflict's twin — `Yes` marks bit 5 when verified now; `Forged` deletes it with
     /// its descendants as exact evidence (as the hold does) and builds nothing,
     /// so the next root's scan no longer sees it; `Unknown` (a read, an
     /// underivable key) is a local refusal (DEC-452) — then builds the fact
@@ -132,6 +134,21 @@ impl<
         f: u32,
         due: DueFact,
     ) -> Result<StoredBlock, Creation> {
+        let h = self.verification_horizon().ok_or(Creation::Refused)?;
+        let mut members = [0u32; MAX_SUBGROUP];
+        let m = if fact_rank(due.s, f, h) == u32::MAX {
+            0
+        } else {
+            let m = self
+                .round_members(head, due, &mut members)
+                .ok_or(Creation::Refused)?;
+            // I-43 rule 5: a round needs a member; with none at `P` no fact
+            // block is valid at `f` (DEC-487: the ordinary block instead).
+            if m == 0 {
+                return Err(Creation::FactSkipped { fill_short: false });
+            }
+            m
+        };
         match self.twin_of(due.y, due.x) {
             Twin::Yes { verified_now } => {
                 if verified_now {
@@ -146,21 +163,6 @@ impl<
             Twin::No | Twin::Unknown => return Err(Creation::Refused),
         }
         let (header, payload_hash) = self.twin_proof(due.y).ok_or(Creation::Refused)?;
-        let h = self.verification_horizon().ok_or(Creation::Refused)?;
-        let mut members = [0u32; MAX_SUBGROUP];
-        let m = if fact_rank(due.s, f, h) == u32::MAX {
-            0
-        } else {
-            let m = self
-                .round_members(head, due, &mut members)
-                .ok_or(Creation::Refused)?;
-            // I-43 rule 5: a round needs a member; with none at `P` no fact
-            // block can be valid at `f`.
-            if m == 0 {
-                return Err(Creation::Refused);
-            }
-            m
-        };
         let mut block = unbuilt_block();
         self.build_twin_fact_into(
             head,
@@ -299,8 +301,11 @@ impl<
     /// DEC-479 (timing (ii)) — the self-support term: the own round is live
     /// and incomplete, the local node is a member whose rank is not held, and
     /// the ring does not hold the round's `(c, s, k)` (the node supported the
-    /// other side before it switched: no self-support). RAM, then one read
-    /// of the fact block for the ring key; a failed read arms nothing.
+    /// other side before it switched: no self-support). RAM, then the
+    /// accumulator's liveness in full (both halves, as `evidence_tip` reads
+    /// it: a sibling's validated evidence at `f` ends the round, code review
+    /// P2), then one read of the fact block for the ring key; a failed read
+    /// arms nothing.
     pub(super) fn self_support_due(&self) -> bool {
         let Some(j) = self.approval.rank_of(self.local_node_id) else {
             return false;
@@ -311,6 +316,9 @@ impl<
         let Some(fact) = self.own_twin_round() else {
             return false;
         };
+        if !self.approval_live() {
+            return false;
+        }
         self.twin_round_key(fact).is_some_and(|(c, s, k)| {
             s > self.non_conflict.floor() && !self.non_conflict.holds(RING_KIND_TWIN, c, s, k)
         })
