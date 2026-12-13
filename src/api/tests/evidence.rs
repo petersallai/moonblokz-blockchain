@@ -132,6 +132,7 @@ fn window_anchored(anchor: u32) -> Projection {
         counter_tail: u32::MAX,
         anchor,
         own_aggregate: false,
+        run_obligated: None,
     }
 }
 
@@ -235,6 +236,8 @@ fn run_violations(g: &SupportChain, d: &Block) -> [(Block, ValidationReason); 4]
 /// is exact evidence, not stored; the proposer's override replay passes.
 #[test]
 fn the_run_rules_refuse_a_direct_extension() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut g, _, _, d, _) = proposer_chain(4);
     assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(g.active_open_run, 6);
@@ -261,6 +264,8 @@ fn the_run_rules_refuse_a_direct_extension() {
 /// is refused.
 #[test]
 fn the_run_rules_refuse_a_side_block() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut g, _, _, d, _) = proposer_chain(4);
     assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
     let replay = normal_after(&g, &d, 4, 2);
@@ -283,6 +288,8 @@ fn the_run_rules_refuse_a_side_block() {
 /// child), and deleted.
 #[test]
 fn the_run_rules_judge_a_stored_child_at_connect() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut g, _, _, d, _) = proposer_chain(4);
     assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
     let replay = normal_after(&g, &d, 4, 2);
@@ -478,6 +485,8 @@ fn a_ready_node_refuses_unclean_content_at_a_slot() {
 /// the rewind over two blocks) closes it, and the FR5 recovery resets it.
 #[test]
 fn the_open_run_follows_the_head() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut g, mut l, _, d, d_idx) = proposer_chain(4);
     assert_eq!(g.active_open_run, NO_OPEN_RUN);
     assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
@@ -608,6 +617,8 @@ fn walk_reads(
 /// entry (the RAM flag).
 #[test]
 fn the_run_rules_read_only_inside_a_run() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (_, e, _) = evidence_by(4);
     let (mut g, mut l, blocks) = support_chain_on(3, failing_storage(3), 16, |_| {});
     let x6 = top_credits(&g, &blocks[5], &[2], 61);
@@ -802,6 +813,8 @@ fn an_invalid_counter_is_a_local_fault() {
 /// fault accepts.
 #[test]
 fn a_window_read_fault_in_the_pass_is_local() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (d, r, e, _) = replay_evidence();
     let pass = || Projection {
         counter_tail: u32::MAX,
@@ -828,6 +841,8 @@ fn a_window_read_fault_in_the_pass_is_local() {
 /// same fault under Ready's projection marks it.
 #[test]
 fn a_failed_restore_in_the_pass_marks_no_reentry() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (d, r, e, _) = replay_evidence();
     for in_pass in [true, false] {
         let mut restore_failures = 0;
@@ -1188,6 +1203,8 @@ fn a_switch_judges_the_evidence_of_the_new_branch() {
 /// counter's tail is #0 and the correction range is empty.)
 #[test]
 fn a_switch_to_an_evidence_below_the_old_head() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (d, e, _) = evidence_by(4);
     let (mut g, _, blocks) = support_chain(3);
     let x6 = deviation_after(&g, &blocks[5], 2, 61);
@@ -1292,6 +1309,8 @@ fn an_aborted_switch_restores_without_judging_again() {
 
 #[test]
 fn an_aborted_switch_restores_an_open_run() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     junk_switch_case(5, 4, false);
 }
 
@@ -2420,6 +2439,8 @@ fn failing_observer(d: &Block, r: &Block) -> Chain16<FailingSupportStorage> {
 /// later admission's continuation judges it and accepts it.
 #[test]
 fn an_unreadable_rewind_leaves_the_evidence_stored() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (d, r, e, sibling) = replay_evidence();
     let mut l = failing_observer(&d, &r);
     l.storage.failing_slot = l.active_chain_head_idx;
@@ -2455,6 +2476,8 @@ fn an_unreadable_rewind_leaves_the_evidence_stored() {
 /// without a fault.
 #[test]
 fn a_failed_restore_in_the_evidence_check_reenters_at_the_root() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (d, r, e, _) = replay_evidence();
     let reference = {
         let mut clean = failing_observer(&d, &r);

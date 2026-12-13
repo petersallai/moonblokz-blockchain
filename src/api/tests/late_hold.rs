@@ -75,6 +75,8 @@ fn run_with_replay() -> (SupportChain, SupportChain, Block, Block, Block) {
 /// projection is compared with a replica of the same node.)
 #[test]
 fn the_evidence_resets_u_with_its_run_credit_and_the_undo_restores_it() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut g, l, d, _, e) = run_with_replay();
     let (replica, _, _, _, _) = run_with_replay();
     let u = d.view().first_voted_node();
@@ -107,6 +109,8 @@ fn the_evidence_resets_u_with_its_run_credit_and_the_undo_restores_it() {
 /// same blocks agrees on every vote and hold.
 #[test]
 fn the_listed_nodes_are_held_for_l_blocks_after_the_evidence() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut g, mut l, _, _, e) = run_with_replay();
     for node in [&mut g, &mut l] {
         assert_eq!(receive(node, &e), ReceiveBlockOutcome::AcceptedSilently);
@@ -136,6 +140,8 @@ fn the_listed_nodes_are_held_for_l_blocks_after_the_evidence() {
 /// 11; one more undo (11) equals the votes at 10.
 #[test]
 fn undoing_the_exit_block_restores_the_hold() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut g, _, _, _, e) = run_with_replay();
     let (mut l, _, _, _, _) = run_with_replay();
     for node in [&mut g, &mut l] {
@@ -181,6 +187,8 @@ fn undoing_the_exit_block_restores_the_hold() {
 /// live engine's at the tip, and node #0 accepts the evidence.
 #[test]
 fn a_rewind_across_the_exit_block_reproduces_the_live_engine() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut g, mut l, _, _, e) = run_with_replay();
     for node in [&mut g, &mut l] {
         assert_eq!(receive(node, &e), ReceiveBlockOutcome::AcceptedSilently);
@@ -244,6 +252,8 @@ fn a_rewind_across_the_exit_block_reproduces_the_live_engine() {
 /// before the engine runs and nothing changes.
 #[test]
 fn an_unreadable_exit_block_is_local() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut g, _, _, r, e) = run_with_replay();
     // An evidence block planted with its slot unwritten: its read fails.
     plant(&mut g, &e, true, false);
@@ -261,6 +271,8 @@ fn an_unreadable_exit_block_is_local() {
 /// or below a window-anchored pass's earliest block.
 #[test]
 fn the_exit_is_the_evidence_block_l_blocks_back() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut g, _, _, r, e) = run_with_replay();
     assert_eq!(receive(&mut g, &e), ReceiveBlockOutcome::AcceptedSilently);
     let e_idx = g.active_chain_head_idx;

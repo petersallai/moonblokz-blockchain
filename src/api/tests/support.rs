@@ -332,6 +332,8 @@ fn no_support_with_a_full_ring() {
 /// node 5 does not endorse a sibling of `d`.
 #[test]
 fn the_active_set_is_taken_at_the_parent() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     set_grace_admits(true);
     let (mut g, mut l, blocks) = support_chain(5);
     let d = deviation_after(&g, &blocks[5], 5, 1);
@@ -376,6 +378,8 @@ fn support_ignores_an_obligation_due_above_the_deviation() {
 /// support is decided.
 #[test]
 fn no_support_after_the_head_advanced_past_the_horizon() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     set_grace_admits(true);
     let (mut g, mut pl, _, x, x_idx) = proposer_chain(4);
     accumulate(&mut pl, &x, x_idx, 2);
@@ -850,6 +854,8 @@ fn only_a_support_from_the_m_smallest_is_accepted() {
 /// half alone would accept it.
 #[test]
 fn an_on_chain_support_after_the_evidence_is_rejected() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut g, mut r, _, x) = on_chain_receiver();
     let _ = receive(&mut g, &x);
     let y = normal_after(&g, &x, 4, 2);
@@ -979,6 +985,8 @@ fn a_support_below_the_tail_is_deferred() {
 /// and the evidence half run as before.
 #[test]
 fn a_run_ends_before_the_subgroup_half_defers() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut g, mut r, blocks) = long_support_chain(2);
     let d = deviation_after(&g, &blocks[5], 4, 1);
     assert_eq!(receive(&mut r, &d), ReceiveBlockOutcome::AcceptedSilently);

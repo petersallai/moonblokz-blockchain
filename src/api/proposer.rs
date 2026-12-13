@@ -267,9 +267,15 @@ impl<
         if !self.approval.is_complete() || !self.approval_live_reads_with(d_idx, Some(u)) {
             return None;
         }
-        let (p, direct) = {
+        // DEC-284: a round opened by the top (a twin fact block, round 0)
+        // sums the top too, as `judge_evidence` does (Story 8.6 AC7).
+        let (p, direct, twin) = {
             let d = self.blocks.get(d_idx)?;
-            (d.sequence(), d.is_on_active_chain())
+            (
+                d.sequence(),
+                d.is_on_active_chain(),
+                d.payload_type() == PAYLOAD_TYPE_TWIN_FACT,
+            )
         };
         let tip = self.blocks.get(tip_idx)?;
         let (tip_seq, tip_hash) = (tip.sequence(), *tip.hash());
@@ -362,7 +368,7 @@ impl<
                 vote_scale,
                 r_eff as u64,
                 cv_d,
-                false,
+                twin,
             ) else {
                 return false;
             };
@@ -484,18 +490,32 @@ impl<
         Some((tip, obligation))
     }
 
-    /// The tick's created-block arm (precedence (2), DEC-458): the approval
-    /// evidence when [`Self::evidence_tip`] says so, else the FR45 ordinary
-    /// block ([`Self::create_block`]). `evidence_tip` reads the accumulator's
-    /// liveness in full (`approval_step` → `approval_live`, both halves), so
-    /// an accumulator a peer's evidence or a `u` block at `p` killed arms no
+    /// The tick's created-block arm (precedence (2), DEC-458): the opener's
+    /// own support when due (DEC-479, timing (ii): after the fact block's
+    /// send, no block); else the approval evidence when
+    /// [`Self::evidence_tip`] says so; else a due twin fact block (DEC-477),
+    /// the next block instead of ordinary content; else the FR45 ordinary
+    /// block ([`Self::create_block`]). The evidence lies only inside the own
+    /// run, the other two only outside any run (the creation gate), so they
+    /// never compete. A fact build that fails does not fall through to an
+    /// ordinary block. `evidence_tip` reads the accumulator's liveness in
+    /// full (`approval_step` → `approval_live`, both halves), so an
+    /// accumulator a peer's evidence or a `u` block at `p` killed arms no
     /// evidence call and never starves the ordinary block. `Ok` only for a
     /// block that became the active head.
     pub(super) fn create_own_block(&mut self, now: u64) -> Result<StoredBlock, Creation> {
-        match self.evidence_tip(now) {
-            Some(tip) => self.emit_evidence(tip),
-            None => self.create_block(now),
+        if self.self_support_due() {
+            return Err(self.make_self_support());
         }
+        if let Some(tip) = self.evidence_tip(now) {
+            return self.emit_evidence(tip);
+        }
+        if let Some((head, f)) = self.creation_gate()
+            && let Some(due) = self.due_twin_fact(head, f)
+        {
+            return self.emit_twin_fact(head, f, due);
+        }
+        self.create_block(now)
     }
 
     /// Builds the approval evidence on `tip` into the one block slot and
@@ -830,6 +850,10 @@ impl<
             Err(TailUnreadable) => return ApprovalStep::Hold,
             Ok(TailObligation::None) if complete => return ApprovalStep::Evidence,
             Ok(TailObligation::None) => return ApprovalStep::Hold,
+            // DEC-277 (a): a twin run makes no block until its package is
+            // complete — every replay is held; the round's opener is the
+            // accumulator's `d`, a twin fact block (its cached type, RAM).
+            Ok(_) if !complete && self.own_twin_round().is_some() => return ApprovalStep::Hold,
             Ok(_) => {}
         }
         let (Some(h), Some(configuration)) = (

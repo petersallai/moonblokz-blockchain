@@ -365,8 +365,9 @@ fn fr22_non_triggers_compare_nothing() {
     bc.storage.failing_slot = NONE_REF;
     assert_eq!(
         bc.storage.attempts.get(),
-        2,
-        "the twin check, then the pre-pass failed"
+        3,
+        "the twin check, then the pre-pass failed, then the end-of-root twin \
+         scan's creator read (Story 8.6, DEC-478: the local node is the top)"
     );
     assert_eq!(status_of(&bc, &f3), Some(BlockStatus::Connected), "kept");
     assert_eq!(head_of(&bc), (3, a3.view().hash()));
@@ -1917,6 +1918,8 @@ fn fr23_local_failures_keep_the_candidate() {
 /// node #0's `a3` (Story 6.12, FR70).
 #[test]
 fn fr23_restore_failure_reenters_collecting() {
+    // DEC-484: `a4` above `a3`'s run stands for Epic 9's replay.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut fresh, _, _) = ready_genesis(16);
     for transient in [true, false] {
         let (mut bc, b1) = failing_genesis(16);
@@ -1994,6 +1997,8 @@ fn fr23_restore_failure_reenters_collecting() {
 /// clean slot) and the fork moves up from `b2` to `b3`.
 #[test]
 fn fr23_tail_advances_wait_for_the_commit() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     // `n4` is node #1's, every other block node #0's; all are worth 0
     // but `n5` (`n4`'s transfer credits node #0), so the branch outranks.
     // `n6` replays #0 (node #0's seed source) and re-seeds node #1, so

@@ -512,6 +512,8 @@ fn an_undone_balance_block_re_adds_nothing_and_clears_the_bits() {
 /// `fr23_tail_advances_wait_for_the_commit`).
 #[test]
 fn a_committed_switch_expires_at_the_new_heads_bound() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut fresh, _, b3) = w6_node_one_prefix();
     let n4 = real_on(
         &fresh,

@@ -232,7 +232,8 @@ fn the_twin_check_verifies_once_and_only_a_same_creator_sibling() {
 /// deleted. `a3` is read once to value the fork, then the twin check's read
 /// fails; the switch is never attempted: the admission reads 4 blocks in
 /// all, where an attempted switch would add the pre-pass's read of `x`
-/// before its undo fails on `a3`.
+/// before its undo fails on `a3` (the end-of-root twin scan adds its two
+/// creator reads, Story 8.6).
 #[test]
 fn a_failed_read_holds_and_deletes_nothing() {
     let (mut bc, _, a2, a3) = failing_two_creator_chain();
@@ -247,13 +248,16 @@ fn a_failed_read_holds_and_deletes_nothing() {
     assert_eq!(status_of(&bc, &a3), Some(BlockStatus::Active));
     assert_eq!(
         bc.storage.attempts.get(),
-        2,
-        "valued, then the twin check failed"
+        3,
+        "valued, then the twin check failed, then the end-of-root twin scan's \
+         creator read failed (Story 8.6, DEC-478: no term on a failed read)"
     );
     assert_eq!(
         bc.storage.reads.get() - reads,
-        4,
-        "no pre-pass, no undo: the switch was never attempted"
+        6,
+        "4 by the admission and 2 by the end-of-root twin scan (Story 8.6, \
+         DEC-478: both creators); no pre-pass, no undo: the switch was never \
+         attempted"
     );
 }
 

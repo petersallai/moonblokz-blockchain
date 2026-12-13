@@ -134,12 +134,17 @@ impl<
         self.view_retained(created.idx, buf)
     }
 
-    /// The creation term of [`Self::next_call`]: `At(now)` when the fill's
-    /// RAM bound reaches trigger (a)'s threshold, else trigger (b)'s instant
-    /// `t_accept + ID 1` (a past instant calls back at once) — only while
+    /// The creation term of [`Self::next_call`]: `At(now)` while a twin
+    /// fact block is due (DEC-477, DEC-478: the build-time scan, whatever the
+    /// mempool holds); else `At(now)` when the fill's RAM bound reaches
+    /// trigger (a)'s threshold, else trigger (b)'s instant `t_accept + ID 1`
+    /// (a past instant calls back at once) — only while
     /// [`Self::creation_gate`] holds and the bound counts a candidate.
     pub(super) fn creation_instant(&self, now: u64, creation: Creation) -> Option<u64> {
-        let (_, s) = self.creation_gate()?;
+        let (head, s) = self.creation_gate()?;
+        if self.due_twin_fact(head, s).is_some() {
+            return Some(now);
+        }
         let (count, bound) = self.fill_bound(s)?;
         if count == 0 {
             return None;

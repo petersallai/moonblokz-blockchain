@@ -464,6 +464,7 @@ fn the_window_bound_needs_a_seeded_node() {
         counter_tail: u32::MAX,
         anchor: 0,
         own_aggregate: false,
+        run_obligated: None,
     };
     assert!(
         founder.vote_known_at(0, 10, Some(W6), &projection),

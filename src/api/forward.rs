@@ -164,7 +164,9 @@ impl<
         // Story 7.6 (DEC-384): the unspent amounts the dropped block takes out
         // of the circulating currency, from the obligation's own read.
         let mut dropped_unspent = 0u128;
+        let mut run_obligated = None;
         if let Some(w) = self.active_chain_length() {
+            run_obligated = Some(false);
             let (Some(tail_entry), Some(head_entry)) =
                 (self.blocks.get(tail), self.blocks.get(head))
             else {
@@ -181,6 +183,7 @@ impl<
                         return Extension::Local;
                     };
                     dropped_unspent = unspent;
+                    run_obligated = Some(obligation != TailObligation::None);
                     if tail_drop_binding(obligation, view) == TailBinding::Invalid {
                         return Extension::Invalid;
                     }
@@ -205,6 +208,7 @@ impl<
         let mut projection = Projection {
             counter_tail,
             own_aggregate,
+            run_obligated,
             ..Projection::COMPLETE
         };
         match self

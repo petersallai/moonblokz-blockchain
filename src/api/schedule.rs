@@ -126,7 +126,9 @@ impl<
             Creation::Refused => (None, None),
             Creation::Open | Creation::FillShort => (
                 self.creation_instant(now, creation),
-                self.evidence_tip(now).map(|_| now),
+                self.evidence_tip(now)
+                    .map(|_| now)
+                    .or(self.self_support_due().then_some(now)),
             ),
         };
         let release = if release_refused {

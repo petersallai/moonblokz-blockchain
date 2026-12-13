@@ -380,8 +380,9 @@ fn tier1_approval_block(block: &BlockView) -> Result<(), Tier1Failure> {
 }
 
 /// FR71 Tier 1 for a twin fact block (Story 6.13 AC2, DEC-278): the proof
-/// header names another payload type and a sequence `≥ 1` below the fact
-/// block's own, and the round's members are distinct. The lengths and `m ≤
+/// header names a defined payload type (1..=5, a fact block included,
+/// DEC-483) and a sequence `≥ 1` below the fact block's own, and the round's
+/// members are distinct. The lengths and `m ≤
 /// 2·MAX_AGGREGATED_SIGNATURES − 1` are the framing [`tier1_gate`] applies to
 /// every type; a payload that does not frame is left to that check. Every
 /// state-dependent rule (I-43) is Tier 3's.
@@ -390,10 +391,11 @@ fn tier1_twin_fact_block(block: &BlockView) -> Result<(), Tier1Failure> {
         return Ok(());
     };
     let s = proof.sequence();
-    // The proof names a block of a defined type other than a fact block's
-    // (1..=4): a twin of a fact block is not a twin the round resolves (code
-    // review P9).
-    if !(PAYLOAD_TYPE_TRANSACTION..=PAYLOAD_TYPE_APPROVAL).contains(&proof.proof_payload_type())
+    // The proof names a block of a defined type, a fact block included
+    // (DEC-483, widening the 6.13 review's 1..=4): an opener's two fact blocks
+    // at one position are a conflict `(o, p, P')` of their own, recorded and
+    // resolved by an ordinary round, or its two sides would never converge.
+    if !(PAYLOAD_TYPE_TRANSACTION..=PAYLOAD_TYPE_TWIN_FACT).contains(&proof.proof_payload_type())
         || s == 0
         || s >= block.sequence()
     {

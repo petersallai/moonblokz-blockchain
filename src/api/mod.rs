@@ -94,6 +94,7 @@ mod step;
 mod support;
 mod switch;
 mod transaction_intake;
+mod twin;
 mod window;
 
 use evidence::{deviation_sum, is_late, late_room, run_after, run_before, run_rules, slot_rule};
@@ -346,6 +347,11 @@ pub(crate) enum ValidationReason {
     /// FR16 / FR27 (Story 6.7 AC4 rule 1): a block above an open deviation run
     /// whose creator is not the deviation's creator.
     RunCreator,
+    /// I-11 / FR27 (DEC-484, Story 8.6 AC17): a block inside an open run,
+    /// other than its approval evidence, at a position that owes no
+    /// essential-state obligation — a run takes only due replays and then its
+    /// evidence (no padding).
+    RunContent,
     /// I-11 / FR27 (AC4 rule 2): a block above an open deviation run not in
     /// override form (`first_voted_node == creator`, `consumed_votes == 0`).
     RunHeader,
@@ -456,6 +462,13 @@ struct Projection {
     /// an own evidence admitted as a side block carries bit 6 instead, so a
     /// switch replay skips its check (code review RD2).
     own_aggregate: bool,
+    /// DEC-484 (Story 8.6 AC17): whether the block's position owes an
+    /// essential-state obligation (FR48: the block it drops has one), where
+    /// the step's driver computed it — a head extension, or an FR3 pass where
+    /// the dropped block lies in the segment; `None` where it is not known
+    /// (below a window-anchored segment, no configuration, a side block's
+    /// Tier 2), which trusts the run-content rule as rules 1–4 are trusted.
+    run_obligated: Option<bool>,
 }
 
 impl Projection {
@@ -470,6 +483,7 @@ impl Projection {
         counter_tail: u32::MAX,
         anchor: 0,
         own_aggregate: false,
+        run_obligated: None,
     };
 }
 

@@ -420,21 +420,9 @@ impl<
     }
 
     /// I-43 rule 6 (DEC-277, DEC-278): whether the proof's carried subgroup is
-    /// round `k`'s — `A` at `P` without `c`, ranked under the twin seed. In
-    /// Ready and on the walk `A` at `P` is the counter corrected exactly, per
-    /// node: `rest(n) = count(n)`, minus each active block of `n` in `[s, f −
-    /// 1]` (they leave), plus each block of `n` in `[s − W, tail − 1]` (they
-    /// left the counter since `P` and return); `n` is in `A` at `P` iff
-    /// `rest(n) > 0`. At most `2(H − 1)` header reads, all retained (`f ≤ s +
-    /// H − 1`). The FR3 pass has no counter, so it builds one over the window
-    /// at `P` and leaves it invalid again. Its own frame: the per-node `rest`
-    /// and the ranked list.
-    ///
-    /// This is the general form of the correction; the deviation's
-    /// (`parent_set_correction`, Story 6.7) is its special case, where every
-    /// leaving block is one creator's, so it needs no per-node array (kept
-    /// separate, since the array on the deviation paths would pass
-    /// `bls-min-sig`'s Core 1 reservation).
+    /// round `k`'s ([`Self::twin_subgroup`]); the comparison only, so the
+    /// builder and the check cannot drift (Story 8.6 AC10). Its own frame:
+    /// the computed list.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn fact_subgroup_holds(
@@ -446,7 +434,50 @@ impl<
         required_support: u8,
         projection: &Projection,
     ) -> Result<bool, ()> {
-        let (s, c) = (proof.sequence(), proof.creator());
+        let mut members = [0u32; MAX_SUBGROUP];
+        let m = self.twin_subgroup(
+            tip,
+            (proof.sequence(), proof.creator(), k),
+            w,
+            required_support,
+            projection,
+            &mut members,
+        )?;
+        Ok(usize::from(proof.m()) == m
+            && members[..m]
+                .iter()
+                .enumerate()
+                .all(|(i, &n)| proof.member(i) == Some(n)))
+    }
+
+    /// The twin round `k`'s ranked subgroup for the conflict `(c, s)` on the
+    /// branch ending at `tip` (DEC-277 (c), DEC-278): `A` at `P` without `c`,
+    /// ranked under the twin seed `(s, currency(P), c, k)`, into `out`; its
+    /// `m`. The one definition the I-43 check compares with and the fact-block
+    /// builder writes (Story 8.6 AC10). In Ready and on the walk `A` at `P` is
+    /// the counter corrected exactly, per node: `rest(n) = count(n)`, minus
+    /// each active block of `n` in `[s, tip]` (they leave), plus each block of
+    /// `n` in `[s − W, tail − 1]` (they left the counter since `P` and return);
+    /// `n` is in `A` at `P` iff `rest(n) > 0`. At most `2(H − 1)` header reads,
+    /// all retained (`tip < s + H − 1`). The FR3 pass has no counter, so it
+    /// builds one over the window at `P` and leaves it invalid again. Its own
+    /// frame: the per-node `rest`.
+    ///
+    /// This is the general form of the correction; the deviation's
+    /// (`parent_set_correction`, Story 6.7) is its special case, where every
+    /// leaving block is one creator's, so it needs no per-node array (kept
+    /// separate, since the array on the deviation paths would pass
+    /// `bls-min-sig`'s Core 1 reservation).
+    #[inline(never)]
+    pub(super) fn twin_subgroup(
+        &mut self,
+        tip: u32,
+        (s, c, k): (u32, u32, u32),
+        w: u32,
+        required_support: u8,
+        projection: &Projection,
+        out: &mut [u32; MAX_SUBGROUP],
+    ) -> Result<usize, ()> {
         let parent = s.checked_sub(1).ok_or(())?;
         let p_idx = self.ancestor_at(tip, parent).ok().flatten().ok_or(())?;
         // Story 7.6 (DEC-386): the round seed's currency after `P`, walked
@@ -482,17 +513,11 @@ impl<
         }
         let member = |n: u32| n != c && rest.get(n as usize).is_some_and(|&r| r > 0);
         let seed = twin_seed(s, currency, c, k);
-        let mut members = [0u32; MAX_SUBGROUP];
-        let m = self.rank_members(member, &seed, required_support, &mut members);
+        let m = self.rank_members(member, &seed, required_support, out);
         if in_pass {
             self.active_set.invalidate();
         }
-        let m = m.unwrap_or(0);
-        Ok(usize::from(proof.m()) == m
-            && members[..m]
-                .iter()
-                .enumerate()
-                .all(|(i, &n)| proof.member(i) == Some(n)))
+        Ok(m.unwrap_or(0))
     }
 
     /// The creator of the active-walk ancestor of `tip` at `sequence`, by one
@@ -562,6 +587,13 @@ impl<
             deviation_block_hash: fact_hash,
             support_signature,
         })
+    }
+
+    /// The ring key `(c, s, k)` of the round the round-opening twin fact
+    /// block at `idx` opens; `None` for a penalty-only block or a failed read.
+    pub(super) fn twin_round_key(&self, idx: u32) -> Option<(u32, u32, u32)> {
+        self.twin_round_of(idx)
+            .map(|round| (round.c, round.s, round.k))
     }
 
     /// The round a round-opening twin fact block at `idx` opens: its `c`, `s`,

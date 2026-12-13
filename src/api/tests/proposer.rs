@@ -179,6 +179,8 @@ fn a_refused_foreign_creator_leaves_the_open_possible() {
 
 #[test]
 fn open_refuses_past_the_horizon() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     // The head reaches `p + H` only through `d`'s own evidence, which
     // closes its run (Story 6.7 D4: replays end by `p + H − 1`), so the
     // package is completed first and the evidence is the block at #14.
@@ -862,6 +864,8 @@ fn approval_step_follows_fr29() {
 /// `p + H`, closing the run.
 #[test]
 fn a_run_ends_by_the_bound_complete_or_not() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     for complete in [true, false] {
         let (mut g, mut l, _, d, d_idx) = proposer_chain(5);
         accumulate(&mut l, &d, d_idx, if complete { 2 } else { 1 });
@@ -965,6 +969,8 @@ fn failing_proposer() -> (Chain16<FailingSupportStorage>, u32, u32) {
 /// refused pre-check changes nothing.
 #[test]
 fn the_rewind_restores_or_reenters_collecting() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     // `d`'s second read is the rewind's undo of `d` (after the builder's
     // header read): fails, `d7` is re-applied.
     let (mut l, d_idx, tip) = failing_proposer();
@@ -1354,6 +1360,8 @@ fn a_deferred_support_after_a_validated_evidence_clears_it() {
 /// an evidence naming another sequence does not stop.
 #[test]
 fn local_read_failures_and_other_sequences_never_discard() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let evidence = node_four_evidence();
     let (mut l, d_idx, _) = failing_proposer();
     l.storage.failing_slot = d_idx;
@@ -1463,6 +1471,8 @@ fn long_sibling<S: StorageTrait>(storage: S) -> (Chain16<S>, Block, u32, u32) {
 /// undoes `d` and restores; a failure undoing `d7` re-enters collecting.
 #[test]
 fn a_longer_sibling_branch_builds_and_restores() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut l, d7, _, d7_idx) = long_sibling(local_storage(2));
     let before = engine_votes(&l);
     let e = l.build_evidence_block(d7_idx).expect("evidence on d7");
@@ -1500,6 +1510,8 @@ fn a_longer_sibling_branch_builds_and_restores() {
 /// step, the engine untouched.
 #[test]
 fn a_missing_block_above_the_parent_refuses_up_front() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut g, mut l, blocks) = support_chain_on(5, failing_storage(5), 16, |_| {});
     let d = deviation_after(&g, &blocks[5], 5, 1);
     assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);

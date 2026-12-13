@@ -737,6 +737,20 @@ impl<
             }
         };
         run_rules(view, run, h).map_err(invalid)?;
+        // DEC-484 (FR27): inside a run, a block other than the approval
+        // evidence is valid only at a position owing an essential-state
+        // obligation — a replay, whose content the FR48 binding then checks.
+        let obligated = projection.run_obligated;
+        #[cfg(test)]
+        let obligated = if crate::approval::test_seams::run_positions_obligated() {
+            Some(true)
+        } else {
+            obligated
+        };
+        if run.is_some() && view.payload_type() != PAYLOAD_TYPE_APPROVAL && obligated == Some(false)
+        {
+            return Err(invalid(ValidationReason::RunContent));
+        }
         if run.is_none()
             && view.first_voted_node() == view.creator()
             && self.vote_engine.top_creator() != Some(view.creator())

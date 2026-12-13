@@ -362,10 +362,57 @@ fn tier1_refuses_a_malformed_proof_or_repeated_members() {
     // The proof's sequence must lie below the fact block's own.
     let same_height = fact_with(3, a2.view().hash(), 0, key_of(0), 0, &y, 0, &[0]);
     assert_eq!(gate(&same_height), Err(Tier1Failure::MalformedPayload));
-    // A proof of a fact block is no twin proof.
+    // DEC-483 (Story 8.6 AC16): a proof of a fact block is a twin proof —
+    // the 6.13 review's 1..=4 bound widened to 1..=5.
     let inner = fact_on(&bc, &a3, &y, &[0]);
     let nested = fact_with(9, inner.view().hash(), 0, key_of(0), 0, &inner, 0, &[0]);
-    assert_eq!(gate(&nested), Err(Tier1Failure::MalformedPayload));
+    assert_eq!(gate(&nested), Ok(()));
+    // A proof naming no defined payload type (0, 6) is still refused.
+    let y_header = &y.view().serialized_bytes()[..HEADER_SIZE];
+    assert_eq!(
+        y_header[13],
+        y.view().payload_type(),
+        "the header's type byte"
+    );
+    for payload_type in [0u8, 6] {
+        let mut header = [0u8; HEADER_SIZE];
+        header.copy_from_slice(y_header);
+        header[13] = payload_type;
+        let block = fact_raw_proof(&a3, &header, &calculate_hash(y.view().payload()));
+        assert_eq!(
+            gate(&block),
+            Err(Tier1Failure::MalformedPayload),
+            "type {payload_type}"
+        );
+    }
+}
+
+/// A one-member round-0 fact block on `a3` by node #0 carrying the raw proof
+/// `header` and `payload_hash` (any bytes, for Tier 1's framing checks).
+fn fact_raw_proof(a3: &Block, header: &[u8; HEADER_SIZE], payload_hash: &[u8; 32]) -> Block {
+    let signer = Crypto::new([key_of(0); PRIVATE_KEY_SIZE])
+        .ok()
+        .expect("test key");
+    let mut builder = BlockBuilder::new().header(BlockHeader {
+        version: 1,
+        sequence: 4,
+        creator: 0,
+        mined_amount: 0,
+        payload_type: 0,
+        consumed_votes: 0,
+        first_voted_node: 0,
+        consumed_votes_from_first_voted_node: 0,
+        previous_hash: a3.view().hash(),
+        signature: [0u8; SIGNATURE_SIZE],
+    });
+    let payload = builder
+        .twin_fact_payload_mut(twin_fact_size(1))
+        .ok()
+        .expect("fits");
+    moonblokz_chain_types::write_twin_fact(payload, header, payload_hash, 0, 0, &[0])
+        .ok()
+        .expect("writes");
+    builder.build_signed(&signer).ok().expect("signs")
 }
 
 // --- AC3: I-43 at Tier 3 ---------------------------------------------------
@@ -659,6 +706,8 @@ fn a_node_on_the_other_twin_does_not_support_the_round() {
 
 #[test]
 fn credits_to_the_equivocator_are_dropped_inside_the_horizon() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut bc, _, a3, y) = twin_chain();
     let e = fact_on(&bc, &a3, &y, &[0]);
     receive(&mut bc, &e);
@@ -1384,6 +1433,7 @@ fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
         counter_tail: u32::MAX,
         anchor,
         own_aggregate: false,
+        run_obligated: None,
     };
     let vote_trusted = window_anchored(4);
     let ready = Projection {
