@@ -52,6 +52,7 @@ mod slot_flag;
 mod support;
 mod switch;
 mod twin;
+mod twin_producer;
 mod utxo;
 mod window;
 

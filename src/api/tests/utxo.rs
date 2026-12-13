@@ -829,8 +829,8 @@ fn fr9_lock_time_size_rollback_leaves_no_available_utxo_bit() {
     let s101 = clean(101, base.view().hash());
     let one = utxo_tx(102, &[], None, &[Ok(5)]);
     let b102 = complex_tx_block(102, s101.view().hash(), 3, 0, &[&one]);
-    let three = utxo_tx(103, &[], None, &[Ok(5), Ok(6), Ok(7)]);
-    let b103 = complex_tx_block(103, b102.view().hash(), 3, 0, &[&three]);
+    let big = utxo_tx(103, &[], None, &BIG_TX_OUTPUTS);
+    let b103 = complex_tx_block(103, b102.view().hash(), 3, 0, &[&big]);
     let s104 = clean(104, b103.view().hash());
     let cfg = chain_config_block_from(105, s104.view().hash(), &mut small_limit_config_builder(W6));
     for small in below.iter().chain([&base, &s101, &b102, &s104, &cfg]) {

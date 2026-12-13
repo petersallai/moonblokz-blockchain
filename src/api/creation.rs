@@ -175,11 +175,18 @@ impl<
     /// a next sequence below the FR53 ceiling (DEC-435); no essential-state
     /// obligation due (DEC-448); the local node is the top of the active
     /// head's creator order (DEC-440) and registered with the key it signs
-    /// with (DEC-446: a comparison, no verification); and the head holds no
-    /// stored child the local node created (DEC-451). `(head, s)` when all
-    /// hold.
+    /// with (DEC-446: a comparison, no verification); the head holds no
+    /// stored child the local node created (DEC-451); and no run is open at
+    /// the head (FR27, DEC-277 (a), DEC-281, DEC-484): a run's positions are
+    /// its proposer's replays and its evidence, which the evidence path
+    /// builds ([`Self::evidence_tip`]), never an ordinary or a fact block —
+    /// inside another proposer's run the block would be refused, inside the
+    /// node's own it would break the frozen run. `(head, s)` when all hold.
     pub(super) fn creation_gate(&self) -> Option<(u32, u32)> {
-        if !self.is_ready() || self.next_obligation != Some(TailObligation::None) {
+        if !self.is_ready()
+            || self.next_obligation != Some(TailObligation::None)
+            || self.active_open_run != NO_OPEN_RUN
+        {
             return None;
         }
         let (head, _, s) = self.next_block().ok()?;

@@ -459,18 +459,20 @@ pub(super) fn alt_config_builder() -> ChainConfigPayloadBuilder {
 
 /// A deliberately small — but entirely legal — `block_size_limit`, used to
 /// build a tentative configuration that disagrees with a candidate's own.
-/// Above `HEADER_SIZE`, so the configuration module accepts it, and far
-/// below the build's block capacity, so a realistic block can exceed it.
+/// Accepted by configuration §6 check 20 at `required_support = 1`: it holds
+/// a round-opening twin fact block naming one member (DEC-482), the larger
+/// of the check's two terms at that threshold; far below the build's block
+/// capacity, so a realistic block can exceed it.
 ///
-/// Five bytes above the largest of the test configuration block (its
-/// 32-byte content: the four-byte `W`, `H`, block-size and node-cap entries
-/// and the one-byte scheme and support entries), the one-entry balance
-/// block and the one-transfer block (a clean slot's, Story 6.7 D8), so all
-/// fit; below the three-entry balance block and the three-output
-/// transaction block the fixtures exceed it with. Derived from the scheme's
-/// sizes (Story 6.17): 230 / 231 / 294 B under `schnorr` / `bls-min-sig` /
-/// `bls-min-pk`, against 254 / 430 / 334 B for the smaller of the two large
-/// fixtures.
+/// At least five bytes above the largest of the test configuration block
+/// (its 32-byte content: the four-byte `W`, `H`, block-size and node-cap
+/// entries and the one-byte scheme and support entries), the one-entry
+/// balance block and the one-transfer block (a clean slot's, Story 6.7 D8),
+/// so all fit; below the six-entry balance block and the six-output
+/// transaction block the fixtures exceed it with ([`big_balance_entries`],
+/// [`BIG_TX_OUTPUTS`]). Derived from the scheme's sizes (Story 6.17, Story
+/// 8.6): 289 / 257 / 353 B under `schnorr` / `bls-min-sig` / `bls-min-pk`,
+/// against 377 / 745 / 505 B for the smaller of the two large fixtures.
 pub(super) const SMALL_BLOCK_SIZE_LIMIT: u32 = {
     let config_block = HEADER_SIZE + 32 + SIGNATURE_SIZE;
     let balance_block = HEADER_SIZE + 8 + NODE_INFO_SIZE;
@@ -482,8 +484,30 @@ pub(super) const SMALL_BLOCK_SIZE_LIMIT: u32 = {
     if transfer_block > largest {
         largest = transfer_block;
     }
-    (largest + 5) as u32
+    let fact_room = HEADER_SIZE + moonblokz_chain_types::twin_fact_size(1);
+    if fact_room > largest + 5 {
+        fact_room as u32
+    } else {
+        (largest + 5) as u32
+    }
 };
+
+/// The entries of the balance block that exceeds [`SMALL_BLOCK_SIZE_LIMIT`].
+pub(super) fn big_balance_entries() -> [(u32, u64, u32, u8); 6] {
+    [
+        (1, 500, 0, 0x31),
+        (2, 300, 0, 0x32),
+        (3, 100, 0, 0x33),
+        (4, 1, 0, 0x34),
+        (5, 1, 0, 0x35),
+        (6, 1, 0, 0x36),
+    ]
+}
+
+/// The outputs of the complex transaction whose block exceeds
+/// [`SMALL_BLOCK_SIZE_LIMIT`].
+pub(super) const BIG_TX_OUTPUTS: [Result<u64, (u32, u64)>; 6] =
+    [Ok(5), Ok(6), Ok(7), Ok(8), Ok(9), Ok(10)];
 
 /// An override set declaring [`SMALL_BLOCK_SIZE_LIMIT`] and the window `w`.
 /// It also declares `required_support = 1`: a limit this small leaves room

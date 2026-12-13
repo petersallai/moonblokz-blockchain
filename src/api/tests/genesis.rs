@@ -704,11 +704,12 @@ fn genesis_checks_the_key_before_probing_storage() {
 fn walking_skeleton_refuses_genesis_blocks_above_the_declared_limit() {
     let (crypto, storage, chain_config) = test_backends();
     let mut bc = new_chain(crypto, storage, chain_config, 0, 0);
-    // `block_size_limit` (id 3) declared as 300: legal for the registry
+    // `block_size_limit` (id 3) declared as 400: legal for the registry
     // (> HEADER_SIZE, <= MAX_BLOCK_SIZE), smaller than Block #0. The window
     // entry is the one every content on this harness carries. A support
     // threshold of 1 keeps the limit above the room a one-signer approval
-    // needs (configuration §6 check 20), so only the genesis size refuses.
+    // and a one-member twin round need (configuration §6 check 20, DEC-482:
+    // 353 B under `bls-min-pk`), so only the genesis size refuses.
     let w = TEST_W.to_le_bytes();
     let h = test_horizon(TEST_W).to_le_bytes();
     let n = TEST_MAX_NODES.to_le_bytes();
@@ -717,7 +718,7 @@ fn walking_skeleton_refuses_genesis_blocks_above_the_declared_limit() {
         0,
         parameter::BLOCK_SIZE_LIMIT,
         4,
-        0x2C,
+        0x90,
         0x01,
         0,
         0,
