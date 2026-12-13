@@ -44,6 +44,9 @@ impl<
     ///
     /// Story 8.5 calls it when the local node creates a deviation block
     /// (Story 8.3 creates normal-form blocks only); nothing does before it.
+    /// A deviation's only: the own round-opening twin fact block opens the
+    /// accumulator with the members it carries (Story 8.6, DEC-479), not
+    /// with this `ranked_subgroup`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_approval(&mut self, d_idx: u32) -> bool {
         let mut members = [0u32; MAX_SUBGROUP];
@@ -824,17 +827,21 @@ impl<
     /// 2. an unreadable tail: `Hold` (never taken as no obligation);
     /// 3. no obligation due: `Evidence` once `r_eff` supports are held, else
     ///    `Hold` — the evidence is never paced;
-    /// 4. a replay due that would leave the evidence no position by `p + H`
+    /// 4. a twin run (the opener a twin fact block, its cached type; Story
+    ///    8.6, DEC-277 (a)) with an obligation due and the package incomplete:
+    ///    `Hold` at every `now` — it makes no block until complete;
+    /// 5. a replay due that would leave the evidence no position by `p + H`
     ///    (`p ≤ tip_seq + 1 − H`; the run bound, complete or not, Story 6.7 D1):
     ///    `Hold` (D6), so supports keep arriving and nothing drops;
-    /// 5. otherwise the replay, once FR29's `deviation_replay_insertion_delay_ms`
+    /// 6. otherwise the replay, once FR29's `deviation_replay_insertion_delay_ms`
     ///    (read at the active head's post-state, DEC-197) has passed since
     ///    `last_emit_ms`: `Replay`, or `WaitUntil` that instant.
     ///
     /// Precedence is not re-implemented here: an evidence block can only extend
-    /// where the drop is clean (Story 9.1's binding), so rule 2 / 3 only read it.
+    /// where the drop is clean (Story 9.1's binding), so rules 2 / 3 only read it.
     /// Consumers: Story 8.4 (the deadline and the emission), Stories 9.2–9.5
-    /// (the replay content).
+    /// (the replay content); the FR29 replay term that acts on `Replay` /
+    /// `WaitUntil` is Story 9.2's (DEC-459).
     pub(crate) fn approval_step(
         &self,
         tip_seq: u32,

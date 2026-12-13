@@ -20,10 +20,10 @@ use moonblokz_chain_types::{calculate_hash, twin_fact_size, write_twin_fact};
 /// `y` the proof names and the active block `x` at `s`.
 #[derive(Clone, Copy)]
 pub(super) struct DueFact {
-    y: u32,
-    x: u32,
-    c: u32,
-    s: u32,
+    pub(super) y: u32,
+    pub(super) x: u32,
+    pub(super) c: u32,
+    pub(super) s: u32,
 }
 
 /// D5's order key (DEC-481): a round-capable conflict (`f ≤ s + H − 1`) by

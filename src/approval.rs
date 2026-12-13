@@ -850,6 +850,12 @@ pub(crate) mod test_seams {
         /// proposer blocks above `d` stand for those replays declare it, and
         /// Story 9.2 replaces them (deferred-work).
         pub(crate) static RUN_POSITIONS_OBLIGATED: Cell<bool> = const { Cell::new(false) };
+        /// I-43 rule 3 verifications of a fact block's proof signature on this
+        /// test thread (Story 8.6 AC4, DEC-480).
+        pub(crate) static FACT_PROOF_VERIFICATIONS: Cell<u32> = const { Cell::new(0) };
+        /// Reads of a held child of the proof's parent by DEC-480's match on
+        /// this test thread (Story 8.6 AC4).
+        pub(crate) static TWIN_MATCH_READS: Cell<u32> = const { Cell::new(0) };
     }
 
     /// Declares, for this test thread, that the fixture's run blocks stand

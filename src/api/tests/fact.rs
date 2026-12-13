@@ -80,6 +80,34 @@ pub(super) fn fact_form(
     k: u32,
     members: &[u32],
 ) -> Block {
+    let view = proof.view();
+    let mut header = [0u8; HEADER_SIZE];
+    header.copy_from_slice(&view.serialized_bytes()[..HEADER_SIZE]);
+    fact_form_raw(
+        seq,
+        prev,
+        (creator, key, consumed),
+        (first_voted, recorded),
+        (&header, &calculate_hash(view.payload())),
+        snapshot,
+        k,
+        members,
+    )
+}
+
+/// [`fact_form`] over a raw proof — any header bytes and payload hash — its
+/// payload written by the chain-types writer (Story 8.6 AC9).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fact_form_raw(
+    seq: u32,
+    prev: [u8; 32],
+    (creator, key, consumed): (u32, u8, u32),
+    (first_voted, recorded): (u32, u32),
+    (proof_header, proof_payload_hash): (&[u8; HEADER_SIZE], &[u8; 32]),
+    snapshot: u32,
+    k: u32,
+    members: &[u32],
+) -> Block {
     let signer = Crypto::new([key; PRIVATE_KEY_SIZE]).ok().expect("test key");
     let mut builder = BlockBuilder::new().header(BlockHeader {
         version: 1,
@@ -97,18 +125,16 @@ pub(super) fn fact_form(
         .twin_fact_payload_mut(twin_fact_size(members.len()))
         .ok()
         .expect("fits");
-    let view = proof.view();
-    payload[..HEADER_SIZE].copy_from_slice(&view.serialized_bytes()[..HEADER_SIZE]);
-    payload[HEADER_SIZE..HEADER_SIZE + 32].copy_from_slice(&calculate_hash(view.payload()));
-    payload[HEADER_SIZE + 32..HEADER_SIZE + 36].copy_from_slice(&snapshot.to_le_bytes());
-    payload[HEADER_SIZE + 36] = u8::try_from(members.len()).expect("m");
-    if !members.is_empty() {
-        payload[HEADER_SIZE + 37..HEADER_SIZE + 41].copy_from_slice(&k.to_le_bytes());
-    }
-    for (i, member) in members.iter().enumerate() {
-        let at = HEADER_SIZE + 41 + 4 * i;
-        payload[at..at + 4].copy_from_slice(&member.to_le_bytes());
-    }
+    moonblokz_chain_types::write_twin_fact(
+        payload,
+        proof_header,
+        proof_payload_hash,
+        snapshot,
+        k,
+        members,
+    )
+    .ok()
+    .expect("writes");
     builder.build_signed(&signer).ok().expect("signs")
 }
 
@@ -378,41 +404,22 @@ fn tier1_refuses_a_malformed_proof_or_repeated_members() {
         let mut header = [0u8; HEADER_SIZE];
         header.copy_from_slice(y_header);
         header[13] = payload_type;
-        let block = fact_raw_proof(&a3, &header, &calculate_hash(y.view().payload()));
+        let block = fact_form_raw(
+            4,
+            a3.view().hash(),
+            (0, key_of(0), 0),
+            (0, 0),
+            (&header, &calculate_hash(y.view().payload())),
+            0,
+            0,
+            &[0],
+        );
         assert_eq!(
             gate(&block),
             Err(Tier1Failure::MalformedPayload),
             "type {payload_type}"
         );
     }
-}
-
-/// A one-member round-0 fact block on `a3` by node #0 carrying the raw proof
-/// `header` and `payload_hash` (any bytes, for Tier 1's framing checks).
-fn fact_raw_proof(a3: &Block, header: &[u8; HEADER_SIZE], payload_hash: &[u8; 32]) -> Block {
-    let signer = Crypto::new([key_of(0); PRIVATE_KEY_SIZE])
-        .ok()
-        .expect("test key");
-    let mut builder = BlockBuilder::new().header(BlockHeader {
-        version: 1,
-        sequence: 4,
-        creator: 0,
-        mined_amount: 0,
-        payload_type: 0,
-        consumed_votes: 0,
-        first_voted_node: 0,
-        consumed_votes_from_first_voted_node: 0,
-        previous_hash: a3.view().hash(),
-        signature: [0u8; SIGNATURE_SIZE],
-    });
-    let payload = builder
-        .twin_fact_payload_mut(twin_fact_size(1))
-        .ok()
-        .expect("fits");
-    moonblokz_chain_types::write_twin_fact(payload, header, payload_hash, 0, 0, &[0])
-        .ok()
-        .expect("writes");
-    builder.build_signed(&signer).ok().expect("signs")
 }
 
 // --- AC3: I-43 at Tier 3 ---------------------------------------------------

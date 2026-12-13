@@ -283,8 +283,13 @@ impl<
         } else {
             self.node_info.public_key_of(c).copied()
         };
+        // DEC-480: skipped when the node holds the proof's twin verified
+        // (bit 5) byte for byte — the same signature under the same key.
         match key {
-            Some(key) if !self.verify_fact_proof(&proof, &key) => {
+            Some(key)
+                if !self.proof_is_verified_twin(tip, &proof)
+                    && !self.verify_fact_proof(&proof, &key) =>
+            {
                 return Err(invalid(ValidationReason::TwinFactProof));
             }
             Some(_) => {}
@@ -384,9 +389,52 @@ impl<
         if same { Reach::Fails } else { Reach::Holds }
     }
 
+    /// DEC-480 (Story 8.6 AC4): whether the node holds a block whose
+    /// creator signature it verified (bit 5) with the proof's header bytes
+    /// and payload hash — then I-43 rule 3 would verify that same signature
+    /// over the same preimage under the same registered key (DEC-157:
+    /// verified once). The proof's parent by hash (RAM), its children at the
+    /// proof's sequence with bit 5 (RAM), one read and one payload hash per
+    /// such child in this frame, sequential with the verification's. The
+    /// fact block's own branch block at `s` (below `tip`, a RAM walk) is
+    /// skipped: rules 1–2 made it differ from the proof. Every slot read
+    /// checks the slot's own hash (DEC-320), so the bytes compared are the
+    /// bytes verified. A failed read is no match: rule 3 runs.
+    #[inline(never)]
+    fn proof_is_verified_twin(&self, tip: u32, proof: &TwinFactView<'_>) -> bool {
+        let s = proof.sequence();
+        let own = self.ancestor_at(tip, s).ok().flatten();
+        let Some(parent) = s
+            .checked_sub(1)
+            .and_then(|p| self.blocks.find(p, proof.parent_hash().try_into().ok()?))
+        else {
+            return false;
+        };
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        (0..MAX_BLOCKS as u32).any(|idx| {
+            self.blocks.get(idx).is_some_and(|entry| {
+                entry.parent_ref() == parent
+                    && entry.sequence() == s
+                    && entry.is_signature_verified()
+            }) && Some(idx) != own
+                && {
+                    #[cfg(test)]
+                    crate::approval::test_seams::count(
+                        &crate::approval::test_seams::TWIN_MATCH_READS,
+                    );
+                    self.view_retained(idx, &mut buf).is_some_and(|view| {
+                        view.serialized_bytes()[..HEADER_SIZE] == *proof.proof_header()
+                            && calculate_hash(view.payload()) == *proof.proof_payload_hash()
+                    })
+                }
+        })
+    }
+
     /// I-43 rule 3: the proof's FR70 signature under `key`, in its own frame.
     #[inline(never)]
     fn verify_fact_proof(&self, proof: &TwinFactView<'_>, key: &[u8; PUBLIC_KEY_SIZE]) -> bool {
+        #[cfg(test)]
+        crate::approval::test_seams::count(&crate::approval::test_seams::FACT_PROOF_VERIFICATIONS);
         verify_signature_bytes(
             &self.crypto,
             &proof.proof_signing_preimage(),
@@ -699,7 +747,7 @@ impl<
                 continue;
             }
             match self.fact_sequence(opener) {
-                Some((creator, seq, parent))
+                Some((creator, seq, parent, _))
                     if creator == c && seq == s && parent == *parent_hash =>
                 {
                     return Some(true);
@@ -712,25 +760,39 @@ impl<
     }
 
     /// The proof's creator, sequence and parent hash of the twin fact block
-    /// at `idx`; `None` on a failed read or a payload that does not frame. Its
-    /// own frame.
+    /// at `idx`, and whether it opens a round (`m ≥ 1`); `None` on a failed
+    /// read or a payload that does not frame. Its own frame.
     #[inline(never)]
-    fn fact_sequence(&self, idx: u32) -> Option<(u32, u32, [u8; HASH_SIZE])> {
+    fn fact_sequence(&self, idx: u32) -> Option<(u32, u32, [u8; HASH_SIZE], bool)> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let view = self.view_retained(idx, &mut buf)?;
         let proof = TwinFactView::from_payload(view.payload())?;
         let mut parent = [0u8; HASH_SIZE];
         parent.copy_from_slice(proof.parent_hash());
-        Some((proof.creator(), proof.sequence(), parent))
+        Some((proof.creator(), proof.sequence(), parent, proof.m() > 0))
     }
 
-    /// Story 6.13 AC7 (DEC-276): whether the candidate segment above
+    /// Story 6.13 AC7, DEC-474: whether the candidate segment above
     /// `twin_sequence`, from `head` down, carries an approval evidence that
-    /// closes a run opened by a twin fact block whose proof is the active twin
-    /// `y`. A RAM walk over the cached payload type; reads only for approval
-    /// entries. A failed read is no approval, so the hold stays. No approval
-    /// state is kept: the candidate's own blocks say it.
+    /// closes a round opened by a twin fact block for the conflict of the
+    /// active twin `y` — the proof's creator `c` (the twins' shared one), its
+    /// sequence `twin_sequence` and its parent hash (the common ancestor's),
+    /// whichever twin of `(c, s, P)` the proof is (with three or more twins
+    /// the approved side proves one of them). A RAM walk over the cached
+    /// payload type; reads only for approval entries and their openers, and
+    /// `y`'s creator once, when an opener is found. A failed read is no
+    /// approval, so the hold stays. No approval state is kept: the
+    /// candidate's own blocks say it.
     pub(super) fn approved_against(&self, head: u32, twin_sequence: u32, y: u32) -> bool {
+        let Some(parent_hash) = self
+            .blocks
+            .get(y)
+            .and_then(|entry| self.blocks.get(entry.parent_ref()))
+            .map(|parent| *parent.hash())
+        else {
+            return false;
+        };
+        let mut creator = None;
         let mut cur = head;
         while let Some(entry) = self.blocks.get(cur) {
             if entry.sequence() <= twin_sequence {
@@ -744,34 +806,19 @@ impl<
                     .blocks
                     .get(opener)
                     .is_some_and(|e| e.payload_type() == PAYLOAD_TYPE_TWIN_FACT)
-                && self.fact_proves(opener, y) == Some(true)
             {
-                return true;
+                if creator.is_none() {
+                    creator = self.header_at(y).map(|(c, _)| c);
+                }
+                if let Some(c) = creator
+                    && self.fact_sequence(opener) == Some((c, twin_sequence, parent_hash, true))
+                {
+                    return true;
+                }
             }
             cur = entry.parent_ref();
         }
         false
-    }
-
-    /// Whether the twin fact block at `fact` is round-opening and proves the
-    /// block at `twin` (its header bytes and payload hash); `None` on a failed
-    /// read. One buffer, read twice, in its own frame.
-    #[inline(never)]
-    fn fact_proves(&self, fact: u32, twin: u32) -> Option<bool> {
-        let mut buf = [0u8; MAX_BLOCK_SIZE];
-        let (header, payload_hash) = {
-            let view = self.view_retained(twin, &mut buf)?;
-            let mut header = [0u8; HEADER_SIZE];
-            header.copy_from_slice(&view.serialized_bytes()[..HEADER_SIZE]);
-            (header, calculate_hash(view.payload()))
-        };
-        let view = self.view_retained(fact, &mut buf)?;
-        let proof = TwinFactView::from_payload(view.payload())?;
-        Some(
-            proof.m() > 0
-                && *proof.proof_header() == header[..]
-                && *proof.proof_payload_hash() == payload_hash[..],
-        )
     }
 
     /// The ranked subgroup the round-opening twin fact block at `idx` carries,
