@@ -734,3 +734,28 @@ fn the_producer_records_a_twin_fact_block() {
     assert_eq!(proof.m(), 1);
     assert_eq!(head_of(&peer), (6, view.hash()));
 }
+
+/// AC1 (715 (1)) — a twin pair stored before its parent arms nothing;
+/// once `P` (= `a2`) arrives and its stored children connect (the small
+/// ones at the pacing release, DEC-456), the conflict is visible to the
+/// scan and the creation term is due at once.
+#[test]
+fn a_twin_pair_stored_before_its_parent_arms_once_connected() {
+    let (_, _, a2, a3) = two_creator_chain();
+    let y = twin_y(&a2);
+    let (mut bc, _, _) = ready_genesis(16);
+    for block in [&a3, &y] {
+        let (outcome, now, _) = receive_now(&mut bc, block);
+        assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(bc.creation_instant(now, Creation::Open), None, "P unknown");
+    }
+    assert_eq!(receive(&mut bc, &a2), ReceiveBlockOutcome::AcceptedSilently);
+    release_held(&mut bc);
+    assert_eq!(head_of(&bc).0, 3);
+    let (head, f) = bc.creation_gate().expect("the top at the connected head");
+    assert_eq!(f, 4);
+    let due = bc.due_twin_fact(head, f).expect("the connected pair");
+    assert_eq!((due.c, due.s), (1, 3));
+    let now = unpaced_now(&mut bc);
+    assert_eq!(bc.creation_instant(now, Creation::Open), Some(now));
+}
