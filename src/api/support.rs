@@ -150,8 +150,15 @@ impl<
             if self.twin_member(x_idx, supporter, proposer) == Some(false) {
                 return None;
             }
-        } else if self.is_ready() && self.off_chain_u_block_stops(p, &hash) {
-            return None;
+        } else if self.is_ready() {
+            if self.off_chain_u_block_stops(p, &hash) {
+                return None;
+            }
+            // DEC-329: a deviation held as a sibling of the active block at
+            // `p` gets (ii) and (iii) as on the active chain.
+            if let Some(verdict) = self.held_sibling_support(support) {
+                return verdict.then_some(true);
+            }
         }
         match self.support_signature_holds(support, on_chain.is_some()) {
             Some(false) => None,
@@ -458,6 +465,77 @@ impl<
             }
             _ => false,
         }
+    }
+
+    /// DEC-329 — FR26 (iii) and (ii) for a support whose deviation the node
+    /// holds off the active chain on the active block at `p − 1` (a sibling of
+    /// the active block at `p`), in ready state. (iii) on the held header: the
+    /// signed proposer is the deviation's creator and the deviation deviates
+    /// (a failed read defers it, as on the active chain). (ii): both branches
+    /// share every block up to `p − 1`, so a supporter registered there —
+    /// every member of `A` at `p − 1` is — has the same key on both, and its
+    /// signature is checked. `Some(verdict)` when (iii) fails or (ii) ran;
+    /// `None` when the case does not apply, the watermark at `p − 1` is not
+    /// derivable or the supporter is above it: the caller's general rule then
+    /// decides (deferred, AC8).
+    fn held_sibling_support(&self, support: &SupportView<'_>) -> Option<bool> {
+        let (p, supporter, proposer) = (
+            support.deviation_sequence(),
+            support.supporter(),
+            support.proposer(),
+        );
+        let x = self.blocks.find(p, &support.hash())?;
+        let entry = self.blocks.get(x)?;
+        if entry.is_on_active_chain()
+            || !self
+                .blocks
+                .get(entry.parent_ref())
+                .is_some_and(|e| e.is_on_active_chain() && e.sequence() + 1 == p)
+        {
+            return None;
+        }
+        let watermark = self.watermark_below(p)?;
+        if let Some((creator, first_voted)) = self.header_at(x)
+            && (proposer != creator || creator == first_voted)
+        {
+            return Some(false);
+        }
+        if supporter > watermark {
+            return None;
+        }
+        let key = self.registered_key(supporter)?;
+        Some(self.support_verifies(support, key))
+    }
+
+    /// The registration watermark at `p − 1`: the head's, less every
+    /// registration in the active blocks at `p ..= S_head` (ids are
+    /// contiguous, one per registration, FR34). A read for each transaction
+    /// block among them; `None` beyond the switch bound (`S_head − p ≥ H`,
+    /// FR58: no switch reaches such a sibling) or on a failed read.
+    #[inline(never)]
+    fn watermark_below(&self, p: u32) -> Option<u32> {
+        let head = self.active_chain_head_idx;
+        let s_head = self.blocks.get(head)?.sequence();
+        if s_head.checked_add(1)?.checked_sub(p)? > self.verification_horizon()? {
+            return None;
+        }
+        let mut watermark = self.node_info.max_known_node_id();
+        let mut cur = head;
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        for _ in p..=s_head {
+            let entry = self.blocks.get(cur)?;
+            if entry.payload_type() == PAYLOAD_TYPE_TRANSACTION {
+                let view = self.view_retained(cur, &mut buf)?;
+                let registrations = view
+                    .transactions()?
+                    .iter()
+                    .filter(|tx| tx.as_registration().is_some())
+                    .count();
+                watermark = watermark.checked_sub(u32::try_from(registrations).ok()?)?;
+            }
+            cur = entry.parent_ref();
+        }
+        Some(watermark)
     }
 
     /// FR26 (ii): the supporter's signature over the 45 B content, when its

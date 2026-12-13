@@ -1334,9 +1334,54 @@ fn the_fr5_recovery_clears_the_accumulator() {
 
 /// AC5 / AC6 — before a deferred verification the read half runs: a
 /// validated evidence at `p` clears the accumulator at the intake, and
-/// the support is a plain relay.
+/// the support is a plain relay. Since DEC-329 (Story 8.5) a support for
+/// the node's own held sibling is verified at intake, so it is deferred
+/// only when the watermark at `p − 1` is not derivable: here the active
+/// block at 6 fails one read.
 #[test]
 fn a_deferred_support_after_a_validated_evidence_clears_it() {
+    let evidence = node_four_evidence();
+    let storage = FailingReadStorage {
+        inner: local_storage(2),
+        failing_slot: NONE_REF,
+        reads_left: core::cell::Cell::new(0),
+        failures_left: core::cell::Cell::new(0),
+        attempts: core::cell::Cell::new(0),
+        reads: core::cell::Cell::new(0),
+    };
+    let (g, mut l, blocks) = support_chain_on(2, storage, 16, |_| {});
+    let d = deviation_after(&g, &blocks[5], 2, 1);
+    assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
+    let y = deviation_after(&g, &blocks[5], 5, 4);
+    assert_eq!(receive(&mut l, &y), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&l), (6, y.view().hash()), "the heavier sibling");
+    let d_idx = l.blocks.find(6, &d.view().hash()).expect("d held");
+    let y_idx = l.blocks.find(6, &y.view().hash()).expect("y held");
+    assert!(l.open_approval(d_idx));
+    plant_on_chain(&mut l, &evidence, true);
+    let member = *l
+        .approval
+        .members()
+        .iter()
+        .find(|&&n| n != 0)
+        .expect("a member");
+    l.storage.failing_slot = y_idx;
+    l.storage.failures_left.set(u32::MAX);
+    assert_eq!(
+        intake(&mut l, &support_by(member, 2, 6, d.view().hash())),
+        ReceiveSupportOutcome::Accepted
+    );
+    assert!(l.storage.attempts.get() > 0, "the watermark read failed");
+    assert!(l.approval.deviation().is_none());
+    assert_eq!(held(&l), 0);
+}
+
+/// Story 8.5 AC8 (DEC-329) — with the watermark at `p − 1` derivable the
+/// same support is verified at intake, so the read half (which only spares
+/// a deferred verification) does not run; the dead accumulator is cleared at
+/// its next liveness check.
+#[test]
+fn a_verified_sibling_support_skips_the_read_half() {
     let evidence = node_four_evidence();
     let (_, mut l, _, d, d_idx, _) = sibling_proposer();
     assert!(l.open_approval(d_idx));
@@ -1347,12 +1392,14 @@ fn a_deferred_support_after_a_validated_evidence_clears_it() {
         .iter()
         .find(|&&n| n != 0)
         .expect("a member");
+    use crate::approval::test_seams::{VERIFICATIONS, counted};
+    let before = counted(&VERIFICATIONS);
     assert_eq!(
         intake(&mut l, &support_by(member, 2, 6, d.view().hash())),
         ReceiveSupportOutcome::Accepted
     );
-    assert!(l.approval.deviation().is_none());
-    assert_eq!(held(&l), 0);
+    assert_eq!(counted(&VERIFICATIONS), before + 1, "verified at intake");
+    assert!(!l.approval_live(), "dead at the next liveness check");
 }
 
 /// AC6 — local I/O never discards: `d`'s header unreadable leaves the

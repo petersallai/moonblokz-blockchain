@@ -781,7 +781,7 @@ fn an_on_chain_support_for_a_normal_form_block_is_rejected() {
     assert_eq!(receive(&mut r, &n), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&r), (6, n.view().hash()));
     assert_eq!(
-        intake(&mut r, &support_by(3, 1, 6, n.view().hash())),
+        intake(&mut r, &support_by(3, 4, 6, n.view().hash())),
         ReceiveSupportOutcome::Rejected
     );
 }
@@ -928,8 +928,9 @@ fn a_ready_node_checks_a_derivable_key_off_the_active_chain() {
 }
 
 /// AC7 test 3 — a support for 6.4's shape-(b) sibling, held as a side
-/// block: (iii) and (iv) are deferred, so even the proposer's own
-/// "support" (outside `A'` if checked) is accepted.
+/// block: (iv) stays deferred, so even the proposer's own "support"
+/// (outside `A'` if checked) is accepted; since DEC-329 (Story 8.5 AC8)
+/// (ii) and (iii) run, so a wrong proposer is refused.
 #[test]
 fn a_support_for_a_side_block_defers_the_active_chain_checks() {
     let (g, mut r, blocks) = support_chain(2);
@@ -947,10 +948,10 @@ fn a_support_for_a_side_block_defers_the_active_chain_checks() {
         intake(&mut r, &support_by(2, 2, 6, h)),
         ReceiveSupportOutcome::Accepted
     );
-    // (iii) is deferred too: a wrong proposer is not checked here.
+    // DEC-329: (iii) runs on the held header — a wrong proposer is refused.
     assert_eq!(
         intake(&mut r, &support_by(3, 9, 6, h)),
-        ReceiveSupportOutcome::Accepted
+        ReceiveSupportOutcome::Rejected
     );
 }
 
@@ -1463,5 +1464,84 @@ fn support_intake_is_replay_deterministic() {
             ReceiveSupportOutcome::Accepted,
             ReceiveSupportOutcome::Rejected,
         ]
+    );
+}
+
+/// Story 8.5 AC8 (DEC-329) — a support for a deviation held as a sibling
+/// of the active block at `p` is verified at intake: a forged signature is
+/// `Rejected` (it was relayed before), a valid one `Accepted`, verified once.
+#[test]
+fn a_forged_support_for_a_held_sibling_is_rejected() {
+    use crate::approval::test_seams::{VERIFICATIONS, counted};
+    let (g, mut r, blocks) = support_chain(2);
+    let d = deviation_after(&g, &blocks[5], 5, 1);
+    assert_eq!(receive(&mut r, &d), ReceiveBlockOutcome::AcceptedSilently);
+    let x = deviation_after(&g, &blocks[5], 2, 2);
+    assert_eq!(receive(&mut r, &x), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&r), (6, d.view().hash()), "x is a side block");
+    let h = x.view().hash();
+    assert_eq!(
+        intake(&mut r, &forged(support_by(3, 2, 6, h))),
+        ReceiveSupportOutcome::Rejected
+    );
+    let before = counted(&VERIFICATIONS);
+    assert_eq!(
+        intake(&mut r, &support_by(3, 2, 6, h)),
+        ReceiveSupportOutcome::Accepted
+    );
+    assert_eq!(counted(&VERIFICATIONS), before + 1, "verified at intake");
+}
+
+/// Story 8.5 AC8 (DEC-329) — (iii) on the held sibling's header: a support
+/// for a normal-form sibling (no deviation) is `Rejected`.
+#[test]
+fn a_support_for_a_normal_form_held_sibling_is_rejected() {
+    let (g, mut r, blocks) = support_chain(2);
+    let d = deviation_after(&g, &blocks[5], 5, 1);
+    assert_eq!(receive(&mut r, &d), ReceiveBlockOutcome::AcceptedSilently);
+    let n = normal_after(&g, &blocks[5], 4, 3);
+    assert_eq!(receive(&mut r, &n), ReceiveBlockOutcome::AcceptedSilently);
+    let n_idx = r.blocks.find(6, &n.view().hash()).expect("n held");
+    assert!(
+        !r.blocks.get(n_idx).expect("n").is_on_active_chain(),
+        "n is a side block"
+    );
+    assert_eq!(
+        intake(&mut r, &support_by(3, 4, 6, n.view().hash())),
+        ReceiveSupportOutcome::Rejected
+    );
+}
+
+/// Story 8.5 AC8 (DEC-329) — the watermark is the one at `p − 1`: node #6,
+/// registered by the active block at `p`, is above it, so its support for
+/// the held sibling stays deferred (`Accepted`, not verified, even forged);
+/// node #5, registered below `p`, is verified.
+#[test]
+fn a_supporter_registered_above_the_parent_stays_deferred() {
+    use crate::approval::test_seams::{VERIFICATIONS, counted};
+    let (g, mut r, blocks) = support_chain(2);
+    let template = tx_block(6, blocks[5].view().hash(), 0, |b| {
+        b.add_registration(&registration_tx(1, 0, 6, key_of(6)))
+            .ok()
+            .expect("add registration");
+    });
+    let d = deviation_on(&g, &template, 5);
+    assert_eq!(receive(&mut r, &d), ReceiveBlockOutcome::AcceptedSilently);
+    let x = deviation_after(&g, &blocks[5], 2, 2);
+    assert_eq!(receive(&mut r, &x), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&r), (6, d.view().hash()), "x is a side block");
+    assert_eq!(r.node_info.max_known_node_id(), 6, "#6 registered at 6");
+    let h = x.view().hash();
+    let before = counted(&VERIFICATIONS);
+    assert_eq!(
+        intake(&mut r, &forged(support_by(6, 2, 6, h))),
+        ReceiveSupportOutcome::Accepted,
+        "above the watermark at 5: deferred"
+    );
+    assert_eq!(counted(&VERIFICATIONS), before, "not verified");
+    assert_eq!(
+        intake(&mut r, &forged(support_by(5, 2, 6, h))),
+        ReceiveSupportOutcome::Rejected,
+        "at the watermark: verified"
     );
 }
