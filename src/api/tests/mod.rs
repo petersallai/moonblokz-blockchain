@@ -37,6 +37,7 @@ mod crediting;
 mod currency;
 mod evidence;
 mod fact;
+mod fallback;
 mod fixtures;
 mod forward;
 mod genesis;

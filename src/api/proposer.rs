@@ -47,7 +47,6 @@ impl<
     /// A deviation's only: the own round-opening twin fact block opens the
     /// accumulator with the members it carries (Story 8.6, DEC-479), not
     /// with this `ranked_subgroup`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_approval(&mut self, d_idx: u32) -> bool {
         let mut members = [0u32; MAX_SUBGROUP];
         let Some((p, hash, m)) = self.ranked_subgroup(d_idx, &mut members) else {
@@ -61,7 +60,6 @@ impl<
     /// `A'` keeps the `m` smallest values by bounded insertion into a
     /// transient `[u64; MAX_SUBGROUP]`, beside the correction's `[bool;
     /// MAX_NODES]` (its own frame).
-    #[cfg_attr(not(test), allow(dead_code))]
     #[inline(never)]
     fn ranked_subgroup(
         &self,
@@ -514,7 +512,10 @@ impl<
         if let Some(tip) = self.evidence_tip(now) {
             return self.emit_evidence(tip);
         }
-        if let Some((head, f)) = self.creation_gate()
+        if let Some(created) = self.create_sibling(now) {
+            return created;
+        }
+        if let Some((head, f, 0)) = self.creation_gate(now)
             && let Some(due) = self.due_twin_fact(head, f)
         {
             match self.emit_twin_fact(head, f, due) {

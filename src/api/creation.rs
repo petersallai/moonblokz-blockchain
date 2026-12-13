@@ -20,7 +20,7 @@ use super::evidence::{is_clean_slot, is_clean_transaction};
 use super::mempool_drive::expired;
 use super::redissemination::utxo_outputs;
 use super::*;
-use crate::creator::admitted;
+use crate::creator::rank_of;
 
 /// What a call's own creation attempt leaves for the creation call it
 /// returns (DEC-452, amending DEC-450). Every root but `on_tick` passes
@@ -148,10 +148,17 @@ impl<
     /// mempool holds); else `At(now)` when the fill's RAM bound reaches
     /// trigger (a)'s threshold, else trigger (b)'s instant `t_accept + ID 1`
     /// (a past instant calls back at once) — only while
-    /// [`Self::creation_gate`] holds and the bound counts a candidate.
+    /// [`Self::creation_gate_open`] holds and the bound counts a candidate.
+    /// For a local node below the top, never before its rank's grace expiry
+    /// (FR47, Story 8.5 AC5), and nothing while the schedule is unarmed.
     pub(super) fn creation_instant(&self, now: u64, creation: Creation) -> Option<u64> {
-        let (head, s) = self.creation_gate()?;
-        if !matches!(creation, Creation::FactSkipped { .. })
+        let (head, s, rank) = self.creation_gate_open()?;
+        let earliest = match rank {
+            0 => 0,
+            _ => self.rank_instant(rank)?,
+        };
+        if rank == 0
+            && !matches!(creation, Creation::FactSkipped { .. })
             && self.due_twin_fact(head, s).is_some()
         {
             return Some(now);
@@ -166,11 +173,12 @@ impl<
             creation,
             Creation::Open | Creation::FactSkipped { fill_short: false }
         );
-        if open && reaches_threshold(bound, limit, percent) {
-            Some(now)
+        let trigger = if open && reaches_threshold(bound, limit, percent) {
+            now
         } else {
-            Some(self.t_accept.saturating_add(u64::from(interval)))
-        }
+            self.t_accept.saturating_add(u64::from(interval))
+        };
+        Some(trigger.max(earliest))
     }
 
     /// DEC-448: the essential-state obligation the next block on the active
@@ -201,8 +209,12 @@ impl<
     /// its proposer's replays and its evidence, which the evidence path
     /// builds ([`Self::evidence_tip`]), never an ordinary or a fact block —
     /// inside another proposer's run the block would be refused, inside the
-    /// node's own it would break the frozen run. `(head, s)` when all hold.
-    pub(super) fn creation_gate(&self) -> Option<(u32, u32)> {
+    /// node's own it would break the frozen run (another proposer's run gets
+    /// DEC-200's sibling instead, [`Self::create_sibling`]). `(head, s,
+    /// rank)` when all hold, `rank` the local node's in the head's creator
+    /// order (DEC-440; ranks from 0, the top); the grace admission is
+    /// [`Self::creation_gate`]'s.
+    pub(super) fn creation_gate_open(&self) -> Option<(u32, u32, u32)> {
         if !self.is_ready()
             || self.next_obligation != Some(TailObligation::None)
             || self.active_open_run != NO_OPEN_RUN
@@ -210,11 +222,15 @@ impl<
             return None;
         }
         let (head, _, s) = self.next_block().ok()?;
-        let local = self.local_node_id;
-        (self.signs_with_registered_key()
-            && admitted(&self.vote_engine, local, 0)
-            && !self.holds_own_child(head))
-        .then_some((head, s))
+        (self.signs_with_registered_key() && !self.holds_own_child(head))
+            .then(|| (head, s, rank_of(&self.vote_engine, self.local_node_id)))
+    }
+
+    /// [`Self::creation_gate_open`] with FR47's admission at `now`: the top
+    /// always, a lower rank once `k(now)` reaches it (Story 8.5 AC5).
+    pub(super) fn creation_gate(&self, now: u64) -> Option<(u32, u32, u32)> {
+        self.creation_gate_open()
+            .filter(|&(_, _, rank)| rank <= self.grace_rank(now))
     }
 
     /// DEC-446: the local node is registered with the key it signs with — a
@@ -229,7 +245,7 @@ impl<
     /// node created — a RAM scan for `parent == head`, one header read per
     /// such child; a failed read counts as own (no creation; the next
     /// state-changing call looks again).
-    fn holds_own_child(&self, head: u32) -> bool {
+    pub(super) fn holds_own_child(&self, head: u32) -> bool {
         (0..MAX_BLOCKS as u32).any(|idx| {
             self.blocks
                 .get(idx)
@@ -281,16 +297,23 @@ impl<
     /// The creation pull (AC1): behind [`Self::creation_gate`], fill, build
     /// and sign a block ([`Self::assemble`]), then admit it through the
     /// shared core (DEC-446). `Ok` only for a block that became the active
-    /// head; anything else is the [`Creation`] the call returns.
+    /// head; anything else is the [`Creation`] the call returns. A node below
+    /// the top builds the deviation form and, its block the active head,
+    /// opens its accumulator (FR47, FR27; Story 8.5 AC5).
     #[inline(never)]
     pub(super) fn create_block(&mut self, now: u64) -> Result<StoredBlock, Creation> {
-        let (head, s) = self.creation_gate().ok_or(Creation::Open)?;
+        let (head, s, rank) = self.creation_gate(now).ok_or(Creation::Open)?;
         let mut block = unbuilt_block();
-        self.assemble(head, s, now, &mut block)?;
+        self.assemble(head, s, now, rank > 0, &mut block)?;
         let view = block.view();
         let hash = view.hash();
         match self.admit_created(&view, &hash, head) {
-            Ok(idx) if idx == self.active_chain_head_idx => Ok(StoredBlock { idx, hash }),
+            Ok(idx) if idx == self.active_chain_head_idx => {
+                if rank > 0 {
+                    self.open_approval(idx);
+                }
+                Ok(StoredBlock { idx, hash })
+            }
             // `Extension::Local`: stored under the head, not emitted (DEC-451
             // then refuses a second child).
             Ok(_) => Err(Creation::Refused),
@@ -318,9 +341,18 @@ impl<
     /// failing (6) is marked Deferred (DEC-382). Every applied transaction
     /// is then inverted, newest first, so the state is as before the fill.
     /// The block is signed into `out` only when trigger (a) or (b) holds; it
-    /// never has no transaction (deferred-work 49).
+    /// never has no transaction (deferred-work 49). `deviation`: the header
+    /// names the head's top as `first_voted_node` with its snapshot (I-09;
+    /// FR47's fallback creator, Story 8.5 AC5).
     #[inline(never)]
-    fn assemble(&mut self, head: u32, s: u32, now: u64, out: &mut Block) -> Result<(), Creation> {
+    fn assemble(
+        &mut self,
+        head: u32,
+        s: u32,
+        now: u64,
+        deviation: bool,
+        out: &mut Block,
+    ) -> Result<(), Creation> {
         let local = self.local_node_id;
         let (Some(head_hash), Some(w), Some((percent, interval, reward))) = (
             self.blocks.get(head).map(|entry| *entry.hash()),
@@ -329,11 +361,20 @@ impl<
         ) else {
             return Err(Creation::Open);
         };
-        // DEC-156: the post-interest, pre-credit vote; the normal form.
-        let consumed_votes = self
-            .vote_engine
-            .grown(self.vote_engine.accumulated_vote_of(local))
-            .map_err(|_| Creation::Refused)?;
+        // DEC-156: the post-interest, pre-credit vote; the normal form, or
+        // the deviation form's top and its snapshot (I-09).
+        let grown = |node: u32| {
+            self.vote_engine
+                .grown(self.vote_engine.accumulated_vote_of(node))
+                .map_err(|_| Creation::Refused)
+        };
+        let consumed_votes = grown(local)?;
+        let (first_voted_node, consumed_votes_from_first_voted_node) = if deviation {
+            let top = self.vote_engine.top_creator().ok_or(Creation::Refused)?;
+            (top, grown(top)?)
+        } else {
+            (local, 0)
+        };
         let mut builder = BlockBuilder::new().header(BlockHeader {
             version: SUPPORTED_VERSION,
             sequence: s,
@@ -341,8 +382,8 @@ impl<
             mined_amount: reward,
             payload_type: 0,
             consumed_votes,
-            first_voted_node: local,
-            consumed_votes_from_first_voted_node: 0,
+            first_voted_node,
+            consumed_votes_from_first_voted_node,
             previous_hash: head_hash,
             signature: [0; SIGNATURE_SIZE],
         });

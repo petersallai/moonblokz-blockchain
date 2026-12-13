@@ -24,7 +24,7 @@ use moonblokz_chain_types::calculate_hash;
 #[test]
 fn no_creation_inside_the_nodes_own_run() {
     let (mut bc, _, a3, y) = twin_chain();
-    assert!(bc.creation_gate().is_some(), "the top at a3 may create");
+    assert!(bc.creation_gate(0).is_some(), "the top at a3 may create");
     let e = fact_on(&bc, &a3, &y, &[0]);
     assert!(matches!(
         receive(&mut bc, &e),
@@ -36,7 +36,7 @@ fn no_creation_inside_the_nodes_own_run() {
         "top by the zero-vote tie"
     );
     assert_ne!(bc.active_open_run, NO_OPEN_RUN);
-    assert_eq!(bc.creation_gate(), None);
+    assert_eq!(bc.creation_gate(0), None);
     assert_eq!(bc.creation_instant(0, Creation::Open), None);
 }
 
@@ -72,7 +72,7 @@ fn a_third_node_creates_nothing_inside_another_proposers_run() {
 #[test]
 fn a_held_twin_makes_the_fact_block_due_at_once() {
     let (bc, _, a3, y) = twin_chain();
-    let (head, f) = bc.creation_gate().expect("the top at a3");
+    let (head, f, _) = bc.creation_gate(0).expect("the top at a3");
     assert_eq!((head, f), (slot(&bc, &a3), 4));
     let due = bc.due_twin_fact(head, f).expect("a conflict to record");
     assert_eq!(
@@ -86,7 +86,7 @@ fn a_held_twin_makes_the_fact_block_due_at_once() {
 #[test]
 fn no_twin_no_fact_term() {
     let (bc, _, _, _) = two_creator_chain();
-    let (head, f) = bc.creation_gate().expect("the top at a3");
+    let (head, f, _) = bc.creation_gate(0).expect("the top at a3");
     assert!(bc.due_twin_fact(head, f).is_none());
     assert_eq!(bc.creation_instant(77, Creation::Open), None);
 }
@@ -253,7 +253,7 @@ fn a_node_that_is_not_the_top_has_no_fact_term() {
     let (mut bc, a2, _) = long_chain(10);
     let y = twin_y(&a2);
     let (_, now, _) = receive_now(&mut bc, &y);
-    assert_eq!(bc.creation_gate(), None);
+    assert_eq!(bc.creation_gate(0), None);
     assert_eq!(bc.creation_instant(now, Creation::Open), None);
 }
 
@@ -283,7 +283,7 @@ fn of_two_rounds_the_lower_sequence_is_recorded_first() {
     for y in [&y5, &y3] {
         assert_eq!(receive(&mut bc, y), ReceiveBlockOutcome::AcceptedSilently);
     }
-    let (head, f) = bc.creation_gate().expect("node #0 makes 8");
+    let (head, f, _) = bc.creation_gate(0).expect("node #0 makes 8");
     assert_eq!(f, 8);
     let due = bc.due_twin_fact(head, f).expect("due");
     assert_eq!((due.c, due.s, due.y), (1, 3, slot(&bc, &y3)));
@@ -303,7 +303,7 @@ fn a_round_is_recorded_before_a_penalty_only_conflict() {
     for y in [&y4, &y5] {
         assert_eq!(receive(&mut bc, y), ReceiveBlockOutcome::AcceptedSilently);
     }
-    let (head, f) = bc.creation_gate().expect("node #0 makes 12");
+    let (head, f, _) = bc.creation_gate(0).expect("node #0 makes 12");
     assert_eq!(f, 12);
     let due = bc.due_twin_fact(head, f).expect("due");
     assert_eq!((due.c, due.s), (1, 5), "the round, not the penalty");
@@ -318,7 +318,7 @@ fn a_forged_twin_is_deleted_by_the_tick_and_arms_nothing_again() {
     let forged = resign(&twin_y(&a2), 1, twin_y(&a2).view().consumed_votes(), 0x55);
     let a2i = slot(&bc, &a2);
     plant_child(&mut bc, &forged, a2i, false, true);
-    let (head, f) = bc.creation_gate().expect("the top");
+    let (head, f, _) = bc.creation_gate(0).expect("the top");
     assert!(
         bc.due_twin_fact(head, f).is_some(),
         "the scan verifies nothing"
@@ -357,7 +357,7 @@ fn an_honest_fork_makes_no_fact_term() {
     let fork = valued_by(3, a2.view().hash(), 1, 20, 0, key_of(0));
     let a2i = slot(&bc, &a2);
     plant_child(&mut bc, &fork, a2i, true, true);
-    let (head, f) = bc.creation_gate().expect("the top");
+    let (head, f, _) = bc.creation_gate(0).expect("the top");
     assert!(bc.due_twin_fact(head, f).is_none());
 }
 
@@ -605,7 +605,7 @@ fn the_producer_is_deterministic_and_the_gate_reopens() {
         let _ = super::creation::tick(&mut bc, 1_000 + i);
     }
     assert_eq!(bc.active_open_run, NO_OPEN_RUN);
-    assert!(bc.creation_gate().is_some(), "the gate is open again");
+    assert!(bc.creation_gate(0).is_some(), "the gate is open again");
 }
 
 // --- AC10: the builder's members are the checker's ----------------------------------------
@@ -736,7 +736,7 @@ fn the_producer_records_a_twin_fact_block() {
         receive(&mut peer, &evidence),
         ReceiveBlockOutcome::AcceptedSilently
     );
-    let (head, f) = peer.creation_gate().expect("the top at the evidence");
+    let (head, f, _) = peer.creation_gate(0).expect("the top at the evidence");
     assert_eq!((head, f), (slot(&peer, &evidence), 6));
     let due = peer.due_twin_fact(head, f).expect("the type-5 twin");
     assert_eq!((due.c, due.s, due.y), (0, 4, slot(&peer, &e2)));
@@ -773,7 +773,7 @@ fn a_twin_pair_stored_before_its_parent_arms_once_connected() {
     assert_eq!(receive(&mut bc, &a2), ReceiveBlockOutcome::AcceptedSilently);
     release_held(&mut bc);
     assert_eq!(head_of(&bc).0, 3);
-    let (head, f) = bc.creation_gate().expect("the top at the connected head");
+    let (head, f, _) = bc.creation_gate(0).expect("the top at the connected head");
     assert_eq!(f, 4);
     let due = bc.due_twin_fact(head, f).expect("the connected pair");
     assert_eq!((due.c, due.s), (1, 3));
@@ -821,7 +821,7 @@ fn a_memberless_round_falls_through_to_the_ordinary_block() {
         receive(&mut l, &twin),
         ReceiveBlockOutcome::AcceptedSilently
     );
-    let (head, f) = l.creation_gate().expect("the local node is the top");
+    let (head, f, _) = l.creation_gate(0).expect("the local node is the top");
     let due = l.due_twin_fact(head, f).expect("the conflict is due");
     assert_eq!((due.c, due.s, f), (0, 2, 6));
     let h = l.verification_horizon().expect("H");

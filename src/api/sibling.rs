@@ -1,0 +1,180 @@
+//! DEC-200's sibling deviation (Story 8.5; DEC-493, DEC-494, DEC-496).
+//!
+//! When the head is another proposer's approval-less deviation `d1` at `p`
+//! (its run open, `d1` alone), a node the grace schedule admits at `p`, below
+//! the top, proposes a sibling of `d1` on `p − 1`: `d1`'s payload under
+//! `d1`'s header with three fields replaced — `creator`, `consumed_votes`
+//! (`grown(av(local))` at `p − 1`, on DEC-238's scoped rewind) and the
+//! signature. Every other field I-09 fixed at the same parent: the top and
+//! its snapshot, `mined_amount`, the payload type, the sequence and the
+//! parent (DEC-493). The one creator-dependent rule, FR36's credit overflow,
+//! is checked before signing. The sibling is admitted as a side block, opens
+//! the accumulator and is handed out even while it stays lighter (DEC-494).
+//! The top creates nothing at `p` (DEC-496).
+
+use super::creation::unbuilt_block;
+use super::step::fees_and_utxo_outputs;
+use super::*;
+use crate::creator::rank_of;
+use moonblokz_chain_types::{BlockBuilder, BlockHeader, NodeInfo};
+
+impl<
+    Crypto: CryptoTrait,
+    Storage: StorageTrait,
+    Config: ChainConfigTrait,
+    const MAX_NODES: usize,
+    const SNAKE_CHAIN_LENGTH_MAX: u32,
+    const MAX_BLOCKS: usize,
+    const MAX_BRANCH_COUNT: usize,
+    const AVAILABLE_UTXO_BYTES: usize,
+    const MEMPOOL_COMPACT_BYTES: usize,
+    const MEMPOOL_MAX_ENTRIES: usize,
+>
+    Blockchain<
+        Crypto,
+        Storage,
+        Config,
+        MAX_NODES,
+        SNAKE_CHAIN_LENGTH_MAX,
+        MAX_BLOCKS,
+        MAX_BRANCH_COUNT,
+        AVAILABLE_UTXO_BYTES,
+        MEMPOOL_COMPACT_BYTES,
+        MEMPOOL_MAX_ENTRIES,
+    >
+{
+    /// DEC-493 / DEC-494 — builds, admits and hands out the sibling when
+    /// [`Self::sibling_due`] holds; `None` when it does not (the caller goes
+    /// on), else the creation's result. A local failure is
+    /// [`Creation::Refused`] (DEC-452).
+    pub(super) fn create_sibling(&mut self, now: u64) -> Option<Result<StoredBlock, Creation>> {
+        let (d1, anchor, consumed_votes) = self.sibling_due(now)?;
+        let mut block = unbuilt_block();
+        if self
+            .build_sibling_into(d1, consumed_votes, &mut block)
+            .is_none()
+        {
+            return Some(Err(Creation::Refused));
+        }
+        let view = block.view();
+        let hash = view.hash();
+        let Ok(idx) = self.admit_created(&view, &hash, anchor) else {
+            return Some(Err(Creation::Refused));
+        };
+        // FR22 for a side block, as the own evidence in DEC-200's case.
+        if !self.reentry_due && idx != self.active_chain_head_idx {
+            self.compare_and_switch([Some(idx), None]);
+        }
+        if self.reentry_due {
+            return Some(Err(Creation::Refused));
+        }
+        self.open_approval(idx);
+        Some(Ok(StoredBlock { idx, hash }))
+    }
+
+    /// The sibling's preconditions: Ready; a run open at `p` whose opener
+    /// `d1` is the head (the run is `d1` alone, so the head's balances are
+    /// `p − 1`'s after `d1`'s payload — FR36's exact pre-credit state); `d1`
+    /// another proposer's deviation, not a twin fact block (DEC-490's
+    /// retries); the local node signs with its registered key, holds no own
+    /// child of `p − 1` (DEC-451) and, by the order at `p − 1`, is below the
+    /// top (DEC-496) within `k(now)`. `(d1, p − 1, consumed_votes)`. RAM
+    /// first, then one header read, then one rewind.
+    fn sibling_due(&mut self, now: u64) -> Option<(u32, u32, u32)> {
+        let (p, head) = (self.active_open_run, self.active_chain_head_idx);
+        if !self.is_ready() || p == NO_OPEN_RUN {
+            return None;
+        }
+        let d1 = self.blocks.get(head)?;
+        if d1.sequence() != p || d1.payload_type() == PAYLOAD_TYPE_TWIN_FACT {
+            return None;
+        }
+        let anchor = d1.parent_ref();
+        let k = self.grace_rank(now);
+        if k == 0 || !self.signs_with_registered_key() || self.holds_own_child(anchor) {
+            return None;
+        }
+        let local = self.local_node_id;
+        let (creator, top) = self.header_at(head)?;
+        if creator == top || creator == local {
+            return None;
+        }
+        let mut at_parent = None;
+        match self.vote_projection(head, head, creator, true, |bc, at_tip| {
+            if !at_tip {
+                let engine = &bc.vote_engine;
+                at_parent = Some((
+                    rank_of(engine, local),
+                    engine.grown(engine.accumulated_vote_of(local)).ok(),
+                ));
+            }
+            true
+        }) {
+            Projected::Done => {}
+            Projected::Refused => return None,
+            Projected::RestoreFailed => {
+                self.reenter_after_failed_restore();
+                return None;
+            }
+        }
+        let (rank, consumed_votes) = at_parent?;
+        (rank > 0 && rank <= k).then_some((head, anchor, consumed_votes?))
+    }
+
+    /// DEC-493 — `d1`'s payload under `d1`'s header with `creator`,
+    /// `consumed_votes` and the signature replaced, signed into `out`; `None`
+    /// on a failed read, an unsupported payload or FR36's credit overflow
+    /// (the local balance after `d1`'s payload plus the block's credit).
+    /// Its own frame: the read buffer and the builder.
+    #[inline(never)]
+    pub(super) fn build_sibling_into(
+        &self,
+        d1: u32,
+        consumed_votes: u32,
+        out: &mut Block,
+    ) -> Option<()> {
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        let view = self.view_retained(d1, &mut buf)?;
+        let local = self.local_node_id;
+        let credit = u64::from(view.mined_amount())
+            .checked_add(fees_and_utxo_outputs(&view).0)?
+            .checked_add(replay_reward(&self.chain_config, &view))?;
+        if self.node_info.is_seeded(local) {
+            self.node_info.balance_of(local).checked_add(credit)?;
+        }
+        let mut builder = BlockBuilder::new().header(BlockHeader {
+            version: view.version(),
+            sequence: view.sequence(),
+            creator: local,
+            mined_amount: view.mined_amount(),
+            payload_type: view.payload_type(),
+            consumed_votes,
+            first_voted_node: view.first_voted_node(),
+            consumed_votes_from_first_voted_node: view.consumed_votes_from_first_voted_node(),
+            previous_hash: view.previous_hash().try_into().ok()?,
+            signature: [0; SIGNATURE_SIZE],
+        });
+        match view.payload_type() {
+            PAYLOAD_TYPE_TRANSACTION => {
+                for tx in view.transactions()?.iter() {
+                    builder.add_transaction_bytes(tx.as_bytes()).ok()?;
+                }
+            }
+            PAYLOAD_TYPE_CHAIN_CONFIG => {
+                builder.set_chain_config_payload(view.payload()).ok()?;
+            }
+            PAYLOAD_TYPE_BALANCE => {
+                let balances = view.balances()?;
+                for entry in balances.iter() {
+                    let key = entry.public_key().try_into().ok()?;
+                    let info =
+                        NodeInfo::new(entry.owner(), entry.balance(), entry.vote_count(), key);
+                    builder.add_node_info(&info).ok()?;
+                }
+                builder.set_max_node_id(balances.max_node_id()).ok()?;
+            }
+            _ => return None,
+        }
+        builder.build_signed_into(&self.crypto, out).ok()
+    }
+}

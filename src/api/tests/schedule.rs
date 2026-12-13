@@ -535,6 +535,12 @@ fn at_or_above_the_threshold_nothing_is_requested() {
         );
     }
     assert!(l.replenishment_at <= T0 + ID22, "drawn while below");
+    // Story 8.5: node #5 is rank 1, admitted to create from its first grace
+    // expiry; signing with another key it creates nothing (DEC-446), and the
+    // expiries past the roster leave no grace term.
+    l.crypto = Crypto::new([key_of(9); PRIVATE_KEY_SIZE])
+        .ok()
+        .expect("a key");
     let (outcome, next) = l.on_tick(T0 + 10 * ID22);
     assert_eq!(outcome, TickOutcome::Idle);
     assert_eq!(instant(next), None);

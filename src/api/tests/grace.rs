@@ -284,6 +284,11 @@ fn k_is_capped_at_the_roster_and_saturates() {
 #[test]
 fn expiries_change_no_vote_and_always_admit_the_top() {
     let (_, mut l, _) = grace_chain(2);
+    // Signing with another key, the node creates nothing (DEC-446): only
+    // the expiries run.
+    l.crypto = Crypto::new([key_of(9); PRIVATE_KEY_SIZE])
+        .ok()
+        .expect("a key");
     submit_at(&mut l, &pay(10, F, 1), 10);
     let roster = l.node_info.max_known_node_id();
     let votes: std::vec::Vec<u32> = (0..=roster)
@@ -394,13 +399,18 @@ fn two_due_candidates_give_one_support_per_call() {
     let (g, mut l, blocks) = grace_chain(3);
     submit_at(&mut l, &pay(10, F, 1), 10);
     let lower = if rank(&l, 5) < rank(&l, 2) { 5 } else { 2 };
+    let both = rank(&l, 5).max(rank(&l, 2));
+    assert!(
+        rank(&l, 3) > both,
+        "precondition: the local node ranks below"
+    );
     let d = deviation_after(&g, &blocks[5], 5, 1);
     let x = deviation_after(&g, &blocks[5], 2, 2);
     for block in [&d, &x] {
         let (outcome, _) = receive_at(&mut l, block, I + 10);
         assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
     }
-    let late = I + W2 + 100 * S31;
+    let late = l.rank_instant(both).expect("armed");
     let (first, next) = l.on_tick(late);
     let first = support_of(&first)
         .expect("the first support")
@@ -417,7 +427,10 @@ fn two_due_candidates_give_one_support_per_call() {
     assert_eq!(first + second, 7, "both supported");
     let (third, next) = l.on_tick(late);
     assert_eq!(support_of(&third), None);
-    assert!(instant(next).is_none_or(|t| t > late));
+    assert!(
+        instant(next).is_some_and(|t| t > late),
+        "the local rank's expiry"
+    );
 }
 
 /// AC4 / M6 — a refused evaluation (the local node is not in the subgroup)
@@ -429,6 +442,9 @@ fn a_refused_evaluation_advances_the_marker() {
     let x = deviation_after(&g, &blocks[5], 4, 1);
     let _ = receive_at(&mut l, &x, I + 10);
     let late = I + W2 + 100 * S31;
+    // Node #2 ranks above #4: precedence (2), its DEC-200 sibling, first.
+    let (outcome, _) = l.on_tick(late);
+    assert!(matches!(outcome, TickOutcome::SendCreatedBlock(_)));
     let (outcome, next) = l.on_tick(late);
     assert_eq!(support_of(&outcome), None);
     assert_eq!(l.grace_marker, l.grace_rank(late));
