@@ -37,8 +37,8 @@ fn submit_at<S: StorageTrait>(bc: &mut Chain16<S>, tx: &NodeTransfer, now: u64) 
     next
 }
 
-fn instant(next: NextCall) -> Option<u64> {
-    match next {
+fn instant(next: &NextCall) -> Option<u64> {
+    match *next {
         NextCall::At(at) => Some(at),
         NextCall::Idle => None,
     }
@@ -70,7 +70,7 @@ fn rank_one_creates_a_deviation_at_the_first_expiry() {
     let (_, mut l, _) = fallback_chain(5);
     assert_eq!(rank_of(&l.vote_engine, 5), 1);
     let next = submit_at(&mut l, &pay(10, F, 1), 10);
-    assert_eq!(instant(next), Some(I + W2), "the creation term");
+    assert_eq!(instant(&next), Some(I + W2), "the creation term");
     let (top_cv, own_cv) = (grown_at(&l, 1), grown_at(&l, 5));
     let (outcome, _) = l.on_tick(I + W2 - 1);
     assert!(created(&l, &outcome).is_none(), "1 ms before");
@@ -94,7 +94,11 @@ fn rank_two_creates_one_step_later() {
     let (_, mut l, _) = fallback_chain(0);
     assert_eq!(rank_of(&l.vote_engine, 0), 2);
     let next = submit_at(&mut l, &pay(10, F, 1), 10);
-    assert_eq!(instant(next), Some(I + W2), "the first expiry's grace term");
+    assert_eq!(
+        instant(&next),
+        Some(I + W2),
+        "the first expiry's grace term"
+    );
     assert_eq!(l.creation_instant(10, Creation::Open), Some(I + W2 + S31));
     let (outcome, _) = l.on_tick(I + W2 + S31 - 1);
     assert!(created(&l, &outcome).is_none());
@@ -375,7 +379,7 @@ fn the_rank_one_retry_follows_one_step_after_f() {
     assert_eq!(l.rank_instant(1), Some(T_F + S31));
     let (outcome, next) = l.on_tick(T_F + S31 - 1);
     assert!(created(&l, &outcome).is_none(), "not before t_f + ID 31");
-    assert_eq!(instant(next), Some(T_F + S31));
+    assert_eq!(instant(&next), Some(T_F + S31));
     let (outcome, _) = l.on_tick(T_F + S31);
     let retry = created(&l, &outcome).expect("the retry (DEC-494)");
     let (r, fv) = (retry.view(), f.view());
@@ -507,7 +511,7 @@ fn a_members_retry_supports_its_own_round() {
     assert_eq!(head_of(&l), (6, f.view().hash()), "a lighter side block");
     let j = l.approval.rank_of(0).expect("a member");
     assert!(!l.approval.holds_rank(j), "no support before the send");
-    assert_eq!(instant(next), Some(T_F + 2 * S31), "self-support due");
+    assert_eq!(instant(&next), Some(T_F + 2 * S31), "self-support due");
     let (outcome, _) = l.on_tick(T_F + 2 * S31 + 1);
     assert!(
         created(&l, &outcome).is_none(),
@@ -515,4 +519,212 @@ fn a_members_retry_supports_its_own_round() {
     );
     assert!(l.approval.holds_rank(j));
     assert!(l.non_conflict.holds(RING_KIND_TWIN, 3, 5, 2));
+}
+
+// --- AC11: end to end on `NextCall` -------------------------------------------
+
+/// Node `local` on the support chain holding the transfer from 10.
+fn world(local: u32) -> SupportChain {
+    let (_, mut bc, _) = fallback_chain(local);
+    submit_at(&mut bc, &pay(10, F, 1), 10);
+    bc
+}
+
+/// What a node following only its `NextCall` does: up to `limit` ticks,
+/// each at the later of the instant and `clock`; the blocks it sends and
+/// the supports it emits, with their instants, and the last instant.
+#[allow(clippy::type_complexity)]
+fn follow(
+    bc: &mut SupportChain,
+    mut at: Option<u64>,
+    clock: u64,
+    limit: usize,
+) -> (
+    std::vec::Vec<(u64, Block)>,
+    std::vec::Vec<SupportMessage>,
+    Option<u64>,
+) {
+    let (mut blocks, mut supports) = (std::vec::Vec::new(), std::vec::Vec::new());
+    for _ in 0..limit {
+        let Some(due) = at else {
+            break;
+        };
+        let now = due.max(clock);
+        let (outcome, next) = bc.on_tick(now);
+        at = instant(&next);
+        if let Some(block) = created(bc, &outcome) {
+            blocks.push((now, block));
+        } else if let TickOutcome::SendSupport(support) = outcome {
+            supports.push(support);
+        }
+    }
+    (blocks, supports, at)
+}
+
+/// The members of `bc`'s open accumulator.
+fn members_of(bc: &SupportChain) -> std::vec::Vec<u32> {
+    (0..6)
+        .filter(|&n| bc.approval.rank_of(n).is_some())
+        .collect()
+}
+
+/// One run of AC11's first scenario: the top #1 silent; rank 1 (#5)
+/// follows its `NextCall` to the deviation at its expiry; each member of
+/// its subgroup supports — the first at its intake, the others by their own
+/// expiry tick, having received `d` 1 ms early; the proposer's
+/// `receive_support` → `At(now)` → the evidence; every node admits both.
+/// The log of every outcome and instant (AR16), and `(d, e)`.
+fn silent_top_end_to_end() -> (std::vec::Vec<std::string::String>, (Block, Block)) {
+    use std::format;
+    let mut log = std::vec::Vec::new();
+    let mut p = world(5);
+    let (sent, _, _) = follow(&mut p, Some(10), 10, 1);
+    assert!(sent.is_empty(), "nothing before rank 1's expiry");
+    let (sent, _, _) = follow(&mut p, Some(I + W2), I + W2, 1);
+    let d = sent
+        .into_iter()
+        .next()
+        .expect("the deviation at the expiry")
+        .1;
+    log.push(format!("d {:?}", d.view().hash()));
+    assert_eq!(d.view().first_voted_node(), 1);
+    let members = members_of(&p);
+    log.push(format!("members {members:?}"));
+    assert!(members.len() >= 2, "at least two supporters: {members:?}");
+    let mut supporters: std::vec::Vec<SupportChain> = members.iter().map(|&n| world(n)).collect();
+    let mut supports = std::vec::Vec::new();
+    for (i, q) in supporters.iter_mut().enumerate() {
+        if i == 0 {
+            let (o, next) = q.receive_block(d.view(), I + W2);
+            log.push(format!("intake {o:?} {:?}", instant(&next)));
+            let ReceiveBlockOutcome::AcceptedAndSendSupport(support) = o else {
+                panic!("the intake supports at the expiry: {o:?}");
+            };
+            supports.push(support);
+        } else {
+            let (o, next) = q.receive_block(d.view(), I + W2 - 1);
+            log.push(format!("early {o:?} {:?}", instant(&next)));
+            assert_eq!(o, ReceiveBlockOutcome::AcceptedSilently);
+            assert_eq!(instant(&next), Some(I + W2), "its grace term");
+            let (_, emitted, after) = follow(q, instant(&next), I + W2 - 1, 1);
+            log.push(format!("tick {} {after:?}", emitted.len()));
+            supports.push(
+                emitted
+                    .into_iter()
+                    .next()
+                    .expect("SendSupport at the expiry"),
+            );
+        }
+    }
+    let mut evidence = None;
+    for (i, support) in supports.iter().enumerate() {
+        let body = body_of(support);
+        let now = I + W2 + 10 + i as u64;
+        let (o, next) = p.receive_support(SupportView::from_bytes(&body).expect("one body"), now);
+        log.push(format!("support {o:?} {:?}", instant(&next)));
+        if p.approval.is_complete() && evidence.is_none() {
+            // Due at once: the evidence term `now`, or the marker's past
+            // rank-1 instant (the intake does not move it, DEC-491).
+            assert!(instant(&next).is_some_and(|at| at <= now), "due at once");
+            let (sent, _, after) = follow(&mut p, instant(&next), now, 1);
+            log.push(format!("evidence {after:?}"));
+            evidence = sent.into_iter().next().map(|(_, block)| block);
+        }
+    }
+    let evidence = evidence.expect("the evidence");
+    assert_eq!(evidence.view().payload_type(), PAYLOAD_TYPE_APPROVAL);
+    for q in &mut supporters {
+        let (o, next) = q.receive_block(evidence.view(), I + W2 + 100);
+        log.push(format!("peer evidence {o:?} {:?}", instant(&next)));
+        assert_eq!(head_of(q), (7, evidence.view().hash()), "d and e held");
+    }
+    (log, (d, evidence))
+}
+
+/// AC11 (epics AC1–AC6; FR63; deferred-work 883) and AR16 — the silent
+/// top's fallback end to end on `NextCall`; then a node on `u`'s late block
+/// at 6 receives `d` and `e` and switches to the approved branch through a
+/// real switch. The same run twice gives identical outcomes and instants.
+#[test]
+fn a_silent_tops_fallback_runs_end_to_end() {
+    let (log, (d, evidence)) = silent_top_end_to_end();
+    let (g, mut late, blocks) = fallback_chain(2);
+    let u = normal_after(&g, &blocks[5], 1, 3);
+    for (block, now) in [
+        (&u, I + W2 + 200),
+        (&d, I + W2 + 201),
+        (&evidence, I + W2 + 202),
+    ] {
+        let (o, _) = late.receive_block(block.view(), now);
+        assert!(
+            matches!(
+                o,
+                ReceiveBlockOutcome::AcceptedSilently
+                    | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+            ),
+            "{o:?}"
+        );
+    }
+    release_held(&mut late);
+    assert_eq!(
+        head_of(&late),
+        (7, evidence.view().hash()),
+        "the approved branch"
+    );
+    assert_eq!(late.active_open_run, NO_OPEN_RUN);
+    let (again, _) = silent_top_end_to_end();
+    assert_eq!(log, again, "AR16");
+}
+
+/// AC11's second scenario — rank 1's round never completes (its
+/// supporters silent): rank 2 (#0), holding `d1`, follows its `NextCall` to
+/// the DEC-200 sibling one step later; the sibling's members support it at
+/// their intake, its evidence is built on the side block and wins by FR21.
+#[test]
+fn a_failed_round_is_followed_by_rank_twos_sibling() {
+    let mut p5 = world(5);
+    let (sent, _, _) = follow(&mut p5, Some(I + W2), I + W2, 1);
+    let d1 = sent.into_iter().next().expect("d1").1;
+    let mut p = world(0);
+    let (o, next) = p.receive_block(d1.view(), I + W2);
+    assert!(matches!(
+        o,
+        ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+    ));
+    assert_eq!(head_of(&p), (6, d1.view().hash()));
+    // The marker's rank-1 tick first (the intake evaluated `d1`, DEC-491),
+    // then rank 2's expiry.
+    let (sent, _, _) = follow(&mut p, instant(&next), I + W2, 3);
+    let (at, sibling) = sent.into_iter().next().expect("the sibling");
+    assert_eq!(at, I + W2 + S31, "rank 2's expiry");
+    assert_eq!(
+        (sibling.view().creator(), sibling.view().previous_hash()),
+        (0, d1.view().previous_hash())
+    );
+    let members = members_of(&p);
+    assert!(!members.is_empty());
+    let mut supporters: std::vec::Vec<SupportChain> = members.iter().map(|&n| world(n)).collect();
+    let mut evidence = None;
+    for (i, q) in supporters.iter_mut().enumerate() {
+        let _ = q.receive_block(d1.view(), I + W2 + 1);
+        let (o, _) = q.receive_block(sibling.view(), at);
+        let ReceiveBlockOutcome::AcceptedAndSendSupport(support) = o else {
+            panic!("member #{} does not support the sibling: {o:?}", members[i]);
+        };
+        let body = body_of(&support);
+        let now = at + 10 + i as u64;
+        let (o, next) = p.receive_support(SupportView::from_bytes(&body).expect("one body"), now);
+        assert_eq!(o, ReceiveSupportOutcome::Accepted);
+        if p.approval.is_complete() && evidence.is_none() {
+            let (sent, _, _) = follow(&mut p, instant(&next), now, 1);
+            evidence = sent.into_iter().next().map(|(_, block)| block);
+        }
+    }
+    let evidence = evidence.expect("the sibling's evidence");
+    assert_eq!(evidence.view().previous_hash(), sibling.view().hash());
+    assert_eq!(head_of(&p), (7, evidence.view().hash()), "wins by FR21");
+    for q in &mut supporters {
+        let _ = q.receive_block(evidence.view(), at + 100);
+        assert_eq!(head_of(q), (7, evidence.view().hash()));
+    }
 }

@@ -513,6 +513,44 @@ fn an_unarmed_schedule_reads_nothing_for_support() {
     );
 }
 
+/// AC9 / M14 — in the run case the rewind comes only after the RAM checks:
+/// node #3, holding node #5's `d1` as the head (the run open at 6), takes
+/// `d1`'s twin, which the non-conflict ring refuses before the grace check
+/// once #3 supported `d1`. Its intake at `k ≥ 1` reads no more than at
+/// `k = 0`, where no rewind runs at all.
+#[test]
+fn the_run_cases_rewind_follows_the_ram_checks() {
+    let reads_of = |at: u64| {
+        let storage = FailingReadStorage {
+            inner: local_storage(3),
+            failing_slot: NONE_REF,
+            reads_left: core::cell::Cell::new(0),
+            failures_left: core::cell::Cell::new(0),
+            attempts: core::cell::Cell::new(0),
+            reads: core::cell::Cell::new(0),
+        };
+        let (g, mut l, blocks) = support_chain_on(3, storage, TEST_W, |_| {});
+        accepted_at_zero(&mut l);
+        submit_at(&mut l, &pay(10, F, 1), 10);
+        let d1 = deviation_after(&g, &blocks[5], 5, 1);
+        let twin = deviation_after(&g, &blocks[5], 5, 2);
+        let (outcome, _) = l.receive_block(d1.view(), at);
+        assert_eq!(head_of(&l), (6, d1.view().hash()));
+        assert_eq!(
+            matches!(outcome, ReceiveBlockOutcome::AcceptedAndSendSupport(_)),
+            at > I + W2,
+            "the ring holds d1 only when supported"
+        );
+        let before = l.storage.reads.get();
+        let _ = l.receive_block(twin.view(), at);
+        assert_eq!(head_of(&l).1, d1.view().hash());
+        l.storage.reads.get() - before
+    };
+    let late = reads_of(I + W2 + 10 * S31);
+    let early = reads_of(I + 1);
+    assert!(late <= early, "the run case rewound: {late} > {early}");
+}
+
 // --- AC12: the clean slot -------------------------------------------------------
 
 /// AC12 (D5, DEC-492) / M15 — at a clean slot (6 with `H = 7`) a node
