@@ -1078,6 +1078,7 @@ impl<
             counter_tail: u32::MAX,
             anchor,
             own_aggregate: false,
+            run_obligated: None,
         };
         let mut prev_hash: Option<[u8; 32]> = None;
         // Story 6.1 D5: the FR21 value of the window the promotion will
@@ -1120,6 +1121,10 @@ impl<
             if signatures_accepted {
                 self.blocks.mark_signatures_accepted(idx);
             }
+            // DEC-484: a genesis-anchored segment knows every position's
+            // obligation (none below `W`); a window-anchored one only where
+            // the dropped block lies in the segment.
+            projection.run_obligated = (w.is_some() && projection.complete).then_some(false);
             // Before the step: it clears the bits this block spends from the
             // dropped block, and its commit moves seed pointers — the
             // classification must see the pre-state a head extension sees.
@@ -1137,6 +1142,7 @@ impl<
                     }
                     Ok((obligation, unspent)) => {
                         dropped_unspent = unspent;
+                        projection.run_obligated = Some(obligation != TailObligation::None);
                         if tail_drop_binding(obligation, &view) == TailBinding::Invalid {
                             result = Err(ProcessingError::Invalid {
                                 block_idx: idx,

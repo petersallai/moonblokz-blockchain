@@ -506,6 +506,8 @@ fn a_chain_info_custodian_fee_binds_the_tail_classification() {
 /// Undone, the projection is the one at `b`.
 #[test]
 fn a_replay_block_inside_a_run_credits_the_proposer() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut g, _, _, d, _) = proposer_chain(4);
     let (mut at_b, _, _, _, _) = proposer_chain(4);
     let plain = tx_block(7, d.view().hash(), 0, votes_to(7, 1, 1, 70));

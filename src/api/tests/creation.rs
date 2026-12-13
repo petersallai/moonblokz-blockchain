@@ -17,7 +17,7 @@ pub(super) const INTERVAL: u64 = 900_000;
 
 /// Node #0's transfer of `amount` to node #1 at `fee`, anchored at the support
 /// chain's head #5 and voting for node #1 (DEC-190).
-fn pay(amount: u64, fee: u32, comment: u64) -> NodeTransfer {
+pub(super) fn pay(amount: u64, fee: u32, comment: u64) -> NodeTransfer {
     transfer_by(0, 1, 1, amount, 5, fee, 1, comment)
 }
 
@@ -29,7 +29,7 @@ fn repay(amount: u64, fee: u32, comment: u64) -> NodeTransfer {
 /// The support chain (`support_chain`) with the local node `local` and
 /// ID 20 at `percent`: at its head #5 node #1 is the creator-order top and
 /// node #5 the second (equal votes, the higher id).
-fn creator_chain(local: u32, percent: u8) -> (SupportChain, SupportChain, [Block; 6]) {
+pub(super) fn creator_chain(local: u32, percent: u8) -> (SupportChain, SupportChain, [Block; 6]) {
     let (mut g, mut l, blocks) = support_chain_on(local, local_storage(local), TEST_W, |c| {
         c.add_literal(parameter::BLOCK_FILL_THRESHOLD_PERCENT, &[percent])
             .ok()
@@ -69,14 +69,18 @@ fn two_transfer_percent() -> u8 {
     percent
 }
 
-fn submit_at<S: StorageTrait>(bc: &mut Chain16<S>, bytes: &[u8], now: u64) -> (O, NextCall) {
+pub(super) fn submit_at<S: StorageTrait>(
+    bc: &mut Chain16<S>,
+    bytes: &[u8],
+    now: u64,
+) -> (O, NextCall) {
     let tx = TransactionView::from_bytes(bytes).expect("a transaction");
     bc.receive_transaction(tx, now)
 }
 
 /// The returned instant; `None` for `Idle` and for the parked replenishment
 /// request ([`park_clock`]).
-fn at(next: NextCall) -> Option<u64> {
+pub(super) fn at(next: NextCall) -> Option<u64> {
     match next {
         NextCall::At(at) if at != PARKED => Some(at),
         NextCall::At(_) | NextCall::Idle => None,
@@ -85,7 +89,7 @@ fn at(next: NextCall) -> Option<u64> {
 
 /// The block `on_tick(now)` created, read through the accessor, and the
 /// returned call; `None` for any other outcome.
-fn tick<S: StorageTrait>(bc: &mut Chain16<S>, now: u64) -> (Option<Block>, NextCall) {
+pub(super) fn tick<S: StorageTrait>(bc: &mut Chain16<S>, now: u64) -> (Option<Block>, NextCall) {
     let (outcome, next) = bc.on_tick(now);
     let block = match outcome {
         TickOutcome::SendCreatedBlock(created) => {

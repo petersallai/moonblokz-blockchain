@@ -769,12 +769,7 @@ fn fr3_preload_prevents_a_stale_tentative_from_condemning_a_valid_block() {
         let (outcome, _) = bc.receive_block(block.view(), 0);
         assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
     }
-    let big = balance_block(
-        100,
-        below.view().hash(),
-        &[(1, 500, 0, 0x31), (2, 300, 0, 0x32), (3, 100, 0, 0x33)],
-        9,
-    );
+    let big = balance_block(100, below.view().hash(), &big_balance_entries(), 9);
     assert!(
         big.len() > SMALL_BLOCK_SIZE_LIMIT as usize,
         "the fixture is only meaningful if the block exceeds the stray's limit"
@@ -896,12 +891,7 @@ fn fr9_tentative_block_size_limit_does_not_reject_at_intake() {
         "the stray declares the tight limit, tentatively"
     );
 
-    let big = balance_block(
-        100,
-        [0xAB; 32],
-        &[(1, 500, 0, 0x31), (2, 300, 0, 0x32), (3, 100, 0, 0x33)],
-        9,
-    );
+    let big = balance_block(100, [0xAB; 32], &big_balance_entries(), 9);
     assert!(big.len() > SMALL_BLOCK_SIZE_LIMIT as usize);
 
     let (outcome, _) = bc.receive_block(big.view(), 0);
@@ -934,12 +924,7 @@ fn fr9_size_limit_is_reevaluated_at_the_durable_lock() {
         let (outcome, _) = bc.receive_block(block.view(), 0);
         assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
     }
-    let big = balance_block(
-        100,
-        below.view().hash(),
-        &[(1, 500, 0, 0x31), (2, 300, 0, 0x32), (3, 100, 0, 0x33)],
-        9,
-    );
+    let big = balance_block(100, below.view().hash(), &big_balance_entries(), 9);
     assert!(big.len() > SMALL_BLOCK_SIZE_LIMIT as usize);
     let b101 = linked_transfer_block(101, big.view().hash());
     let b102 = linked_transfer_block(102, b101.view().hash());

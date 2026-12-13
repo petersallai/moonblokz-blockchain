@@ -18,7 +18,7 @@ use crate::staged_validation::tier1_gate;
 use moonblokz_chain_types::{calculate_hash, twin_fact_size};
 
 /// Node #1's sibling of `a3` on `a2`, worth more (6.12's twin of `a3`).
-fn twin_y(a2: &Block) -> Block {
+pub(super) fn twin_y(a2: &Block) -> Block {
     alt(3, a2.view().hash(), 1, 1, 3, 40, false)
 }
 
@@ -26,7 +26,7 @@ fn twin_y(a2: &Block) -> Block {
 /// worth `consumed`, proving `proof` with `snapshot` and `members`; a
 /// round-opening one carries round 0.
 #[allow(clippy::too_many_arguments)]
-fn fact_with(
+pub(super) fn fact_with(
     seq: u32,
     prev: [u8; 32],
     creator: u32,
@@ -44,7 +44,7 @@ fn fact_with(
 /// [`fact_with`] carrying round `k` (written only when `members` is not
 /// empty, as the layout has it).
 #[allow(clippy::too_many_arguments)]
-fn fact_round(
+pub(super) fn fact_round(
     seq: u32,
     prev: [u8; 32],
     creator: u32,
@@ -70,12 +70,40 @@ fn fact_round(
 /// [`fact_round`] under a header with `first_voted` and its recorded vote:
 /// a retry opener (deviation form) when `first_voted` is not the creator.
 #[allow(clippy::too_many_arguments)]
-fn fact_form(
+pub(super) fn fact_form(
     seq: u32,
     prev: [u8; 32],
     (creator, key, consumed): (u32, u8, u32),
     (first_voted, recorded): (u32, u32),
     proof: &Block,
+    snapshot: u32,
+    k: u32,
+    members: &[u32],
+) -> Block {
+    let view = proof.view();
+    let mut header = [0u8; HEADER_SIZE];
+    header.copy_from_slice(&view.serialized_bytes()[..HEADER_SIZE]);
+    fact_form_raw(
+        seq,
+        prev,
+        (creator, key, consumed),
+        (first_voted, recorded),
+        (&header, &calculate_hash(view.payload())),
+        snapshot,
+        k,
+        members,
+    )
+}
+
+/// [`fact_form`] over a raw proof — any header bytes and payload hash — its
+/// payload written by the chain-types writer (Story 8.6 AC9).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fact_form_raw(
+    seq: u32,
+    prev: [u8; 32],
+    (creator, key, consumed): (u32, u8, u32),
+    (first_voted, recorded): (u32, u32),
+    (proof_header, proof_payload_hash): (&[u8; HEADER_SIZE], &[u8; 32]),
     snapshot: u32,
     k: u32,
     members: &[u32],
@@ -97,25 +125,23 @@ fn fact_form(
         .twin_fact_payload_mut(twin_fact_size(members.len()))
         .ok()
         .expect("fits");
-    let view = proof.view();
-    payload[..HEADER_SIZE].copy_from_slice(&view.serialized_bytes()[..HEADER_SIZE]);
-    payload[HEADER_SIZE..HEADER_SIZE + 32].copy_from_slice(&calculate_hash(view.payload()));
-    payload[HEADER_SIZE + 32..HEADER_SIZE + 36].copy_from_slice(&snapshot.to_le_bytes());
-    payload[HEADER_SIZE + 36] = u8::try_from(members.len()).expect("m");
-    if !members.is_empty() {
-        payload[HEADER_SIZE + 37..HEADER_SIZE + 41].copy_from_slice(&k.to_le_bytes());
-    }
-    for (i, member) in members.iter().enumerate() {
-        let at = HEADER_SIZE + 41 + 4 * i;
-        payload[at..at + 4].copy_from_slice(&member.to_le_bytes());
-    }
+    moonblokz_chain_types::write_twin_fact(
+        payload,
+        proof_header,
+        proof_payload_hash,
+        snapshot,
+        k,
+        members,
+    )
+    .ok()
+    .expect("writes");
     builder.build_signed(&signer).ok().expect("signs")
 }
 
 /// The fact block proving `proof` on `head`, with the real header of `bc`'s
 /// top creator and the real snapshot of `proof`'s creator: `bc` stands at
 /// `head`.
-fn fact_on<S: StorageTrait>(
+pub(super) fn fact_on<S: StorageTrait>(
     bc: &Chain16<S>,
     head: &Block,
     proof: &Block,
@@ -131,7 +157,7 @@ fn fact_on<S: StorageTrait>(
 }
 
 /// [`fact_on`] over a head given by its sequence and hash.
-fn fact_at<S: StorageTrait>(
+pub(super) fn fact_at<S: StorageTrait>(
     bc: &Chain16<S>,
     head_seq: u32,
     head_hash: [u8; 32],
@@ -154,7 +180,10 @@ fn fact_at<S: StorageTrait>(
 
 /// The per-block step's verdict on `block` as a direct extension of `bc`'s
 /// head, the I-43 check included, on a scratch entry removed again.
-fn fact_reason<S: StorageTrait>(bc: &mut Chain16<S>, block: &Block) -> Option<ValidationReason> {
+pub(super) fn fact_reason<S: StorageTrait>(
+    bc: &mut Chain16<S>,
+    block: &Block,
+) -> Option<ValidationReason> {
     let view = block.view();
     let idx = bc.blocks.next_free_index().expect("a free slot");
     let head = bc.active_chain_head_idx;
@@ -178,7 +207,7 @@ fn fact_reason<S: StorageTrait>(bc: &mut Chain16<S>, block: &Block) -> Option<Va
 }
 
 /// [`two_creator_chain`] with `y` admitted (held: a twin of `a3`).
-fn twin_chain() -> (TestChain, Block, Block, Block) {
+pub(super) fn twin_chain() -> (TestChain, Block, Block, Block) {
     let (mut bc, _, a2, a3) = two_creator_chain();
     let y = twin_y(&a2);
     assert_eq!(receive(&mut bc, &y), ReceiveBlockOutcome::AcceptedSilently);
@@ -187,14 +216,14 @@ fn twin_chain() -> (TestChain, Block, Block, Block) {
 }
 
 /// Room for a chain past `s + W` (32 slots).
-type LongStorage = MemoryBackend<{ 32 * MAX_BLOCK_SIZE + 8000 }>;
+pub(super) type LongStorage = MemoryBackend<{ 32 * MAX_BLOCK_SIZE + 8000 }>;
 
 /// [`two_creator_chain`] over [`LongStorage`], extended to `last` with
 /// creators alternating (#0 at even sequences), each block crediting the
 /// next creator once; `y` is not admitted. Each block carries its creator's
 /// real vote, so the DEC-178 liveness credit, due from `s = H`, is in it.
 /// Returns the chain, `a2`, and the head's hash.
-fn long_chain(last: u32) -> (Chain16<LongStorage>, Block, [u8; 32]) {
+pub(super) fn long_chain(last: u32) -> (Chain16<LongStorage>, Block, [u8; 32]) {
     let mut storage = LongStorage::new();
     storage
         .init([1u8; PRIVATE_KEY_SIZE], 0, [0u8; INIT_PARAMS_SIZE])
@@ -234,7 +263,7 @@ fn long_chain(last: u32) -> (Chain16<LongStorage>, Block, [u8; 32]) {
 /// An approval evidence block at `seq` on `prev` closing the run opened at
 /// `p`, by node #0 under the run header, claiming `vote_sum`, signed by the
 /// one-member subgroup `[0]` over `hash(opener)` (or junk).
-fn approval_on(
+pub(super) fn approval_on(
     seq: u32,
     prev: [u8; 32],
     p: u32,
@@ -246,7 +275,7 @@ fn approval_on(
 }
 
 /// [`approval_on`] whose subgroup signed `signed` as the opener's hash.
-fn approval_over(
+pub(super) fn approval_over(
     seq: u32,
     prev: [u8; 32],
     p: u32,
@@ -359,10 +388,38 @@ fn tier1_refuses_a_malformed_proof_or_repeated_members() {
     // The proof's sequence must lie below the fact block's own.
     let same_height = fact_with(3, a2.view().hash(), 0, key_of(0), 0, &y, 0, &[0]);
     assert_eq!(gate(&same_height), Err(Tier1Failure::MalformedPayload));
-    // A proof of a fact block is no twin proof.
+    // DEC-483 (Story 8.6 AC16): a proof of a fact block is a twin proof —
+    // the 6.13 review's 1..=4 bound widened to 1..=5.
     let inner = fact_on(&bc, &a3, &y, &[0]);
     let nested = fact_with(9, inner.view().hash(), 0, key_of(0), 0, &inner, 0, &[0]);
-    assert_eq!(gate(&nested), Err(Tier1Failure::MalformedPayload));
+    assert_eq!(gate(&nested), Ok(()));
+    // A proof naming no defined payload type (0, 6) is still refused.
+    let y_header = &y.view().serialized_bytes()[..HEADER_SIZE];
+    assert_eq!(
+        y_header[13],
+        y.view().payload_type(),
+        "the header's type byte"
+    );
+    for payload_type in [0u8, 6] {
+        let mut header = [0u8; HEADER_SIZE];
+        header.copy_from_slice(y_header);
+        header[13] = payload_type;
+        let block = fact_form_raw(
+            4,
+            a3.view().hash(),
+            (0, key_of(0), 0),
+            (0, 0),
+            (&header, &calculate_hash(y.view().payload())),
+            0,
+            0,
+            &[0],
+        );
+        assert_eq!(
+            gate(&block),
+            Err(Tier1Failure::MalformedPayload),
+            "type {payload_type}"
+        );
+    }
 }
 
 // --- AC3: I-43 at Tier 3 ---------------------------------------------------
@@ -656,6 +713,8 @@ fn a_node_on_the_other_twin_does_not_support_the_round() {
 
 #[test]
 fn credits_to_the_equivocator_are_dropped_inside_the_horizon() {
+    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
+    crate::approval::test_seams::set_run_positions_obligated();
     let (mut bc, _, a3, y) = twin_chain();
     let e = fact_on(&bc, &a3, &y, &[0]);
     receive(&mut bc, &e);
@@ -731,7 +790,7 @@ fn the_credit_drop_reads_the_horizon_not_the_window() {
 
 /// The other side's opener `e_y` on `y` (node #0, the top there with 1 000
 /// from `y`'s three votes, one credit under DEC-176), proving `a3`.
-fn opener_on_y(y: &Block, a3: &Block) -> Block {
+pub(super) fn opener_on_y(y: &Block, a3: &Block) -> Block {
     fact_with(
         4,
         y.view().hash(),
@@ -1138,7 +1197,7 @@ fn a_wide_build_confirms_a_filter_match_by_reading_the_block() {
 
 /// `block` (a fact block) re-signed with `key` under a deviation header
 /// naming `first_voted` with `recorded`: its payload unchanged.
-fn as_deviation(block: &Block, first_voted: u32, recorded: u32, key: u8) -> Block {
+pub(super) fn as_deviation(block: &Block, first_voted: u32, recorded: u32, key: u8) -> Block {
     let view = block.view();
     let signer = Crypto::new([key; PRIVATE_KEY_SIZE]).ok().expect("key");
     let mut builder = BlockBuilder::new().header(BlockHeader {
@@ -1381,6 +1440,7 @@ fn a_vote_trusted_round_checks_its_subgroup_under_the_carried_round() {
         counter_tail: u32::MAX,
         anchor,
         own_aggregate: false,
+        run_obligated: None,
     };
     let vote_trusted = window_anchored(4);
     let ready = Projection {

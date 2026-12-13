@@ -124,9 +124,11 @@ impl<
         };
         let (create, evidence) = match creation {
             Creation::Refused => (None, None),
-            Creation::Open | Creation::FillShort => (
+            Creation::Open | Creation::FillShort | Creation::FactSkipped { .. } => (
                 self.creation_instant(now, creation),
-                self.evidence_tip(now).map(|_| now),
+                self.evidence_tip(now)
+                    .map(|_| now)
+                    .or_else(|| self.self_support_due().then_some(now)),
             ),
         };
         let release = if release_refused {

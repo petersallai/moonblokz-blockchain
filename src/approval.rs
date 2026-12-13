@@ -843,6 +843,29 @@ pub(crate) mod test_seams {
         pub(crate) static DUPLICATE_SCAN_READS: Cell<u32> = const { Cell::new(0) };
         /// FR15 passes on this test thread (Story 7.5 DEC-371: one per call).
         pub(crate) static FR15_PASSES: Cell<u32> = const { Cell::new(0) };
+        /// DEC-484 (Story 8.6 AC17): every run position counts as owing an
+        /// essential-state obligation on this test thread. A real replay
+        /// position needs a chain past `W` with FR48 replays, which no fixture
+        /// reaches before Epic 9: the 6.6 / 6.7 / 6.13 run fixtures whose
+        /// proposer blocks above `d` stand for those replays declare it, and
+        /// Story 9.2 replaces them (deferred-work).
+        pub(crate) static RUN_POSITIONS_OBLIGATED: Cell<bool> = const { Cell::new(false) };
+        /// I-43 rule 3 verifications of a fact block's proof signature on this
+        /// test thread (Story 8.6 AC4, DEC-480).
+        pub(crate) static FACT_PROOF_VERIFICATIONS: Cell<u32> = const { Cell::new(0) };
+        /// Reads of a held child of the proof's parent by DEC-480's match on
+        /// this test thread (Story 8.6 AC4).
+        pub(crate) static TWIN_MATCH_READS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// Declares, for this test thread, that the fixture's run blocks stand
+    /// for Epic 9's replays at obligated positions (DEC-484).
+    pub(crate) fn set_run_positions_obligated() {
+        RUN_POSITIONS_OBLIGATED.with(|cell| cell.set(true));
+    }
+
+    pub(crate) fn run_positions_obligated() -> bool {
+        RUN_POSITIONS_OBLIGATED.with(Cell::get)
     }
 
     /// The evidence payload room under this thread's cap.

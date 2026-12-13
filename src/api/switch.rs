@@ -940,7 +940,7 @@ impl<
     ///
     /// FR64 (Epic 11 `LogSink`): emit the deletion event carrying the block's
     /// hash. Deferred — see deferred-work.md.
-    fn delete_offender(&mut self, block: u32, parent_value: Option<u64>) {
+    pub(super) fn delete_offender(&mut self, block: u32, parent_value: Option<u64>) {
         let parent = self
             .blocks
             .get(block)

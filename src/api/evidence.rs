@@ -102,7 +102,9 @@ pub(super) fn is_late<const MAX_NODES: usize>(
 /// Story 6.7 AC4 rules 1–5 for `block` on a parent whose open run is `run`
 /// (`(p, creator of d)`, or `None`) under the verification horizon `h` (the
 /// locked configuration's; `None` without one, when rules 4 and 5 cannot be
-/// judged and are skipped).
+/// judged and are skipped). The run's content — only due replays and then
+/// the evidence (DEC-484) — needs the position's obligation, so it is
+/// [`Blockchain::check_run_rules`]'s (`RunContent`), not this function's.
 pub(super) fn run_rules(
     block: &BlockView<'_>,
     run: Option<(u32, u32)>,
@@ -737,6 +739,20 @@ impl<
             }
         };
         run_rules(view, run, h).map_err(invalid)?;
+        // DEC-484 (FR27): inside a run, a block other than the approval
+        // evidence is valid only at a position owing an essential-state
+        // obligation — a replay, whose content the FR48 binding then checks.
+        let obligated = projection.run_obligated;
+        #[cfg(test)]
+        let obligated = if crate::approval::test_seams::run_positions_obligated() {
+            Some(true)
+        } else {
+            obligated
+        };
+        if run.is_some() && view.payload_type() != PAYLOAD_TYPE_APPROVAL && obligated == Some(false)
+        {
+            return Err(invalid(ValidationReason::RunContent));
+        }
         if run.is_none()
             && view.first_voted_node() == view.creator()
             && self.vote_engine.top_creator() != Some(view.creator())

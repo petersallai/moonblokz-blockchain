@@ -44,6 +44,9 @@ impl<
     ///
     /// Story 8.5 calls it when the local node creates a deviation block
     /// (Story 8.3 creates normal-form blocks only); nothing does before it.
+    /// A deviation's only: the own round-opening twin fact block opens the
+    /// accumulator with the members it carries (Story 8.6, DEC-479), not
+    /// with this `ranked_subgroup`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_approval(&mut self, d_idx: u32) -> bool {
         let mut members = [0u32; MAX_SUBGROUP];
@@ -267,9 +270,15 @@ impl<
         if !self.approval.is_complete() || !self.approval_live_reads_with(d_idx, Some(u)) {
             return None;
         }
-        let (p, direct) = {
+        // DEC-284: a round opened by the top (a twin fact block, round 0)
+        // sums the top too, as `judge_evidence` does (Story 8.6 AC7).
+        let (p, direct, twin) = {
             let d = self.blocks.get(d_idx)?;
-            (d.sequence(), d.is_on_active_chain())
+            (
+                d.sequence(),
+                d.is_on_active_chain(),
+                d.payload_type() == PAYLOAD_TYPE_TWIN_FACT,
+            )
         };
         let tip = self.blocks.get(tip_idx)?;
         let (tip_seq, tip_hash) = (tip.sequence(), *tip.hash());
@@ -362,7 +371,7 @@ impl<
                 vote_scale,
                 r_eff as u64,
                 cv_d,
-                false,
+                twin,
             ) else {
                 return false;
             };
@@ -484,18 +493,43 @@ impl<
         Some((tip, obligation))
     }
 
-    /// The tick's created-block arm (precedence (2), DEC-458): the approval
-    /// evidence when [`Self::evidence_tip`] says so, else the FR45 ordinary
-    /// block ([`Self::create_block`]). `evidence_tip` reads the accumulator's
-    /// liveness in full (`approval_step` → `approval_live`, both halves), so
-    /// an accumulator a peer's evidence or a `u` block at `p` killed arms no
+    /// The tick's created-block arm (precedence (2), DEC-458): the opener's
+    /// own support when due (DEC-479, timing (ii): after the fact block's
+    /// send, no block); else the approval evidence when
+    /// [`Self::evidence_tip`] says so; else a due twin fact block (DEC-477),
+    /// the next block instead of ordinary content; else the FR45 ordinary
+    /// block ([`Self::create_block`]). The self-support and the evidence lie
+    /// only inside the own run, the fact block and the ordinary block only
+    /// outside any run (the creation gate), so they never compete. A fact build that fails locally does not fall through
+    /// to an ordinary block (DEC-452); a round with no member at `P`, where
+    /// no fact block is valid, does (DEC-487). `evidence_tip` reads the accumulator's liveness in
+    /// full (`approval_step` → `approval_live`, both halves), so an
+    /// accumulator a peer's evidence or a `u` block at `p` killed arms no
     /// evidence call and never starves the ordinary block. `Ok` only for a
     /// block that became the active head.
     pub(super) fn create_own_block(&mut self, now: u64) -> Result<StoredBlock, Creation> {
-        match self.evidence_tip(now) {
-            Some(tip) => self.emit_evidence(tip),
-            None => self.create_block(now),
+        if self.self_support_due() {
+            return Err(self.make_self_support());
         }
+        if let Some(tip) = self.evidence_tip(now) {
+            return self.emit_evidence(tip);
+        }
+        if let Some((head, f)) = self.creation_gate()
+            && let Some(due) = self.due_twin_fact(head, f)
+        {
+            match self.emit_twin_fact(head, f, due) {
+                // DEC-487: no valid fact block at this head; the ordinary
+                // block instead, the fact term disarmed for this call.
+                Err(Creation::FactSkipped { .. }) => {}
+                built => return built,
+            }
+            return match self.create_block(now) {
+                Err(Creation::Open) => Err(Creation::FactSkipped { fill_short: false }),
+                Err(Creation::FillShort) => Err(Creation::FactSkipped { fill_short: true }),
+                created => created,
+            };
+        }
+        self.create_block(now)
     }
 
     /// Builds the approval evidence on `tip` into the one block slot and
@@ -798,23 +832,27 @@ impl<
     /// `obligation` is `tail_obligation` (DEC-330) of the block the branch's next
     /// extension would drop, computed by the caller; `last_emit_ms` is when the
     /// deviation block or the branch's last replay was emitted (the caller's
-    /// state: FR46's fifth tracked deadline, Story 8.4). In order:
+    /// state: the FR29 replay term's, Story 9.2, DEC-459). In order:
     ///
     /// 1. no live accumulator: `Hold`;
     /// 2. an unreadable tail: `Hold` (never taken as no obligation);
     /// 3. no obligation due: `Evidence` once `r_eff` supports are held, else
     ///    `Hold` — the evidence is never paced;
-    /// 4. a replay due that would leave the evidence no position by `p + H`
+    /// 4. a twin run (the opener a twin fact block, its cached type; Story
+    ///    8.6, DEC-277 (a)) with an obligation due and the package incomplete:
+    ///    `Hold` at every `now` — it makes no block until complete;
+    /// 5. a replay due that would leave the evidence no position by `p + H`
     ///    (`p ≤ tip_seq + 1 − H`; the run bound, complete or not, Story 6.7 D1):
     ///    `Hold` (D6), so supports keep arriving and nothing drops;
-    /// 5. otherwise the replay, once FR29's `deviation_replay_insertion_delay_ms`
+    /// 6. otherwise the replay, once FR29's `deviation_replay_insertion_delay_ms`
     ///    (read at the active head's post-state, DEC-197) has passed since
     ///    `last_emit_ms`: `Replay`, or `WaitUntil` that instant.
     ///
     /// Precedence is not re-implemented here: an evidence block can only extend
-    /// where the drop is clean (Story 9.1's binding), so rule 2 / 3 only read it.
+    /// where the drop is clean (Story 9.1's binding), so rules 2 / 3 only read it.
     /// Consumers: Story 8.4 (the deadline and the emission), Stories 9.2–9.5
-    /// (the replay content).
+    /// (the replay content); the FR29 replay term that acts on `Replay` /
+    /// `WaitUntil` is Story 9.2's (DEC-459).
     pub(crate) fn approval_step(
         &self,
         tip_seq: u32,
@@ -830,6 +868,10 @@ impl<
             Err(TailUnreadable) => return ApprovalStep::Hold,
             Ok(TailObligation::None) if complete => return ApprovalStep::Evidence,
             Ok(TailObligation::None) => return ApprovalStep::Hold,
+            // DEC-277 (a): a twin run makes no block until its package is
+            // complete — every replay is held; the round's opener is the
+            // accumulator's `d`, a twin fact block (its cached type, RAM).
+            Ok(_) if !complete && self.own_twin_round().is_some() => return ApprovalStep::Hold,
             Ok(_) => {}
         }
         let (Some(h), Some(configuration)) = (
