@@ -322,6 +322,9 @@ impl<
     /// `Open` when stored, so the registry arms the evidence once the package
     /// is complete; `Refused` when the evaluation declines (a read failure):
     /// no creation call until the next state-changing call (DEC-452).
+    /// Its own frame (the evaluation's signing and reads stay out of the
+    /// tick's root frame: Story 8.6 footprint, bls-min-sig node peak).
+    #[inline(never)]
     pub(super) fn make_self_support(&mut self) -> Creation {
         let local = self.local_node_id;
         let (Some(fact), Some(j)) = (self.own_twin_round(), self.approval.rank_of(local)) else {
