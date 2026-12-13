@@ -11,10 +11,11 @@
 //! after the send (DEC-479).
 
 use super::creation::{Creation, unbuilt_block};
-use super::grace::GraceCheck;
+use super::grace::{GraceCheck, GraceState};
 use super::switch::Twin;
 use super::*;
 use crate::approval::RING_KIND_TWIN;
+use crate::creator::rank_of;
 use moonblokz_chain_types::{calculate_hash, twin_fact_size, write_twin_fact};
 
 /// A twin conflict `(c, s, P)` the next block can record: the held sibling
@@ -25,6 +26,37 @@ pub(super) struct DueFact {
     pub(super) x: u32,
     pub(super) c: u32,
     pub(super) s: u32,
+}
+
+/// DEC-490 — a due twin retry `f_k`: the round opener at `f` on the active
+/// chain, its parent `f − 1`, and the values at `f − 1` (DEC-238's scoped
+/// rewind): the local rank `k`, the local and the top's grown votes, the
+/// equivocator's snapshot (I-43 rule 7).
+#[derive(Clone, Copy)]
+pub(super) struct DueRetry {
+    opener: u32,
+    anchor: u32,
+    top: u32,
+    c: u32,
+    s: u32,
+    round: u32,
+    consumed_votes: u32,
+    top_votes: u32,
+    snapshot: u32,
+}
+
+/// The header fields a twin fact block's builder takes beyond the normal
+/// form's: a retry's deviation form (I-09, the top and its snapshot at
+/// `f − 1`), its round, the equivocator's snapshot and the opener's
+/// `mined_amount` (fixed at the same parent).
+#[derive(Clone, Copy)]
+struct RetryForm {
+    consumed_votes: u32,
+    top: u32,
+    top_votes: u32,
+    snapshot: u32,
+    round: u32,
+    mined_amount: u32,
 }
 
 /// D5's order key (DEC-481): a round-capable conflict (`f ≤ s + H − 1`) by
@@ -171,6 +203,7 @@ impl<
             due.c,
             (&header, &payload_hash),
             &members[..m],
+            None,
             &mut block,
         )
         .ok_or(Creation::Refused)?;
@@ -239,14 +272,17 @@ impl<
         .ok()
     }
 
-    /// Builds and signs the fact block at `f` on `head` into `out`: the
-    /// normal-form header of the top (DEC-156; the chain's mining reward, as
-    /// an ordinary block), and the FR71 payload through the chain-types
-    /// writer — the proof, the snapshot `grown(av(c))` at the head (I-43 rule
-    /// 7), and for a round `k = 0` and `members`. `None` when it does not fit
-    /// the block-size limit (configuration check 20 makes room on every
-    /// accepted chain, DEC-482) or the vote growth or the signing fails.
+    /// Builds and signs the fact block at `f` on `head` (its parent) into
+    /// `out`: without `retry`, the normal-form header of the top (DEC-156;
+    /// the chain's mining reward, as an ordinary block) with the snapshot
+    /// `grown(av(c))` at the head (I-43 rule 7) and round 0; with it, DEC-490's
+    /// retry in deviation form under the values `retry` carries from `f − 1`.
+    /// The FR71 payload goes through the chain-types writer — the proof, the
+    /// snapshot, and for a round its `k` and `members`. `None` when it does
+    /// not fit the block-size limit (configuration check 20 makes room on
+    /// every accepted chain, DEC-482) or the vote growth or the signing fails.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn build_twin_fact_into(
         &mut self,
         head: u32,
@@ -254,6 +290,7 @@ impl<
         c: u32,
         (proof_header, proof_payload_hash): (&[u8; HEADER_SIZE], &[u8; HASH_SIZE]),
         members: &[u32],
+        retry: Option<RetryForm>,
         out: &mut Block,
     ) -> Option<()> {
         let local = self.local_node_id;
@@ -262,19 +299,30 @@ impl<
             return None;
         }
         let head_hash = *self.blocks.get(head)?.hash();
-        let (_, _, reward) = self.creation_parameters()?;
-        let engine = &self.vote_engine;
-        let consumed_votes = engine.grown(engine.accumulated_vote_of(local)).ok()?;
-        let snapshot = engine.grown(engine.accumulated_vote_of(c)).ok()?;
+        let form = match retry {
+            Some(form) => form,
+            None => {
+                let (_, _, reward) = self.creation_parameters()?;
+                let engine = &self.vote_engine;
+                RetryForm {
+                    consumed_votes: engine.grown(engine.accumulated_vote_of(local)).ok()?,
+                    top: local,
+                    top_votes: 0,
+                    snapshot: engine.grown(engine.accumulated_vote_of(c)).ok()?,
+                    round: 0,
+                    mined_amount: reward,
+                }
+            }
+        };
         let mut builder = BlockBuilder::new().header(BlockHeader {
             version: SUPPORTED_VERSION,
             sequence: f,
             creator: local,
-            mined_amount: reward,
+            mined_amount: form.mined_amount,
             payload_type: 0,
-            consumed_votes,
-            first_voted_node: local,
-            consumed_votes_from_first_voted_node: 0,
+            consumed_votes: form.consumed_votes,
+            first_voted_node: form.top,
+            consumed_votes_from_first_voted_node: form.top_votes,
             previous_hash: head_hash,
             signature: [0; SIGNATURE_SIZE],
         });
@@ -283,12 +331,164 @@ impl<
             payload,
             proof_header,
             proof_payload_hash,
-            snapshot,
-            0,
+            form.snapshot,
+            form.round,
             members,
         )
         .ok()?;
         builder.build_signed_into(&self.crypto, out).ok()
+    }
+
+    /// DEC-490 (AC7) — builds, admits and hands out the twin retry `f_k`
+    /// when [`Self::twin_retry_due`] holds; `None` when it does not (the
+    /// caller goes on), else the creation's result. A local failure is
+    /// [`Creation::Refused`] (DEC-452).
+    pub(super) fn create_twin_retry(&mut self, now: u64) -> Option<Result<StoredBlock, Creation>> {
+        let due = self.twin_retry_due(now)?;
+        Some(self.emit_twin_retry(due))
+    }
+
+    /// The retry's preconditions: Ready on the twin schedule; the run open
+    /// at `f` by a round-opening fact block (the normal-form `f`, or an
+    /// earlier retry); the local node signs with its registered key, holds
+    /// no own child of `f − 1` (DEC-451) and, by the order at `f − 1`, ranks
+    /// in `[1, k(now)]`. RAM first, then the opener's reads, then one rewind.
+    fn twin_retry_due(&mut self, now: u64) -> Option<DueRetry> {
+        let (p, head) = (self.active_open_run, self.active_chain_head_idx);
+        if !self.is_ready() || p == NO_OPEN_RUN || self.grace_state != GraceState::Twin {
+            return None;
+        }
+        let k = self.grace_rank(now);
+        if k == 0 || !self.signs_with_registered_key() {
+            return None;
+        }
+        let opener = self.ancestor_at(head, p).ok()??;
+        let anchor = self.blocks.get(opener)?.parent_ref();
+        if !self.is_twin_round(opener) || self.holds_own_child(anchor) {
+            return None;
+        }
+        let (c, s, _) = self.twin_round_key(opener)?;
+        let (opener_creator, top) = self.header_at(opener)?;
+        let local = self.local_node_id;
+        let mut at_parent = None;
+        match self.vote_projection(opener, head, opener_creator, true, |bc, at_tip| {
+            if !at_tip {
+                let engine = &bc.vote_engine;
+                let grown = |node| engine.grown(engine.accumulated_vote_of(node)).ok();
+                at_parent = Some((rank_of(engine, local), grown(local), grown(top), grown(c)));
+            }
+            true
+        }) {
+            Projected::Done => {}
+            Projected::Refused => return None,
+            Projected::RestoreFailed => {
+                self.reenter_after_failed_restore();
+                return None;
+            }
+        }
+        let (round, consumed_votes, top_votes, snapshot) = at_parent?;
+        (round > 0 && round <= k).then_some(DueRetry {
+            opener,
+            anchor,
+            top,
+            c,
+            s,
+            round,
+            consumed_votes: consumed_votes?,
+            top_votes: top_votes?,
+            snapshot: snapshot?,
+        })
+    }
+
+    /// DEC-490 — the retry `f_k` on `f − 1`: round `k`'s members from
+    /// [`Self::twin_subgroup`] (the definition I-43 rule 6 compares with),
+    /// the opener's proof and `mined_amount` (one read, its own frame),
+    /// admitted under `f − 1` — a side block, never heavier than the
+    /// normal-form `f` (FR12) — through the FR22 comparison, the accumulator
+    /// opened with the carried members, handed out (DEC-494).
+    #[inline(never)]
+    fn emit_twin_retry(&mut self, due: DueRetry) -> Result<StoredBlock, Creation> {
+        let (w, required_support) = {
+            let configuration = self
+                .chain_config
+                .active_configuration()
+                .ok_or(Creation::Refused)?;
+            (
+                configuration.active_chain_length(),
+                configuration.required_support(),
+            )
+        };
+        let projection = Projection {
+            counter_tail: self.physical_counter_tail(),
+            ..Projection::COMPLETE
+        };
+        let mut members = [0u32; MAX_SUBGROUP];
+        let m = self
+            .twin_subgroup(
+                self.active_chain_head_idx,
+                (due.s, due.c, due.round),
+                w,
+                required_support,
+                &projection,
+                &mut members,
+            )
+            .map_err(|()| Creation::Refused)?;
+        if m == 0 {
+            return Err(Creation::Refused);
+        }
+        let (header, payload_hash, mined_amount) =
+            self.opener_proof(due.opener).ok_or(Creation::Refused)?;
+        let f = self
+            .blocks
+            .get(due.opener)
+            .ok_or(Creation::Refused)?
+            .sequence();
+        let mut block = unbuilt_block();
+        let form = RetryForm {
+            consumed_votes: due.consumed_votes,
+            top: due.top,
+            top_votes: due.top_votes,
+            snapshot: due.snapshot,
+            round: due.round,
+            mined_amount,
+        };
+        self.build_twin_fact_into(
+            due.anchor,
+            f,
+            due.c,
+            (&header, &payload_hash),
+            &members[..m],
+            Some(form),
+            &mut block,
+        )
+        .ok_or(Creation::Refused)?;
+        let view = block.view();
+        let hash = view.hash();
+        let idx = self
+            .admit_created(&view, &hash, due.anchor)
+            .map_err(|_| Creation::Refused)?;
+        if !self.reentry_due && idx != self.active_chain_head_idx {
+            self.compare_and_switch([Some(idx), None]);
+        }
+        if self.reentry_due {
+            return Err(Creation::Refused);
+        }
+        self.approval.open(f, &hash, &members[..m]);
+        Ok(StoredBlock { idx, hash })
+    }
+
+    /// The proof the opener at `idx` carries (its header and payload hash)
+    /// and its `mined_amount`, read once in its own frame.
+    #[inline(never)]
+    fn opener_proof(&self, idx: u32) -> Option<([u8; HEADER_SIZE], [u8; HASH_SIZE], u32)> {
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        let view = self.view_retained(idx, &mut buf)?;
+        let proof = TwinFactView::from_payload(view.payload())?;
+        Some((
+            proof.proof_header().try_into().ok()?,
+            proof.proof_payload_hash().try_into().ok()?,
+            view.mined_amount(),
+        ))
     }
 
     /// The live own twin round's fact block: the accumulator's `d` when it is
@@ -334,12 +534,17 @@ impl<
     /// Its own frame (the evaluation's signing and reads stay out of the
     /// tick's root frame: Story 8.6 footprint, bls-min-sig node peak).
     #[inline(never)]
-    pub(super) fn make_self_support(&mut self) -> Creation {
+    pub(super) fn make_self_support(&mut self, now: u64) -> Creation {
         let local = self.local_node_id;
         let (Some(fact), Some(j)) = (self.own_twin_round(), self.approval.rank_of(local)) else {
             return Creation::Refused;
         };
-        match self.evaluate_twin_support(fact, local, local, GraceCheck::Admitted) {
+        // AC7: a retry is a deviation, its `first_voted_node` the top at
+        // `f − 1`, so the grace check runs as for a received retry.
+        let Some((_, first_voted)) = self.header_at(fact) else {
+            return Creation::Refused;
+        };
+        match self.evaluate_twin_support(fact, local, first_voted, GraceCheck::At(now)) {
             Some(support) => {
                 self.approval.store(j, &support.support_signature);
                 Creation::Open

@@ -507,12 +507,15 @@ impl<
     /// block that became the active head.
     pub(super) fn create_own_block(&mut self, now: u64) -> Result<StoredBlock, Creation> {
         if self.self_support_due() {
-            return Err(self.make_self_support());
+            return Err(self.make_self_support(now));
         }
         if let Some(tip) = self.evidence_tip(now) {
             return self.emit_evidence(tip);
         }
-        if let Some(created) = self.create_sibling(now) {
+        if let Some(created) = self
+            .create_sibling(now)
+            .or_else(|| self.create_twin_retry(now))
+        {
             return created;
         }
         if let Some((head, f, 0)) = self.creation_gate(now)

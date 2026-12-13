@@ -258,7 +258,9 @@ impl<
     /// blocks stop (D5: a planted unverified block must not silence a
     /// deviation), and a failed read never discards (local I/O is not
     /// evidence). The proposer's own evidence, once admitted, makes it false:
-    /// the FR27 release.
+    /// the FR27 release. A twin retry (DEC-490) has no `u` stop: the top's
+    /// block at `p` is the round it retries, as a supporter judges it
+    /// (`support_is_acceptable`, Story 8.6 code review P3).
     fn approval_live_reads(&self, d_idx: u32) -> bool {
         self.approval_live_reads_with(d_idx, self.header_at(d_idx).map(|(_, u)| u))
     }
@@ -272,9 +274,10 @@ impl<
         let (p, parent) = (entry.sequence(), entry.parent_ref());
         !self.holds_own_evidence(d_idx, p)
             && self.holds_evidence_at(p) != Some(true)
-            && u.is_none_or(|u| {
-                self.creator_block_at(parent, p, u, [d_idx, d_idx], true) != Some(true)
-            })
+            && (entry.payload_type() == PAYLOAD_TYPE_TWIN_FACT
+                || u.is_none_or(|u| {
+                    self.creator_block_at(parent, p, u, [d_idx, d_idx], true) != Some(true)
+                }))
     }
 
     /// Story 6.7 AC10 (D3) — whether a held evidence block descends from the
