@@ -373,6 +373,10 @@ fn the_run_case_reads_the_order_at_p_minus_1() {
 #[test]
 fn a_refused_candidate_is_supported_at_its_expiry_exactly_once() {
     let (g, mut l, blocks) = grace_chain(3);
+    // No own creation (DEC-446): each tick reaches the support arm.
+    l.crypto = Crypto::new([key_of(9); PRIVATE_KEY_SIZE])
+        .ok()
+        .expect("a key");
     submit_at(&mut l, &pay(10, F, 1), 10);
     let r = rank(&l, 4);
     let x = deviation_after(&g, &blocks[5], 4, 1);
@@ -455,6 +459,11 @@ fn a_refused_evaluation_advances_the_marker() {
 #[test]
 fn a_candidate_supported_at_intake_is_not_re_signed() {
     let (g, mut l, blocks) = grace_chain(3);
+    // Signing with another key, the node creates nothing (DEC-446): the
+    // tick reaches the support arm, not DEC-200's sibling (precedence (2)).
+    l.crypto = Crypto::new([key_of(9); PRIVATE_KEY_SIZE])
+        .ok()
+        .expect("a key");
     submit_at(&mut l, &pay(10, F, 1), 10);
     let x = deviation_after(&g, &blocks[5], 4, 1);
     let late = I + W2 + 100 * S31;
