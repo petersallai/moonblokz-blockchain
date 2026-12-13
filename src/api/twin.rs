@@ -11,6 +11,7 @@
 //! after the send (DEC-479).
 
 use super::creation::{Creation, unbuilt_block};
+use super::grace::GraceCheck;
 use super::switch::Twin;
 use super::*;
 use crate::approval::RING_KIND_TWIN;
@@ -338,7 +339,7 @@ impl<
         let (Some(fact), Some(j)) = (self.own_twin_round(), self.approval.rank_of(local)) else {
             return Creation::Refused;
         };
-        match self.evaluate_twin_support(fact, local, local) {
+        match self.evaluate_twin_support(fact, local, local, GraceCheck::Admitted) {
             Some(support) => {
                 self.approval.store(j, &support.support_signature);
                 Creation::Open

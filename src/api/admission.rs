@@ -1,6 +1,7 @@
 //! FR9 Tier 1 admission and `receive_block`, the block-intake entry point
 //! (Stories 4.2, 4.4).
 
+use super::grace::GraceCheck;
 use super::pacing::HeldVotes;
 use super::*;
 
@@ -604,7 +605,7 @@ impl<
             );
         }
 
-        let before = self.begin_call(now);
+        let mut before = self.begin_call(now);
         let window = self.active_snake_chain_window().ok();
         // Read before the Collecting branch below, which can reach Ready
         // inside this same call (AC4).
@@ -677,15 +678,22 @@ impl<
         self.reevaluate_if_due();
         // Story 6.4 (FR12, D3): support is decided once, here, on the state
         // the node now holds, and replaces `AcceptedSilently` only in the
-        // return value.
+        // return value. Story 8.5: on the grace origin of the anchor the call
+        // ends on — restarted first when this call moved it (DEC-489).
         if outcome == ReceiveBlockOutcome::AcceptedSilently
             && self.is_ready()
             && let Some((sequence, hash)) = admitted_key
             && let Some(x_idx) = self.blocks.find(sequence, &hash)
-            && let Some(message) =
-                self.evaluate_support(x_idx, block.creator(), block.first_voted_node())
         {
-            outcome = ReceiveBlockOutcome::AcceptedAndSendSupport(message);
+            self.restart_grace_if_moved(&mut before.anchor, now);
+            if let Some(message) = self.evaluate_support(
+                x_idx,
+                block.creator(),
+                block.first_voted_node(),
+                GraceCheck::At(now),
+            ) {
+                outcome = ReceiveBlockOutcome::AcceptedAndSendSupport(message);
+            }
         }
         // Story 7.5 (FR13, DEC-376): after FR15, on the same post-state, and
         // only when support did not take the call's one component — then the

@@ -1,5 +1,6 @@
 //! FR12 support emission and FR26 support intake (Stories 6.4, 6.5).
 
+use super::grace::GraceCheck;
 use super::*;
 
 impl<
@@ -623,6 +624,7 @@ impl<
         x_idx: u32,
         x_creator: u32,
         x_first_voted: u32,
+        grace: GraceCheck,
     ) -> Option<SupportMessage> {
         // (1) Live sequence (D8), raised first, whatever follows: `F = max(F,
         // S_head − H)`. `p > F` implies `p + H > S_head`, so the window of
@@ -641,7 +643,7 @@ impl<
         if self.blocks.get(x_idx)?.payload_type() == PAYLOAD_TYPE_TWIN_FACT
             && self.opens_round_at(x_idx).ok()?
         {
-            return self.evaluate_twin_support(x_idx, x_creator, x_first_voted);
+            return self.evaluate_twin_support(x_idx, x_creator, x_first_voted, grace);
         }
         let w = self.active_chain_length()?;
         let required_support = self.chain_config.active_configuration()?.required_support();
@@ -655,10 +657,6 @@ impl<
         if p <= self.non_conflict.floor() {
             return None;
         }
-        // (2) Grace eligibility (D3).
-        if !self.grace_admits(x_creator) {
-            return None;
-        }
         // (3) Non-conflict (D8); `x` verified against the key at `p − 1` (D3)
         // on the active block at `p − 1`.
         let key = NonConflictRing::key_of(&x_hash);
@@ -670,6 +668,11 @@ impl<
         }
         let parent = self.blocks.get(x_parent)?;
         if !parent.is_on_active_chain() || parent.sequence() + 1 != p {
+            return None;
+        }
+        // (2) Grace eligibility (D3), after the RAM checks: its run case
+        // rewinds the engine (Story 8.5 AC9).
+        if !self.grace_admitted(x_creator, grace) {
             return None;
         }
         // (4) Replay completion at `p` (D6): `x`'s own drop, the block at

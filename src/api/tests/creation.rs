@@ -62,7 +62,7 @@ fn creator(local: u32) -> SupportChain {
 
 /// The ID 20 percentage that two transfers reach and one does not, against
 /// the code-baked 2015 B limit.
-fn two_transfer_percent() -> u8 {
+pub(super) fn two_transfer_percent() -> u8 {
     let two = 2 + 2 * NODE_TRANSFER_SIZE;
     let percent = (two * 100 / 2015) as u8;
     assert!(2 + NODE_TRANSFER_SIZE < usize::from(percent) * 2015 / 100);
@@ -139,7 +139,9 @@ fn same_state<S: StorageTrait, T: StorageTrait>(a: &Chain16<S>, b: &Chain16<T>) 
 // --- AC1: the creation root and its gates -----------------------------------------
 
 /// AC1 (DEC-440) — the top of the head's creator order creates; the second
-/// ranked node, holding the same candidate, does not and arms nothing.
+/// ranked node, holding the same candidate, does not: its only term is the
+/// grace schedule's first expiry (Story 8.5, DEC-491), not the top's
+/// creation instant.
 #[test]
 fn only_the_top_creates() {
     let tx = pay(10, F, 1);
@@ -154,14 +156,16 @@ fn only_the_top_creates() {
     assert_eq!(block.view().creator(), 1);
     assert_eq!(txs_of(&block), [tx.as_bytes().to_vec()]);
 
+    let expiry = second.rank_instant(1).expect("armed by the candidate");
+    assert!(expiry > INTERVAL, "after the top's creation instant");
     assert_eq!(
         at(submit_at(&mut second, pay(11, F, 2).as_bytes(), 0).1),
-        None,
+        Some(expiry),
         "no creation call for a node that is not the top"
     );
     let (block, next) = tick(&mut second, INTERVAL);
     assert!(block.is_none());
-    assert_eq!(at(next), None);
+    assert_eq!(at(next), Some(expiry));
 }
 
 /// AC1 (DEC-446, M8) — a node whose signing key is not its registered key
@@ -176,7 +180,8 @@ fn a_node_signing_with_another_key_or_unregistered_creates_nothing() {
     assert!(admitted(&bc.vote_engine, 1, 0), "precondition: the top");
     let (outcome, next) = submit_at(&mut bc, pay(10, F, 1).as_bytes(), 0);
     assert_eq!(outcome, O::AcceptedToMempool);
-    assert_eq!(at(next), None);
+    // Story 8.5 (DEC-491): only the grace expiry, for the support arm.
+    assert_eq!(at(next), bc.rank_instant(1));
     assert!(tick(&mut bc, INTERVAL).0.is_none());
     assert_eq!(bc.blocks.len(), 6, "nothing built or stored");
 

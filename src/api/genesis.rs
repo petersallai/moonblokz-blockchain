@@ -234,6 +234,9 @@ impl<
             VoteEngine::init(field_slot(&raw mut (*p).vote_engine));
             (&raw mut (*p).last_parent_request_emit_timestamp).write(0);
             (&raw mut (*p).t_accept).write(T_ACCEPT_UNSET);
+            (&raw mut (*p).grace_base).write(0);
+            (&raw mut (*p).grace_state).write(super::grace::GraceState::Unarmed);
+            (&raw mut (*p).grace_marker).write(0);
             (&raw mut (*p).next_obligation).write(None);
             (&raw mut (*p).active_chain_head_idx).write(NONE_REF);
             (&raw mut (*p).tentative_config_block_idx).write(NONE_REF);
@@ -295,6 +298,9 @@ impl<
             vote_engine: VoteEngine::new(),
             last_parent_request_emit_timestamp: 0,
             t_accept: T_ACCEPT_UNSET,
+            grace_base: 0,
+            grace_state: super::grace::GraceState::Unarmed,
+            grace_marker: 0,
             next_obligation: None,
             active_chain_head_idx: NONE_REF,
             tentative_config_block_idx: NONE_REF,

@@ -793,7 +793,7 @@ fn a_root_ending_outside_ready_clears_the_schedule() {
     bc.t_accept = T0;
     bc.replenishment_at = T0 + 1_000;
     bc.lifecycle_phase = LifecyclePhase::Collecting;
-    let before = bc.head_mark();
+    let before = bc.begin_call(T0);
     let _ = bc.settle_call(before, T0, crate::api::creation::Creation::Open, false);
     assert_eq!(bc.replenishment_at, u64::MAX, "nothing scheduled");
 }

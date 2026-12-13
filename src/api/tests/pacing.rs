@@ -734,9 +734,14 @@ fn a_release_comes_before_a_creation() {
     assert_eq!(relayed(&l, &outcome), Some(d6.view().hash()));
     assert_eq!(head_of(&l), (6, d6.view().hash()));
     // Code review P8: the call's `NextCall` is the registry on the new head
-    // — node #1 does not top the order at #7, so nothing is armed.
+    // — node #1 does not top the order at #7, so no creation is armed. The
+    // released `d6` opens a run at 6 on the same anchor #5, so position 6's
+    // grace schedule goes on (DEC-489), armed by the transfer: its first
+    // expiry is the call's term (Story 8.5, DEC-491).
     assert_eq!(l.creation_instant(T0 + I, Creation::Open), None);
-    assert_eq!(instant(next), Some(PARKED));
+    let expiry = l.rank_instant(1).expect("armed");
+    assert!(expiry > T0 + I);
+    assert_eq!(instant(next), Some(expiry));
 }
 
 /// AC5 (code review P8) — after a release the creation reads the new head,

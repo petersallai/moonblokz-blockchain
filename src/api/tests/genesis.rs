@@ -71,6 +71,9 @@ fn init_sets_expected_defaults() {
         vote_engine,
         last_parent_request_emit_timestamp,
         t_accept,
+        grace_base,
+        grace_state,
+        grace_marker,
         next_obligation,
         active_chain_head_idx,
         tentative_config_block_idx,
@@ -108,6 +111,13 @@ fn init_sets_expected_defaults() {
     assert_eq!(vote_engine.top_creator(), Some(0));
     assert_eq!(*last_parent_request_emit_timestamp, 0);
     assert_eq!(*t_accept, T_ACCEPT_UNSET, "Story 8.3: no head accepted yet");
+    assert_eq!(*grace_base, 0);
+    assert_eq!(
+        *grace_state,
+        GraceState::Unarmed,
+        "Story 8.5: no origin yet"
+    );
+    assert_eq!(*grace_marker, 0);
     assert!(next_obligation.is_none());
     assert_eq!(*active_chain_head_idx, NONE_REF);
     assert_eq!(*tentative_config_block_idx, NONE_REF);
@@ -230,6 +240,9 @@ fn init_is_equivalent_to_new() {
         vote_engine,
         last_parent_request_emit_timestamp,
         t_accept,
+        grace_base,
+        grace_state,
+        grace_marker,
         next_obligation,
         active_chain_head_idx,
         tentative_config_block_idx,
@@ -262,6 +275,9 @@ fn init_is_equivalent_to_new() {
         vote_engine: spec_vote_engine,
         last_parent_request_emit_timestamp: spec_last_parent_request_emit_timestamp,
         t_accept: spec_t_accept,
+        grace_base: spec_grace_base,
+        grace_state: spec_grace_state,
+        grace_marker: spec_grace_marker,
         next_obligation: spec_next_obligation,
         active_chain_head_idx: spec_active_chain_head_idx,
         tentative_config_block_idx: spec_tentative_config_block_idx,
@@ -306,6 +322,9 @@ fn init_is_equivalent_to_new() {
     assert_eq!(reentry_due, spec_reentry_due);
     assert_eq!(reevaluation_due, spec_reevaluation_due);
     assert_eq!(t_accept, spec_t_accept);
+    assert_eq!(grace_base, spec_grace_base);
+    assert_eq!(grace_state, spec_grace_state);
+    assert_eq!(grace_marker, spec_grace_marker);
     assert_eq!(next_obligation, spec_next_obligation);
     assert!(redissemination == spec_redissemination);
     assert_eq!(replenishment_at, spec_replenishment_at);

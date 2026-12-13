@@ -83,6 +83,7 @@ mod evidence;
 mod fact;
 mod forward;
 mod genesis;
+mod grace;
 mod mempool_drive;
 mod outcomes;
 mod pacing;
@@ -740,6 +741,14 @@ pub struct Blockchain<
     // (genesis takes none). The origin of trigger (b), `t_accept + ID 1`
     // (Story 8.4 measures pacing and 8.5 the grace schedule from it). 8 B.
     t_accept: u64,
+    // FR47 / DEC-488..491 (Story 8.5): the grace origin of the awaited
+    // position — `t_exp` while armed, `t_f` in a twin run, the restart's
+    // `now + ID 1` while unarmed (8 B) — its state (1 B) and the rank marker
+    // `g`: every rank up to it has had its held candidates evaluated (4 B).
+    // RAM only: a restart starts unarmed, as `t_accept` restarts.
+    grace_base: u64,
+    grace_state: grace::GraceState,
+    grace_marker: u32,
     // DEC-448 (Story 8.3): the essential-state obligation the next block on
     // the active head owes, exact (one read only for a `Utxo`-class drop).
     // It depends on the head alone, so it is computed where `t_accept` is

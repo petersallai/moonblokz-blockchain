@@ -506,10 +506,16 @@ fn an_evaluation_in_production_reads_nothing() {
     let x_idx = slot(&l, &x);
     let first_voted = x.view().first_voted_node();
     let before = l.storage.reads.get();
-    assert_eq!(l.evaluate_support(x_idx, 2, first_voted), None);
+    assert_eq!(
+        l.evaluate_support(x_idx, 2, first_voted, GraceCheck::At(0)),
+        None
+    );
     assert_eq!(l.storage.reads.get(), before, "no read in production");
     set_grace_admits(true);
-    assert!(l.evaluate_support(x_idx, 2, first_voted).is_some());
+    assert!(
+        l.evaluate_support(x_idx, 2, first_voted, GraceCheck::At(0))
+            .is_some()
+    );
     assert!(
         l.storage.reads.get() > before,
         "the admitted evaluation reads"

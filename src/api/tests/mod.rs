@@ -16,6 +16,7 @@ use moonblokz_storage::{
 
 use crate::snake_chain::{TailBinding, TailObligation, tail_drop_binding};
 
+use crate::api::grace::{GraceCheck, GraceState};
 use crate::approval::node_value;
 use crate::approval::test_seams::set_grace_admits;
 
@@ -39,6 +40,7 @@ mod fact;
 mod fixtures;
 mod forward;
 mod genesis;
+mod grace;
 mod intake;
 mod late_hold;
 mod mempool_drive;

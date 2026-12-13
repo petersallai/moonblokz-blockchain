@@ -403,6 +403,10 @@ pub enum TickOutcome {
     /// its active head. Read it through [`Blockchain::stored_block`]; every
     /// created block kind uses this variant (DEC-447).
     SendCreatedBlock(StoredBlock),
+    /// FR47 / FR12 — a grace expiry admitted the rank of a held candidate's
+    /// creator, and the node endorses it: broadcast the support (DEC-203,
+    /// DEC-491).
+    SendSupport(SupportMessage),
     /// FR19 — emit a single parent-recovery request for the selected Stored head.
     SendParentRecoveryRequest(ParentRecoveryRequest),
     /// FR46 — the mempool content is below the fill threshold: send a

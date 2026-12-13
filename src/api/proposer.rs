@@ -899,22 +899,6 @@ impl<
         }
     }
 
-    /// Story 6.4 D3 — whether the local grace expansion admits `creator` at
-    /// the evaluation point. Story 8.5 implements it over the creator order at
-    /// `p − 1` (Algorithm 5, the order its timers walk); until then it is
-    /// `false`, so production emits no support and a ready block costs no
-    /// storage read for it (AC5). Amends DEC-200's `expansion_rank()` seam.
-    pub(super) fn grace_admits(&self, _creator: u32) -> bool {
-        #[cfg(test)]
-        {
-            crate::approval::test_seams::grace_admits()
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
-    }
-
     /// Story 7.6 (DEC-192, DEC-386) — the circulating currency after the
     /// block at `idx`, the subgroup seeds' input, as `min(total, u64::MAX)`
     /// (DEC-387). `top` is where the live projections stand — the active head

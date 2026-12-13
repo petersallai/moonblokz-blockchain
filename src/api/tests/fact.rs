@@ -677,7 +677,8 @@ fn a_twin_round_is_supported_once_per_round_and_keyed_by_its_index() {
         "the round's entry is (c, s, k)"
     );
     assert!(
-        bc.evaluate_twin_support(idx, 0, 0).is_none(),
+        bc.evaluate_twin_support(idx, 0, 0, GraceCheck::At(0))
+            .is_none(),
         "already supported"
     );
 }
@@ -706,7 +707,10 @@ fn a_node_on_the_other_twin_does_not_support_the_round() {
     // `y` is off the local active chain.
     assert_eq!(verified(&bc, &e_y), Some(true));
     assert!(!bc.non_conflict.holds(RING_KIND_TWIN, 1, 3, 0));
-    assert!(bc.evaluate_twin_support(idx, 0, 0).is_none());
+    assert!(
+        bc.evaluate_twin_support(idx, 0, 0, GraceCheck::At(0))
+            .is_none()
+    );
 }
 
 // --- AC6: the FR72 credit drop ---------------------------------------------
@@ -1381,9 +1385,17 @@ fn an_unverified_opener_gets_no_support() {
     plant(&mut bc, &e, false, true);
     let idx = slot(&bc, &e);
     assert!(bc.blocks.set_parent_ref(idx, slot(&bc, &a3)));
-    assert!(bc.evaluate_twin_support(idx, 0, 0).is_none(), "unverified");
+    assert!(
+        bc.evaluate_twin_support(idx, 0, 0, GraceCheck::At(0))
+            .is_none(),
+        "unverified"
+    );
     assert!(bc.blocks.mark_signature_verified(idx));
-    assert!(bc.evaluate_twin_support(idx, 0, 0).is_some(), "verified");
+    assert!(
+        bc.evaluate_twin_support(idx, 0, 0, GraceCheck::At(0))
+            .is_some(),
+        "verified"
+    );
 }
 
 // --- Story 7.9: rule 6 in a window-anchored pass (DEC-396) -----------------
