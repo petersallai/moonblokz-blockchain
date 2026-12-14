@@ -60,7 +60,7 @@ impl<
     /// creation term (code review P1).
     pub fn on_tick(&mut self, now: u64) -> CallResult<TickOutcome> {
         debug_assert!(!self.reevaluation_due, "consumed at every root");
-        let before = self.begin_call(now);
+        let mut before = self.begin_call(now);
         let release = self.release_tick(now);
         let created = match release {
             Release::None | Release::Refused
@@ -82,6 +82,10 @@ impl<
             }
             (_, Ok(block)) => (TickOutcome::SendCreatedBlock(block), Creation::Open),
             (_, Err(creation)) => {
+                // The release, a sibling's switch or a re-entry may have moved
+                // the anchor or the head: the arm runs on the origin the call
+                // now holds (code review RP1).
+                self.restart_grace_if_moved(&mut before, now);
                 let outcome = match self.grace_tick(now) {
                     Some(support) => TickOutcome::SendSupport(support),
                     None => match self.parent_recovery_tick(now) {

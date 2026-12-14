@@ -24,7 +24,10 @@ use moonblokz_chain_types::calculate_hash;
 #[test]
 fn no_creation_inside_the_nodes_own_run() {
     let (mut bc, _, a3, y) = twin_chain();
-    assert!(bc.creation_gate(0).is_some(), "the top at a3 may create");
+    assert!(
+        matches!(bc.creation_gate(0), Some((_, _, 0))),
+        "the top at a3 may create"
+    );
     let e = fact_on(&bc, &a3, &y, &[0]);
     assert!(matches!(
         receive(&mut bc, &e),
@@ -72,7 +75,8 @@ fn a_third_node_creates_nothing_inside_another_proposers_run() {
 #[test]
 fn a_held_twin_makes_the_fact_block_due_at_once() {
     let (bc, _, a3, y) = twin_chain();
-    let (head, f, _) = bc.creation_gate(0).expect("the top at a3");
+    let (head, f, rank) = bc.creation_gate(0).expect("the top at a3");
+    assert_eq!(rank, 0, "the top");
     assert_eq!((head, f), (slot(&bc, &a3), 4));
     let due = bc.due_twin_fact(head, f).expect("a conflict to record");
     assert_eq!(
@@ -86,7 +90,8 @@ fn a_held_twin_makes_the_fact_block_due_at_once() {
 #[test]
 fn no_twin_no_fact_term() {
     let (bc, _, _, _) = two_creator_chain();
-    let (head, f, _) = bc.creation_gate(0).expect("the top at a3");
+    let (head, f, rank) = bc.creation_gate(0).expect("the top at a3");
+    assert_eq!(rank, 0, "the top");
     assert!(bc.due_twin_fact(head, f).is_none());
     assert_eq!(bc.creation_instant(77, Creation::Open), None);
 }

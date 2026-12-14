@@ -17,9 +17,13 @@
 //! mempool gate. Rank `k ≥ 1` of the creator order at `P_g − 1` is admitted
 //! at `t_exp + ID 2 + (k − 1) · ID 31`, or at `t_f + k · ID 31` in a twin
 //! run; the rank marker records which ranks' held candidates the expiry tick
-//! has evaluated (DEC-491).
+//! has evaluated (DEC-491). A head that moves on the same anchor restarts
+//! the marker (code review RD3): the candidates' evaluation context changed,
+//! and the ring keeps one support per block. A twin schedule is left, as at
+//! an anchor change, when the run's opener is no longer a fact block (code
+//! review RD2).
 
-use super::schedule::HeadMark;
+use super::schedule::{CallStart, HeadMark};
 use super::*;
 use crate::creator::{admitted, rank_of};
 
@@ -117,44 +121,83 @@ impl<
     }
 
     /// The start of the origin's lifetime part of [`Self::settle_grace`]: the
-    /// not-Ready reset, the restart on an anchor change (D2) and the twin
-    /// re-base (D3). `start` is the root's mark, moved to the current anchor,
-    /// so a second call in the same root restarts nothing (the intake runs it
-    /// before its support decision, `receive_block`).
-    pub(super) fn restart_grace_if_moved(&mut self, start: &mut HeadMark, now: u64) {
+    /// not-Ready reset, the restart on an anchor change (D2), the marker's
+    /// restart on a head move over the same anchor (RD3), and the twin
+    /// re-base (D3) and its end (RD2). `start` is the root's marks, moved to
+    /// the current anchor and head, so a second call in the same root
+    /// restarts nothing (the intake runs it before its support decision,
+    /// `receive_block`; the tick before its expiry arm, `on_tick`).
+    pub(super) fn restart_grace_if_moved(&mut self, start: &mut CallStart, now: u64) {
         let anchor = self.anchor_mark();
+        let head = self.head_mark();
+        let moved = head != start.grace_head;
+        start.grace_head = head;
         if !self.is_ready() {
             self.grace_state = GraceState::Unarmed;
             self.grace_marker = 0;
-            *start = anchor;
+            start.anchor = anchor;
             return;
         }
-        if anchor != *start {
-            let interval = self
-                .grace_parameters()
-                .map_or(0, |(interval, _, _)| interval);
-            self.grace_base = now.saturating_add(u64::from(interval));
-            self.grace_state = GraceState::Unarmed;
+        if anchor != start.anchor {
+            self.restart_origin(now);
+            start.anchor = anchor;
+        } else if moved {
             self.grace_marker = 0;
-            *start = anchor;
         }
-        if self.grace_state != GraceState::Twin && self.twin_run_open() {
-            self.grace_base = now;
-            self.grace_state = GraceState::Twin;
-            self.grace_marker = 0;
+        match self.grace_state {
+            GraceState::Twin if !self.twin_opener_held() => self.restart_origin(now),
+            GraceState::Twin => {}
+            _ if self.twin_run_open() => {
+                self.grace_base = now;
+                self.grace_state = GraceState::Twin;
+                self.grace_marker = 0;
+            }
+            _ => {}
         }
     }
 
-    /// Whether a round-opening twin fact block opens the run at the head
-    /// (the cached type, then one read of the opener).
-    fn twin_run_open(&self) -> bool {
+    /// D2's restart: `grace_base = now + ID 1`, unarmed, marker 0.
+    fn restart_origin(&mut self, now: u64) {
+        let interval = self
+            .grace_parameters()
+            .map_or(0, |(interval, _, _)| interval);
+        self.grace_base = now.saturating_add(u64::from(interval));
+        self.grace_state = GraceState::Unarmed;
+        self.grace_marker = 0;
+    }
+
+    /// The run's opener at the head, if a run is open.
+    fn run_opener(&self) -> Option<u32> {
         let p = self.active_open_run;
-        p != NO_OPEN_RUN
-            && self
-                .ancestor_at(self.active_chain_head_idx, p)
-                .ok()
-                .flatten()
-                .is_some_and(|opener| self.is_twin_round(opener))
+        if p == NO_OPEN_RUN {
+            return None;
+        }
+        self.ancestor_at(self.active_chain_head_idx, p)
+            .ok()
+            .flatten()
+    }
+
+    /// Whether a round-opening twin fact block opens the run at the head:
+    /// the cached type, then one read of the opener. Only a confirmed opener
+    /// counts; a failed read keeps the ordinary schedule, the later side
+    /// (code review RD2).
+    fn twin_run_open(&self) -> bool {
+        self.run_opener().is_some_and(|opener| {
+            self.blocks
+                .get(opener)
+                .is_some_and(|entry| entry.payload_type() == PAYLOAD_TYPE_TWIN_FACT)
+                && self.opens_round_at(opener) == Ok(true)
+        })
+    }
+
+    /// While twin: whether the run's opener is still a fact block, from the
+    /// cached type alone (a retry `f_k` is one, DEC-490). RAM.
+    fn twin_opener_held(&self) -> bool {
+        self.run_opener().is_some_and(|opener| {
+            self.blocks
+                .get(opener)
+                .is_some_and(|entry| entry.payload_type() == PAYLOAD_TYPE_TWIN_FACT)
+        })
     }
 
     /// DEC-488 — the origin at a root's end, after [`Self::restart_grace_if_moved`]:
@@ -165,7 +208,7 @@ impl<
     /// its own at `P_g`. A twin schedule has no mempool gate.
     pub(super) fn settle_grace(
         &mut self,
-        start: &mut HeadMark,
+        start: &mut CallStart,
         now: u64,
         direct_fill: Option<(usize, bool)>,
     ) {
@@ -224,7 +267,7 @@ impl<
     }
 
     /// The registry's grace term (DEC-491): the instant rank `g + 1` is
-    /// admitted, while armed and `g + 1` is within the roster. Arithmetic,
+    /// admitted, while armed or twin and `g + 1` is within the roster. Arithmetic,
     /// no read.
     pub(super) fn grace_term(&self) -> Option<u64> {
         let next = self.grace_marker.checked_add(1)?;
@@ -291,12 +334,16 @@ impl<
 
     /// DEC-491 — the expiry tick's support arm (precedence (3)): the held
     /// children of the anchor at `P_g` whose creators rank in `(g, k(now)]`
-    /// at `P_g − 1` (one header read each; in the run case on one
-    /// `vote_projection`), evaluated in rank order; the first support is
-    /// returned and the marker `g` becomes its rank. When none emits, `g =
-    /// k(now)` (below a rank that did not fit the candidate array). A
-    /// candidate the node already supported (ring `SameBlock`) is not signed
-    /// again; a refused projection advances the marker (no loop).
+    /// at `P_g − 1` (one header read each, on one `vote_projection`),
+    /// evaluated in rank order; the first support is returned and the marker
+    /// `g` becomes its rank. When none emits, `g = k(now)` (below a rank that
+    /// did not fit the candidate array, past it when that rank was the first
+    /// one: code review RP3). A candidate the node already supported (ring
+    /// `SameBlock`) is not signed again; a refused projection advances the
+    /// marker (no loop). In the direct case (`P_g = S_head + 1`) every child
+    /// of the head at `P_g` is unconnected, which no support evaluation
+    /// accepts: the marker moves to `k` with no read, and the head move that
+    /// connects one restarts it (code review RD3).
     #[inline(never)]
     pub(super) fn grace_tick(&mut self, now: u64) -> Option<SupportMessage> {
         let k = self.grace_rank(now);
@@ -304,7 +351,8 @@ impl<
         if k <= g {
             return None;
         }
-        let Some((p, anchor)) = self.grace_position() else {
+        let head = self.active_chain_head_idx;
+        let Some((p, anchor)) = self.grace_position().filter(|&(_, anchor)| anchor != head) else {
             self.grace_marker = k;
             return None;
         };
@@ -345,30 +393,25 @@ impl<
                 ranked[at] = candidate;
             }
         };
-        let head = self.active_chain_head_idx;
-        if anchor == head {
-            collect(self);
-        } else {
-            let run_creator = self
-                .ancestor_at(head, p)
-                .ok()
-                .flatten()
-                .and_then(|opener| Some((opener, self.header_at(opener)?.0)));
-            let projected = match run_creator {
-                Some((opener, creator)) => {
-                    self.vote_projection(opener, head, creator, true, |bc, at_tip| {
-                        if !at_tip {
-                            collect(bc);
-                        }
-                        true
-                    })
-                }
-                None => Projected::Refused,
-            };
-            if matches!(projected, Projected::RestoreFailed) {
-                self.reenter_after_failed_restore();
-                return None;
+        let run_creator = self
+            .ancestor_at(head, p)
+            .ok()
+            .flatten()
+            .and_then(|opener| Some((opener, self.header_at(opener)?.0)));
+        let projected = match run_creator {
+            Some((opener, creator)) => {
+                self.vote_projection(opener, head, creator, true, |bc, at_tip| {
+                    if !at_tip {
+                        collect(bc);
+                    }
+                    true
+                })
             }
+            None => Projected::Refused,
+        };
+        if matches!(projected, Projected::RestoreFailed) {
+            self.reenter_after_failed_restore();
+            return None;
         }
         for &(rank, idx, creator, first_voted) in &ranked[..held] {
             let same = self
@@ -389,7 +432,17 @@ impl<
                 return Some(message);
             }
         }
-        self.grace_marker = k.min(overflow.saturating_sub(1));
+        self.grace_marker = marker_after(k, g, overflow);
         None
     }
+}
+
+/// The marker after an expiry tick that emitted nothing, `g < k`: `k`, or
+/// below the first rank that did not fit the candidate array (`overflow`,
+/// `u32::MAX` when all fitted); past that rank when it was `g + 1` itself
+/// (every kept candidate had it: one creator's blocks at `P_g`), so the
+/// marker always moves (code review RP3).
+pub(super) fn marker_after(k: u32, g: u32, overflow: u32) -> u32 {
+    let stop = overflow.saturating_sub(1);
+    k.min(if stop > g { stop } else { overflow })
 }

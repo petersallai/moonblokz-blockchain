@@ -50,12 +50,14 @@ impl HeadMark {
 }
 
 /// What a root's [`Blockchain::begin_call`] marks on the stack: the active
-/// head (DEC-444) and the grace anchor, the active block below the awaited
-/// position (DEC-489).
+/// head (DEC-444), the grace anchor, the active block below the awaited
+/// position (DEC-489), and the head the grace marker was last set against
+/// (code review RD3), moved on by each grace restart in the root.
 #[derive(Clone, Copy)]
 pub(super) struct CallStart {
     pub(super) head: HeadMark,
     pub(super) anchor: HeadMark,
+    pub(super) grace_head: HeadMark,
 }
 
 impl<
@@ -99,9 +101,11 @@ impl<
         if self.replenishment_at <= now && !self.replenishment_below() {
             self.replenishment_at = u64::MAX;
         }
+        let head = self.head_mark();
         CallStart {
-            head: self.head_mark(),
+            head,
             anchor: self.anchor_mark(),
+            grace_head: head,
         }
     }
 
@@ -129,7 +133,7 @@ impl<
             self.next_obligation = self.obligation_for_next_block();
         }
         let fill = self.settle_replenishment(now);
-        self.settle_grace(&mut before.anchor, now, fill);
+        self.settle_grace(&mut before, now, fill);
         let below = fill.is_some_and(|(_, reaches)| !reaches);
         self.next_call(now, creation, release_refused, below)
     }

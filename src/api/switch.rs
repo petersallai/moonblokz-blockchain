@@ -275,6 +275,11 @@ impl<
     pub(super) fn reenter_collecting(&mut self) -> Option<Option<u32>> {
         // Story 6.6 AC4: the accumulator is Ready-state work.
         self.approval.clear();
+        // Story 8.5: the grace schedule too, as at a not-Ready end, so a
+        // return to Ready in the same root is not on the old origin (code
+        // review RP5).
+        self.grace_state = super::grace::GraceState::Unarmed;
+        self.grace_marker = 0;
         // DEC-315: the mempool restarts empty, as after FR59's restart; no
         // FR32 trigger exists for the FR3 → Ready return.
         self.mempool.clear();

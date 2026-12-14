@@ -181,7 +181,10 @@ fn a_node_signing_with_another_key_or_unregistered_creates_nothing() {
     let (outcome, next) = submit_at(&mut bc, pay(10, F, 1).as_bytes(), 0);
     assert_eq!(outcome, O::AcceptedToMempool);
     // Story 8.5 (DEC-491): only the grace expiry, for the support arm.
-    assert_eq!(at(next), bc.rank_instant(1));
+    assert_eq!(
+        at(next),
+        Some(bc.rank_instant(1).expect("armed: the grace term"))
+    );
     assert!(tick(&mut bc, INTERVAL).0.is_none());
     assert_eq!(bc.blocks.len(), 6, "nothing built or stored");
 

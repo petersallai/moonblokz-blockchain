@@ -421,7 +421,8 @@ fn of_two_held_siblings_the_best_is_released_and_the_other_connected() {
     // Nothing else to release; the two siblings are one creator's, so the
     // side one is a twin of the new head and its fact block is due at once
     // (Story 8.6, DEC-477, DEC-478).
-    let (head, f, _) = bc.creation_gate(0).expect("the local node is the top");
+    let (head, f, rank) = bc.creation_gate(0).expect("the local node is the top");
+    assert_eq!(rank, 0, "the top");
     assert!(bc.due_twin_fact(head, f).is_some());
     assert_eq!(bc.release_call(T0 + I), None, "nothing else to release");
     assert_eq!(instant(next), Some(T0 + I), "the fact term, not a release");
@@ -447,7 +448,8 @@ fn a_full_sibling_is_promoted_and_the_held_one_connected() {
     assert_eq!(status_of(&bc, &x), Some(BlockStatus::Connected));
     // No release term; `x` and `f` are one creator's, so `x` is a twin of
     // the head and its fact block is due at once (Story 8.6, DEC-477).
-    let (head, at, _) = bc.creation_gate(0).expect("the local node is the top");
+    let (head, at, rank) = bc.creation_gate(0).expect("the local node is the top");
+    assert_eq!(rank, 0, "the top");
     assert!(bc.due_twin_fact(head, at).is_some());
     assert_eq!(bc.release_call(T0 + 20), None, "no release term");
     assert_eq!(instant(next), Some(T0 + 20), "the fact term, not a release");

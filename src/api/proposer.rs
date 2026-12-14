@@ -512,11 +512,19 @@ impl<
         if let Some(tip) = self.evidence_tip(now) {
             return self.emit_evidence(tip);
         }
-        if let Some(created) = self
-            .create_sibling(now)
-            .or_else(|| self.create_twin_retry(now))
-        {
+        // A failed restore inside either due check ends the creation arm
+        // (DEC-452); the tick re-enters after it (code review RP4).
+        if let Some(created) = self.create_sibling(now) {
             return created;
+        }
+        if self.reentry_due {
+            return Err(Creation::Refused);
+        }
+        if let Some(created) = self.create_twin_retry(now) {
+            return created;
+        }
+        if self.reentry_due {
+            return Err(Creation::Refused);
         }
         if let Some((head, f, 0)) = self.creation_gate(now)
             && let Some(due) = self.due_twin_fact(head, f)

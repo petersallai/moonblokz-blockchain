@@ -787,7 +787,7 @@ fn an_on_chain_support_for_a_normal_form_block_is_rejected() {
     assert_eq!(receive(&mut r, &n), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&r), (6, n.view().hash()));
     assert_eq!(
-        intake(&mut r, &support_by(3, 4, 6, n.view().hash())),
+        intake(&mut r, &support_by(3, 1, 6, n.view().hash())),
         ReceiveSupportOutcome::Rejected
     );
 }
@@ -1515,6 +1515,32 @@ fn a_support_for_a_normal_form_held_sibling_is_rejected() {
     assert_eq!(
         intake(&mut r, &support_by(3, 4, 6, n.view().hash())),
         ReceiveSupportOutcome::Rejected
+    );
+}
+
+/// Story 8.5 AC8, code review RP2 — (iii) runs on the held header before
+/// the watermark walk: with `d`'s read failing, the watermark at `p − 1` is
+/// not derivable, yet a wrong proposer's support for the held sibling is
+/// still `Rejected`.
+#[test]
+fn iii_does_not_wait_for_the_watermark() {
+    let storage = FaultyStorage {
+        inner: local_storage(2),
+        failing_read_slot: NONE_REF,
+        fail_saves: false,
+    };
+    let (g, mut r, blocks) = support_chain_on(2, storage, 16, |_| {});
+    let d = deviation_after(&g, &blocks[5], 5, 1);
+    assert_eq!(receive(&mut r, &d), ReceiveBlockOutcome::AcceptedSilently);
+    let x = deviation_after(&g, &blocks[5], 2, 2);
+    assert_eq!(receive(&mut r, &x), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&r), (6, d.view().hash()), "x is a side block");
+    r.storage.failing_read_slot = slot(&r, &d);
+    assert_eq!(r.watermark_below(6), None, "the walk reads d");
+    assert_eq!(
+        intake(&mut r, &support_by(3, 4, 6, x.view().hash())),
+        ReceiveSupportOutcome::Rejected,
+        "proposer #4, creator #2"
     );
 }
 

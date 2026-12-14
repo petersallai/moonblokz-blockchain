@@ -685,7 +685,7 @@ impl<
             && let Some((sequence, hash)) = admitted_key
             && let Some(x_idx) = self.blocks.find(sequence, &hash)
         {
-            self.restart_grace_if_moved(&mut before.anchor, now);
+            self.restart_grace_if_moved(&mut before, now);
             if let Some(message) = self.evaluate_support(
                 x_idx,
                 block.creator(),

@@ -123,7 +123,8 @@ impl<
             Projected::Done => {}
             Projected::Refused => return None,
             Projected::RestoreFailed => {
-                self.reenter_after_failed_restore();
+                // The tick re-enters after the creation arm (code review RP4).
+                self.reentry_due = true;
                 return None;
             }
         }

@@ -2,7 +2,7 @@
 //! sibling (AC6, DEC-493, DEC-494, DEC-496). The support chain's order at
 //! #5: #1 (the top), #5, #0, #2, #3, #4.
 
-use super::creation::{PARKED, creator_chain, pay};
+use super::creation::{PARKED, creator_chain, park_clock, pay};
 use super::fact::fact_reason;
 use super::*;
 use crate::approval::RING_KIND_TWIN;
@@ -353,6 +353,39 @@ fn round_zero(blocks: &[Block; 6], y: &Block) -> Block {
     f
 }
 
+/// Code review RD2 — only a confirmed round opener re-bases the origin onto
+/// the twin schedule: with `f`'s read failing, a root keeps the ordinary
+/// schedule; once it reads, the next root re-bases at its instant.
+#[test]
+fn a_failed_opener_read_keeps_the_ordinary_schedule() {
+    let (_, _, blocks) = fallback_chain(1);
+    let y = twin_of_a5(&blocks);
+    let f = round_zero(&blocks, &y);
+    let storage = FaultyStorage {
+        inner: local_storage(4),
+        failing_read_slot: NONE_REF,
+        fail_saves: false,
+    };
+    let (_, mut l, _) = support_chain_on(4, storage, TEST_W, |c| {
+        c.add_literal(parameter::BLOCK_FILL_THRESHOLD_PERCENT, &[80])
+            .ok()
+            .expect("literal");
+    });
+    park_clock(&mut l);
+    clocked(&mut l);
+    let _ = l.receive_block(y.view(), 10);
+    let _ = l.receive_block(f.view(), T_F);
+    assert_eq!(l.grace_state, GraceState::Twin, "re-based at f");
+    // As if the re-base had not happened yet, `f` unreadable.
+    l.grace_state = GraceState::Unarmed;
+    l.storage.failing_read_slot = slot(&l, &f);
+    submit_at(&mut l, &pay(10, F, 1), T_F + 10);
+    assert_eq!(l.grace_state, GraceState::Armed, "the ordinary schedule");
+    l.storage.failing_read_slot = NONE_REF;
+    submit_at(&mut l, &pay(11, F, 2), T_F + 20);
+    assert_eq!((l.grace_state, l.grace_base), (GraceState::Twin, T_F + 20));
+}
+
 /// Node `local` holding the twin and `f`, received at `t_f`.
 fn holding_round_zero(local: u32, y: &Block, f: &Block, t_f: u64) -> SupportChain {
     let (_, mut bc, _) = fallback_chain(local);
@@ -578,9 +611,11 @@ fn silent_top_end_to_end() -> (std::vec::Vec<std::string::String>, (Block, Block
     use std::format;
     let mut log = std::vec::Vec::new();
     let mut p = world(5);
-    let (sent, _, _) = follow(&mut p, Some(10), 10, 1);
+    let (sent, _, after) = follow(&mut p, Some(10), 10, 1);
     assert!(sent.is_empty(), "nothing before rank 1's expiry");
-    let (sent, _, _) = follow(&mut p, Some(I + W2), I + W2, 1);
+    log.push(format!("proposer {after:?}"));
+    let (sent, _, after) = follow(&mut p, Some(I + W2), I + W2, 1);
+    log.push(format!("proposer {after:?}"));
     let d = sent
         .into_iter()
         .next()
@@ -628,7 +663,13 @@ fn silent_top_end_to_end() -> (std::vec::Vec<std::string::String>, (Block, Block
             assert!(instant(&next).is_some_and(|at| at <= now), "due at once");
             let (sent, _, after) = follow(&mut p, instant(&next), now, 1);
             log.push(format!("evidence {after:?}"));
-            evidence = sent.into_iter().next().map(|(_, block)| block);
+            evidence = sent.into_iter().next().map(|(at, block)| {
+                // AC2: the evidence above `d`, no switch, moves the anchor
+                // to `e`: the origin restarts at its acceptance.
+                assert_eq!(head_of(&p), (7, block.view().hash()));
+                assert_eq!((p.grace_base, p.grace_marker), (at + I, 0));
+                block
+            });
         }
     }
     let evidence = evidence.expect("the evidence");

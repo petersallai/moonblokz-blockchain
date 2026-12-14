@@ -174,15 +174,11 @@ fn a_supporter_without_an_includable_transaction_does_not_support() {
     ));
 }
 
-/// AC1 — the fields: 9 B of origin and a 4 B marker (AC14 reports the
-/// pool delta).
+/// AC1 — the origin's state is one byte; with `grace_base` (`u64`) and the
+/// marker (`u32`) the fields are 13 B, which AC14's pool delta measures.
 #[test]
-fn the_grace_state_is_thirteen_bytes() {
+fn the_grace_state_is_one_byte() {
     assert_eq!(core::mem::size_of::<GraceState>(), 1);
-    assert_eq!(
-        core::mem::size_of::<u64>() + 1 + core::mem::size_of::<u32>(),
-        13
-    );
 }
 
 // --- AC2: the schedule's lifetime --------------------------------------------
@@ -213,10 +209,84 @@ fn d_and_a_sibling_switch_keep_the_origin() {
     let _ = receive_at(&mut l, &d1, I + 10);
     assert_eq!(head_of(&l), (6, d1.view().hash()));
     assert_eq!(origin(&l), (GraceState::Armed, I));
+    l.grace_marker = 3;
     let d2 = deviation_after(&g, &blocks[5], 5, 4);
     let _ = receive_at(&mut l, &d2, I + 20);
     assert_eq!(head_of(&l), (6, d2.view().hash()), "the heavier sibling");
     assert_eq!(origin(&l), (GraceState::Armed, I));
+    assert_eq!(
+        l.grace_marker, 0,
+        "the head moved: the marker restarts (RD3)"
+    );
+}
+
+/// Code review RD3 — a deviation held by FR9 pacing is a child of the head
+/// the direct case cannot support: the tick at its rank's instant moves the
+/// marker past it, reading nothing. Its release moves the head on the same
+/// anchor, which restarts the marker, so the next tick supports it.
+#[test]
+fn a_released_candidate_is_supported_after_the_marker_passed_it() {
+    let (g, mut l, blocks) = grace_chain(3);
+    // No own creation (DEC-446): each tick reaches the support arm.
+    l.crypto = Crypto::new([key_of(9); PRIVATE_KEY_SIZE])
+        .ok()
+        .expect("a key");
+    submit_at(&mut l, &pay(10, F, 1), 10);
+    assert_eq!(rank(&l, 5), 1, "precondition: #5 is second");
+    let x = deviation_after(&g, &blocks[5], 5, 61);
+    let (outcome, _) = receive_at(&mut l, &x, 20);
+    assert!(
+        matches!(outcome, ReceiveBlockOutcome::Deferred { .. }),
+        "held: {outcome:?}"
+    );
+    // The fill threshold reached early: `t_exp` at 0, so rank 1 is due at
+    // `ID 2`, before the release at `t_accept + ID 1`.
+    l.grace_base = 0;
+    let (outcome, _) = l.on_tick(W2);
+    assert_eq!(support_of(&outcome), None, "held: not supportable");
+    assert_eq!(l.grace_marker, 1, "moved past rank 1");
+    let (outcome, _) = l.on_tick(I);
+    assert!(
+        matches!(outcome, TickOutcome::RelayReleasedBlock(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(head_of(&l), (6, x.view().hash()));
+    assert_eq!(l.grace_marker, 0, "restarted by the head move");
+    let (outcome, _) = l.on_tick(I);
+    let message = support_of(&outcome).expect("supported once released");
+    assert_eq!(message.deviation_block_hash, x.view().hash());
+}
+
+/// Code review RD2 — a twin schedule whose run is no longer opened by a
+/// fact block (here an ordinary deviation, as after an FR22 switch on the
+/// same `f − 1`) restarts as at an anchor change: `now + ID 1`, then the
+/// held transaction re-arms it.
+#[test]
+fn a_twin_schedule_ends_when_the_opener_is_no_fact_block() {
+    let (g, mut l, blocks) = grace_chain(3);
+    submit_at(&mut l, &pay(10, F, 1), 10);
+    let d1 = deviation_after(&g, &blocks[5], 2, 1);
+    let _ = receive_at(&mut l, &d1, I + 10);
+    assert_eq!(head_of(&l), (6, d1.view().hash()));
+    l.grace_state = GraceState::Twin;
+    l.grace_base = 5;
+    let now = I + 20;
+    submit_at(&mut l, &pay(11, F, 2), now);
+    assert_eq!(origin(&l), (GraceState::Armed, now + I));
+}
+
+/// Code review RP5 — a re-entry into collecting disarms the schedule as a
+/// not-Ready end does, so a return to Ready in the same root does not keep
+/// the old origin.
+#[test]
+fn a_re_entry_disarms_the_schedule() {
+    let (_, mut l, _) = grace_chain(3);
+    submit_at(&mut l, &pay(10, F, 1), 10);
+    l.grace_marker = 2;
+    assert_eq!(origin(&l).0, GraceState::Armed);
+    let _ = l.reenter_collecting();
+    assert_eq!(origin(&l).0, GraceState::Unarmed);
+    assert_eq!(l.grace_marker, 0);
 }
 
 // --- AC3: the step function and grace_admits ---------------------------------
@@ -262,6 +332,25 @@ fn zero_parameters_admit_every_rank_at_t_exp() {
     let roster = l.node_info.max_known_node_id();
     assert_eq!(l.grace_rank(t), roster, "every rank at t_exp");
     assert_eq!(l.grace_rank(t - 1), 0);
+}
+
+/// AC3 — ID 2 = 0 with ID 31 at its default: rank 1 at `t_exp` itself,
+/// each further rank one ID 31 step later.
+#[test]
+fn a_zero_window_admits_rank_one_at_t_exp() {
+    let (_, mut l, _) = support_chain_on(2, local_storage(2), TEST_W, |c| {
+        c.add_literal(parameter::GRACE_PERIOD_WINDOW_MS, &0u32.to_le_bytes())
+            .ok()
+            .expect("literal");
+    });
+    accepted_at_zero(&mut l);
+    submit_at(&mut l, &pay(10, F, 1), 10);
+    assert_eq!(origin(&l), (GraceState::Armed, I));
+    for (k, at) in [(1, I), (2, I + S31), (3, I + 2 * S31)] {
+        assert_eq!(l.rank_instant(k), Some(at));
+        assert_eq!(l.grace_rank(at), k);
+        assert_eq!(l.grace_rank(at - 1), k - 1);
+    }
 }
 
 /// AC3 — `k` never exceeds the roster, and `u64` saturation near
@@ -455,6 +544,19 @@ fn a_refused_evaluation_advances_the_marker() {
     assert!(instant(next).is_none_or(|t| t > late), "no At(now) loop");
 }
 
+/// AC4, code review RP3 — the marker after a tick that emitted nothing
+/// always moves past `g`: to `k` when every candidate fitted, below the
+/// first rank that did not, and past that rank when it was `g + 1` (nine
+/// blocks of one creator, one rank, at `P_g`).
+#[test]
+fn the_marker_always_moves() {
+    use crate::api::grace::marker_after;
+    assert_eq!(marker_after(9, 2, u32::MAX), 9, "all fitted");
+    assert_eq!(marker_after(9, 2, 6), 5, "below the first rank left out");
+    assert_eq!(marker_after(9, 2, 3), 3, "the tied rank g + 1: past it");
+    assert_eq!(marker_after(4, 2, 7), 4, "never above k");
+}
+
 /// AC4 — a candidate supported at intake is not re-signed at its expiry.
 #[test]
 fn a_candidate_supported_at_intake_is_not_re_signed() {
@@ -580,6 +682,7 @@ fn at_a_clean_slot_only_a_clean_transaction_arms() {
     let (outcome, _) = l.receive_transaction(view, 10);
     assert_eq!(outcome, ReceiveTransactionOutcome::AcceptedToMempool);
     assert_eq!(origin(&l).0, GraceState::Unarmed, "not clean");
+    assert_eq!(l.grace_term(), None, "schedules nothing");
     let late = I + 1_000;
     submit_at(&mut l, &pay(10, F, 1), late);
     assert_eq!(

@@ -473,12 +473,13 @@ impl<
 
     /// DEC-329 — FR26 (iii) and (ii) for a support whose deviation the node
     /// holds off the active chain on the active block at `p − 1` (a sibling of
-    /// the active block at `p`), in ready state. (iii) on the held header: the
-    /// signed proposer is the deviation's creator and the deviation deviates
-    /// (a failed read defers it, as on the active chain). (ii): both branches
-    /// share every block up to `p − 1`, so a supporter registered there —
-    /// every member of `A` at `p − 1` is — has the same key on both, and its
-    /// signature is checked. `Some(verdict)` when (iii) fails or (ii) ran;
+    /// the active block at `p`), in ready state. (iii) first, on the held header
+    /// alone, before the watermark walk (code review RP2): the signed
+    /// proposer is the deviation's creator and the deviation deviates (a
+    /// failed read defers (iii) alone, as on the active chain). (ii): both
+    /// branches share every block up to `p − 1`, so a supporter registered
+    /// there — every member of `A` at `p − 1` is — has the same key on both,
+    /// and its signature is checked. `Some(verdict)` when (iii) fails or (ii) ran;
     /// `None` when the case does not apply, the watermark at `p − 1` is not
     /// derivable or the supporter is above it: the caller's general rule then
     /// decides (deferred, AC8).
@@ -498,12 +499,12 @@ impl<
         {
             return None;
         }
-        let watermark = self.watermark_below(p)?;
         if let Some((creator, first_voted)) = self.header_at(x)
             && (proposer != creator || creator == first_voted)
         {
             return Some(false);
         }
+        let watermark = self.watermark_below(p)?;
         if supporter > watermark {
             return None;
         }
@@ -517,7 +518,7 @@ impl<
     /// block among them; `None` beyond the switch bound (`S_head − p ≥ H`,
     /// FR58: no switch reaches such a sibling) or on a failed read.
     #[inline(never)]
-    fn watermark_below(&self, p: u32) -> Option<u32> {
+    pub(super) fn watermark_below(&self, p: u32) -> Option<u32> {
         let head = self.active_chain_head_idx;
         let s_head = self.blocks.get(head)?.sequence();
         if s_head.checked_add(1)?.checked_sub(p)? > self.verification_horizon()? {
