@@ -64,24 +64,6 @@ pub(crate) fn subgroup_seed(sequence: u32, currency: u64, proposer: u32) -> [u8;
     calculate_hash(&preimage)
 }
 
-/// Byte length of the twin-round seed preimage (DEC-218 rules, Story 6.13 T4
-/// (c)): `"twin" ‖ s u32 ‖ currency u64 ‖ c u32 ‖ k u32`.
-const TWIN_SEED_PREIMAGE_SIZE: usize = 4 + 4 + 8 + 4 + 4;
-
-/// DEC-192 as amended by DEC-277 (c) — the seed of round `k` of
-/// the twin conflict of creator `c` at sequence `s`, whose parent's circulating
-/// currency is `currency`. Bound to the conflict and the round, not to the
-/// fact block, so both sides of a split draw one subgroup per round.
-pub(crate) fn twin_seed(s: u32, currency: u64, c: u32, k: u32) -> [u8; HASH_SIZE] {
-    let mut preimage = [0u8; TWIN_SEED_PREIMAGE_SIZE];
-    preimage[..4].copy_from_slice(b"twin");
-    preimage[4..8].copy_from_slice(&s.to_le_bytes());
-    preimage[8..16].copy_from_slice(&currency.to_le_bytes());
-    preimage[16..20].copy_from_slice(&c.to_le_bytes());
-    preimage[20..].copy_from_slice(&k.to_le_bytes());
-    calculate_hash(&preimage)
-}
-
 /// ADR-015 — a node's ordering key in the subgroup draw:
 /// `(H(seed ‖ node) mod 2³²) · 2³² + node`. The digest is read as a big-endian
 /// number (the KB's hash-order convention), so `mod 2³²` is its last four
@@ -153,20 +135,13 @@ pub(crate) fn support_message_bytes(
     bytes
 }
 
-/// The `kind` of a ring entry that records an FR12 support. The twin round's
-/// support shares the ring as [`RING_KIND_TWIN`] (DEC-198).
-pub(crate) const RING_KIND_SUPPORT: u8 = 0;
-/// The `kind` byte of a twin-round support (DEC-277 (c)): the
-/// entry is `(c, s, k)`, `k` the round index the opener carries
-/// (DEC-283), so a node supports one side per round and each round anew.
-pub(crate) const RING_KIND_TWIN: u8 = 1;
-/// The `kind` byte of a never-used slot.
-const RING_KIND_EMPTY: u8 = 0xFF;
 /// Ring capacity (DEC-198).
 const RING_SLOTS: usize = 16;
-/// One entry: `kind u8 ‖ proposer u32 ‖ sequence u32 ‖ key u32`, little-endian,
-/// packed so the ring is 16 × 13 = 208 bytes.
-const RING_ENTRY_SIZE: usize = 13;
+/// One entry: `proposer u32 ‖ sequence u32 ‖ key u32`, little-endian, packed
+/// so the ring is 16 × 12 = 192 bytes. A never-used slot is all zeros: its
+/// sequence 0 no support has (`p ≥ 1`), and `0 ≤ F` makes it free (Story 8.7
+/// C2: the kind byte went with the twin round's entries).
+const RING_ENTRY_SIZE: usize = 12;
 
 /// FR12 / DEC-198 / DEC-219 — the non-conflict record: the supports this node
 /// has given, so it does not endorse two different blocks for one
@@ -200,7 +175,7 @@ pub(crate) struct NonConflictRing {
 #[cfg_attr(test, derive(Debug))]
 #[derive(PartialEq, Eq)]
 pub(crate) enum RingCheck {
-    /// No live entry for this `(kind, proposer, sequence)`.
+    /// No live entry for this `(proposer, sequence)`.
     Free,
     /// A live entry for this exact block: re-sending is allowed.
     SameBlock,
@@ -212,7 +187,7 @@ impl NonConflictRing {
     /// An empty ring with `F = 0`.
     pub(crate) const fn new() -> Self {
         Self {
-            entries: [[RING_KIND_EMPTY; RING_ENTRY_SIZE]; RING_SLOTS],
+            entries: [[0; RING_ENTRY_SIZE]; RING_SLOTS],
             floor: 0,
         }
     }
@@ -233,27 +208,28 @@ impl NonConflictRing {
         u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]])
     }
 
-    fn decode(entry: &[u8; RING_ENTRY_SIZE]) -> (u8, u32, u32, u32) {
+    fn decode(entry: &[u8; RING_ENTRY_SIZE]) -> (u32, u32, u32) {
         let word = |at: usize| {
             u32::from_le_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]])
         };
-        (entry[0], word(1), word(5), word(9))
+        (word(0), word(4), word(8))
     }
 
-    /// Whether a slot is free: never used, or resolved (`s ≤ F`).
+    /// Whether a slot is free: resolved (`s ≤ F`), which a never-used slot's
+    /// sequence 0 always is.
     fn is_free(&self, entry: &[u8; RING_ENTRY_SIZE]) -> bool {
-        let (kind, _, sequence, _) = Self::decode(entry);
-        kind == RING_KIND_EMPTY || sequence <= self.floor
+        let (_, sequence, _) = Self::decode(entry);
+        sequence <= self.floor
     }
 
-    /// The live entry for `(kind, proposer, sequence)`, compared with `key`.
-    pub(crate) fn check(&self, kind: u8, proposer: u32, sequence: u32, key: u32) -> RingCheck {
+    /// The live entry for `(proposer, sequence)`, compared with `key`.
+    pub(crate) fn check(&self, proposer: u32, sequence: u32, key: u32) -> RingCheck {
         for entry in &self.entries {
             if self.is_free(entry) {
                 continue;
             }
-            let (entry_kind, p, s, stored) = Self::decode(entry);
-            if (entry_kind, p, s) == (kind, proposer, sequence) {
+            let (p, s, stored) = Self::decode(entry);
+            if (p, s) == (proposer, sequence) {
                 return if stored == key {
                     RingCheck::SameBlock
                 } else {
@@ -264,40 +240,27 @@ impl NonConflictRing {
         RingCheck::Free
     }
 
-    /// Whether a live entry is exactly `(kind, proposer, sequence, key)`: a twin
-    /// round's identity is all four fields, so two rounds of one conflict do
-    /// not conflict ([`Self::check`]'s rule is the deviation's).
-    pub(crate) fn holds(&self, kind: u8, proposer: u32, sequence: u32, key: u32) -> bool {
-        self.entries.iter().any(|entry| {
-            !self.is_free(entry) && Self::decode(entry) == (kind, proposer, sequence, key)
-        })
-    }
-
     /// Records a support. Takes a free slot first; with every slot live, a live
     /// support entry at the same sequence for another proposer (D8: a later
     /// grace round's candidate — whose evicted proposer could then only get a
     /// twin, FR70 evidence against it); else `false`: the node abstains rather
     /// than overwrite (DEC-198). The caller has checked [`Self::check`].
-    pub(crate) fn insert(&mut self, kind: u8, proposer: u32, sequence: u32, key: u32) -> bool {
+    pub(crate) fn insert(&mut self, proposer: u32, sequence: u32, key: u32) -> bool {
         let slot = (0..RING_SLOTS)
             .find(|&i| self.is_free(&self.entries[i]))
             .or_else(|| {
                 (0..RING_SLOTS).find(|&i| {
-                    let (k, p, s, _) = Self::decode(&self.entries[i]);
-                    kind == RING_KIND_SUPPORT
-                        && k == RING_KIND_SUPPORT
-                        && s == sequence
-                        && p != proposer
+                    let (p, s, _) = Self::decode(&self.entries[i]);
+                    s == sequence && p != proposer
                 })
             });
         let Some(slot) = slot else {
             return false;
         };
         let entry = &mut self.entries[slot];
-        entry[0] = kind;
-        entry[1..5].copy_from_slice(&proposer.to_le_bytes());
-        entry[5..9].copy_from_slice(&sequence.to_le_bytes());
-        entry[9..13].copy_from_slice(&key.to_le_bytes());
+        entry[..4].copy_from_slice(&proposer.to_le_bytes());
+        entry[4..8].copy_from_slice(&sequence.to_le_bytes());
+        entry[8..].copy_from_slice(&key.to_le_bytes());
         true
     }
 }
@@ -419,8 +382,7 @@ const DEDUPE_ENTRY_SIZE: usize = 12;
 /// oldest one, and a hit does not refresh it. Only an accepted message is
 /// inserted — the cache means "already relayed" — and the node's own emitted
 /// supports too, so a neighbour's echo is not relayed back. An eviction costs
-/// at most one duplicate relay, which FR26 accepts. Entries are key-agnostic:
-/// Story 6.13's twin vote uses the same form, `(s, key, voter)`.
+/// at most one duplicate relay, which FR26 accepts.
 ///
 /// **The key** (DEC-230, code review 2026-11-13) is the first four bytes of
 /// `SHA-256(salt ‖ tail)`: `tail` is the body after the sequence (supporter,
@@ -593,13 +555,6 @@ impl<const MAX_NODES: usize> ActiveSetCounter<MAX_NODES> {
             Some(count) if *count > 0 => *count -= 1,
             _ => self.invalidate(),
         }
-    }
-
-    /// `node`'s count of blocks in the counter's window (0 out of range), for a
-    /// correction to another evaluation point (Story 6.13's twin round, `A` at
-    /// `P`).
-    pub(crate) fn count_of(&self, node: u32) -> u16 {
-        self.counts.get(node as usize).copied().unwrap_or(0)
     }
 
     /// Membership in `A` at `p − 1`, from the head's counts and the
@@ -1021,21 +976,14 @@ mod tests {
     #[test]
     fn the_ring_records_and_detects_conflicts() {
         let mut ring = NonConflictRing::new();
-        assert_eq!(ring.check(RING_KIND_SUPPORT, 7, 10, KEY_A), RingCheck::Free);
-        assert!(ring.insert(RING_KIND_SUPPORT, 7, 10, KEY_A));
-        assert_eq!(
-            ring.check(RING_KIND_SUPPORT, 7, 10, KEY_A),
-            RingCheck::SameBlock
-        );
-        assert_eq!(
-            ring.check(RING_KIND_SUPPORT, 7, 10, KEY_B),
-            RingCheck::Conflict
-        );
-        // Another proposer, sequence or kind is a different record (M4: the
-        // key is what tells a conflict from a re-send).
-        assert_eq!(ring.check(RING_KIND_SUPPORT, 8, 10, KEY_B), RingCheck::Free);
-        assert_eq!(ring.check(RING_KIND_SUPPORT, 7, 11, KEY_B), RingCheck::Free);
-        assert_eq!(ring.check(1, 7, 10, KEY_B), RingCheck::Free);
+        assert_eq!(ring.check(7, 10, KEY_A), RingCheck::Free);
+        assert!(ring.insert(7, 10, KEY_A));
+        assert_eq!(ring.check(7, 10, KEY_A), RingCheck::SameBlock);
+        assert_eq!(ring.check(7, 10, KEY_B), RingCheck::Conflict);
+        // Another proposer or sequence is a different record (M4: the key is
+        // what tells a conflict from a re-send).
+        assert_eq!(ring.check(8, 10, KEY_B), RingCheck::Free);
+        assert_eq!(ring.check(7, 11, KEY_B), RingCheck::Free);
         assert_eq!(NonConflictRing::key_of(&[1, 2, 3, 4, 5]), 0x0403_0201);
     }
 
@@ -1046,46 +994,61 @@ mod tests {
     fn the_ring_reuses_resolved_then_same_sequence_slots_else_abstains() {
         let mut ring = NonConflictRing::new();
         for i in 0..16 {
-            assert!(ring.insert(RING_KIND_SUPPORT, i, 100 + i, KEY_A));
+            assert!(ring.insert(i, 100 + i, KEY_A));
         }
         // Full of live entries at distinct sequences: abstain.
-        assert!(!ring.insert(RING_KIND_SUPPORT, 99, 200, KEY_A));
+        assert!(!ring.insert(99, 200, KEY_A));
         // Same sequence as entry 3 (proposer 3 at 103), another proposer: a
         // later grace round's candidate reuses that slot, and only that one.
-        assert!(ring.insert(RING_KIND_SUPPORT, 50, 103, KEY_B));
-        assert_eq!(
-            ring.check(RING_KIND_SUPPORT, 50, 103, KEY_B),
-            RingCheck::SameBlock
-        );
-        assert_eq!(
-            ring.check(RING_KIND_SUPPORT, 3, 103, KEY_B),
-            RingCheck::Free
-        );
+        assert!(ring.insert(50, 103, KEY_B));
+        assert_eq!(ring.check(50, 103, KEY_B), RingCheck::SameBlock);
+        assert_eq!(ring.check(3, 103, KEY_B), RingCheck::Free);
         for i in (0..16).filter(|&i| i != 3) {
             assert_eq!(
-                ring.check(RING_KIND_SUPPORT, i, 100 + i, KEY_A),
+                ring.check(i, 100 + i, KEY_A),
                 RingCheck::SameBlock,
                 "entry {i} untouched"
             );
         }
         // The same proposer at the same sequence is never a reuse target.
-        assert!(!ring.insert(RING_KIND_SUPPORT, 50, 103, KEY_A));
+        assert!(!ring.insert(50, 103, KEY_A));
         // Raising F resolves entries at or below it: their slots are free, and
         // their sequences are closed (the evaluation refuses `p ≤ F`). A
         // resolved slot is taken before a same-`p` live one.
         ring.raise_floor(101);
+        assert_eq!(ring.check(0, 100, KEY_B), RingCheck::Free);
+        assert!(ring.insert(60, 103, KEY_A));
         assert_eq!(
-            ring.check(RING_KIND_SUPPORT, 0, 100, KEY_B),
-            RingCheck::Free
-        );
-        assert!(ring.insert(RING_KIND_SUPPORT, 60, 103, KEY_A));
-        assert_eq!(
-            ring.check(RING_KIND_SUPPORT, 50, 103, KEY_B),
+            ring.check(50, 103, KEY_B),
             RingCheck::SameBlock,
             "the same-p entry survives while a resolved slot is free"
         );
-        assert!(ring.insert(RING_KIND_SUPPORT, 98, 201, KEY_A));
-        assert!(!ring.insert(RING_KIND_SUPPORT, 97, 202, KEY_A));
+        assert!(ring.insert(98, 201, KEY_A));
+        assert!(!ring.insert(97, 202, KEY_A));
+    }
+
+    /// Story 8.7 AC11 (C2, M11) — the kind byte is gone: an entry is 12 B,
+    /// and a never-used slot is all zeros, free at `F = 0`. Its zeros never
+    /// read as a live support: node #0's support at `p = 1` under key 0 (the
+    /// empty slot's other fields) is free until recorded, every one of the 16
+    /// slots takes a record on a fresh ring, and each record is then found.
+    #[test]
+    fn an_empty_ring_slot_never_reads_as_a_live_support() {
+        assert_eq!(RING_ENTRY_SIZE, 12);
+        assert_eq!(core::mem::size_of::<NonConflictRing>(), RING_SLOTS * 12 + 4);
+        let mut ring = NonConflictRing::new();
+        assert_eq!(ring.check(0, 1, 0), RingCheck::Free);
+        assert!(ring.insert(0, 1, 0));
+        assert_eq!(ring.check(0, 1, 0), RingCheck::SameBlock);
+        assert_eq!(ring.check(0, 1, KEY_A), RingCheck::Conflict);
+        let mut ring = NonConflictRing::new();
+        for i in 0..RING_SLOTS as u32 {
+            assert_eq!(ring.check(i, 1, 0), RingCheck::Free, "slot {i}");
+            assert!(ring.insert(i, 1, 0), "slot {i}");
+        }
+        for i in 0..RING_SLOTS as u32 {
+            assert_eq!(ring.check(i, 1, 0), RingCheck::SameBlock, "record {i}");
+        }
     }
 
     /// AC9 / M9 — `F` is monotone: a lower value never lowers it, so a
@@ -1097,12 +1060,9 @@ mod tests {
         ring.raise_floor(40);
         ring.raise_floor(25);
         assert_eq!(ring.floor(), 40);
-        assert!(ring.insert(RING_KIND_SUPPORT, 1, 41, KEY_A));
+        assert!(ring.insert(1, 41, KEY_A));
         ring.raise_floor(30);
-        assert_eq!(
-            ring.check(RING_KIND_SUPPORT, 1, 41, KEY_B),
-            RingCheck::Conflict
-        );
+        assert_eq!(ring.check(1, 41, KEY_B), RingCheck::Conflict);
     }
 
     /// AC9 — the counter: `+1` / `−1`, invalid until built, and checked
