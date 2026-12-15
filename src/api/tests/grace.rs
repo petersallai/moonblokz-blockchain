@@ -257,24 +257,6 @@ fn a_released_candidate_is_supported_after_the_marker_passed_it() {
     assert_eq!(message.deviation_block_hash, x.view().hash());
 }
 
-/// Code review RD2 — a twin schedule whose run is no longer opened by a
-/// fact block (here an ordinary deviation, as after an FR22 switch on the
-/// same `f − 1`) restarts as at an anchor change: `now + ID 1`, then the
-/// held transaction re-arms it.
-#[test]
-fn a_twin_schedule_ends_when_the_opener_is_no_fact_block() {
-    let (g, mut l, blocks) = grace_chain(3);
-    submit_at(&mut l, &pay(10, F, 1), 10);
-    let d1 = deviation_after(&g, &blocks[5], 2, 1);
-    let _ = receive_at(&mut l, &d1, I + 10);
-    assert_eq!(head_of(&l), (6, d1.view().hash()));
-    l.grace_state = GraceState::Twin;
-    l.grace_base = 5;
-    let now = I + 20;
-    submit_at(&mut l, &pay(11, F, 2), now);
-    assert_eq!(origin(&l), (GraceState::Armed, now + I));
-}
-
 /// Code review RP5 — a re-entry into collecting disarms the schedule as a
 /// not-Ready end does, so a return to Ready in the same root does not keep
 /// the old origin.
@@ -626,7 +608,7 @@ fn an_unarmed_schedule_reads_nothing_for_support() {
 
 /// AC9 / M14 — in the run case the rewind comes only after the RAM checks:
 /// node #3, holding node #5's `d1` as the head (the run open at 6), takes
-/// `d1`'s twin, which the non-conflict ring refuses before the grace check
+/// `d1`'s FR21-lighter twin, which the non-conflict ring refuses before the grace check
 /// once #3 supported `d1`. Its intake at `k ≥ 1` reads no more than at
 /// `k = 0`, where no rewind runs at all.
 #[test]
@@ -644,7 +626,8 @@ fn the_run_cases_rewind_follows_the_ram_checks() {
         accepted_at_zero(&mut l);
         submit_at(&mut l, &pay(10, F, 1), 10);
         let d1 = deviation_after(&g, &blocks[5], 5, 1);
-        let twin = deviation_after(&g, &blocks[5], 5, 2);
+        // FR21-lighter, so it stays a side branch (no hold, DEC-503).
+        let twin = lighter_twin(&d1, 2, |salt| deviation_after(&g, &blocks[5], 5, salt));
         let (outcome, _) = l.receive_block(d1.view(), at);
         assert_eq!(head_of(&l), (6, d1.view().hash()));
         assert_eq!(

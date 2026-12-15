@@ -131,12 +131,8 @@ fn a_direct_deviation_is_endorsed() {
     );
     // A re-send for the same block is allowed (AC6).
     assert_eq!(
-        l.non_conflict.check(
-            RING_KIND_SUPPORT,
-            4,
-            6,
-            NonConflictRing::key_of(&x.view().hash())
-        ),
+        l.non_conflict
+            .check(4, 6, NonConflictRing::key_of(&x.view().hash())),
         RingCheck::SameBlock
     );
     assert_active_set_matches(&l, "after the deviation");
@@ -318,7 +314,7 @@ fn no_support_with_a_full_ring() {
     set_grace_admits(true);
     let (g, mut l, blocks) = support_chain(3);
     for i in 0..16 {
-        assert!(l.non_conflict.insert(RING_KIND_SUPPORT, 9, 7 + i, i));
+        assert!(l.non_conflict.insert(9, 7 + i, i));
     }
     assert_eq!(
         support_for(&mut l, &deviation_after(&g, &blocks[5], 4, 1)),

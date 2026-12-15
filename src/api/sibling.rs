@@ -85,22 +85,19 @@ impl<
     /// The sibling's preconditions: Ready; a run open at `p` whose opener
     /// `d1` is the head (the run is `d1` alone, so the head's balances are
     /// `p − 1`'s after `d1`'s payload — FR36's exact pre-credit state); `d1`
-    /// another proposer's deviation, not a round-opening fact block (DEC-490's
-    /// retries; a penalty-only one has none, DEC-501; a failed read counts as
-    /// a round); the local node signs with its registered key, holds no own
-    /// child of `p − 1` (DEC-451) and, by the order at `p − 1`, is below the
-    /// top (DEC-496) within `k(now)`. `(d1, p − 1, consumed_votes)`. RAM
-    /// first, then one header read, then one rewind.
+    /// another proposer's deviation, a twin fact block in deviation form
+    /// included (DEC-501 (b), DEC-505); the local node signs with its
+    /// registered key, holds no own child of `p − 1` (DEC-451) and, by the
+    /// order at `p − 1`, is below the top (DEC-496) within `k(now)`. `(d1,
+    /// p − 1, consumed_votes)`. RAM first, then one header read, then one
+    /// rewind.
     fn sibling_due(&mut self, now: u64) -> Option<(u32, u32, u32)> {
         let (p, head) = (self.active_open_run, self.active_chain_head_idx);
         if !self.is_ready() || p == NO_OPEN_RUN {
             return None;
         }
         let d1 = self.blocks.get(head)?;
-        if d1.sequence() != p
-            || (d1.payload_type() == PAYLOAD_TYPE_TWIN_FACT
-                && self.opens_round_at(head) != Ok(false))
-        {
+        if d1.sequence() != p {
             return None;
         }
         let anchor = d1.parent_ref();
@@ -188,7 +185,7 @@ impl<
                 }
                 builder.set_max_node_id(balances.max_node_id()).ok()?;
             }
-            // DEC-501: a penalty-only fact block, byte-equal (its proof and
+            // DEC-501 (b), DEC-505: a fact block, byte-equal (its proof and
             // `c`'s snapshot rest on the shared parent).
             PAYLOAD_TYPE_TWIN_FACT => {
                 builder

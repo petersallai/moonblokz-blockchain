@@ -613,7 +613,7 @@ fn an_unreadable_held_rank_refuses_the_release() {
 /// held; the top's `q2` (with its child `q3`, so not held, RD1) failed its
 /// continuation step on a read and stayed Stored. Once `x` is released,
 /// `q2`'s branch is a pending side head, which the release's pass connects
-/// and FR22 switches to (heavier, another creator: no FR70 hold). Nothing is
+/// and FR22 switches to (heavier). Nothing is
 /// relayed and nothing is created in that call — creation would read the
 /// old head's acceptance and obligation (due at once from `T0`) — though
 /// node #1 (credited by `q2` and `q3`) tops `q3`'s order with a transfer

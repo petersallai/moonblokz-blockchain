@@ -2,14 +2,11 @@
 
 use super::*;
 
-/// Whether `block` opens a run (Story 6.7 D4; Story 6.13 T2, DEC-276): a
-/// deviation-form block (`creator ≠ first_voted_node`), or a round-opening twin
-/// fact block (`payload_type == 5` naming a subgroup, `m ≥ 1`). Tier 3 binds
-/// `m ≥ 1` to the position `q ≤ s + H − 1`.
+/// Whether `block` opens a run (Story 6.7 D4): a deviation-form block
+/// (`creator ≠ first_voted_node`), a twin fact block in deviation form
+/// included (DEC-501 (a)); a fact block opens no run of its own (DEC-503).
 pub(super) fn opens_run(block: &BlockView<'_>) -> bool {
     block.creator() != block.first_voted_node()
-        || (block.payload_type() == PAYLOAD_TYPE_TWIN_FACT
-            && TwinFactView::from_payload(block.payload()).is_some_and(|proof| proof.m() > 0))
 }
 
 /// Story 6.7 D4: the open run after `block` is applied on top of a head whose
@@ -49,8 +46,7 @@ pub(super) fn run_before(run: u32, block: &BlockView<'_>) -> u32 {
 /// with checked arithmetic; and `k`, the number of nodes ranked above the
 /// proposer (`u` included). `Ok(None)` on an overflow or, for a deviation,
 /// `k = 0` (the chain's data: evidence); `Err` on an engine refusal (local).
-/// The caller checks that `u` heads the order. A twin run's opener may be the
-/// top itself (`top_allowed`, Story 6.13 AC4): its `k` is 0.
+/// The caller checks that `u` heads the order.
 pub(super) fn deviation_sum<const MAX_NODES: usize>(
     engine: &VoteEngine<MAX_NODES>,
     last_node: u32,
@@ -58,7 +54,6 @@ pub(super) fn deviation_sum<const MAX_NODES: usize>(
     vote_scale: u64,
     r_eff: u64,
     cv_d: u32,
-    top_allowed: bool,
 ) -> Result<Option<(u64, u32)>, ()> {
     let mut sum = Some(0u64);
     let mut k = 0u32;
@@ -74,7 +69,7 @@ pub(super) fn deviation_sum<const MAX_NODES: usize>(
         k += u32::from(above);
     }
     Ok(sum
-        .filter(|_| k != 0 || top_allowed)
+        .filter(|_| k != 0)
         .and_then(|sum| sum.checked_mul(r_eff))
         .and_then(|sum| sum.checked_sub(u64::from(cv_d)))
         .map(|value| (value, k)))
@@ -144,7 +139,8 @@ pub(super) fn run_rules(
     slot_rule(block, h)
 }
 
-/// Story 6.7 AC4 rule 5 (D8, DEC-265, DEC-502): a block at
+/// Story 6.7 AC4 rule 5 (D8, DEC-265, DEC-502; DEC-506: the spacing lets a
+/// fact block delayed by one full run land within `s + H`): a block at
 /// `s ≡ K − 1 (mod K)`, `K` the slot spacing of [`is_clean_slot`], is
 /// clean — an approval evidence block, or a transaction block with no
 /// registration and no UTXO output (a balance output leaves no obligation) —
@@ -171,9 +167,13 @@ pub(super) fn slot_rule(block: &BlockView<'_>, h: Option<u32>) -> Result<(), Val
     }
 }
 
-/// DEC-265, DEC-502: whether a block at `sequence` must be clean under the
-/// horizon `h` — `sequence ≡ K − 1 (mod K)`, `K = clean_slot_spacing(h)`
-/// (`⌊H/2⌋` from `H = 6`, else `H`). No locked `H`, no slot.
+/// DEC-265, DEC-502, DEC-506: whether a block at `sequence` must be clean
+/// under the horizon `h` — `sequence ≡ K − 1 (mod K)`, `K =
+/// clean_slot_spacing(h)` (`⌊H/2⌋` from `H = 6`, else `H`). From `H = 6` a
+/// twin fact block held back by one full deviation run still lands by
+/// `s + K + 2 ≤ s + H`, inside the FR58 horizon; below it (`K = H`) a carrier
+/// delayed by a full run can miss the horizon (DEC-506's residual). No locked
+/// `H`, no slot.
 pub(super) fn is_clean_slot(sequence: u32, h: Option<u32>) -> bool {
     h.map(clean_slot_spacing)
         .filter(|&k| k > 1)
@@ -313,39 +313,24 @@ impl<
             return Err(ProcessingError::StorageRead);
         };
 
-        // 1–2. The subgroup at `p − 1` and the signers in rank order. A twin
-        // run's subgroup is the one its opener carries (Story 6.13 AC4, D11),
-        // checked when the opener was applied. A penalty-only fact block
-        // (`m = 0`) in deviation form opens an ordinary deviation run, so its
-        // evidence takes the deviation's subgroup (code review P1).
+        // 1–2. The subgroup at `p − 1` and the signers in rank order. A fact
+        // block in deviation form opens an ordinary deviation run, so its
+        // evidence takes the deviation's subgroup (code review P1, DEC-501).
         let mut members = [0u32; MAX_SUBGROUP];
-        let carried = if d.payload_type() == PAYLOAD_TYPE_TWIN_FACT {
-            match self.fact_members(d_idx, &mut members) {
-                Some(m) => m,
-                None => return Err(ProcessingError::StorageRead),
-            }
-        } else {
-            0
-        };
-        let twin = carried > 0;
-        let m = if twin {
-            carried
-        } else {
-            match self.evidence_members(
-                tip,
-                p,
-                d_parent,
-                creator_d,
-                u,
-                projection,
-                w,
-                required_support,
-                &mut members,
-            ) {
-                Err(()) => return Err(ProcessingError::StorageRead),
-                Ok(None) => return Err(invalid(ValidationReason::EvidenceSubgroup)),
-                Ok(Some(m)) => m,
-            }
+        let m = match self.evidence_members(
+            tip,
+            p,
+            d_parent,
+            creator_d,
+            u,
+            projection,
+            w,
+            required_support,
+            &mut members,
+        ) {
+            Err(()) => return Err(ProcessingError::StorageRead),
+            Ok(None) => return Err(invalid(ValidationReason::EvidenceSubgroup)),
+            Ok(Some(m)) => m,
         };
         let r_eff = required_signers(m);
         let n = evidence.signer_count() as usize;
@@ -386,7 +371,7 @@ impl<
         // watermark names no node, and the value of a node whose vote the pass
         // knows at the tip, where the engine stands, must match.
         if !votes_known {
-            if late_count > late_room || (!twin && late_count == 0) {
+            if late_count > late_room || late_count == 0 {
                 return Err(invalid(ValidationReason::EvidenceLateList));
             }
             for i in 0..late_count {
@@ -395,7 +380,7 @@ impl<
                 };
                 if id > last_node
                     || id == creator_d
-                    || (i == 0 && !twin && id != u)
+                    || (i == 0 && id != u)
                     || (0..i).any(|k| evidence.late_entry(k).is_some_and(|(seen, _)| seen == id))
                 {
                     return Err(invalid(ValidationReason::EvidenceLateList));
@@ -454,7 +439,6 @@ impl<
                     vote_scale,
                     r_eff as u64,
                     cv_d,
-                    twin,
                 ) {
                     Ok(Some(value)) => value,
                     Ok(None) => {
@@ -672,9 +656,7 @@ impl<
             if creator.is_some_and(|run_creator| run_creator != c) {
                 return Ok(None);
             }
-            if c != first_voted
-                || (entry.payload_type() == PAYLOAD_TYPE_TWIN_FACT && self.opens_round_at(cur)?)
-            {
+            if c != first_voted {
                 return Ok(Some((sequence, c)));
             }
             if consumed != 0 {

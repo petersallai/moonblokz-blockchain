@@ -460,9 +460,9 @@ pub(super) fn alt_config_builder() -> ChainConfigPayloadBuilder {
 /// A deliberately small — but entirely legal — `block_size_limit`, used to
 /// build a tentative configuration that disagrees with a candidate's own.
 /// Accepted by configuration §6 check 20 at `required_support = 1`: it holds
-/// a round-opening twin fact block naming one member (DEC-482), the larger
-/// of the check's two terms at that threshold; far below the build's block
-/// capacity, so a realistic block can exceed it.
+/// a twin fact block (DEC-507), the larger of the check's two terms at that
+/// threshold; far below the build's block capacity, so a realistic block can
+/// exceed it.
 ///
 /// At least five bytes above the largest of the test configuration block
 /// (its 32-byte content: the four-byte `W`, `H`, block-size and node-cap
@@ -471,7 +471,7 @@ pub(super) fn alt_config_builder() -> ChainConfigPayloadBuilder {
 /// so all fit; below the six-entry balance block and the six-output
 /// transaction block the fixtures exceed it with ([`big_balance_entries`],
 /// [`BIG_TX_OUTPUTS`]). Derived from the scheme's sizes (Story 6.17, Story
-/// 8.6): 289 / 257 / 353 B under `schnorr` / `bls-min-sig` / `bls-min-pk`,
+/// 8.7): 280 / 248 / 344 B under `schnorr` / `bls-min-sig` / `bls-min-pk`,
 /// against 377 / 745 / 505 B for the smaller of the two large fixtures.
 pub(super) const SMALL_BLOCK_SIZE_LIMIT: u32 = {
     let config_block = HEADER_SIZE + 32 + SIGNATURE_SIZE;
@@ -484,15 +484,16 @@ pub(super) const SMALL_BLOCK_SIZE_LIMIT: u32 = {
     if transfer_block > largest {
         largest = transfer_block;
     }
-    let fact_room = HEADER_SIZE + moonblokz_chain_types::twin_fact_size(1);
-    // Story 8.6 (code review P13): the configuration's check 20 takes the
-    // larger of the evidence and the fact term; at `r = 1` the fact term
-    // must be the larger, or the limit below would not admit the evidence.
+    let fact_room = HEADER_SIZE + moonblokz_chain_types::TWIN_FACT_SIZE;
+    // Story 8.6 (code review P13), Story 8.7 (DEC-507): the configuration's
+    // check 20 takes the larger of the evidence and the fact term; at `r = 1`
+    // the fact term must be the larger, or the limit below would not admit
+    // the evidence.
     assert!(
         moonblokz_chain_types::approval_fixed_size(1, 1)
             + moonblokz_chain_types::APPROVAL_LATE_ENTRY_SIZE
-            <= moonblokz_chain_types::twin_fact_size(1),
-        "the r = 1 fact block outgrows the r = 1 evidence"
+            <= moonblokz_chain_types::TWIN_FACT_SIZE,
+        "the fact block is smaller than the r = 1 evidence"
     );
     if fact_room > largest + 5 {
         fact_room as u32
@@ -500,6 +501,13 @@ pub(super) const SMALL_BLOCK_SIZE_LIMIT: u32 = {
         (largest + 5) as u32
     }
 };
+// The figures above: the fact term binds under every scheme.
+#[cfg(feature = "schnorr")]
+const _: () = assert!(SMALL_BLOCK_SIZE_LIMIT == 280);
+#[cfg(feature = "bls-min-sig")]
+const _: () = assert!(SMALL_BLOCK_SIZE_LIMIT == 248);
+#[cfg(feature = "bls-min-pk")]
+const _: () = assert!(SMALL_BLOCK_SIZE_LIMIT == 344);
 
 /// The entries of the balance block that exceeds [`SMALL_BLOCK_SIZE_LIMIT`].
 pub(super) fn big_balance_entries() -> [(u32, u64, u32, u8); 6] {
@@ -1798,6 +1806,36 @@ pub(super) fn alt(
         vote_snapshot(1000 * received.min(1)),
         key,
     )
+}
+
+/// The FR21 rank of `block` as a branch tip beside a sibling on the same
+/// parent: the branch value, then the larger tip size, then the lower tip
+/// hash (PRD FR21). The two branches share every block below, so their tips
+/// decide. Story 8.7 (DEC-503): no hold, FR21 decides between twins.
+pub(super) fn tip_rank(block: &Block) -> crate::branch_value::Rank {
+    crate::branch_value::Rank {
+        value: crate::branch_value::block_value::<16>(&block.view()),
+        len: block.serialized_bytes().len() as u32,
+        hash: block.view().hash(),
+    }
+}
+
+/// The accumulated vote of every node of `bc`.
+pub(super) fn votes_of<S: StorageTrait>(bc: &Chain16<S>) -> std::vec::Vec<u32> {
+    (0..16)
+        .map(|n| bc.vote_engine.accumulated_vote_of(n))
+        .collect()
+}
+
+/// `make(salt)` for the first `salt` from `from` that FR21 ranks below
+/// `active`, a sibling on the same parent: a lighter twin, which stays a side
+/// branch (Story 8.7 F6). Found with FR21's own order, so per scheme (the
+/// hash decides between equal values and sizes).
+pub(super) fn lighter_twin(active: &Block, from: u64, make: impl Fn(u64) -> Block) -> Block {
+    (from..from + 64)
+        .map(make)
+        .find(|twin| !tip_rank(twin).outranks(&tip_rank(active)))
+        .expect("a lighter twin within 64 salts")
 }
 
 /// `block` as `creator`'s (signed with `key`), worth its real FR21 value on

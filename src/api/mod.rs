@@ -42,9 +42,9 @@ use moonblokz_vote::{VoteEngine, VoteEngineError};
 
 use crate::approval::{
     ActiveSetCounter, ApprovalAccumulator, ApprovalStep, DEDUPE_SALT_LABEL, MAX_SUBGROUP,
-    NonConflictRing, RING_KIND_SUPPORT, RingCheck, SUPPORT_MESSAGE_SIZE, SupportDedupe,
-    SupportMessage, SupportView, in_subgroup, node_value, required_signers, subgroup_seed,
-    subgroup_size, support_body_tail, support_message_bytes,
+    NonConflictRing, RingCheck, SUPPORT_MESSAGE_SIZE, SupportDedupe, SupportMessage, SupportView,
+    in_subgroup, node_value, required_signers, subgroup_seed, subgroup_size, support_body_tail,
+    support_message_bytes,
 };
 use crate::available_utxo::{carries_output_above, unspent_sum, utxo_output_at};
 use crate::blocks::{BlockEntry, BlockTable, NONE_REF};
@@ -364,7 +364,8 @@ pub(crate) enum ValidationReason {
     /// FR27 (AC4 rule 4, D1): a run's non-evidence block above `p + H − 1`, or
     /// its evidence block above `p + H`.
     RunBound,
-    /// FR48 clean slot (AC4 rule 5, D8, DEC-502): a block at
+    /// FR48 clean slot (AC4 rule 5, D8, DEC-502; DEC-506: the spacing lets a
+    /// fact block delayed by one full run land within `s + H`): a block at
     /// `s ≡ K − 1 (mod K)`, `K = clean_slot_spacing(H)`, that is not clean.
     SlotNotClean,
     /// I-10 / FR44 (Story 8.2, DEC-404, DEC-437): a normal-form block
@@ -389,12 +390,6 @@ pub(crate) enum ValidationReason {
     /// FR71 I-43 rule 4: the proof's sequence is below the window tail, or a
     /// fact block for the same creator and sequence is already in the window.
     TwinFactWindow,
-    /// FR71 I-43 rule 5 (DEC-277): a round-opening block above `s + H − 1`, or
-    /// a penalty-only one at or below it.
-    TwinFactKind,
-    /// FR71 I-43 rule 6 (DEC-277, DEC-278): the carried subgroup is not the
-    /// twin round's.
-    TwinFactSubgroup,
     /// FR72 I-43 rule 7 (DEC-279): the snapshot is not the equivocator's vote
     /// after the block's interest step.
     TwinFactSnapshot,
@@ -744,8 +739,8 @@ pub struct Blockchain<
     // (Story 8.4 measures pacing and 8.5 the grace schedule from it). 8 B.
     t_accept: u64,
     // FR47 / DEC-488..491 (Story 8.5): the grace origin of the awaited
-    // position — `t_exp` while armed, `t_f` in a twin run, the restart's
-    // `now + ID 1` while unarmed (8 B) — its state (1 B) and the rank marker
+    // position — `t_exp` while armed, the restart's `now + ID 1` while
+    // unarmed (8 B) — its state (1 B) and the rank marker
     // `g`: every rank up to it has had its held candidates evaluated (4 B).
     // RAM only: a restart starts unarmed, as `t_accept` restarts.
     grace_base: u64,

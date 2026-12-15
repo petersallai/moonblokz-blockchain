@@ -1,6 +1,7 @@
-//! Story 6.12 — FR70 twin blocks: the twin check and the FR22 hold
-//! (DEC-273). A twin is a sibling with the same creator; the hold keeps the
-//! node on the twin it adopted first and lets an honest fork through.
+//! Stories 6.12, 8.7 — FR70 twin blocks: the twin check (DEC-273) and FR21
+//! deciding between twins (DEC-503). A twin is a sibling with the same
+//! creator; there is no hold: FR22 compares a twin like any candidate, and
+//! the producer's fact block carries the FR72 penalty (Story 8.6, 8.7).
 
 use super::fixtures::*;
 use super::*;
@@ -8,16 +9,14 @@ use crate::api::switch::Twin;
 
 /// The switch toward `block` ran and its replay refused it: a forged-value
 /// winner (a free header) is deleted with its descendants by the I-09 check,
-/// so it is gone while the active head stayed. A held candidate is never
-/// attempted and stays.
+/// so it is gone while the active head stayed.
 fn attempted<S: StorageTrait>(bc: &Chain16<S>, block: &Block) -> bool {
     status_of(bc, block).is_none()
 }
 
 /// On [`two_creator_chain`]: node #1's sibling of `a3` (node #1's), worth
 /// the same 1100 but larger (three votes for node #0, one credit under
-/// DEC-176) — FR21 ranks it
-/// above `a3`, so only the hold keeps `a3`.
+/// DEC-176) — FR21 ranks it above `a3`.
 fn twin_of_a3(a2: &Block, salt: u64) -> Block {
     alt(3, a2.view().hash(), 1, 1, 3, salt, false)
 }
@@ -30,53 +29,38 @@ fn node_zero_on_a2(a2: &Block, salt: u64) -> Block {
     zero_deviation(&alt(3, a2.view().hash(), 0, 0, 1, salt, false))
 }
 
-/// AC3 — a twin of the active block that outranks it is held: no switch,
-/// the twin branch stays stored and valued, and extending it changes
-/// nothing; the active chain keeps extending.
+/// AC1 (DEC-503; M1) — a twin of the active block that outranks it is
+/// switched to like any candidate: FR21 decides, `a3` stays a side branch,
+/// and the twin branch keeps extending.
 #[test]
-fn a_twin_of_the_active_block_is_held() {
+fn fr21_switches_to_the_heavier_twin() {
     let (mut bc, _, a2, a3) = two_creator_chain();
     let x = twin_of_a3(&a2, 40);
+    assert!(tip_rank(&x).outranks(&tip_rank(&a3)), "precondition");
     assert_eq!(receive(&mut bc, &x), ReceiveBlockOutcome::AcceptedSilently);
-    let xi = slot(&bc, &x);
-    assert_eq!(
-        bc.switch_target([Some(xi), None]),
-        Some(xi),
-        "FR21 ranks the twin above the active branch"
-    );
-    assert_eq!(head_of(&bc), (3, a3.view().hash()), "held");
-    assert_eq!(status_of(&bc, &x), Some(BlockStatus::Connected));
-    assert_eq!(bc.chain_heads.branch_value_of(xi), Some(1100));
+    assert_eq!(head_of(&bc), (3, x.view().hash()), "switched");
+    assert_eq!(status_of(&bc, &a3), Some(BlockStatus::Connected));
 
-    // Extending the twin branch changes nothing: its first divergent block
-    // is still the twin.
     let x4 = alt(4, x.view().hash(), 0, 3, 0, 21, false);
     assert_eq!(receive(&mut bc, &x4), ReceiveBlockOutcome::AcceptedSilently);
-    let x4i = slot(&bc, &x4);
-    assert_eq!(
-        bc.switch_target([Some(x4i), None]),
-        Some(x4i),
-        "it outranks"
-    );
-    assert_eq!(head_of(&bc), (3, a3.view().hash()), "still held");
-    assert_eq!(status_of(&bc, &x4), Some(BlockStatus::Connected));
+    assert_eq!(head_of(&bc), (4, x4.view().hash()));
+}
 
-    // The chain keeps extending (DEC-163: nothing is frozen).
-    let a4 = alt(4, a3.view().hash(), 0, 0, 1, 9, false);
-    assert_eq!(receive(&mut bc, &a4), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(head_of(&bc), (4, a4.view().hash()));
-
-    // Beside a deeper active block: with the head at #4, the twin `a3` lies
-    // below it; the twin branch extended again outranks, and is held.
-    let x5 = alt(5, x4.view().hash(), 1, 1, 0, 22, false);
-    assert_eq!(receive(&mut bc, &x5), ReceiveBlockOutcome::AcceptedSilently);
-    let x5i = slot(&bc, &x5);
+/// AC1 (DEC-503) — a twin FR21 ranks below the active block stays a side
+/// branch, stored and valued; the producer's fact block is due against it
+/// (`twin_producer.rs`).
+#[test]
+fn a_lighter_twin_stays_a_side_branch() {
+    let (mut bc, _, a2, a3) = two_creator_chain();
+    let y = super::fact::twin_y(&a2);
+    assert!(!tip_rank(&y).outranks(&tip_rank(&a3)), "precondition");
+    assert_eq!(receive(&mut bc, &y), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&bc), (3, a3.view().hash()));
+    assert_eq!(status_of(&bc, &y), Some(BlockStatus::Connected));
     assert_eq!(
-        bc.switch_target([Some(x5i), None]),
-        Some(x5i),
-        "it outranks"
+        bc.chain_heads.branch_value_of(slot(&bc, &y)),
+        Some(bc.active_branch_value)
     );
-    assert_eq!(head_of(&bc), (4, a4.view().hash()), "held at depth");
 }
 
 /// AC3 positive control — an honest fork, a different creator at the
@@ -97,16 +81,15 @@ fn an_honest_fork_switches() {
     assert_eq!(status_of(&bc, &d3), Some(BlockStatus::Connected));
 }
 
-/// AC3 / D3 — a held candidate drops out and the next-ranked one is
-/// compared. The node is Ready on `d3` (node #0's deviation on `a2`, worth
-/// 0); node #0's forged twin `x` (5000) and node #1's `a3` (1100) are
-/// admitted and connected without a comparison (`tier1_admit` judges and
-/// values a side block but compares nothing), so one comparison meets both.
-/// A comparison of `x` alone holds it, with its signature verified and
-/// marked; one comparison of both then skips `x` and switches to `a3`. Before DEC-464 this state was a collecting node's
-/// Ready entry; FR2 now picks the tree's best candidate itself.
+/// AC1 (DEC-503) — a forged-value twin is attempted and deleted on the
+/// replay. The node is Ready on `d3` (node #0's deviation on `a2`, worth 0);
+/// node #0's twin `x` claiming 5000 and node #1's `a3` (1100) are admitted
+/// and connected without a comparison (`tier1_admit` judges and values a
+/// side block but compares nothing). FR21 ranks `x` first, so the switch
+/// toward it runs, and its replay's I-09 check refuses the forged value and
+/// deletes it; the head stays. The next comparison switches to `a3`.
 #[test]
-fn a_held_twin_yields_to_the_next_ranked_candidate() {
+fn a_forged_value_twin_is_attempted_and_deleted_on_the_replay() {
     let (_, b0, b1) = ready_genesis(16);
     let a2 = alt(2, b1.view().hash(), 0, 0, 1, 7, true);
     let a3 = alt(3, a2.view().hash(), 1, 1, 0, 8, false);
@@ -126,22 +109,16 @@ fn a_held_twin_yields_to_the_next_ranked_candidate() {
     for blk in [&x, &a3] {
         assert_eq!(status_of(&bc, blk), Some(BlockStatus::Connected));
     }
-    bc.compare_and_switch([Some(xi), None]);
-    assert_eq!(head_of(&bc), (3, d3.view().hash()), "x held");
-    assert_eq!(status_of(&bc, &x), Some(BlockStatus::Connected));
-    assert_eq!(
-        verified(&bc, &x),
-        Some(true),
-        "its signature verified and marked"
-    );
     assert_eq!(
         bc.switch_target([Some(xi), Some(a3i)]),
         Some(xi),
         "FR21 ranks the twin first"
     );
     bc.compare_and_switch([Some(xi), Some(a3i)]);
+    assert!(attempted(&bc, &x), "attempted and deleted on the replay");
+    assert_eq!(head_of(&bc), (3, d3.view().hash()), "the head stayed");
+    bc.compare_and_switch([Some(a3i), None]);
     assert_eq!(head_of(&bc), (3, a3.view().hash()), "the next-ranked won");
-    assert!(!attempted(&bc, &x), "the held twin was never attempted");
 }
 
 /// FR70: blocks of one creator at one sequence on different parents are no
@@ -153,9 +130,9 @@ fn a_held_twin_yields_to_the_next_ranked_candidate() {
 /// The comparison this guarded (a forged same-creator winner past the first
 /// divergent pair) needs a block past the run's bound `p + H` (#11), beyond
 /// this harness's storage; the run's valid replay at the same place is
-/// admitted beside `a4` and not held.
+/// admitted beside `a4`.
 #[test]
-fn same_creator_blocks_on_different_parents_are_not_held() {
+fn same_creator_blocks_on_different_parents_are_no_twins() {
     let (mut bc, _, a2, a3) = two_creator_chain();
     let a4 = alt(4, a3.view().hash(), 0, 0, 1, 9, false);
     assert_eq!(receive(&mut bc, &a4), ReceiveBlockOutcome::AcceptedSilently);
@@ -228,14 +205,24 @@ fn the_twin_check_verifies_once_and_only_a_same_creator_sibling() {
     assert_eq!(count() - before, 1);
 }
 
-/// AC2 — a read that fails is no evidence: the twin is held and nothing is
-/// deleted. `a3` is read once to value the fork, then the twin check's read
-/// fails; the switch is never attempted: the admission reads 4 blocks in
-/// all, where an attempted switch would add the pre-pass's read of `x`
-/// before its undo fails on `a3` (the end-of-root twin scans add their two
-/// creator reads each, Story 8.6, DEC-500).
+/// AC1 — a read that fails is no evidence: nothing is deleted. FR21 ranks
+/// the twin `x` above `a3`, so the switch is attempted (no hold, DEC-503);
+/// `a3`'s first read succeeds and every later one fails, so the switch
+/// leaves the head and both twins as they were. The nine reads of the
+/// receive, in order:
+/// - `x`'s Tier 2 (`tier2_check` → `deviation_run_at` from `x`'s parent):
+///   `a2`'s header, then `b1`'s, where the walk ends (no open run);
+/// - `connect_judged_side_block` → `walk_side_branch`: `a3`, to value the
+///   fork (attempt 1, the one success);
+/// - FR22's switch toward `x`: `switch_signature_prepass` reads `x`, then
+///   `undo_active_head` → `undo_committed_block` reads `a3` (attempt 2,
+///   fails), and the switch stops;
+/// - `settle_call`: `due_twin_fact` reads the twin `x`'s header, then
+///   `a3`'s (fails, so no conflict), once through `settle_grace` →
+///   `fact_due_direct` (attempt 3) and once through `next_call` →
+///   `creation_instant` (attempt 4).
 #[test]
-fn a_failed_read_holds_and_deletes_nothing() {
+fn a_failed_read_deletes_nothing() {
     let (mut bc, _, a2, a3) = failing_two_creator_chain();
     bc.storage.failing_slot = slot(&bc, &a3);
     bc.storage.reads_left.set(1);
@@ -249,20 +236,17 @@ fn a_failed_read_holds_and_deletes_nothing() {
     assert_eq!(
         bc.storage.attempts.get(),
         4,
-        "valued, then the twin check failed, then the end-of-root twin scans' \
-         creator reads failed: the origin's arming (DEC-500) and the creation \
-         term (Story 8.6, DEC-478: no term on a failed read)"
+        "a3: the fork walk, the undo, two due_twin_fact scans"
     );
     assert_eq!(
         bc.storage.reads.get() - reads,
-        8,
-        "4 by the admission and 2 by each end-of-root twin scan (Story 8.6, \
-         DEC-478: both creators; the origin's arming, DEC-500, and the \
-         creation term); no pre-pass, no undo: the switch was never attempted"
+        9,
+        "a2 + b1 (Tier 2), a3 (walk), x + a3 (switch), 2 × (x + a3) (scans)"
     );
 }
 
-/// AC2 — either read failing makes the check `Unknown` (held by the caller).
+/// AC2 — either read failing makes the check `Unknown`: no evidence either
+/// way, so the producer builds nothing (DEC-452).
 #[test]
 fn the_twin_check_is_unknown_when_a_read_fails() {
     let (mut bc, _, a2, a3) = failing_two_creator_chain();
@@ -278,66 +262,15 @@ fn the_twin_check_is_unknown_when_a_read_fails() {
     }
 }
 
-/// AC3 / D3 — bound first: a candidate whose divergence lies outside the
-/// FR58 switch bound is not checked, so it costs no read (`switch_toward`
-/// refuses it). On `W = 6`, `H = 3` the head moves to #5 (the window full,
-/// as in [`full_w6_genesis`]); `x`, node #0's block on #1 beside the active
-/// #2, is planted afterwards (`#1 + H < 5`; intake would discard it,
-/// reclamation would release it).
+/// AC1 / 6.12 P1 (code review) — a forged sibling stored unverified: node
+/// #1's header on `a2`, signed with another key. Node #1 was registered
+/// inside the window, so its key is not branch-independent and intake stores
+/// the side block without verifying it (DEC-157). It outranks `a3`, so the
+/// switch toward it is attempted; its replay verifies the signature once,
+/// finds it invalid under the shared-prefix key, and deletes it as exact
+/// evidence (FR16). The head stays.
 #[test]
-fn a_candidate_outside_the_switch_bound_costs_no_read() {
-    let (mut bc, b1) = failing_genesis(6);
-    let mut prev = b1.view().hash();
-    for seq in 2..=5 {
-        let next = transfer(seq, prev, 0, 5 + u64::from(seq));
-        assert_eq!(
-            receive(&mut bc, &next),
-            ReceiveBlockOutcome::AcceptedSilently
-        );
-        prev = next.view().hash();
-    }
-    assert_eq!(head_of(&bc).0, 5);
-    let x = transfer(2, b1.view().hash(), 0, 99);
-    let b1i = slot(&bc, &b1);
-    plant_child(&mut bc, &x, b1i, false, true);
-    let xi = slot(&bc, &x);
-    let reads = bc.storage.reads.get();
-    assert!(!bc.twin_held(xi));
-    assert_eq!(bc.storage.reads.get() - reads, 0, "nothing read");
-}
-
-/// AC2 (code review P2) — a local index fault is no evidence: when the walk
-/// to the active branch's first divergent block meets a missing entry (here
-/// `a4`, between the head `a5` and `a3`, removed from the table), the
-/// candidate is held, not passed on to the switch.
-#[test]
-fn an_index_fault_holds() {
-    let (mut bc, _, a2, a3) = two_creator_chain();
-    let a4 = alt(4, a3.view().hash(), 0, 0, 1, 9, false);
-    let a5 = alt(5, a4.view().hash(), 1, 1, 0, 10, false);
-    for blk in [&a4, &a5] {
-        assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
-    }
-    assert_eq!(head_of(&bc), (5, a5.view().hash()));
-    let x = twin_of_a3(&a2, 40);
-    let a2i = slot(&bc, &a2);
-    plant_child(&mut bc, &x, a2i, false, true);
-    let (xi, a4i) = (slot(&bc, &x), slot(&bc, &a4));
-    bc.blocks.delete(a4i);
-    assert!(bc.twin_held(xi));
-}
-
-/// AC2 / P1 (code review) — a forged twin stored unverified: node #1's
-/// header on `a2`, signed with another key. Node #1 was registered inside
-/// the window, so its key is not branch-independent and intake stores the
-/// side block without verifying it (DEC-157). It outranks `a3`, so the
-/// comparison's twin check verifies it once, finds it invalid under the
-/// shared-prefix key, and deletes it as exact evidence (FR16). No switch,
-/// no walk, no second verification. Before DEC-464 this was a collecting
-/// node's Ready entry; FR2 now picks such a forgery itself, and the FR3
-/// pass refuses it.
-#[test]
-fn a_forged_sibling_is_deleted_by_the_twin_check() {
+fn a_forged_sibling_is_deleted_on_the_switch() {
     let (mut bc, _, a2, a3) = two_creator_chain();
     let forged = headed(3, a2.view().hash(), 1, 0x42, 5000, 1, 0, |b| {
         votes_for(3, 1, 1, 5000)(b)
@@ -350,10 +283,9 @@ fn a_forged_sibling_is_deleted_by_the_twin_check() {
     assert_eq!(count() - before, 1, "the forgery verified once");
 }
 
-/// AC3, DEC-464 — which twin a restart resumes on is FR2's choice, not the
-/// first-adopted one (the operating model's "until a restart", §7.9). The
-/// twins are worth the same and FR2 ranks one tree by the FR21 order, so
-/// the larger twin `x` wins over `a3`, which stays as its sibling.
+/// AC1, DEC-464 — a restart resumes on the twin FR21 chose before it: FR2
+/// ranks the tree by FR21's order, so the larger twin `x` stays the head
+/// and the other twin `a3` stays Connected.
 #[test]
 fn a_restart_resumes_on_the_fr21_best_twin() {
     let (mut bc, _, a2, a3) = two_creator_chain();
@@ -361,8 +293,8 @@ fn a_restart_resumes_on_the_fr21_best_twin() {
     assert_eq!(receive(&mut bc, &x), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(
         head_of(&bc),
-        (3, a3.view().hash()),
-        "held before the restart"
+        (3, x.view().hash()),
+        "FR21 before the restart"
     );
     let mut restarted = restart(bc);
     let (outcome, _) = restarted.initialize_from_storage(0);
@@ -371,10 +303,11 @@ fn a_restart_resumes_on_the_fr21_best_twin() {
     assert_eq!(status_of(&restarted, &a3), Some(BlockStatus::Connected));
 }
 
-/// AR16 (FR63): one stream — a twin, an extension of the active head, and
-/// an honest fork whose second block shares creator and sequence with the
-/// active head on another parent — gives the same outcomes, head, value and
-/// entries on two fresh modules.
+/// AR16 (FR63): one stream — a heavier twin (FR21 switches to it, DEC-503),
+/// an extension of the old head (as heavy, but a smaller tip: a side
+/// branch), and an honest fork whose second block shares creator and
+/// sequence with the extension on another parent — gives the same outcomes,
+/// head, value and entries on two fresh modules.
 #[test]
 fn twin_handling_is_replay_deterministic() {
     let (_, _, a2, a3) = two_creator_chain();
@@ -395,16 +328,16 @@ fn twin_handling_is_replay_deterministic() {
         )
     };
     let first = run();
-    assert_eq!(first.1, (4, a4.view().hash()));
+    assert_eq!(first.1, (3, x.view().hash()));
     assert_eq!(
         first.3,
         [
-            Some(BlockStatus::Connected),
             Some(BlockStatus::Active),
+            Some(BlockStatus::Connected),
             Some(BlockStatus::Connected),
             None
         ],
-        "the twin held, the fork's forged block deleted"
+        "the twin active, the fork's forged block deleted"
     );
     assert_eq!(first, run());
 }

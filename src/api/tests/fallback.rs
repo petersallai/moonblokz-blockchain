@@ -2,10 +2,9 @@
 //! sibling (AC6, DEC-493, DEC-494, DEC-496). The support chain's order at
 //! #5: #1 (the top), #5, #0, #2, #3, #4.
 
-use super::creation::{PARKED, creator_chain, park_clock, pay};
+use super::creation::{PARKED, creator_chain, pay};
 use super::fact::fact_reason;
 use super::*;
-use crate::approval::RING_KIND_TWIN;
 use crate::creator::rank_of;
 use moonblokz_configuration::chain_info;
 
@@ -324,240 +323,10 @@ fn the_top_holding_another_proposers_run_creates_nothing() {
     assert_eq!(head_of(&l), (6, d1.view().hash()));
 }
 
-// --- AC7: twin retries --------------------------------------------------------
-
-/// Node #3's twin of `a5` on `a4` (Story 8.6's round-seed fixture): the
-/// conflict `(3, 5, a4)`, members of `A` at `a4` without #3: `{0, 1, 4}`.
-fn twin_of_a5(blocks: &[Block; 6]) -> Block {
-    resign(
-        &tx_block(5, blocks[4].view().hash(), 0, votes_for(5, 2, 1, 9_999)),
-        3,
-        blocks[5].view().consumed_votes(),
-        key_of(3),
-    )
-}
-
-/// The top (#1) at `a5` holding the twin builds the normal-form round-0
-/// fact block `f` at 6 at once (DEC-477).
-fn round_zero(blocks: &[Block; 6], y: &Block) -> Block {
-    let (_, mut top, _) = fallback_chain(1);
-    let _ = top.receive_block(y.view(), 10);
-    let (outcome, _) = top.on_tick(10);
-    let f = created(&top, &outcome).expect("the fact block");
-    assert_eq!(f.view().previous_hash(), blocks[5].view().hash());
-    assert_eq!(
-        f.view().creator(),
-        f.view().first_voted_node(),
-        "normal form"
-    );
-    f
-}
-
-/// Code review RD2 — only a confirmed round opener re-bases the origin onto
-/// the twin schedule: with `f`'s read failing, a root keeps the ordinary
-/// schedule; once it reads, the next root re-bases at its instant.
-#[test]
-fn a_failed_opener_read_keeps_the_ordinary_schedule() {
-    let (_, _, blocks) = fallback_chain(1);
-    let y = twin_of_a5(&blocks);
-    let f = round_zero(&blocks, &y);
-    let storage = FaultyStorage {
-        inner: local_storage(4),
-        failing_read_slot: NONE_REF,
-        fail_saves: false,
-    };
-    let (_, mut l, _) = support_chain_on(4, storage, TEST_W, |c| {
-        c.add_literal(parameter::BLOCK_FILL_THRESHOLD_PERCENT, &[80])
-            .ok()
-            .expect("literal");
-    });
-    park_clock(&mut l);
-    clocked(&mut l);
-    let _ = l.receive_block(y.view(), 10);
-    let _ = l.receive_block(f.view(), T_F);
-    assert_eq!(l.grace_state, GraceState::Twin, "re-based at f");
-    // As if the re-base had not happened yet, `f` unreadable.
-    l.grace_state = GraceState::Unarmed;
-    l.storage.failing_read_slot = slot(&l, &f);
-    submit_at(&mut l, &pay(10, F, 1), T_F + 10);
-    assert_eq!(l.grace_state, GraceState::Armed, "the ordinary schedule");
-    l.storage.failing_read_slot = NONE_REF;
-    submit_at(&mut l, &pay(11, F, 2), T_F + 20);
-    assert_eq!((l.grace_state, l.grace_base), (GraceState::Twin, T_F + 20));
-}
-
-/// Node `local` holding the twin and `f`, received at `t_f`.
-fn holding_round_zero(local: u32, y: &Block, f: &Block, t_f: u64) -> SupportChain {
-    let (_, mut bc, _) = fallback_chain(local);
-    let _ = bc.receive_block(y.view(), 10);
-    let _ = bc.receive_block(f.view(), t_f);
-    assert_eq!(head_of(&bc), (6, f.view().hash()));
-    assert_eq!(bc.grace_state, GraceState::Twin, "re-based at f");
-    assert_eq!(bc.grace_base, t_f);
-    bc
-}
-
-const T_F: u64 = 5_000;
-
-/// AC7 / M11 (DEC-490) — no retry before `t_f + ID 31`; at it, rank 1 (node
-/// #5) builds `f_1` on `f − 1` in deviation form: the top and its snapshot,
-/// round 1 with round 1's members, `f`'s proof and `mined_amount`; never
-/// heavier than `f`, handed out, its accumulator open.
-#[test]
-fn the_rank_one_retry_follows_one_step_after_f() {
-    let (_, _, blocks) = fallback_chain(5);
-    let y = twin_of_a5(&blocks);
-    let f = round_zero(&blocks, &y);
-    let mut l = holding_round_zero(5, &y, &f, T_F);
-    assert_eq!(l.rank_instant(1), Some(T_F + S31));
-    let (outcome, next) = l.on_tick(T_F + S31 - 1);
-    assert!(created(&l, &outcome).is_none(), "not before t_f + ID 31");
-    assert_eq!(instant(&next), Some(T_F + S31));
-    let (outcome, _) = l.on_tick(T_F + S31);
-    let retry = created(&l, &outcome).expect("the retry (DEC-494)");
-    let (r, fv) = (retry.view(), f.view());
-    assert_eq!(r.payload_type(), PAYLOAD_TYPE_TWIN_FACT);
-    assert_eq!(
-        (r.sequence(), r.creator(), r.first_voted_node()),
-        (6, 5, 1),
-        "a deviation naming the top"
-    );
-    assert_eq!(r.previous_hash(), blocks[5].view().hash());
-    assert_eq!(r.mined_amount(), fv.mined_amount());
-    let (rp, fp) = (
-        TwinFactView::from_payload(r.payload()).expect("frames"),
-        TwinFactView::from_payload(fv.payload()).expect("frames"),
-    );
-    assert_eq!(rp.proof_header(), fp.proof_header());
-    assert_eq!(rp.proof_payload_hash(), fp.proof_payload_hash());
-    assert_eq!((fp.round(), rp.round()), (Some(0), Some(1)));
-    // Never heavier than `f` (FR12); here #5's vote ties the top's, so
-    // FR21's size and hash pick the head (the strictly lighter case: the
-    // rank-2 retry below).
-    assert_eq!(r.consumed_votes(), fv.consumed_votes());
-    assert_eq!(l.approval.deviation(), Some((6, &r.hash())));
-    // A fresh peer at `a5` judges it with I-43 in full (rule 6 at k = 1).
-    let (_, mut peer, _) = fallback_chain(0);
-    let _ = peer.receive_block(y.view(), 10);
-    assert_eq!(fact_reason(&mut peer, &retry), None);
-    // No second own child of `f − 1`.
-    let (outcome, _) = l.on_tick(T_F + 2 * S31);
-    assert!(created(&l, &outcome).is_none());
-}
-
-/// AC7 (DEC-344, DEC-474, DEC-479) — the retry's round: the members #0 and
-/// #4, which supported round 0 on `f`, support round 1 (ring `(3, 5, 1)`
-/// free) once their own twin schedule admits rank 1; `f`'s creator #1
-/// supports it too. The package complete, the opener's evidence approves
-/// the round and wins by FR21: its late-node list starts with `f`'s
-/// creator, and the conflict's hold lifts by its key. AC2: the switch onto
-/// the evidence restarts the origin.
-#[test]
-fn the_retrys_round_is_approved_and_wins() {
-    let (_, _, blocks) = fallback_chain(5);
-    let y = twin_of_a5(&blocks);
-    let f = round_zero(&blocks, &y);
-    let mut l = holding_round_zero(5, &y, &f, T_F);
-    let (outcome, _) = l.on_tick(T_F + S31);
-    let retry = created(&l, &outcome).expect("the retry");
-    let mut supports = std::vec::Vec::new();
-    for member in [0, 1, 4] {
-        let (_, mut peer, _) = fallback_chain(member);
-        let _ = peer.receive_block(y.view(), 10);
-        let round_zero = peer.receive_block(f.view(), T_F).0;
-        if member != 1 {
-            assert!(
-                matches!(round_zero, ReceiveBlockOutcome::AcceptedAndSendSupport(_)),
-                "#{member} supported round 0"
-            );
-        }
-        let early = peer.receive_block(retry.view(), T_F + S31 - 1).0;
-        assert_eq!(
-            early,
-            ReceiveBlockOutcome::AcceptedSilently,
-            "before rank 1"
-        );
-        let (_, mut peer, _) = fallback_chain(member);
-        let _ = peer.receive_block(y.view(), 10);
-        let _ = peer.receive_block(f.view(), T_F);
-        match peer.receive_block(retry.view(), T_F + S31).0 {
-            ReceiveBlockOutcome::AcceptedAndSendSupport(support) => supports.push(support),
-            other => panic!("#{member} did not support round 1: {other:?}"),
-        }
-    }
-    for support in &supports {
-        let body = body_of(support);
-        let (outcome, _) = l.receive_support(
-            SupportView::from_bytes(&body).expect("one body"),
-            T_F + S31 + 1,
-        );
-        assert_eq!(outcome, ReceiveSupportOutcome::Accepted);
-    }
-    assert!(l.approval.is_complete());
-    let (outcome, _) = l.on_tick(T_F + S31 + 2);
-    let evidence = created(&l, &outcome).expect("the round-1 evidence");
-    let ev = evidence.view();
-    assert_eq!(ev.payload_type(), PAYLOAD_TYPE_APPROVAL);
-    assert_eq!(ev.previous_hash(), retry.view().hash());
-    assert_eq!(head_of(&l), (7, ev.hash()), "wins by FR21");
-    let approval = ApprovalView::from_payload(ev.payload()).expect("frames");
-    assert_eq!(
-        approval.late_entry(0).map(|(node, _)| node),
-        Some(1),
-        "DEC-344"
-    );
-    assert_eq!(
-        l.holds_twin_approval(3, 5, &blocks[4].view().hash()),
-        Some(true),
-        "DEC-474"
-    );
-    // AC2: the evidence closing the run, reached by the FR22 switch from
-    // `f`'s branch, moves `p − 1` from `a5` to 7: the origin restarts
-    // (`now + ID 1`, unarmed with an empty mempool, the marker reset).
-    assert_eq!(
-        (l.grace_state, l.grace_base, l.grace_marker),
-        (GraceState::Unarmed, T_F + S31 + 2 + I, 0)
-    );
-}
-
-/// AC7 (DEC-479) — a member's retry self-supports with the real
-/// `first_voted_node`, so the grace check runs: node #0 (rank 2, a member
-/// of `{0, 1, 4}`, which supported round 0) builds `f_2` at `t_f + 2 · ID
-/// 31` — strictly lighter than `f`, a side block handed out (DEC-494) —
-/// and supports its own round on the next call (ring `(3, 5, 2)` free).
-#[test]
-fn a_members_retry_supports_its_own_round() {
-    let (_, _, blocks) = fallback_chain(0);
-    let y = twin_of_a5(&blocks);
-    let f = round_zero(&blocks, &y);
-    let mut l = holding_round_zero(0, &y, &f, T_F);
-    // At the head `f` the top's reset lifts #0 to rank 1; the order that
-    // counts is `f − 1`'s.
-    assert_eq!(rank_of(&l.vote_engine, 0), 1);
-    let (outcome, _) = l.on_tick(T_F + S31);
-    assert!(created(&l, &outcome).is_none(), "rank 1 only");
-    let (outcome, next) = l.on_tick(T_F + 2 * S31);
-    let retry = created(&l, &outcome).expect("the rank-2 retry");
-    let proof = TwinFactView::from_payload(retry.view().payload()).expect("frames");
-    assert_eq!(proof.round(), Some(2));
-    assert!(retry.view().consumed_votes() < f.view().consumed_votes());
-    assert_eq!(head_of(&l), (6, f.view().hash()), "a lighter side block");
-    let j = l.approval.rank_of(0).expect("a member");
-    assert!(!l.approval.holds_rank(j), "no support before the send");
-    assert_eq!(instant(&next), Some(T_F + 2 * S31), "self-support due");
-    let (outcome, _) = l.on_tick(T_F + 2 * S31 + 1);
-    assert!(
-        created(&l, &outcome).is_none(),
-        "the self-support emits nothing"
-    );
-    assert!(l.approval.holds_rank(j));
-    assert!(l.non_conflict.holds(RING_KIND_TWIN, 3, 5, 2));
-}
-
 // --- AC11: end to end on `NextCall` -------------------------------------------
 
 /// Node `local` on the support chain holding the transfer from 10.
-fn world(local: u32) -> SupportChain {
+pub(super) fn world(local: u32) -> SupportChain {
     let (_, mut bc, _) = fallback_chain(local);
     submit_at(&mut bc, &pay(10, F, 1), 10);
     bc
@@ -770,13 +539,23 @@ fn a_failed_round_is_followed_by_rank_twos_sibling() {
     }
 }
 
-// --- DEC-500: an admitted lower rank opens the due round ---------------------
+// --- DEC-501 (a): an admitted lower rank makes the due fact block -------------
 
-/// DEC-500 — a due round arms the schedule with an empty mempool (the top
-/// has content to make, DEC-477), so the creation term is rank 1's first
-/// expiry, not the scan's `now`.
+/// Node #3's twin of `a5` on `a4`: the conflict `(3, 5, a4)`.
+fn twin_of_a5(blocks: &[Block; 6]) -> Block {
+    resign(
+        &tx_block(5, blocks[4].view().hash(), 0, votes_for(5, 2, 1, 9_999)),
+        3,
+        blocks[5].view().consumed_votes(),
+        key_of(3),
+    )
+}
+
+/// DEC-501 (a) — a due conflict arms the schedule with an empty mempool
+/// (the top has content to make, DEC-477), so the creation term is rank 1's
+/// first expiry, not the scan's `now`.
 #[test]
-fn a_due_round_arms_the_schedule_with_an_empty_mempool() {
+fn a_due_conflict_arms_the_schedule_with_an_empty_mempool() {
     let (_, mut l, blocks) = fallback_chain(5);
     assert_eq!(l.grace_state, GraceState::Unarmed);
     let y = twin_of_a5(&blocks);
@@ -785,21 +564,21 @@ fn a_due_round_arms_the_schedule_with_an_empty_mempool() {
     assert_eq!(instant(&next), Some(I + W2), "rank 1's expiry");
 }
 
-/// DEC-500 (FR71, DEC-283) — the top silent, rank 1 (node #5) opens the
-/// conflict's round at its first expiry in deviation form: the top and its
-/// snapshot, round 1 with round 1's members, `y`'s proof; a fresh peer
-/// judges it with I-43 in full and a member supports it only once its own
-/// schedule (armed by the same conflict) admits rank 1.
+/// AC4 (DEC-501 (a), DEC-503) — the top silent, rank 1 (node #5) makes the
+/// conflict's fact block at its first expiry in deviation form: the top
+/// and its snapshot, `y`'s proof, the deviation's accumulator open. A fresh
+/// peer judges it with I-43 in full, admits it and applies FR72.
 #[test]
-fn rank_one_opens_the_round_when_the_top_is_silent() {
+fn rank_one_makes_the_fact_block_in_deviation_form_when_the_top_is_silent() {
     let (_, mut l, blocks) = fallback_chain(5);
     let y = twin_of_a5(&blocks);
     let _ = l.receive_block(y.view(), 10);
     let (top_cv, own_cv) = (grown_at(&l, 1), grown_at(&l, 5));
+    let snapshot = grown_at(&l, 3);
     let (outcome, _) = l.on_tick(I + W2 - 1);
     assert!(created(&l, &outcome).is_none(), "1 ms before");
     let (outcome, _) = l.on_tick(I + W2);
-    let f = created(&l, &outcome).expect("the round opener");
+    let f = created(&l, &outcome).expect("the fact block");
     let view = f.view();
     assert_eq!(view.payload_type(), PAYLOAD_TYPE_TWIN_FACT);
     assert_eq!(
@@ -811,112 +590,37 @@ fn rank_one_opens_the_round_when_the_top_is_silent() {
     assert_eq!(view.consumed_votes(), own_cv);
     assert_eq!(view.consumed_votes_from_first_voted_node(), top_cv);
     let proof = TwinFactView::from_payload(view.payload()).expect("frames");
-    assert_eq!(proof.round(), Some(1));
     assert_eq!(
         proof.proof_header(),
         &y.view().serialized_bytes()[..HEADER_SIZE]
     );
+    assert_eq!(proof.snapshot(), snapshot);
     assert_eq!(l.approval.deviation(), Some((6, &view.hash())));
-    assert_eq!(members_of(&l), [0, 1, 4], "round 1's subgroup");
+    assert_eq!(l.active_open_run, 6, "an ordinary deviation's run");
     let (_, mut peer, _) = fallback_chain(0);
     let _ = peer.receive_block(y.view(), 10);
-    assert_eq!(fact_reason(&mut peer, &f), None, "I-43 rule 6 at k = 1");
-    for (at, supports) in [(I + W2 - 1, false), (I + W2, true)] {
-        let (_, mut peer, _) = fallback_chain(0);
-        let _ = peer.receive_block(y.view(), 10);
-        let outcome = peer.receive_block(f.view(), at).0;
-        assert_eq!(
-            matches!(outcome, ReceiveBlockOutcome::AcceptedAndSendSupport(_)),
-            supports,
-            "{outcome:?} at {at}"
-        );
-    }
-}
-
-/// DEC-500 — the round opened by rank 1 is one run: the members' supports
-/// complete it, the opener's evidence closes it at `f + 1` and wins by
-/// FR21, approving the conflict (DEC-474).
-#[test]
-fn the_rank_one_round_is_approved_by_one_evidence() {
-    let (_, mut l, blocks) = fallback_chain(5);
-    let y = twin_of_a5(&blocks);
-    let _ = l.receive_block(y.view(), 10);
-    let (outcome, _) = l.on_tick(I + W2);
-    let f = created(&l, &outcome).expect("the round opener");
-    for member in [0, 1, 4] {
-        let (_, mut peer, _) = fallback_chain(member);
-        let _ = peer.receive_block(y.view(), 10);
-        let ReceiveBlockOutcome::AcceptedAndSendSupport(support) =
-            peer.receive_block(f.view(), I + W2).0
-        else {
-            panic!("#{member} did not support");
-        };
-        let body = body_of(&support);
-        let (outcome, _) = l.receive_support(
-            SupportView::from_bytes(&body).expect("one body"),
-            I + W2 + 1,
-        );
-        assert_eq!(outcome, ReceiveSupportOutcome::Accepted);
-    }
-    let (outcome, _) = l.on_tick(I + W2 + 2);
-    let evidence = created(&l, &outcome).expect("the evidence");
-    let ev = evidence.view();
-    assert_eq!(ev.payload_type(), PAYLOAD_TYPE_APPROVAL);
-    assert_eq!(ev.previous_hash(), f.view().hash());
-    assert_eq!(head_of(&l), (7, ev.hash()));
+    assert_eq!(fact_reason(&mut peer, &f), None, "I-43 in full");
+    let (_, mut peer, _) = fallback_chain(0);
+    let _ = peer.receive_block(y.view(), 10);
+    let outcome = peer.receive_block(f.view(), I + W2).0;
+    assert!(
+        matches!(
+            outcome,
+            ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(head_of(&peer), (6, view.hash()));
+    assert_eq!(peer.vote_engine.accumulated_vote_of(3), 0, "FR72: c reset");
+    let idx = slot(&peer, &f);
     assert_eq!(
-        l.holds_twin_approval(3, 5, &blocks[4].view().hash()),
-        Some(true)
+        peer.blocks.get(idx).expect("held").equivocator_filter(),
+        Some(3)
     );
 }
 
-/// DEC-500, DEC-501 — a lower rank's round opener is followed by a retry,
-/// never by DEC-200's byte-equal sibling: after #5's round 1, rank 2 (#0)
-/// makes round 2 at `t_f + 2 · ID 31` on the twin schedule.
-#[test]
-fn a_lower_ranks_round_is_followed_by_a_retry() {
-    let (_, mut l, blocks) = fallback_chain(5);
-    let y = twin_of_a5(&blocks);
-    let _ = l.receive_block(y.view(), 10);
-    let (outcome, _) = l.on_tick(I + W2);
-    let f = created(&l, &outcome).expect("round 1");
-    let (_, mut v, _) = fallback_chain(0);
-    let _ = v.receive_block(y.view(), 10);
-    let _ = v.receive_block(f.view(), I + W2);
-    assert_eq!((v.grace_state, v.grace_base), (GraceState::Twin, I + W2));
-    let at = I + W2 + 2 * S31;
-    let (outcome, _) = v.on_tick(at - 1);
-    assert!(created(&v, &outcome).is_none(), "not before rank 2");
-    let (outcome, _) = v.on_tick(at);
-    let retry = created(&v, &outcome).expect("the retry");
-    let (r, fv) = (retry.view(), f.view());
-    assert_eq!((r.sequence(), r.creator(), r.first_voted_node()), (6, 0, 1));
-    assert_ne!(r.payload(), fv.payload(), "not a copy");
-    let proof = TwinFactView::from_payload(r.payload()).expect("frames");
-    assert_eq!(proof.round(), Some(2));
-}
-
-/// DEC-500 (DEC-479) — a first opener that is a member of its own round
-/// supports it at the next tick: rank 2 (node #0), the top and rank 1
-/// silent, opens round 2 at its expiry; its own re-base must not hold its
-/// self-support for `2 · ID 31`.
-#[test]
-fn a_member_first_opener_supports_its_own_round_at_once() {
-    let (_, mut l, blocks) = fallback_chain(0);
-    assert_eq!(rank_of(&l.vote_engine, 0), 2);
-    let _ = l.receive_block(twin_of_a5(&blocks).view(), 10);
-    let (outcome, _) = l.on_tick(I + W2 + S31);
-    let f = created(&l, &outcome).expect("the round opener");
-    let proof = TwinFactView::from_payload(f.view().payload()).expect("frames");
-    assert_eq!(proof.round(), Some(2));
-    let j = l.approval.rank_of(0).expect("a member");
-    assert!(!l.approval.holds_rank(j));
-    let _ = l.on_tick(I + W2 + S31 + 1);
-    assert!(l.approval.holds_rank(j), "the self-support");
-}
-
-/// The tops' blocks 6..=`s + H − 1` on `a5`, so the next block `f = s + H`
-/// makes `y`'s conflict penalty-only.
+/// The tops' blocks 6..=`s + H − 1` on `a5`, so the next block is
+/// `f = s + H`, the producer's horizon for `y`'s conflict.
 fn tops_to_the_late_side(blocks: &[Block; 6]) -> std::vec::Vec<Block> {
     let (mut g, _, _) = fallback_chain(1);
     let h = g.verification_horizon().expect("H");
@@ -950,10 +654,10 @@ fn on_the_late_side(local: u32, run: &[Block], y: &Block, extra: &[&Block]) -> S
     bc
 }
 
-/// DEC-501 — a penalty-only conflict (`f = s + H`) arms the schedule like a
-/// round, and the admitted lower rank (#5) makes the penalty-only fact block
-/// in deviation form: no members, no round, the deviation's accumulator
-/// open; a fresh peer judges it with I-43 in full.
+/// DEC-501 (a), DEC-503 — a conflict at the producer's horizon (`f = s + H`)
+/// arms the schedule, and the admitted lower rank (#5) makes the fact block
+/// in deviation form, the deviation's accumulator open; a fresh peer judges
+/// it with I-43 in full.
 #[test]
 fn a_lower_rank_makes_the_penalty_only_fact_block() {
     let (_, _, blocks) = fallback_chain(5);
@@ -976,17 +680,20 @@ fn a_lower_rank_makes_the_penalty_only_fact_block() {
         (view.sequence(), view.creator(), view.first_voted_node()),
         (f, 5, top)
     );
-    let proof = TwinFactView::from_payload(view.payload()).expect("frames");
-    assert_eq!((proof.m(), proof.round()), (0, None), "penalty-only");
+    assert!(TwinFactView::from_payload(view.payload()).is_some());
     assert_eq!(l.approval.deviation(), Some((f, &view.hash())));
     let mut peer = on_the_late_side(0, &run, &y, &[]);
     assert_eq!(fact_reason(&mut peer, &fact), None);
 }
 
-/// DEC-501 — a lower rank's penalty-only fact block whose creator goes
-/// silent is re-proposed by the next admitted rank as DEC-200's sibling,
-/// its payload byte-equal; a peer admits the sibling. On the late side the
-/// order at `f − 1` is #4 (the top), then #0, #1, #2.
+/// AC5 (DEC-501 (b), DEC-505; M4, M5) — a lower rank's fact block whose
+/// creator goes silent is re-proposed by the next admitted rank as DEC-200's
+/// sibling, its payload byte-equal; a peer holding both admits the sibling
+/// and applies FR72 exactly once on the branch FR21 keeps: its votes equal
+/// a fresh node's that received only the winner. AC8 (re-homed from 8.6's
+/// retry test): a node holding its own child of `p − 1` never makes a
+/// second one (DEC-451). On the late side the order at `f − 1` is #4
+/// (the top), then #0, #1, #2.
 #[test]
 fn a_silent_penalty_only_proposer_gets_a_sibling() {
     let (_, _, blocks) = fallback_chain(0);
@@ -997,7 +704,7 @@ fn a_silent_penalty_only_proposer_gets_a_sibling() {
     assert_eq!(ranks, [1, 2, 3], "precondition: the order at f − 1");
     let at = l.rank_instant(1).expect("armed");
     let (outcome, _) = l.on_tick(at);
-    let fact = created(&l, &outcome).expect("rank 1's penalty-only fact block");
+    let fact = created(&l, &outcome).expect("rank 1's fact block");
     let mut v = on_the_late_side(1, &run, &y, &[&fact]);
     let at = v.rank_instant(2).expect("armed");
     let (outcome, _) = v.on_tick(at - 1);
@@ -1012,20 +719,46 @@ fn a_silent_penalty_only_proposer_gets_a_sibling() {
     assert_eq!(sv.first_voted_node(), fv.first_voted_node());
     assert_eq!(sv.previous_hash(), fv.previous_hash());
     assert_eq!(sv.payload(), fv.payload(), "byte-equal");
+    // AC8: the maker whose own child of `p − 1` FR21 leaves aside holds the
+    // other maker's block as its head `d1`, the run open, so only DEC-451
+    // stops a second own child, at rank 2's expiry or later. That is the
+    // sibling maker while the sibling stays a side block, else #0 once it
+    // holds the sibling (FR21's winner differs per scheme).
+    let (maker, other) = if head_of(&v).1 == fv.hash() {
+        (&mut v, fv.hash())
+    } else {
+        let _ = l.receive_block(sibling.view(), at);
+        (&mut l, sv.hash())
+    };
+    assert_eq!(head_of(maker), (fv.sequence(), other), "precondition");
+    assert_eq!(maker.active_open_run, fv.sequence(), "precondition");
+    for now in [at, at + S31] {
+        let (outcome, _) = maker.on_tick(now);
+        assert!(created(maker, &outcome).is_none(), "no second own child");
+    }
     let mut peer = on_the_late_side(2, &run, &y, &[&fact]);
     assert_eq!(
         receive(&mut peer, &sibling),
         ReceiveBlockOutcome::AcceptedSilently
     );
     assert!(peer.blocks.find(sv.sequence(), &sv.hash()).is_some());
+    let winner = if head_of(&peer).1 == sv.hash() {
+        &sibling
+    } else {
+        &fact
+    };
+    assert_eq!(head_of(&peer), (fv.sequence(), winner.view().hash()));
+    assert_eq!(peer.vote_engine.accumulated_vote_of(3), 0, "FR72: c reset");
+    let fresh = on_the_late_side(2, &run, &y, &[winner]);
+    assert_eq!(votes_of(&peer), votes_of(&fresh), "FR72 once");
     let mut fresh = on_the_late_side(3, &run, &y, &[]);
     assert_eq!(fact_reason(&mut fresh, &sibling), None, "I-43 in full");
 }
 
-/// DEC-500 — in an open run the position is its creator's: a round due at
-/// `S_head + 1` above another proposer's run does not arm the schedule.
+/// DEC-500 — in an open run the position is its creator's: a conflict due
+/// at `S_head + 1` above another proposer's run does not arm the schedule.
 #[test]
-fn a_due_round_above_an_open_run_arms_nothing() {
+fn a_due_conflict_above_an_open_run_arms_nothing() {
     let (_, mut l, blocks) = fallback_chain(5);
     submit_at(&mut l, &pay(10, F, 1), 10);
     let (outcome, _) = l.on_tick(I + W2);
@@ -1035,6 +768,6 @@ fn a_due_round_above_an_open_run_arms_nothing() {
     assert_eq!(peer.active_open_run, 6);
     let _ = peer.receive_block(twin_of_a5(&blocks).view(), I + W2 + 1);
     let head = peer.active_chain_head_idx;
-    assert!(peer.due_twin_fact(head, 7).is_some(), "a round due at 7");
+    assert!(peer.due_twin_fact(head, 7).is_some(), "a conflict due at 7");
     assert_eq!(peer.grace_state, GraceState::Unarmed);
 }
