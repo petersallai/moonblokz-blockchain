@@ -1820,6 +1820,13 @@ pub(super) fn tip_rank(block: &Block) -> crate::branch_value::Rank {
     }
 }
 
+/// The accumulated vote of every node of `bc`.
+pub(super) fn votes_of<S: StorageTrait>(bc: &Chain16<S>) -> std::vec::Vec<u32> {
+    (0..16)
+        .map(|n| bc.vote_engine.accumulated_vote_of(n))
+        .collect()
+}
+
 /// `make(salt)` for the first `salt` from `from` that FR21 ranks below
 /// `active`, a sibling on the same parent: a lighter twin, which stays a side
 /// branch (Story 8.7 F6). Found with FR21's own order, so per scheme (the

@@ -312,7 +312,7 @@ impl<
     /// when its read header is not type 4 or its payload does not frame;
     /// `None` on a failed read. Its own read buffer.
     #[inline(never)]
-    pub(super) fn evidence_deviation(&self, idx: u32) -> Option<Option<u32>> {
+    fn evidence_deviation(&self, idx: u32) -> Option<Option<u32>> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let view = self.view_retained(idx, &mut buf)?;
         Some(
@@ -935,10 +935,7 @@ impl<
     /// key, in its own frame: the backend's signature value and the signer's
     /// working set never overlap a read buffer.
     #[inline(never)]
-    pub(super) fn sign_support(
-        &self,
-        bytes: &[u8; SUPPORT_MESSAGE_SIZE],
-    ) -> [u8; MULTI_SIGNATURE_SIZE] {
+    fn sign_support(&self, bytes: &[u8; SUPPORT_MESSAGE_SIZE]) -> [u8; MULTI_SIGNATURE_SIZE] {
         *self.crypto.multi_sign(bytes).serialize()
     }
 }

@@ -143,16 +143,21 @@ fn receive_now<S: StorageTrait>(
     (outcome, now, next)
 }
 
-/// [`twin_chain`] over [`LongStorage`] (room for the blocks above `a3`).
+/// [`twin_chain`] over [`LongStorage`] (room for the blocks above `a3`):
+/// node #0's genesis, `a2`, `a3` and `y`. `y` is FR21-lighter than `a3`, so
+/// it stays a side branch (Story 8.7 F6).
 fn twin_chain_long() -> Chain16<LongStorage> {
-    twin_chain_long_as(0)
-}
-
-/// [`twin_chain_long`] with the local node `local`. `y` is FR21-lighter
-/// than `a3`, so it stays a side branch (Story 8.7 F6).
-fn twin_chain_long_as(local: u32) -> Chain16<LongStorage> {
-    let (mut bc, b1) = long_genesis_as(local);
-    let a2 = alt(2, b1, 0, 0, 1, 7, true);
+    let mut storage = LongStorage::new();
+    storage
+        .init([key_of(0); PRIVATE_KEY_SIZE], 0, [0u8; INIT_PARAMS_SIZE])
+        .ok()
+        .expect("the test backend initializes");
+    let mut bc = local_node(0, storage);
+    let genesis = bc
+        .process_genesis(CURRENCY, window_config_builder(16).content())
+        .ok()
+        .expect("genesis succeeds");
+    let a2 = alt(2, genesis.block_one.view().hash(), 0, 0, 1, 7, true);
     let a3 = alt(3, a2.view().hash(), 1, 1, 0, 8, false);
     for block in [&a2, &a3, &twin_y(&a2)] {
         assert_eq!(
@@ -162,36 +167,6 @@ fn twin_chain_long_as(local: u32) -> Chain16<LongStorage> {
     }
     assert_eq!(head_of(&bc), (3, a3.view().hash()), "y stays a side branch");
     bc
-}
-
-/// Node #0's genesis over [`LongStorage`] at the local node `local` (a node
-/// other than #0 receives node #0's genesis blocks), and block #1's hash.
-fn long_genesis_as(local: u32) -> (Chain16<LongStorage>, [u8; 32]) {
-    let storage = |key: u8| {
-        let mut storage = LongStorage::new();
-        storage
-            .init([key; PRIVATE_KEY_SIZE], 0, [0u8; INIT_PARAMS_SIZE])
-            .ok()
-            .expect("the test backend initializes");
-        storage
-    };
-    let mut g = local_node(0, storage(key_of(0)));
-    let genesis = g
-        .process_genesis(CURRENCY, window_config_builder(16).content())
-        .ok()
-        .expect("genesis succeeds");
-    let b1 = genesis.block_one.view().hash();
-    if local == 0 {
-        return (g, b1);
-    }
-    let mut bc = local_node(local, storage(key_of(local)));
-    for block in [&genesis.block_one, &genesis.block_zero] {
-        assert_eq!(
-            receive(&mut bc, block),
-            ReceiveBlockOutcome::AcceptedSilently
-        );
-    }
-    (bc, b1)
 }
 
 /// The active block at `seq` on `bc`'s head.
@@ -205,7 +180,7 @@ fn active_hash<S: StorageTrait>(bc: &Chain16<S>, seq: u32) -> [u8; 32] {
     *bc.blocks.get(active_at(bc, seq)).expect("held").hash()
 }
 
-/// AC1, DEC-500/501 — a node that is not the top makes no fact block
+/// AC1, DEC-501 (a) — a node that is not the top makes no fact block
 /// before its rank is admitted: on [`long_chain`]`(10)` node #1 makes block
 /// 11; the held twin arms the schedule, and the fact term is the local
 /// rank's expiry, not `now`.
@@ -503,8 +478,8 @@ fn the_producer_is_deterministic() {
 
 // --- AC4 (DEC-483): a fact block may prove a fact block ---------------------------------
 
-/// AC4 (DEC-483) — a twin of a fact block is a conflict like any other: the
-/// opener #0 equivocates its fact block at 4 — `e1` proving `y`, `e2`
+/// AC4 (DEC-483) — a twin of a fact block is a conflict like any other:
+/// node #0 equivocates its fact block at 4 — `e1` proving `y`, `e2`
 /// proving the third twin `z`, both on `a3`. A peer (node #0's view)
 /// receives both; FR21 keeps one, and at the next block the top's scan
 /// finds the other as the type-5 twin and the tick builds a fact block
@@ -512,10 +487,10 @@ fn the_producer_is_deterministic() {
 /// accepts the type-5 proof).
 #[test]
 fn the_producer_records_a_twin_fact_block() {
-    let (mut opener, a2, a3, _) = twin_chain();
+    let (mut node0, a2, a3, _) = twin_chain();
     let z = alt(3, a2.view().hash(), 1, 1, 3, 41, false);
-    let e2 = fact_on(&opener, &a3, &z);
-    let e1 = super::creation::tick(&mut opener, 100).0.expect("e1");
+    let e2 = fact_on(&node0, &a3, &z);
+    let e1 = super::creation::tick(&mut node0, 100).0.expect("e1");
     assert_ne!(e1.view().hash(), e2.view().hash());
     let (active, side) = if tip_rank(&e1).outranks(&tip_rank(&e2)) {
         (&e1, &e2)
@@ -685,7 +660,7 @@ fn multi_member_world_on(local: u32, y_first: bool) -> (SupportChain, Block, Blo
 }
 
 /// AC2 (F12, DEC-503; M1) — the tie case, mirroring `lifecycle.qnt`
-/// `noHoldTieConvergesTest` (L886): the equivocating top #1's two
+/// `noHoldTieConvergesTest`: the equivocating top #1's two
 /// equal-value twins `a6` and `y6`, delivered 2 / 2 (#0 and #2 take `a6`,
 /// #3 and #4 take `y6`) and then cross-delivered: every honest node's head
 /// is the FR21-best twin (Rust's own order), and the next top extends it on
@@ -747,20 +722,25 @@ fn twins_of_a_tie_converge_on_the_fr21_best() {
 }
 
 /// AC2 (F12, DEC-503; M1) — the nested case, mirroring `lifecycle.qnt`
-/// `noHoldNestedConvergesTest` (L910): the non-top proposer #5's twin
+/// `noHoldNestedConvergesTest`: the non-top proposer #5's twin
 /// deviations `d` and `d'` at 6 on `a5`, delivered 2 / 3 (#1 and #3 take
 /// `d`, #0, #2 and #4 take `d'`) and then cross-delivered: every honest
-/// node's head is the FR21-best twin. Returns every outcome and head, for
-/// AR16.
+/// node's head is the FR21-best twin. Every node holds an includable
+/// transfer and receives at #5's rank expiry, so the subgroup members
+/// support the twin they receive first, and none supports both (FR12
+/// non-conflict; the ring without its kind byte, C2). Returns every outcome
+/// and head, for AR16.
 fn nested_converges() -> std::vec::Vec<(ReceiveBlockOutcome, (u32, [u8; 32]))> {
     let mut log = std::vec::Vec::new();
     let mut nodes: std::vec::Vec<(SupportChain, bool)> =
         [(1, true), (3, true), (0, false), (2, false), (4, false)]
             .into_iter()
-            .map(|(local, first)| (support_chain(local).1, first))
+            .map(|(local, first)| (super::fallback::world(local), first))
             .collect();
-    let (g, _, blocks) = support_chain(5);
+    let (g, _, blocks) = super::creation::creator_chain(5, 80);
     assert_ne!(g.vote_engine.top_creator(), Some(5), "a non-top proposer");
+    let rank = crate::creator::rank_of(&g.vote_engine, 5);
+    let at = nodes[0].0.rank_instant(rank).expect("armed");
     let d = deviation_after(&g, &blocks[5], 5, 1);
     let d_twin = deviation_after(&g, &blocks[5], 5, 2);
     assert_eq!(
@@ -773,10 +753,11 @@ fn nested_converges() -> std::vec::Vec<(ReceiveBlockOutcome, (u32, [u8; 32]))> {
     } else {
         d_twin.view().hash()
     };
+    let mut supports = [0u32; 5];
     for round in [true, false] {
-        for (node, first) in &mut nodes {
+        for (i, (node, first)) in nodes.iter_mut().enumerate() {
             let block = if *first == round { &d } else { &d_twin };
-            let outcome = receive(node, block);
+            let outcome = node.receive_block(block.view(), at).0;
             assert!(
                 matches!(
                     outcome,
@@ -785,9 +766,18 @@ fn nested_converges() -> std::vec::Vec<(ReceiveBlockOutcome, (u32, [u8; 32]))> {
                 ),
                 "{outcome:?}"
             );
+            supports[i] += u32::from(matches!(
+                outcome,
+                ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+            ));
             log.push((outcome, head_of(node)));
         }
     }
+    assert!(supports.contains(&1), "a supporter: {supports:?}");
+    assert!(
+        supports.iter().all(|&n| n <= 1),
+        "FR12: no node supports both twins: {supports:?}"
+    );
     for (node, _) in &nodes {
         assert_eq!(head_of(node), (6, best), "FR21's twin");
     }
@@ -803,13 +793,6 @@ fn twin_deviations_converge_on_the_fr21_best() {
 }
 
 // --- AC6: FR72 under the FR23 undo across a real switch ---------------------------------
-
-/// The accumulated vote of every node of `bc`.
-fn votes_of<S: StorageTrait>(bc: &Chain16<S>) -> std::vec::Vec<u32> {
-    (0..16)
-        .map(|n| bc.vote_engine.accumulated_vote_of(n))
-        .collect()
-}
 
 /// `mirror` extended from `tip` by its tops, each block crediting every
 /// other node of the support chain once, and every block delivered to `bc`

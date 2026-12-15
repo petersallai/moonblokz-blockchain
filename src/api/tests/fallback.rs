@@ -326,7 +326,7 @@ fn the_top_holding_another_proposers_run_creates_nothing() {
 // --- AC11: end to end on `NextCall` -------------------------------------------
 
 /// Node `local` on the support chain holding the transfer from 10.
-fn world(local: u32) -> SupportChain {
+pub(super) fn world(local: u32) -> SupportChain {
     let (_, mut bc, _) = fallback_chain(local);
     submit_at(&mut bc, &pay(10, F, 1), 10);
     bc
@@ -686,20 +686,13 @@ fn a_lower_rank_makes_the_penalty_only_fact_block() {
     assert_eq!(fact_reason(&mut peer, &fact), None);
 }
 
-/// The accumulated vote of every node of `bc`.
-fn votes_of<S: StorageTrait>(bc: &Chain16<S>) -> std::vec::Vec<u32> {
-    (0..16)
-        .map(|n| bc.vote_engine.accumulated_vote_of(n))
-        .collect()
-}
-
 /// AC5 (DEC-501 (b), DEC-505; M4, M5) — a lower rank's fact block whose
 /// creator goes silent is re-proposed by the next admitted rank as DEC-200's
 /// sibling, its payload byte-equal; a peer holding both admits the sibling
 /// and applies FR72 exactly once on the branch FR21 keeps: its votes equal
 /// a fresh node's that received only the winner. AC8 (re-homed from 8.6's
-/// retry test): the fact block's own creator never follows its own child of
-/// `p − 1` with the sibling. On the late side the order at `f − 1` is #4
+/// retry test): a node holding its own child of `p − 1` never makes a
+/// second one (DEC-451). On the late side the order at `f − 1` is #4
 /// (the top), then #0, #1, #2.
 #[test]
 fn a_silent_penalty_only_proposer_gets_a_sibling() {
@@ -726,11 +719,22 @@ fn a_silent_penalty_only_proposer_gets_a_sibling() {
     assert_eq!(sv.first_voted_node(), fv.first_voted_node());
     assert_eq!(sv.previous_hash(), fv.previous_hash());
     assert_eq!(sv.payload(), fv.payload(), "byte-equal");
-    // AC8: no own sibling after the own child of `p − 1`, at rank 2's
-    // expiry or later.
+    // AC8: the maker whose own child of `p − 1` FR21 leaves aside holds the
+    // other maker's block as its head `d1`, the run open, so only DEC-451
+    // stops a second own child, at rank 2's expiry or later. That is the
+    // sibling maker while the sibling stays a side block, else #0 once it
+    // holds the sibling (FR21's winner differs per scheme).
+    let (maker, other) = if head_of(&v).1 == fv.hash() {
+        (&mut v, fv.hash())
+    } else {
+        let _ = l.receive_block(sibling.view(), at);
+        (&mut l, sv.hash())
+    };
+    assert_eq!(head_of(maker), (fv.sequence(), other), "precondition");
+    assert_eq!(maker.active_open_run, fv.sequence(), "precondition");
     for now in [at, at + S31] {
-        let (outcome, _) = l.on_tick(now);
-        assert!(created(&l, &outcome).is_none(), "no second own child");
+        let (outcome, _) = maker.on_tick(now);
+        assert!(created(maker, &outcome).is_none(), "no second own child");
     }
     let mut peer = on_the_late_side(2, &run, &y, &[&fact]);
     assert_eq!(

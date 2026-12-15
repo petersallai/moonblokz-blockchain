@@ -365,7 +365,7 @@ fn fr22_non_triggers_compare_nothing() {
         bc.storage.attempts.get(),
         4,
         "the pre-pass, then the replay failed, then the end-of-root twin \
-         scans' creator reads: the origin's arming (DEC-500) and the creation \
+         scans' creator reads: the origin's arming (DEC-501 (a)) and the creation \
          term (Story 8.6, DEC-478: the local node is the top)"
     );
     assert_eq!(status_of(&bc, &f3), Some(BlockStatus::Connected), "kept");

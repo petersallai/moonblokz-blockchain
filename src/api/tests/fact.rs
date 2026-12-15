@@ -14,8 +14,9 @@ use crate::api::fact::CreditDrop;
 use crate::staged_validation::tier1_gate;
 use moonblokz_chain_types::{TWIN_FACT_SIZE, calculate_hash};
 
-/// Node #1's sibling of `a3` on `a2`, voting once for node #0 (one credit,
-/// DEC-176): `a3`'s value and size, FR21-lighter by its hash, so it stays a
+/// Node #1's sibling of the fixtures' `a3` on `a2` (`a3` rebuilt here with
+/// the fixtures' parameters), voting once for node #0 (one credit, DEC-176):
+/// FR21-lighter than `a3` by construction ([`lighter_twin`]), so it stays a
 /// side branch (Story 8.7 F6: no hold).
 pub(super) fn twin_y(a2: &Block) -> Block {
     let a3 = alt(3, a2.view().hash(), 1, 1, 0, 8, false);
@@ -802,13 +803,14 @@ pub(super) fn as_deviation(block: &Block, first_voted: u32, recorded: u32, key: 
     builder.build_signed(&signer).ok().expect("signs")
 }
 
-/// The Story 6.4 chain run on to #12 by its tops on `g` and `l` (the local
-/// node #5, not the top at #12), and node #5's deviation-form fact block `d`
-/// at `q = 13 = s + H` proving node #3's twin `y` of `a5` (`c = 3`, `s = 5`)
-/// with the top at #12 as `first_voted_node`; `l` holds `d` as its head.
-/// Returns `g`, `l`, the run, `d` and the top.
+/// The Story 6.4 chain run on to #12 by its tops on `g` (node #0) and `l`
+/// (the local node #5), and node #5's deviation-form fact block `d` at
+/// `q = 13 = s + H` proving node #3's twin `y` of `a5` (`c = 3`, `s = 5`),
+/// its `first_voted_node` the top at #12 (node #4; #5 is not the top
+/// there); `l` holds `d` as its head. Returns `g`, `l`, the run, `d` and the
+/// top.
 fn deviation_fact_world() -> (SupportChain, SupportChain, std::vec::Vec<Block>, Block, u32) {
-    // A node that is not the top at #13 (node #4 is, on the support chain
+    // The local node, not the top at #12 (node #4 is, on the support chain
     // whose registrations vote for node #1, DEC-190).
     const K: u32 = 5;
     let (mut g, mut l, [_, _, _, _, a4, a5]) = support_chain(K);

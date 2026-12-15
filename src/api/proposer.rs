@@ -175,7 +175,7 @@ impl<
     /// `member` (ADR-015), the deviation's ([`Self::rank_subgroup`]). `m =
     /// subgroup_size(required_support, |set|)` and the `m` smallest node
     /// values in rank order into `out`; `None` for an empty set.
-    pub(super) fn rank_members(
+    fn rank_members(
         &self,
         member: impl Fn(u32) -> bool,
         seed: &[u8; HASH_SIZE],

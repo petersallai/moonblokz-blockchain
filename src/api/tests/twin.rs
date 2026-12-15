@@ -207,8 +207,20 @@ fn the_twin_check_verifies_once_and_only_a_same_creator_sibling() {
 
 /// AC1 — a read that fails is no evidence: nothing is deleted. FR21 ranks
 /// the twin `x` above `a3`, so the switch is attempted (no hold, DEC-503);
-/// `a3` is read once to value the fork, then the switch's undo read of `a3`
-/// fails and the switch leaves the head and both twins as they were.
+/// `a3`'s first read succeeds and every later one fails, so the switch
+/// leaves the head and both twins as they were. The nine reads of the
+/// receive, in order:
+/// - `x`'s Tier 2 (`tier2_check` → `deviation_run_at` from `x`'s parent):
+///   `a2`'s header, then `b1`'s, where the walk ends (no open run);
+/// - `connect_judged_side_block` → `walk_side_branch`: `a3`, to value the
+///   fork (attempt 1, the one success);
+/// - FR22's switch toward `x`: `switch_signature_prepass` reads `x`, then
+///   `undo_active_head` → `undo_committed_block` reads `a3` (attempt 2,
+///   fails), and the switch stops;
+/// - `settle_call`: `due_twin_fact` reads the twin `x`'s header, then
+///   `a3`'s (fails, so no conflict), once through `settle_grace` →
+///   `fact_due_direct` (attempt 3) and once through `next_call` →
+///   `creation_instant` (attempt 4).
 #[test]
 fn a_failed_read_deletes_nothing() {
     let (mut bc, _, a2, a3) = failing_two_creator_chain();
@@ -221,11 +233,20 @@ fn a_failed_read_deletes_nothing() {
     assert_eq!(head_of(&bc), (3, a3.view().hash()));
     assert_eq!(status_of(&bc, &x), Some(BlockStatus::Connected));
     assert_eq!(status_of(&bc, &a3), Some(BlockStatus::Active));
-    assert_eq!(bc.storage.attempts.get(), 4, "ATTEMPTS");
-    assert_eq!(bc.storage.reads.get() - reads, 9, "READS");
+    assert_eq!(
+        bc.storage.attempts.get(),
+        4,
+        "a3: the fork walk, the undo, two due_twin_fact scans"
+    );
+    assert_eq!(
+        bc.storage.reads.get() - reads,
+        9,
+        "a2 + b1 (Tier 2), a3 (walk), x + a3 (switch), 2 × (x + a3) (scans)"
+    );
 }
 
-/// AC2 — either read failing makes the check `Unknown` (held by the caller).
+/// AC2 — either read failing makes the check `Unknown`: no evidence either
+/// way, so the producer builds nothing (DEC-452).
 #[test]
 fn the_twin_check_is_unknown_when_a_read_fails() {
     let (mut bc, _, a2, a3) = failing_two_creator_chain();
@@ -262,9 +283,9 @@ fn a_forged_sibling_is_deleted_on_the_switch() {
     assert_eq!(count() - before, 1, "the forgery verified once");
 }
 
-/// AC1, DEC-464 — a restart resumes on the FR21-best twin: FR2 ranks one
-/// tree by the FR21 order, as FR22 did before it, so the larger twin `x`
-/// stays the head and `a3` its sibling.
+/// AC1, DEC-464 — a restart resumes on the twin FR21 chose before it: FR2
+/// ranks the tree by FR21's order, so the larger twin `x` stays the head
+/// and the other twin `a3` stays Connected.
 #[test]
 fn a_restart_resumes_on_the_fr21_best_twin() {
     let (mut bc, _, a2, a3) = two_creator_chain();

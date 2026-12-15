@@ -364,7 +364,8 @@ pub(crate) enum ValidationReason {
     /// FR27 (AC4 rule 4, D1): a run's non-evidence block above `p + H − 1`, or
     /// its evidence block above `p + H`.
     RunBound,
-    /// FR48 clean slot (AC4 rule 5, D8, DEC-502): a block at
+    /// FR48 clean slot (AC4 rule 5, D8, DEC-502; DEC-506: the spacing lets a
+    /// fact block delayed by one full run land within `s + H`): a block at
     /// `s ≡ K − 1 (mod K)`, `K = clean_slot_spacing(H)`, that is not clean.
     SlotNotClean,
     /// I-10 / FR44 (Story 8.2, DEC-404, DEC-437): a normal-form block
