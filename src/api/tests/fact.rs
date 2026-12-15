@@ -660,7 +660,7 @@ fn penalty_streams_are_replay_deterministic() {
 /// this two-node world the fact block's creator is the equivocator itself
 /// (the top), so its creator reset and the twin reset coincide; the vote
 /// crate's own test observes the twin reset alone, and
-/// `switch.rs`'s `fr72_is_undone_and_reapplied_across_a_real_switch` the
+/// `twin_producer.rs`'s `fr72_is_undone_and_reapplied_across_a_real_switch` the
 /// inverse on a real FR23 switch (Story 8.7 AC6).
 #[test]
 fn the_snapshot_restores_credits_banked_since_the_twin() {
