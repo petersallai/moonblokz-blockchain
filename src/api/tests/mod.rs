@@ -16,6 +16,7 @@ use moonblokz_storage::{
 
 use crate::snake_chain::{TailBinding, TailObligation, tail_drop_binding};
 
+use crate::api::grace::{GraceCheck, GraceState};
 use crate::approval::node_value;
 use crate::approval::test_seams::set_grace_admits;
 
@@ -36,9 +37,11 @@ mod crediting;
 mod currency;
 mod evidence;
 mod fact;
+mod fallback;
 mod fixtures;
 mod forward;
 mod genesis;
+mod grace;
 mod intake;
 mod late_hold;
 mod mempool_drive;
@@ -82,28 +85,30 @@ const TEST_W: u32 = 16;
 /// it. The test backend stores eight blocks, so a `TEST_W` chain never
 /// holds a head above #7: at 7 the FR58 bound never binds there, and the
 /// bound, the horizon and the reclamation are exercised on the W6 harness,
-/// which declares `H = 3`. `H` divides `W` and is at least 3
-/// (configuration §6 check 21, Story 6.7 D8), so 8 replaced 7; the clean
-/// slots (D8) are then #7, #15, ….
+/// which declares `H = 3`. `H` is at least 3 and the clean-slot spacing
+/// `K = clean_slot_spacing(H)` divides `W` (configuration §6 check 21,
+/// Story 6.7 D8, DEC-502); at 8, `K = 4`, so the clean slots
+/// `s ≡ K − 1 (mod K)` are #3, #7, #11, ….
 const TEST_H: u32 = 8;
 
 /// The horizon a test configuration with window `w` declares: `TEST_H` on
 /// the `TEST_W` harnesses, and the smallest legal horizon on every smaller
-/// window: the least divisor of `w` from 3 up (check 21; `H < W`, check 15).
-/// The W6 harness then declares 3 and joins on `W + H = 9` blocks, keeping
-/// five of its backend's fourteen slots for forks ([`W6Storage`]). A window
-/// with no such divisor (4 or a prime) has no legal horizon: it panics, at
-/// compile time in a `const` item and otherwise when the test builds its
-/// configuration. A window above `TEST_W` also declares `TEST_H`, legal
-/// or not: only the FR8 capacity tests build one, and the capacity bound
-/// refuses it first.
+/// window: the least `h` from 3 up whose clean-slot spacing
+/// `clean_slot_spacing(h)` divides `w` (check 21, DEC-502; `H < W`, check
+/// 15). The W6 harness then declares 3 and joins on `W + H = 9` blocks,
+/// keeping five of its backend's fourteen slots for forks ([`W6Storage`]).
+/// A window with no such horizon (4, 14 or a prime) has no legal horizon: it
+/// panics, at compile time in a `const` item and otherwise when the test
+/// builds its configuration. A window above `TEST_W` also declares
+/// `TEST_H`, legal or not: only the FR8 capacity tests build one, and the
+/// capacity bound refuses it first.
 const fn test_horizon(w: u32) -> u32 {
     if w >= TEST_W {
         return TEST_H;
     }
     let mut h = 3;
     while h < w {
-        if w.is_multiple_of(h) {
+        if w.is_multiple_of(moonblokz_configuration::clean_slot_spacing(h)) {
             return h;
         }
         h += 1;

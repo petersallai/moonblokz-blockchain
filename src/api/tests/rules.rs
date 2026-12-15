@@ -223,6 +223,9 @@ fn the_step_bounds_an_anchor_by_the_parents_window_tail() {
 /// DEC-190 (I-13): node #0 may vote 0 only while it is the only registered
 /// node in the transaction's pre-state — a transfer, a later transaction of
 /// the block that registered node #1, a registration and a balance input.
+/// A registration is not clean, so the cases sit at #4, above node #0's
+/// transfer on the clean slot #3 (DEC-502), which votes for node #1: node
+/// #1, the top at #4 (I-10), creates them.
 #[test]
 fn node_zero_votes_for_itself_only_while_alone() {
     let (mut bc, _, b1) = ready_genesis(16);
@@ -245,28 +248,36 @@ fn node_zero_votes_for_itself_only_while_alone() {
     );
 
     let r2 = register(2, prev, 1, NODE_ONE_KEY);
-    assert_eq!(receive(&mut bc, &r2), ReceiveBlockOutcome::AcceptedSilently);
-    let prev = r2.view().hash();
-    let reg2 = registration_tx_priced(2, 0, 2, 0x32, TEST_REGISTRATION_PRICE, 0);
-    let cx = utxo_tx(3, &[], Some((0, 5 + CX_FEE)), &[Err((1, 5))]);
+    let c3 = self_transfer(3, r2.view().hash(), 6, TEST_TRANSFER_FEE, 1);
+    for block in [&r2, &c3] {
+        assert_eq!(
+            receive(&mut bc, block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    let prev = c3.view().hash();
+    let reg2 = registration_tx_priced(3, 0, 2, 0x32, TEST_REGISTRATION_PRICE, 0);
+    let cx = utxo_tx(4, &[], Some((0, 5 + CX_FEE)), &[Err((1, 5))]);
     for (case, block) in [
-        ("transfer", self_transfer(3, prev, 5, TEST_TRANSFER_FEE, 0)),
+        ("transfer", self_transfer(4, prev, 5, TEST_TRANSFER_FEE, 0)),
         (
             "registration",
-            tx_block(3, prev, 0, |b| {
+            tx_block(4, prev, 0, |b| {
                 b.add_registration(&reg2).ok().expect("add registration");
             }),
         ),
-        ("balance input", complex_tx_block(3, prev, 0, 0, &[&cx])),
+        ("balance input", complex_tx_block(4, prev, 0, 0, &[&cx])),
     ] {
+        let block = by_top(&bc, &block);
         assert_eq!(
             step_reason(&mut bc, &block),
             Some(ValidationReason::NodeZeroSelfVote),
             "{case}"
         );
     }
+    let vote_for_one = by_top(&bc, &self_transfer(4, prev, 5, TEST_TRANSFER_FEE, 1));
     assert_eq!(
-        step_reason(&mut bc, &self_transfer(3, prev, 5, TEST_TRANSFER_FEE, 1)),
+        step_reason(&mut bc, &vote_for_one),
         None,
         "a vote for node #1"
     );
@@ -345,7 +356,9 @@ fn the_inclusion_floor_is_above_every_reference() {
 /// I-22 (DEC-349): a transfer twice in one block, a transfer whose key a
 /// block on the ancestry already carries — re-signed with another fee
 /// included — and a balance-only complex transaction with other outputs
-/// are duplicates; another comment is not.
+/// are duplicates; another comment is not. The balance-only spend mints a
+/// UTXO output, which is not clean, so the later block sits at #4, above
+/// node #0's transfer on the clean slot #3 (DEC-502).
 #[test]
 fn a_key_is_included_once_within_the_window() {
     let (mut bc, _, b1) = ready_genesis(16);
@@ -365,11 +378,17 @@ fn a_key_is_included_once_within_the_window() {
         b.add_node_transfer(&t).ok().expect("transfer");
         b.add_complex_transaction(&cx).ok().expect("complex");
     });
-    assert_eq!(receive(&mut bc, &b2), ReceiveBlockOutcome::AcceptedSilently);
-    let prev = b2.view().hash();
+    let c3 = self_transfer(3, b2.view().hash(), 7, TEST_TRANSFER_FEE, 0);
+    for block in [&b2, &c3] {
+        assert_eq!(
+            receive(&mut bc, block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    let prev = c3.view().hash();
     let bumped = transfer_with(1, 5, TEST_TRANSFER_FEE + 1, 0, 0);
     let other_outputs = utxo_tx(2, &[], Some((0, 5 + CX_FEE)), &[Ok(5)]);
-    let again = |add: &dyn Fn(&mut BlockBuilder)| tx_block(3, prev, 0, |b| add(b));
+    let again = |add: &dyn Fn(&mut BlockBuilder)| tx_block(4, prev, 0, |b| add(b));
     for (case, block) in [
         (
             "the same transfer",
@@ -407,21 +426,30 @@ fn a_key_is_included_once_within_the_window() {
 
 /// DEC-349: the scan reads each transaction block between the lowest
 /// inclusion floor and the parent once; a block that carries no transaction
-/// (the balance block #3, the chain-config block #1) costs no read.
+/// (the balance block #4, the chain-config block #1) costs no read. #3 is a
+/// clean slot (DEC-502), so a transfer sits there and the balance block
+/// above it.
 #[test]
 fn the_duplicate_scan_reads_only_transaction_blocks_above_the_floor() {
     let (mut bc, _, b1) = ready_genesis(16);
     let b2 = self_transfer(2, b1.view().hash(), 5, TEST_TRANSFER_FEE, 0);
-    assert_eq!(receive(&mut bc, &b2), ReceiveBlockOutcome::AcceptedSilently);
-    let b3 = snapshot_block(&bc, 3, b2.view().hash());
-    assert_eq!(receive(&mut bc, &b3), ReceiveBlockOutcome::AcceptedSilently);
-    let prev = b3.view().hash();
-    // Anchor 2: floor 3, only #3 (no read). Anchor 1: floor 2, #3 and #2
-    // (one read). Anchor 0: floor 0 — block #0 carries its self-transfer at
-    // anchor 0 (FR54) — #3, #2, #1 and #0 (two reads).
-    for (anchor, reads) in [(2, 0), (1, 1), (0, 2)] {
+    let b3 = self_transfer(3, b2.view().hash(), 7, TEST_TRANSFER_FEE, 0);
+    for block in [&b2, &b3] {
+        assert_eq!(
+            receive(&mut bc, block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    let b4 = snapshot_block(&bc, 4, b3.view().hash());
+    assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
+    let prev = b4.view().hash();
+    // Anchor 3: floor 4, only #4 (no read). Anchor 2: floor 3, #4 and #3
+    // (one read). Anchor 1: floor 2, #4, #3 and #2 (two reads). Anchor 0:
+    // floor 0 — block #0 carries its self-transfer at anchor 0 (FR54) — #4,
+    // #3, #2, #1 and #0 (three reads).
+    for (anchor, reads) in [(3, 0), (2, 1), (1, 2), (0, 3)] {
         let nt = transfer_with(anchor, 6, TEST_TRANSFER_FEE, 0, 9);
-        let block = tx_block(4, prev, 0, |b| {
+        let block = tx_block(5, prev, 0, |b| {
             b.add_node_transfer(&nt).ok().expect("transfer");
         });
         let before = counted(&DUPLICATE_SCAN_READS);
@@ -849,46 +877,56 @@ fn the_new_rules_refuse_on_a_switch_replay() {
 }
 
 /// The Story 7.3 step rules on the FR3 pass: a mesh node joining a chain
-/// whose #3 breaks one of them — a fee below the minimum (FR56), a price one
+/// whose #4 breaks one of them — a fee below the minimum (FR56), a price one
 /// above `registration_price` (DEC-312), node #0 voting for itself once node
-/// #1 exists (DEC-190) — deletes #3 and goes Ready on the valid prefix, as
+/// #1 exists (DEC-190) — deletes #4 and goes Ready on the valid prefix, as
 /// the head extension refuses it (the duplicate:
-/// [`the_fr3_pass_deletes_a_repeated_transaction`]).
+/// [`the_fr3_pass_deletes_a_repeated_transaction`]). A registration is not
+/// clean, so the breaking block sits above node #0's transfer on the clean
+/// slot #3 (DEC-502), which votes for node #1: node #1, the top at #4
+/// (I-10), creates it.
 #[test]
 fn the_fr3_pass_deletes_a_block_breaking_a_new_rule() {
     let (_, b0, b1) = ready_genesis(16);
     let b2 = register(2, b1.view().hash(), 1, NODE_ONE_KEY);
-    let prev = b2.view().hash();
-    let overpriced = registration_tx_priced(2, 0, 2, 0x32, TEST_REGISTRATION_PRICE + 1, 1);
-    for (case, bad3, reason) in [
+    let b3 = self_transfer(3, b2.view().hash(), 6, TEST_TRANSFER_FEE, 1);
+    let prev = b3.view().hash();
+    let overpriced = registration_tx_priced(3, 0, 2, 0x32, TEST_REGISTRATION_PRICE + 1, 1);
+    for (case, template, reason) in [
         (
             "a fee below the minimum",
-            self_transfer(3, prev, 5, TEST_TRANSFER_FEE - 1, 1),
+            self_transfer(4, prev, 5, TEST_TRANSFER_FEE - 1, 1),
             ValidationReason::FeeOutOfPolicy,
         ),
         (
             "a price above registration_price",
-            tx_block(3, prev, 0, |b| {
+            tx_block(4, prev, 0, |b| {
                 b.add_registration(&overpriced).ok().expect("registration");
             }),
             ValidationReason::RegistrationPriceMismatch,
         ),
         (
             "node #0 voting for itself",
-            self_transfer(3, prev, 5, TEST_TRANSFER_FEE, 0),
+            self_transfer(4, prev, 5, TEST_TRANSFER_FEE, 0),
             ValidationReason::NodeZeroSelfVote,
         ),
     ] {
         let (mut g, _, _) = ready_genesis(16);
-        assert_eq!(receive(&mut g, &b2), ReceiveBlockOutcome::AcceptedSilently);
-        assert_eq!(step_reason(&mut g, &bad3), Some(reason), "{case}");
+        for block in [&b2, &b3] {
+            assert_eq!(
+                receive(&mut g, block),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+        }
+        let bad4 = by_top(&g, &template);
+        assert_eq!(step_reason(&mut g, &bad4), Some(reason), "{case}");
         assert_eq!(
-            receive(&mut g, &bad3),
+            receive(&mut g, &bad4),
             ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence),
             "{case}: the head extension refuses it"
         );
         let mut mesh = new_unconfigured_test_chain();
-        for block in [&bad3, &b2, &b1, &b0] {
+        for block in [&bad4, &b3, &b2, &b1, &b0] {
             assert_eq!(
                 receive(&mut mesh, block),
                 ReceiveBlockOutcome::AcceptedSilently,
@@ -896,9 +934,9 @@ fn the_fr3_pass_deletes_a_block_breaking_a_new_rule() {
             );
         }
         assert!(mesh.is_ready(), "{case}");
-        assert_eq!(head_of(&mesh), (2, prev), "{case}: Ready on the prefix");
+        assert_eq!(head_of(&mesh), (3, prev), "{case}: Ready on the prefix");
         assert!(
-            mesh.blocks.find(3, &bad3.view().hash()).is_none(),
+            mesh.blocks.find(4, &bad4.view().hash()).is_none(),
             "{case}: deleted"
         );
     }

@@ -47,7 +47,6 @@ impl<
     /// A deviation's only: the own round-opening twin fact block opens the
     /// accumulator with the members it carries (Story 8.6, DEC-479), not
     /// with this `ranked_subgroup`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_approval(&mut self, d_idx: u32) -> bool {
         let mut members = [0u32; MAX_SUBGROUP];
         let Some((p, hash, m)) = self.ranked_subgroup(d_idx, &mut members) else {
@@ -61,7 +60,6 @@ impl<
     /// `A'` keeps the `m` smallest values by bounded insertion into a
     /// transient `[u64; MAX_SUBGROUP]`, beside the correction's `[bool;
     /// MAX_NODES]` (its own frame).
-    #[cfg_attr(not(test), allow(dead_code))]
     #[inline(never)]
     fn ranked_subgroup(
         &self,
@@ -514,10 +512,26 @@ impl<
         if let Some(tip) = self.evidence_tip(now) {
             return self.emit_evidence(tip);
         }
-        if let Some((head, f)) = self.creation_gate()
+        // A failed restore inside either due check ends the creation arm
+        // (DEC-452); the tick re-enters after it (code review RP4).
+        if let Some(created) = self.create_sibling(now) {
+            return created;
+        }
+        if self.reentry_due {
+            return Err(Creation::Refused);
+        }
+        if let Some(created) = self.create_twin_retry(now) {
+            return created;
+        }
+        if self.reentry_due {
+            return Err(Creation::Refused);
+        }
+        // DEC-500, DEC-501: an admitted lower rank makes the due fact block
+        // too, in deviation form.
+        if let Some((head, f, rank)) = self.creation_gate(now)
             && let Some(due) = self.due_twin_fact(head, f)
         {
-            match self.emit_twin_fact(head, f, due) {
+            match self.emit_twin_fact(head, f, due, rank) {
                 // DEC-487: no valid fact block at this head; the ordinary
                 // block instead, the fact term disarmed for this call.
                 Err(Creation::FactSkipped { .. }) => {}
@@ -896,22 +910,6 @@ impl<
             ApprovalStep::Replay
         } else {
             ApprovalStep::WaitUntil(due)
-        }
-    }
-
-    /// Story 6.4 D3 — whether the local grace expansion admits `creator` at
-    /// the evaluation point. Story 8.5 implements it over the creator order at
-    /// `p − 1` (Algorithm 5, the order its timers walk); until then it is
-    /// `false`, so production emits no support and a ready block costs no
-    /// storage read for it (AC5). Amends DEC-200's `expansion_rank()` seam.
-    pub(super) fn grace_admits(&self, _creator: u32) -> bool {
-        #[cfg(test)]
-        {
-            crate::approval::test_seams::grace_admits()
-        }
-        #[cfg(not(test))]
-        {
-            false
         }
     }
 

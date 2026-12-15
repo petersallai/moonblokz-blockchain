@@ -558,8 +558,8 @@ fn fr3_derives_balance_block_seed_and_watermark() {
     // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
     // block in scope, so the segment is anchored by one. Inert with
     // respect to everything below — see `chain_config_anchor_block`.
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
-    let anchor = balance_block(100, cfg_hash, &[(1, 500, 10, 0x31), (2, 300, 20, 0x32)], 2);
+    let base = admit_window_base(&mut bc);
+    let anchor = balance_block(100, base, &[(1, 500, 10, 0x31), (2, 300, 20, 0x32)], 2);
     let ai = bc
         .tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("balance anchor admitted");
@@ -596,8 +596,8 @@ fn fr3_derives_registration_and_watermark() {
     // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
     // block in scope, so the segment is anchored by one. Inert with
     // respect to everything below — see `chain_config_anchor_block`.
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
-    let anchor = balance_block(100, cfg_hash, &[(1, 1_000, 0, 0x31)], 1);
+    let base = admit_window_base(&mut bc);
+    let anchor = balance_block(100, base, &[(1, 1_000, 0, 0x31)], 1);
     bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     // FR6 registration monotonicity: `new_node_id` must be the pre-block
@@ -634,8 +634,8 @@ fn fr3_derives_node_transfer_between_seeded_nodes() {
     // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
     // block in scope, so the segment is anchored by one. Inert with
     // respect to everything below — see `chain_config_anchor_block`.
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
-    let anchor = balance_block(100, cfg_hash, &[(1, 500, 0, 0x31), (2, 300, 0, 0x32)], 2);
+    let base = admit_window_base(&mut bc);
+    let anchor = balance_block(100, base, &[(1, 500, 0, 0x31), (2, 300, 0, 0x32)], 2);
     bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     // vote 0 — the permanent node-#0 vote-target exception (FR37/FR54), so the
@@ -663,9 +663,9 @@ fn fr3_preseed_zone_auto_accepts() {
     let mut bc = new_test_chain();
     // FR8 (Story 5.9, AC3): the segment is anchored by a chain-config block,
     // which is inert here — see `chain_config_anchor_block`.
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
+    let base = admit_window_base(&mut bc);
     // A transfer from node 7 to node 9, neither ever seeded.
-    let anchor = chained_node_transfer_block(100, cfg_hash, 3, 99, 7);
+    let anchor = chained_node_transfer_block(100, base, 3, 99, 7);
     let ai = bc
         .tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
@@ -713,10 +713,10 @@ fn fr3_backward_mark_follows_selected_branch_only() {
     // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
     // block in scope, so the segment is anchored by one. Inert with
     // respect to everything below — see `chain_config_anchor_block`.
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
+    let base = admit_window_base(&mut bc);
     let anchor = balance_block(
         100,
-        cfg_hash,
+        base,
         &[(1, 1000, 0, 0x31), (2, 0, 0, 0x32), (3, 0, 0, 0x33)],
         3,
     );
@@ -751,8 +751,8 @@ fn fr3_not_resumable_clean_reentry() {
     // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
     // block in scope, so the segment is anchored by one. Inert with
     // respect to everything below — see `chain_config_anchor_block`.
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
-    let anchor = balance_block(100, cfg_hash, &[(1, 500, 10, 0x31)], 1);
+    let base = admit_window_base(&mut bc);
+    let anchor = balance_block(100, base, &[(1, 500, 10, 0x31)], 1);
     bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     let tx = transfer_block(101, anchor.view().hash(), 1, 1, 0, TEST_TRANSFER_FEE, 0);
@@ -788,8 +788,8 @@ fn fr3_projection_is_clock_independent_and_reproducible() {
         // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
         // block in scope, so the segment is anchored by one. Inert with
         // respect to everything below — see `chain_config_anchor_block`.
-        let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
-        let anchor = balance_block(100, cfg_hash, &[(1, 500, 0, 0x31), (2, 300, 0, 0x32)], 2);
+        let base = admit_window_base(&mut bc);
+        let anchor = balance_block(100, base, &[(1, 500, 0, 0x31), (2, 300, 0, 0x32)], 2);
         let _ai = bc
             .tier1_admit(&anchor.view(), &anchor.view().hash())
             .expect("anchor admitted");
@@ -1049,8 +1049,8 @@ fn fr5_degenerate_target_still_rolls_back_and_reverts() {
     // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
     // block in scope, so the segment is anchored by one. Inert with
     // respect to everything below — see `chain_config_anchor_block`.
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
-    let anchor = balance_block(100, cfg_hash, &[(1, 500, 10, 0x31), (2, 300, 20, 0x32)], 5);
+    let base = admit_window_base(&mut bc);
+    let anchor = balance_block(100, base, &[(1, 500, 10, 0x31), (2, 300, 20, 0x32)], 5);
     bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     let tx = transfer_block(101, anchor.view().hash(), 1, 2, 100, TEST_TRANSFER_FEE, 0);
@@ -1105,10 +1105,10 @@ fn fr5_working_set_is_clean_after_recovery() {
     // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
     // block in scope, so the segment is anchored by one. Inert with
     // respect to everything below — see `chain_config_anchor_block`.
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
+    let base = admit_window_base(&mut bc);
     // Window-anchored candidate: balance seed (watermark 5) → valid transfer
     // → out-of-sequence registration (id 3, expected 6).
-    let anchor = balance_block(100, cfg_hash, &[(1, 500, 10, 0x31), (2, 300, 20, 0x32)], 5);
+    let anchor = balance_block(100, base, &[(1, 500, 10, 0x31), (2, 300, 20, 0x32)], 5);
     let ai = bc
         .tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
@@ -1412,8 +1412,8 @@ fn fr3_creator_credit_skipped_for_unseeded_creator() {
     // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
     // block in scope, so the segment is anchored by one. Inert with
     // respect to everything below — see `chain_config_anchor_block`.
-    let cfg_hash = admit_rewarded_anchor(&mut bc, 99, [0xAB; 32], 500);
-    let blk = credit_block(100, cfg_hash, 8, 500, 7, 9, 0);
+    let base = admit_rewarded_window_base(&mut bc, 500);
+    let blk = credit_block(100, base, 8, 500, 7, 9, 0);
     let bi = bc
         .tier1_admit(&blk.view(), &blk.view().hash())
         .expect("block admitted");
@@ -1439,11 +1439,11 @@ fn fr3_creator_credit_applied_to_seeded_creator() {
     // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
     // block in scope, so the segment is anchored by one. Inert with
     // respect to everything below — see `chain_config_anchor_block`.
-    let cfg_hash = admit_rewarded_anchor(&mut bc, 99, [0xAB; 32], 500);
+    let base = admit_rewarded_window_base(&mut bc, 500);
     // max_node_id 9 so the transfer's (unseeded, pre-window) initializer 7 and
     // receiver 9 are within the valid node-id range — only node 3 is
     // individually seeded (partial FR50 coverage).
-    let anchor = balance_block_mined(100, cfg_hash, &[(3, 100, 0, 0x33)], 9, 500);
+    let anchor = balance_block_mined(100, base, &[(3, 100, 0, 0x33)], 9, 500);
     bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     let blk = credit_block(101, anchor.view().hash(), 3, 500, 7, 9, 0);
@@ -1471,10 +1471,10 @@ fn fr6_rejects_out_of_sequence_registration() {
     // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
     // block in scope, so the segment is anchored by one. Inert with
     // respect to everything below — see `chain_config_anchor_block`.
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
+    let base = admit_window_base(&mut bc);
     // Balance block declares max_node_id 5 → watermark 5; the next valid
     // registration id is 6. A registration for id 3 violates the stride-1 rule.
-    let anchor = balance_block(100, cfg_hash, &[(1, 100, 0, 0x31)], 5);
+    let anchor = balance_block(100, base, &[(1, 100, 0, 0x31)], 5);
     bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     let reg = registration_block(101, anchor.view().hash(), 1, 3, 0x43);
@@ -1509,10 +1509,10 @@ fn fr6_rejects_unknown_vote_target() {
     // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
     // block in scope, so the segment is anchored by one. Inert with
     // respect to everything below — see `chain_config_anchor_block`.
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
+    let base = admit_window_base(&mut bc);
     // max_node_id 8 so the transfer's initializer 1 and receiver 2 are in range;
     // the vote target 9 is beyond the watermark → cannot exist.
-    let anchor = balance_block(100, cfg_hash, &[(1, 500, 0, 0x31)], 8);
+    let anchor = balance_block(100, base, &[(1, 500, 0, 0x31)], 8);
     bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     // Vote target 9 is beyond max_known_node_id (8) → not a possible node.
@@ -1541,9 +1541,9 @@ fn fr6_rejects_out_of_range_referenced_node() {
     // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
     // block in scope, so the segment is anchored by one. Inert with
     // respect to everything below — see `chain_config_anchor_block`.
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
+    let base = admit_window_base(&mut bc);
     // Window-anchored, watermark 5 (only node 1 individually seeded).
-    let anchor = balance_block(100, cfg_hash, &[(1, 500, 0, 0x31)], 5);
+    let anchor = balance_block(100, base, &[(1, 500, 0, 0x31)], 5);
     bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     // Output side: receiver 9 is beyond the watermark (and below the node
@@ -1589,11 +1589,11 @@ fn fr6_vote_target_in_range_but_not_individually_seeded_is_accepted() {
     // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
     // block in scope, so the segment is anchored by one. Inert with
     // respect to everything below — see `chain_config_anchor_block`.
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
+    let base = admit_window_base(&mut bc);
     // Partial-coverage balance block: seeds only node 1, but declares
     // max_node_id = 10 (nodes 2..=10 exist pre-window / elsewhere in the window
     // but are not individually seeded by THIS block).
-    let anchor = balance_block(100, cfg_hash, &[(1, 500, 0, 0x31)], 10);
+    let anchor = balance_block(100, base, &[(1, 500, 0, 0x31)], 10);
     bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     // Node 1 (seeded) votes for node 5: 5 ∉ seeded-set but 5 ≤ watermark(10).
@@ -1636,11 +1636,11 @@ fn fr6_window_anchored_registration_before_first_balance_is_trusted() {
     // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
     // block in scope, so the segment is anchored by one. Inert with
     // respect to everything below — see `chain_config_anchor_block`.
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
+    let base = admit_window_base(&mut bc);
     // Orphan anchor (seq 100, window-anchored): a registration for node 7 —
     // stride-1 against a 0 watermark would demand id 1, so the OLD per-0 check
     // would reject it. It precedes the segment's only balance block (seq 101).
-    let reg = registration_block(100, cfg_hash, 1, 7, 0x47);
+    let reg = registration_block(100, base, 1, 7, 0x47);
     bc.tier1_admit(&reg.view(), &reg.view().hash())
         .expect("registration admitted");
     // Balance block at seq 101: declares the full count (max_node_id 10) — the
@@ -1687,8 +1687,8 @@ fn a_roster_bounded_pass_judges_an_unseeded_initializers_vote_target() {
     for (i, case) in cases.iter().enumerate() {
         for (vote, refused) in [(10, false), (12, true)] {
             let mut bc = new_test_chain();
-            let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
-            let block = case(vote, cfg_hash);
+            let base = admit_window_base(&mut bc);
+            let block = case(vote, base);
             let ci = bc
                 .tier1_admit(&block.view(), &block.view().hash())
                 .expect("the pre-floor block admitted");
@@ -1750,10 +1750,14 @@ fn failing_test_chain() -> Chain16<FailingReadStorage> {
 fn a_failed_floor_read_is_a_local_fault() {
     for fault in [false, true] {
         let mut bc = failing_test_chain();
-        let cfg = chain_config_anchor_block(99, [0xAB; 32]);
+        // The anchor at 98: 99 is a clean slot (DEC-502), under a filler.
+        let cfg = chain_config_anchor_block(98, [0xAB; 32]);
         bc.tier1_admit(&cfg.view(), &cfg.view().hash())
             .expect("config admitted");
-        let reg = registration_block(100, cfg.view().hash(), 1, 7, 0x47);
+        let filler = pre_seed_filler(99, cfg.view().hash(), 0);
+        bc.tier1_admit(&filler.view(), &filler.view().hash())
+            .expect("filler admitted");
+        let reg = registration_block(100, filler.view().hash(), 1, 7, 0x47);
         bc.tier1_admit(&reg.view(), &reg.view().hash())
             .expect("registration admitted");
         let bal = balance_block(101, reg.view().hash(), &[(1, 100, 0, 0x31)], 10);
@@ -1840,9 +1844,9 @@ fn fr6_rejects_later_balance_block_max_node_id_mismatch() {
     // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
     // block in scope, so the segment is anchored by one. Inert with
     // respect to everything below — see `chain_config_anchor_block`.
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
+    let base = admit_window_base(&mut bc);
     // Earliest balance block → watermark initialized to 1.
-    let b0 = balance_block(100, cfg_hash, &[(1, 500, 0, 0x31)], 1);
+    let b0 = balance_block(100, base, &[(1, 500, 0, 0x31)], 1);
     bc.tier1_admit(&b0.view(), &b0.view().hash())
         .expect("earliest balance block admitted");
     // A later balance block claims max_node_id 5 ≠ the tracked watermark 1.
@@ -1915,8 +1919,8 @@ fn fr6_rejects_duplicate_public_key() {
     // FR8 (Story 5.9, AC3): the candidate must carry a chain-config
     // block in scope, so the segment is anchored by one. Inert with
     // respect to everything below — see `chain_config_anchor_block`.
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
-    let anchor = balance_block(100, cfg_hash, &[(1, 500, 0, 0x31)], 1);
+    let base = admit_window_base(&mut bc);
+    let anchor = balance_block(100, base, &[(1, 500, 0, 0x31)], 1);
     bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     // pk_byte == 1 ⇒ new_public_key == pubkey([1u8]) == node 1's seeded key.

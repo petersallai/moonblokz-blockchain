@@ -1,6 +1,7 @@
 //! The twin fact block (FR70–FR72, Story 6.13): the FR72 credit drop the vote
 //! step reads, and the block's Tier-3 check (I-43).
 
+use super::grace::GraceCheck;
 use super::*;
 use crate::approval::{RING_KIND_TWIN, twin_seed};
 use moonblokz_chain_types::calculate_hash;
@@ -589,6 +590,7 @@ impl<
         fact_idx: u32,
         fact_creator: u32,
         fact_first_voted: u32,
+        grace: GraceCheck,
     ) -> Option<SupportMessage> {
         let fact = self.blocks.get(fact_idx)?;
         if !fact.is_signature_verified() {
@@ -599,7 +601,7 @@ impl<
         if !parent.is_on_active_chain() || parent.sequence().checked_add(1) != Some(f) {
             return None;
         }
-        if fact_creator != fact_first_voted && !self.grace_admits(fact_creator) {
+        if fact_creator != fact_first_voted && !self.grace_admitted(fact_creator, grace) {
             return None;
         }
         let round = self.twin_round_of(fact_idx)?;

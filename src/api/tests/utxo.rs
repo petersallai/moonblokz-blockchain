@@ -96,7 +96,7 @@ fn spend_verdict(inputs: &[(u32, u16, u64)]) -> (Result<(), ProcessingError>, u3
 }
 
 /// AC8 (3) / DEC-129 — on a window-anchored candidate a reference below
-/// the anchor (99) is trusted pre-window history when it is less than `W`
+/// the anchor (98, [`admit_window_base`]) is trusted pre-window history when it is less than `W`
 /// (16) blocks back (DEC-196): no bit, and the declared amounts are trusted, so the
 /// fee is still known (DEC-131).
 #[test]
@@ -106,7 +106,7 @@ fn utxo_reference_below_a_window_anchor_is_trusted_below_w() {
     admit(&mut bc, &mint);
     let tx = utxo_tx(
         102,
-        &[(98, 0, 50 + CX_FEE), (87, 3, 30)],
+        &[(97, 0, 50 + CX_FEE), (87, 3, 30)],
         None,
         &[Err((2, 70))],
     );
@@ -185,10 +185,10 @@ fn utxo_reference_below_the_anchor_is_unresolvable_without_trust() {
     let mint = utxo_mint_block(h100);
     let mi = admit(&mut bc, &mint);
     assert!(matches!(
-        bc.resolve_utxo(mi, 102, 98, 0, 0, false),
+        bc.resolve_utxo(mi, 102, 97, 0, 0, false),
         Err(UtxoSpendError::Invalid(ValidationReason::UtxoUnresolvable))
     ));
-    assert!(matches!(bc.resolve_utxo(mi, 102, 98, 0, 0, true), Ok(None)));
+    assert!(matches!(bc.resolve_utxo(mi, 102, 97, 0, 0, true), Ok(None)));
 }
 
 /// AC8 (5) / Story 6.11 AC3 — an `output_index` past the referenced
@@ -207,6 +207,7 @@ fn utxo_out_of_bounds_index_is_unavailable() {
         (101, u16::MAX),
         (100, 0),
         (99, 0),
+        (98, 0),
     ] {
         let (verdict, si) = spend_verdict(&[(referenced, index, 0)]);
         assert_eq!(
@@ -276,10 +277,10 @@ fn utxo_input_not_before_block_is_rejected_at_intake() {
 #[test]
 fn utxo_output_is_not_paid_out_as_fee() {
     let mut bc = rewarded_test_chain(7);
-    let cfg_hash = admit_rewarded_anchor(&mut bc, 99, [0xAB; 32], 7);
+    let base = admit_rewarded_window_base(&mut bc, 7);
     let seed = balance_block_mined(
         100,
-        cfg_hash,
+        base,
         &[(1, 100 + CX_FEE, 0, 0x31), (2, 0, 0, 0x32), (3, 0, 0, 0x33)],
         3,
         7,
@@ -450,10 +451,10 @@ fn utxo_value_overflow_is_invalid() {
     // before the total can overflow (FR56).
     let mut builder = uncapped_fee_config_builder();
     let mut bc = test_chain_on(&mut builder);
-    let cfg_hash = admit_anchor_on(&mut bc, 99, [0xAB; 32], &mut builder, 0);
+    let base = admit_window_base_on(&mut bc, &mut builder, 0);
     let seed = balance_block(
         100,
-        cfg_hash,
+        base,
         &[(1, 0, 0, 0x31), (2, 0, 0, 0x32), (3, 0, 0, 0x33)],
         3,
     );
@@ -501,8 +502,9 @@ type FailingReadChain = Blockchain<
 >;
 
 /// The UTXO harness on a [`FailingReadChain`] whose reads all succeed
-/// until a test arms `failing_slot`: chain-config anchor 99, balance block
-/// 100, and the [`utxo_mint_block`] at 101. Returns the node, the mint and
+/// until a test arms `failing_slot`: the chain-config anchor at 98 and a
+/// [`pre_seed_filler`] on the clean slot 99 ([`admit_window_base`]), balance
+/// block 100, and the [`utxo_mint_block`] at 101. Returns the node, the mint and
 /// its slot.
 fn failing_read_utxo_chain() -> (FailingReadChain, Block, u32) {
     let crypto = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("key");
@@ -529,11 +531,13 @@ fn failing_read_utxo_chain() -> (FailingReadChain, Block, u32) {
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     let mut bc = unsafe { slot.assume_init() };
 
-    let cfg = chain_config_anchor_block(99, [0xAB; 32]);
+    let cfg = chain_config_anchor_block(98, [0xAB; 32]);
     failing_read_admit(&mut bc, &cfg);
+    let filler = pre_seed_filler(99, cfg.view().hash(), 0);
+    failing_read_admit(&mut bc, &filler);
     let seed = balance_block(
         100,
-        cfg.view().hash(),
+        filler.view().hash(),
         &[
             (1, NODE_ONE_FUNDS, 0, 0x31),
             (2, 0, 0, 0x32),
@@ -738,20 +742,23 @@ fn fr3_pass_admits_exactly_the_declared_utxo_output_cap() {
     assert_eq!(bc.blocks.utxo_available(bi, 0), Some(true));
 }
 
-/// An unconfigured node holding, tentatively, a chain-config anchor at 99
-/// that declares `max_block_utxo_output = 1`, and the [`utxo_test_chain`]
-/// balance block at 100 above it. Returns the node and block 100's hash.
+/// An unconfigured node holding, tentatively, a chain-config anchor at 98
+/// that declares `max_block_utxo_output = 1`, a [`pre_seed_filler`] on the
+/// clean slot 99, and the [`utxo_test_chain`] balance block at 100 above
+/// them. Returns the node and block 100's hash.
 fn tentative_one_utxo_output_chain() -> (TestChain, [u8; 32]) {
     let mut bc = new_unconfigured_test_chain();
-    let cfg = chain_config_block_from(99, [0xAB; 32], &mut one_utxo_output_config_builder());
+    let cfg = chain_config_block_from(98, [0xAB; 32], &mut one_utxo_output_config_builder());
     admit(&mut bc, &cfg);
     assert!(
         bc.chain_config.tentative_content().is_some(),
         "tentative only"
     );
+    let filler = pre_seed_filler(99, cfg.view().hash(), 0);
+    admit(&mut bc, &filler);
     let seed = balance_block(
         100,
-        cfg.view().hash(),
+        filler.view().hash(),
         &[
             (1, NODE_ONE_FUNDS, 0, 0x31),
             (2, 0, 0, 0x32),
@@ -1007,7 +1014,7 @@ fn a_trusted_below_anchor_input_needs_no_key() {
     let tx = utxo_tx_signed(
         0,
         102,
-        &[(98, 0, 50 + CX_FEE), (87, 3, 30)],
+        &[(97, 0, 50 + CX_FEE), (87, 3, 30)],
         None,
         &[Err((2, 70))],
         &foreign,

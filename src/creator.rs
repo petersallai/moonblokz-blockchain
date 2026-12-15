@@ -49,6 +49,14 @@ pub(crate) fn admitted<const MAX_NODES: usize>(
     engine.is_creator_within_rank(count, node)
 }
 
+/// FR38 — `node`'s rank in `engine`'s creator order: the nodes ranked above
+/// it, counted as [`admitted`]'s band counts them (Story 8.5, DEC-491).
+pub(crate) fn rank_of<const MAX_NODES: usize>(engine: &VoteEngine<MAX_NODES>, node: u32) -> u32 {
+    (0..MAX_NODES as u32)
+        .filter(|&other| engine.ranks_above(other, node))
+        .count() as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

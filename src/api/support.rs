@@ -1,5 +1,6 @@
 //! FR12 support emission and FR26 support intake (Stories 6.4, 6.5).
 
+use super::grace::GraceCheck;
 use super::*;
 
 impl<
@@ -150,8 +151,15 @@ impl<
             if self.twin_member(x_idx, supporter, proposer) == Some(false) {
                 return None;
             }
-        } else if self.is_ready() && self.off_chain_u_block_stops(p, &hash) {
-            return None;
+        } else if self.is_ready() {
+            if self.off_chain_u_block_stops(p, &hash) {
+                return None;
+            }
+            // DEC-329: a deviation held as a sibling of the active block at
+            // `p` gets (ii) and (iii) as on the active chain.
+            if let Some(verdict) = self.held_sibling_support(support) {
+                return verdict.then_some(true);
+            }
         }
         match self.support_signature_holds(support, on_chain.is_some()) {
             Some(false) => None,
@@ -250,7 +258,9 @@ impl<
     /// blocks stop (D5: a planted unverified block must not silence a
     /// deviation), and a failed read never discards (local I/O is not
     /// evidence). The proposer's own evidence, once admitted, makes it false:
-    /// the FR27 release.
+    /// the FR27 release. A twin retry (DEC-490) has no `u` stop: the top's
+    /// block at `p` is the round it retries, as a supporter judges it
+    /// (`support_is_acceptable`, Story 8.6 code review P3).
     fn approval_live_reads(&self, d_idx: u32) -> bool {
         self.approval_live_reads_with(d_idx, self.header_at(d_idx).map(|(_, u)| u))
     }
@@ -264,9 +274,10 @@ impl<
         let (p, parent) = (entry.sequence(), entry.parent_ref());
         !self.holds_own_evidence(d_idx, p)
             && self.holds_evidence_at(p) != Some(true)
-            && u.is_none_or(|u| {
-                self.creator_block_at(parent, p, u, [d_idx, d_idx], true) != Some(true)
-            })
+            && (entry.payload_type() == PAYLOAD_TYPE_TWIN_FACT
+                || u.is_none_or(|u| {
+                    self.creator_block_at(parent, p, u, [d_idx, d_idx], true) != Some(true)
+                }))
     }
 
     /// Story 6.7 AC10 (D3) — whether a held evidence block descends from the
@@ -460,6 +471,78 @@ impl<
         }
     }
 
+    /// DEC-329 — FR26 (iii) and (ii) for a support whose deviation the node
+    /// holds off the active chain on the active block at `p − 1` (a sibling of
+    /// the active block at `p`), in ready state. (iii) first, on the held header
+    /// alone, before the watermark walk (code review RP2): the signed
+    /// proposer is the deviation's creator and the deviation deviates (a
+    /// failed read defers (iii) alone, as on the active chain). (ii): both
+    /// branches share every block up to `p − 1`, so a supporter registered
+    /// there — every member of `A` at `p − 1` is — has the same key on both,
+    /// and its signature is checked. `Some(verdict)` when (iii) fails or (ii) ran;
+    /// `None` when the case does not apply, the watermark at `p − 1` is not
+    /// derivable or the supporter is above it: the caller's general rule then
+    /// decides (deferred, AC8).
+    fn held_sibling_support(&self, support: &SupportView<'_>) -> Option<bool> {
+        let (p, supporter, proposer) = (
+            support.deviation_sequence(),
+            support.supporter(),
+            support.proposer(),
+        );
+        let x = self.blocks.find(p, &support.hash())?;
+        let entry = self.blocks.get(x)?;
+        if entry.is_on_active_chain()
+            || !self
+                .blocks
+                .get(entry.parent_ref())
+                .is_some_and(|e| e.is_on_active_chain() && e.sequence() + 1 == p)
+        {
+            return None;
+        }
+        if let Some((creator, first_voted)) = self.header_at(x)
+            && (proposer != creator || creator == first_voted)
+        {
+            return Some(false);
+        }
+        let watermark = self.watermark_below(p)?;
+        if supporter > watermark {
+            return None;
+        }
+        let key = self.registered_key(supporter)?;
+        Some(self.support_verifies(support, key))
+    }
+
+    /// The registration watermark at `p − 1`: the head's, less every
+    /// registration in the active blocks at `p ..= S_head` (ids are
+    /// contiguous, one per registration, FR34). A read for each transaction
+    /// block among them; `None` beyond the switch bound (`S_head − p ≥ H`,
+    /// FR58: no switch reaches such a sibling) or on a failed read.
+    #[inline(never)]
+    pub(super) fn watermark_below(&self, p: u32) -> Option<u32> {
+        let head = self.active_chain_head_idx;
+        let s_head = self.blocks.get(head)?.sequence();
+        if s_head.checked_add(1)?.checked_sub(p)? > self.verification_horizon()? {
+            return None;
+        }
+        let mut watermark = self.node_info.max_known_node_id();
+        let mut cur = head;
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        for _ in p..=s_head {
+            let entry = self.blocks.get(cur)?;
+            if entry.payload_type() == PAYLOAD_TYPE_TRANSACTION {
+                let view = self.view_retained(cur, &mut buf)?;
+                let registrations = view
+                    .transactions()?
+                    .iter()
+                    .filter(|tx| tx.as_registration().is_some())
+                    .count();
+                watermark = watermark.checked_sub(u32::try_from(registrations).ok()?)?;
+            }
+            cur = entry.parent_ref();
+        }
+        Some(watermark)
+    }
+
     /// FR26 (ii): the supporter's signature over the 45 B content, when its
     /// key is derivable (D4): node 0's always; in ready state, any registered
     /// key when the deviation is on the active chain, else a key that is
@@ -545,6 +628,7 @@ impl<
         x_idx: u32,
         x_creator: u32,
         x_first_voted: u32,
+        grace: GraceCheck,
     ) -> Option<SupportMessage> {
         // (1) Live sequence (D8), raised first, whatever follows: `F = max(F,
         // S_head − H)`. `p > F` implies `p + H > S_head`, so the window of
@@ -563,7 +647,7 @@ impl<
         if self.blocks.get(x_idx)?.payload_type() == PAYLOAD_TYPE_TWIN_FACT
             && self.opens_round_at(x_idx).ok()?
         {
-            return self.evaluate_twin_support(x_idx, x_creator, x_first_voted);
+            return self.evaluate_twin_support(x_idx, x_creator, x_first_voted, grace);
         }
         let w = self.active_chain_length()?;
         let required_support = self.chain_config.active_configuration()?.required_support();
@@ -577,10 +661,6 @@ impl<
         if p <= self.non_conflict.floor() {
             return None;
         }
-        // (2) Grace eligibility (D3).
-        if !self.grace_admits(x_creator) {
-            return None;
-        }
         // (3) Non-conflict (D8); `x` verified against the key at `p − 1` (D3)
         // on the active block at `p − 1`.
         let key = NonConflictRing::key_of(&x_hash);
@@ -592,6 +672,11 @@ impl<
         }
         let parent = self.blocks.get(x_parent)?;
         if !parent.is_on_active_chain() || parent.sequence() + 1 != p {
+            return None;
+        }
+        // (2) Grace eligibility (D3), after the RAM checks: its run case
+        // rewinds the engine (Story 8.5 AC9).
+        if !self.grace_admitted(x_creator, grace) {
             return None;
         }
         // (4) Replay completion at `p` (D6): `x`'s own drop, the block at

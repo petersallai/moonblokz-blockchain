@@ -43,23 +43,42 @@ fn same_slot<S: StorageTrait, T: StorageTrait>(a: &Chain16<S>, b: &Chain16<T>, i
     }
 }
 
-/// The UTXO fixture on a genesis node: #2 registers node 1, #3 mints two
-/// UTXO outputs (60, 40) from node #0's balance. Returns the node and #3.
+/// The UTXO fixture on a genesis node: #2 registers node 1 (and credits
+/// it, so it tops the order), #3 is node #1's clean block (the clean slot,
+/// DEC-502), #4 mints two UTXO outputs (60, 40) from node #0's balance.
+/// Returns the node and #4.
 fn utxo_genesis() -> (TestChain, Block) {
     let (mut bc, _, b1) = ready_genesis(16);
-    let reg = register(2, b1.view().hash(), 1, 0x31);
+    let reg_tx = registration_tx(1, 0, 1, NODE_ONE_KEY);
+    let credit = transfer_tx_vote(2, 0, 0, 1);
+    let reg = tx_block(2, b1.view().hash(), 0, |b| {
+        b.add_registration(&reg_tx).ok().expect("add registration");
+        b.add_node_transfer(&credit).ok().expect("add transfer");
+    });
     assert_eq!(
         receive(&mut bc, &reg),
         ReceiveBlockOutcome::AcceptedSilently
     );
+    // Node #1, the top, creates the clean block; its vote for node #1 is
+    // wiped by the creator reset, so node #0 tops the order at the mint.
+    let clean = real_on(
+        &bc,
+        &transfer_vote(3, reg.view().hash(), 0, 0, 1),
+        1,
+        NODE_ONE_KEY,
+    );
+    assert_eq!(
+        receive(&mut bc, &clean),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
     let mint_tx = utxo_tx_vote(
         1,
-        3,
+        4,
         &[],
         Some((0, 100 + 3 * CX_FEE)),
         &[Ok(60 + CX_FEE), Ok(40 + CX_FEE)],
     );
-    let mint = complex_tx_block(3, reg.view().hash(), 0, 0, &[&mint_tx]);
+    let mint = complex_tx_block(4, clean.view().hash(), 0, 0, &[&mint_tx]);
     assert_eq!(
         receive(&mut bc, &mint),
         ReceiveBlockOutcome::AcceptedSilently
@@ -77,17 +96,17 @@ fn step_inverses_restore_the_derived_state_exactly() {
     // step and inverted, on a node that has a replica.
     let (mut bc, mint) = utxo_genesis();
     let (replica, _) = utxo_genesis();
-    let (seq, prev) = (4, mint.view().hash());
+    let (seq, prev) = (5, mint.view().hash());
     let nt = transfer_tx(seq, 1, 500);
     let reg = registration_tx(seq - 1, 0, 2, 0x32);
     let cx = utxo_tx_vote(
         1,
         seq,
-        &[(3, 1, 40 + CX_FEE)],
+        &[(4, 1, 40 + CX_FEE)],
         Some((0, 10)),
         &[Err((1, 45))],
     );
-    // #3 credited node #1, the top (I-10, Story 8.2): node #1 creates.
+    // #4 credited node #1, the top (I-10, Story 8.2): node #1 creates.
     let blocks = [
         tx_block(seq, prev, 0, |b| {
             b.add_node_transfer(&nt).ok().expect("transfer");
@@ -266,11 +285,11 @@ fn invalid_direct_extension_is_not_stored_and_leaves_no_trace() {
     // A UTXO spend after an earlier input spent the same output.
     let utxo = || utxo_genesis().0;
     let (state, mint) = utxo_genesis();
-    let spend = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
-    let again = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
+    let spend = utxo_tx(5, &[(4, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
+    let again = utxo_tx(5, &[(4, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
     let double = by_top(
         &state,
-        &complex_tx_block(4, mint.view().hash(), 0, 0, &[&spend, &again]),
+        &complex_tx_block(5, mint.view().hash(), 0, 0, &[&spend, &again]),
     );
     assert_refused_at_intake(utxo, &double, ValidationReason::UtxoUnavailable);
 }
@@ -321,8 +340,8 @@ fn read_failure_at_intake_stores_the_extension_and_retries_it() {
     let (mut bc, mint) = faulty_utxo_genesis();
     let (replica, _) = faulty_utxo_genesis();
     let mint_idx = bc.active_chain_head_idx;
-    let tx = utxo_tx(4, &[(3, 1, 40 + CX_FEE)], None, &[Err((1, 40))]);
-    let spend = by_top(&bc, &complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]));
+    let tx = utxo_tx(5, &[(4, 1, 40 + CX_FEE)], None, &[Err((1, 40))]);
+    let spend = by_top(&bc, &complex_tx_block(5, mint.view().hash(), 0, 0, &[&tx]));
 
     bc.storage.failing_read_slot = mint_idx;
     assert_eq!(
@@ -331,7 +350,7 @@ fn read_failure_at_intake_stores_the_extension_and_retries_it() {
     );
     let si = bc
         .blocks
-        .find(4, &spend.view().hash())
+        .find(5, &spend.view().hash())
         .expect("stored, not blamed");
     assert_eq!(
         bc.blocks.get(si).map(|e| e.status()),
@@ -358,7 +377,7 @@ fn read_failure_at_intake_stores_the_extension_and_retries_it() {
     release_held(&mut bc);
     assert_eq!(bc.active_chain_head_idx, si, "the retry extended the head");
     assert_eq!(bc.blocks.utxo_available(mint_idx, 1), Some(false));
-    // Node #1, the top at #4 (I-10, Story 8.2), also earns the fee.
+    // Node #1, the top at #5 (I-10, Story 8.2), also earns the fee.
     assert_eq!(bc.node_info.balance_of(1), NODE_ONE_FUNDS + 40 + CX_FEE);
 }
 
@@ -366,8 +385,8 @@ fn read_failure_at_intake_stores_the_extension_and_retries_it() {
 fn save_failure_inverts_the_extension_and_is_unstorable() {
     let (mut bc, mint) = faulty_utxo_genesis();
     let (replica, _) = faulty_utxo_genesis();
-    let tx = utxo_tx_vote(1, 4, &[(3, 1, 40 + CX_FEE)], Some((0, 5)), &[Err((1, 44))]);
-    let spend = by_top(&bc, &complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]));
+    let tx = utxo_tx_vote(1, 5, &[(4, 1, 40 + CX_FEE)], Some((0, 5)), &[Err((1, 44))]);
+    let spend = by_top(&bc, &complex_tx_block(5, mint.view().hash(), 0, 0, &[&tx]));
     bc.storage.fail_saves = true;
     assert_eq!(
         receive(&mut bc, &spend),
@@ -956,9 +975,9 @@ fn missing_block_repairs_the_index_and_deletes_nothing() {
 #[test]
 fn registration_fee_reaches_the_creator_when_the_initializer_is_unseeded() {
     let mut bc = new_test_chain();
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
+    let base = admit_window_base(&mut bc);
     // Node 0 (the creator) is listed; node 4 exists but is not.
-    let seed = balance_block(100, cfg_hash, &[(0, 1_000, 0, 0)], 4);
+    let seed = balance_block(100, base, &[(0, 1_000, 0, 0)], 4);
     admit(&mut bc, &seed);
     let reg = registration_block(101, seed.view().hash(), 4, 5, 0x45);
     let tip = admit(&mut bc, &reg);
@@ -985,12 +1004,12 @@ fn partially_applied_complex_transaction_is_inverted_exactly() {
     // Node 9 does not exist: the second output fails its range check.
     let cx = utxo_tx_vote(
         1,
-        4,
-        &[(3, 0, 60 + CX_FEE)],
+        5,
+        &[(4, 0, 60 + CX_FEE)],
         Some((0, 10)),
         &[Err((1, 5)), Err((9, 5))],
     );
-    let block = by_top(&bc, &complex_tx_block(4, mint.view().hash(), 0, 0, &[&cx]));
+    let block = by_top(&bc, &complex_tx_block(5, mint.view().hash(), 0, 0, &[&cx]));
     assert_eq!(
         step_reason(&mut bc, &block),
         Some(ValidationReason::NodeIdOutOfRange)
@@ -1468,7 +1487,7 @@ fn side_block_failing_tier2_at_intake_is_not_stored() {
     for (index, amount) in [(0, 61), (5, 60)] {
         let (mut bc, mint, _) = utxo_side_fixture();
         let (replica, _, _) = utxo_side_fixture();
-        let bad = side_spend(4, mint.view().hash(), index, amount);
+        let bad = side_spend(5, mint.view().hash(), index, amount);
         let free = bc.blocks.next_free_index().expect("a free slot");
         assert_eq!(
             receive(&mut bc, &bad),
@@ -1481,13 +1500,13 @@ fn side_block_failing_tier2_at_intake_is_not_stored() {
 
     // A fork from an interior Connected block is refused the same way.
     let (mut bc, mint, _) = utxo_side_fixture();
-    let p4 = valued(4, mint.view().hash(), 4, 30);
-    let p5 = valued(5, p4.view().hash(), 5, 31);
-    for blk in [&p4, &p5] {
+    let p5 = valued(5, mint.view().hash(), 4, 30);
+    let p6 = valued(6, p5.view().hash(), 5, 31);
+    for blk in [&p5, &p6] {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
     let free = bc.blocks.next_free_index().expect("a free slot");
-    let bad = side_spend(5, p4.view().hash(), 0, 61);
+    let bad = side_spend(6, p5.view().hash(), 0, 61);
     assert_eq!(
         receive(&mut bc, &bad),
         ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
@@ -1496,7 +1515,7 @@ fn side_block_failing_tier2_at_intake_is_not_stored() {
 
     // The matching amount passes: Connected, no bit touched.
     let (mut bc, mint, _) = utxo_side_fixture();
-    let good = side_spend(4, mint.view().hash(), 0, 60);
+    let good = side_spend(5, mint.view().hash(), 0, 60);
     assert_eq!(
         receive(&mut bc, &good),
         ReceiveBlockOutcome::AcceptedSilently
@@ -1511,7 +1530,7 @@ fn side_block_failing_tier2_at_intake_is_not_stored() {
 #[test]
 fn tier2_read_failure_at_intake_is_retried_by_the_driver() {
     let (mut bc, mint, _) = utxo_side_fixture();
-    let good = side_spend(4, mint.view().hash(), 0, 60);
+    let good = side_spend(5, mint.view().hash(), 0, 60);
     bc.storage.failing_read_slot = slot(&bc, &mint);
     assert_eq!(
         receive(&mut bc, &good),
@@ -1549,16 +1568,16 @@ fn driver_deletes_a_failing_side_block_and_values_the_retarget() {
     for (index, amount) in [(0, 61), (5, 60)] {
         let (mut bc, mint, _) = utxo_side_fixture();
         let (replica, _, _) = utxo_side_fixture();
-        let p4 = valued(4, mint.view().hash(), 4, 30);
-        let bad5 = revalue(&side_spend(5, p4.view().hash(), index, amount), 5);
-        let c6 = valued(6, bad5.view().hash(), 6, 31);
-        for blk in [&c6, &bad5, &p4] {
+        let p5 = valued(5, mint.view().hash(), 4, 30);
+        let bad6 = revalue(&side_spend(6, p5.view().hash(), index, amount), 5);
+        let c7 = valued(7, bad6.view().hash(), 6, 31);
+        for blk in [&c7, &bad6, &p5] {
             assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
         }
-        assert_eq!(status_of(&bc, &bad5), None, "deleted");
-        assert_eq!(status_of(&bc, &c6), None, "with its descendant");
-        let pi = slot(&bc, &p4);
-        assert_eq!(status_of(&bc, &p4), Some(BlockStatus::Connected));
+        assert_eq!(status_of(&bc, &bad6), None, "deleted");
+        assert_eq!(status_of(&bc, &c7), None, "with its descendant");
+        let pi = slot(&bc, &p5);
+        assert_eq!(status_of(&bc, &p5), Some(BlockStatus::Connected));
         assert_eq!(
             bc.chain_heads.branch_value_of(pi),
             Some(brute_value(&bc, pi))
@@ -1606,16 +1625,16 @@ fn driver_deletes_a_failing_side_block_and_values_the_retarget() {
 
     // A valid orphan chain connects whole.
     let (mut bc, mint, _) = utxo_side_fixture();
-    let p4 = valued(4, mint.view().hash(), 4, 30);
-    let q5 = valued(5, p4.view().hash(), 5, 31);
-    let q6 = valued(6, q5.view().hash(), 6, 32);
-    for blk in [&q6, &q5, &p4] {
+    let p5 = valued(5, mint.view().hash(), 4, 30);
+    let q6 = valued(6, p5.view().hash(), 5, 31);
+    let q7 = valued(7, q6.view().hash(), 6, 32);
+    for blk in [&q7, &q6, &p5] {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
-    for blk in [&p4, &q5, &q6] {
+    for blk in [&p5, &q6, &q7] {
         assert_eq!(status_of(&bc, blk), Some(BlockStatus::Connected));
     }
-    let qi = slot(&bc, &q6);
+    let qi = slot(&bc, &q7);
     assert_eq!(
         bc.chain_heads.branch_value_of(qi),
         Some(brute_value(&bc, qi))
@@ -1650,14 +1669,14 @@ fn side_reference_into_the_horizon_is_resolved() {
 #[test]
 fn side_walk_read_failure_is_retried() {
     let (mut bc, mint, _) = utxo_side_fixture();
-    let p4 = valued(4, mint.view().hash(), 4, 30);
-    let q5 = valued(5, p4.view().hash(), 5, 31);
-    assert_eq!(receive(&mut bc, &q5), ReceiveBlockOutcome::AcceptedSilently);
-    bc.storage.failing_read_slot = slot(&bc, &q5);
-    assert_eq!(receive(&mut bc, &p4), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(status_of(&bc, &p4), Some(BlockStatus::Connected));
+    let p5 = valued(5, mint.view().hash(), 4, 30);
+    let q6 = valued(6, p5.view().hash(), 5, 31);
+    assert_eq!(receive(&mut bc, &q6), ReceiveBlockOutcome::AcceptedSilently);
+    bc.storage.failing_read_slot = slot(&bc, &q6);
+    assert_eq!(receive(&mut bc, &p5), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(status_of(&bc, &p5), Some(BlockStatus::Connected));
     assert_eq!(
-        status_of(&bc, &q5),
+        status_of(&bc, &q6),
         Some(BlockStatus::Stored),
         "left pending"
     );
@@ -1668,8 +1687,8 @@ fn side_walk_read_failure_is_retried() {
         receive(&mut bc, &unrelated),
         ReceiveBlockOutcome::AcceptedSilently
     );
-    let qi = slot(&bc, &q5);
-    assert_eq!(status_of(&bc, &q5), Some(BlockStatus::Connected));
+    let qi = slot(&bc, &q6);
+    assert_eq!(status_of(&bc, &q6), Some(BlockStatus::Connected));
     assert_eq!(
         bc.chain_heads.branch_value_of(qi),
         Some(brute_value(&bc, qi))
@@ -1745,9 +1764,9 @@ fn input_signatures_are_verified_on_the_ready_extension() {
     let utxo = || utxo_genesis().0;
     let (state, mint) = utxo_genesis();
     let prev = mint.view().hash();
-    // #3 credited node #1, the top (I-10, Story 8.2): node #1 creates #4.
+    // #4 credited node #1, the top (I-10, Story 8.2): node #1 creates #5.
     let refused = |cx: &moonblokz_chain_types::ComplexTransaction, reason| {
-        let block = by_top(&state, &complex_tx_block(4, prev, 0, 0, &[cx]));
+        let block = by_top(&state, &complex_tx_block(5, prev, 0, 0, &[cx]));
         assert_refused_at_intake(utxo, &block, reason);
     };
     let utxo_input = ValidationReason::UtxoSignatureInvalid;
@@ -1757,8 +1776,8 @@ fn input_signatures_are_verified_on_the_ready_extension() {
     refused(
         &utxo_tx_signed(
             0,
-            4,
-            &[(3, 0, 60 + CX_FEE)],
+            5,
+            &[(4, 0, 60 + CX_FEE)],
             None,
             &[Err((1, 60))],
             &other_key(),
@@ -1769,7 +1788,7 @@ fn input_signatures_are_verified_on_the_ready_extension() {
     refused(
         &utxo_tx_signed(
             1,
-            4,
+            5,
             &[],
             Some((0, 10 + CX_FEE)),
             &[Err((1, 10))],
@@ -1782,8 +1801,8 @@ fn input_signatures_are_verified_on_the_ready_extension() {
     // input commits to the vote, so every one fails — before the vote target
     // is checked (DEC-350), so a vote for a node that does not exist (#2)
     // still shows the signature failure.
-    let signed = utxo_tx_vote(1, 4, &[(3, 0, 60 + CX_FEE)], Some((0, 10)), &[Err((1, 70))]);
-    let mut lifted = utxo_tx_vote(2, 4, &[(3, 0, 60 + CX_FEE)], Some((0, 10)), &[Err((1, 70))]);
+    let signed = utxo_tx_vote(1, 5, &[(4, 0, 60 + CX_FEE)], Some((0, 10)), &[Err((1, 70))]);
+    let mut lifted = utxo_tx_vote(2, 5, &[(4, 0, 60 + CX_FEE)], Some((0, 10)), &[Err((1, 70))]);
     for (i, signature) in input_signatures(&signed).iter().enumerate() {
         lifted
             .set_input_signature(i as u8, signature.as_slice().try_into().expect("size"))
@@ -1793,7 +1812,7 @@ fn input_signatures_are_verified_on_the_ready_extension() {
     refused(&lifted, utxo_input); // the UTXO input comes first
 
     // A zeroed signature.
-    let mut zeroed = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
+    let mut zeroed = utxo_tx(5, &[(4, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
     zeroed
         .set_input_signature(0, &[0u8; SIGNATURE_SIZE])
         .ok()
@@ -1802,7 +1821,7 @@ fn input_signatures_are_verified_on_the_ready_extension() {
 
     // The correctly signed transaction is accepted.
     let mut bc = utxo_genesis().0;
-    let good = by_top(&bc, &complex_tx_block(4, prev, 0, 0, &[&signed]));
+    let good = by_top(&bc, &complex_tx_block(5, prev, 0, 0, &[&signed]));
     assert_eq!(
         receive(&mut bc, &good),
         ReceiveBlockOutcome::AcceptedSilently
@@ -1818,7 +1837,7 @@ fn input_signatures_are_verified_on_the_ready_extension() {
 fn a_failed_input_signature_leaves_nothing_applied() {
     let (mut bc, mint) = utxo_genesis();
     let (replica, _) = utxo_genesis();
-    let mut cx = utxo_tx_vote(1, 4, &[(3, 0, 60 + CX_FEE)], Some((0, 10)), &[Err((1, 70))]);
+    let mut cx = utxo_tx_vote(1, 5, &[(4, 0, 60 + CX_FEE)], Some((0, 10)), &[Err((1, 70))]);
     let mut buf = [0u8; moonblokz_chain_types::MAX_TRANSACTION_SIZE];
     let len = TransactionView::from_bytes(cx.as_bytes())
         .and_then(|v| v.input_signing_preimage(&mut buf).map(|p| p.len()))
@@ -1827,7 +1846,7 @@ fn a_failed_input_signature_leaves_nothing_applied() {
     cx.set_input_signature(1, foreign.serialize())
         .ok()
         .expect("the balance input");
-    let block = by_top(&bc, &complex_tx_block(4, mint.view().hash(), 0, 0, &[&cx]));
+    let block = by_top(&bc, &complex_tx_block(5, mint.view().hash(), 0, 0, &[&cx]));
     assert_eq!(
         step_reason(&mut bc, &block),
         Some(ValidationReason::InputSignatureInvalid)
@@ -1873,8 +1892,8 @@ fn accepted_signatures_skip_input_verification_only() {
 fn the_bit_six_skip_still_resolves_and_spends() {
     let (mut bc, mint) = utxo_genesis();
     let mi = bc.active_chain_head_idx;
-    let tx = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
-    let spend = by_top(&bc, &complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]));
+    let tx = utxo_tx(5, &[(4, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
+    let spend = by_top(&bc, &complex_tx_block(5, mint.view().hash(), 0, 0, &[&tx]));
     assert_eq!(
         receive(&mut bc, &spend),
         ReceiveBlockOutcome::AcceptedSilently

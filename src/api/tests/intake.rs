@@ -96,8 +96,8 @@ fn a_valid_transaction_is_accepted_and_the_dry_run_leaves_no_trace() {
     let mint_idx = bc.active_chain_head_idx;
     let t = zero_transfer(2, 1, 0);
     let reg = registration_tx(2, 0, 2, 0x32);
-    let cx = utxo_tx_vote(1, 4, &[], Some((0, 5 + CX_FEE)), &[Err((1, 5))]);
-    let spend = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
+    let cx = utxo_tx_vote(1, 5, &[], Some((0, 5 + CX_FEE)), &[Err((1, 5))]);
+    let spend = utxo_tx(5, &[(4, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
     for bytes in [
         t.as_bytes(),
         reg.as_bytes(),
@@ -120,22 +120,22 @@ fn a_valid_transaction_is_accepted_and_the_dry_run_leaves_no_trace() {
 #[test]
 fn a_transaction_on_the_chain_is_already_confirmed() {
     let (mut bc, mint) = faulty_utxo_genesis();
-    let t = zero_transfer(3, 1, 0);
-    let cx = utxo_tx_vote(1, 4, &[], Some((0, 5 + CX_FEE)), &[Err((1, 5))]);
-    let spend = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
-    let b4 = by_top(
+    let t = zero_transfer(4, 1, 0);
+    let cx = utxo_tx_vote(1, 5, &[], Some((0, 5 + CX_FEE)), &[Err((1, 5))]);
+    let spend = utxo_tx(5, &[(4, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
+    let b5 = by_top(
         &bc,
-        &tx_block(4, mint.view().hash(), 0, |b| {
+        &tx_block(5, mint.view().hash(), 0, |b| {
             b.add_node_transfer(&t).ok().expect("transfer");
             b.add_complex_transaction(&cx).ok().expect("balance spend");
             b.add_complex_transaction(&spend).ok().expect("utxo spend");
         }),
     );
-    assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(receive(&mut bc, &b5), ReceiveBlockOutcome::AcceptedSilently);
 
-    let bumped = transfer_by(0, 1, 0, 5, 3, TEST_TRANSFER_FEE + 9, 1, 0);
-    let other_outputs = utxo_tx_vote(1, 4, &[], Some((0, 5 + CX_FEE)), &[Ok(5)]);
-    let same_key_other_id = registration_tx(3, 0, 2, NODE_ONE_KEY);
+    let bumped = transfer_by(0, 1, 0, 5, 4, TEST_TRANSFER_FEE + 9, 1, 0);
+    let other_outputs = utxo_tx_vote(1, 5, &[], Some((0, 5 + CX_FEE)), &[Ok(5)]);
+    let same_key_other_id = registration_tx(4, 0, 2, NODE_ONE_KEY);
     let same_key_same_id = registration_tx(1, 0, 1, NODE_ONE_KEY);
     for (case, bytes) in [
         ("the transfer", t.as_bytes()),
@@ -155,21 +155,21 @@ fn a_transaction_on_the_chain_is_already_confirmed() {
 
 /// DEC-353 — a UTXO input whose bit is 0: a competing variant (validly
 /// signed) is Deferred, a reference to an output the block does not hold
-/// Deferred; a forged one is Deferred too while the referenced block (#3) lies
-/// within the switchable zone (`h − H + 1 = −3`, RD4.3) — the zone's Rejected
+/// Deferred; a forged one is Deferred too while the referenced block (#4) lies
+/// within the switchable zone (`h − H + 1 = −2`, RD4.3) — the zone's Rejected
 /// side is `utxo_content_is_final_below_the_switch_bound`.
 #[test]
 fn a_spent_utxo_input_is_deferred_after_its_signature() {
     let (mut bc, mint) = faulty_utxo_genesis();
-    let spend = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
-    let b4 = by_top(
+    let spend = utxo_tx(5, &[(4, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
+    let b5 = by_top(
         &bc,
-        &complex_tx_block(4, mint.view().hash(), 0, 0, &[&spend]),
+        &complex_tx_block(5, mint.view().hash(), 0, 0, &[&spend]),
     );
-    assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
-    let competing = utxo_tx(5, &[(3, 0, 60 + CX_FEE)], None, &[Ok(60)]);
-    let forged = utxo_tx_signed(0, 5, &[(3, 0, 60 + CX_FEE)], None, &[Ok(60)], &other_key());
-    let missing = utxo_tx(5, &[(3, 5, 60 + CX_FEE)], None, &[Ok(60)]);
+    assert_eq!(receive(&mut bc, &b5), ReceiveBlockOutcome::AcceptedSilently);
+    let competing = utxo_tx(6, &[(4, 0, 60 + CX_FEE)], None, &[Ok(60)]);
+    let forged = utxo_tx_signed(0, 6, &[(4, 0, 60 + CX_FEE)], None, &[Ok(60)], &other_key());
+    let missing = utxo_tx(6, &[(4, 5, 60 + CX_FEE)], None, &[Ok(60)]);
     assert_eq!(submit(&mut bc, competing.as_bytes()), O::Deferred);
     assert_eq!(submit(&mut bc, forged.as_bytes()), O::Deferred);
     assert_eq!(submit(&mut bc, missing.as_bytes()), O::Deferred);
@@ -202,22 +202,22 @@ fn a_scan_read_fault_defers_only_what_the_dry_run_accepts() {
 fn the_utxo_equivalence_scan_runs_only_when_every_input_is_spent() {
     use crate::approval::test_seams::{DUPLICATE_SCAN_READS, counted};
     let (mut bc, mint) = faulty_utxo_genesis();
-    let spend = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
-    let b4 = by_top(
+    let spend = utxo_tx(5, &[(4, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
+    let b5 = by_top(
         &bc,
-        &complex_tx_block(4, mint.view().hash(), 0, 0, &[&spend]),
+        &complex_tx_block(5, mint.view().hash(), 0, 0, &[&spend]),
     );
-    assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(receive(&mut bc, &b5), ReceiveBlockOutcome::AcceptedSilently);
     let one_unspent = utxo_tx(
-        5,
-        &[(3, 0, 60 + CX_FEE), (3, 1, 40 + CX_FEE)],
+        6,
+        &[(4, 0, 60 + CX_FEE), (4, 1, 40 + CX_FEE)],
         None,
         &[Err((1, 100))],
     );
     let before = counted(&DUPLICATE_SCAN_READS);
     assert_eq!(submit(&mut bc, one_unspent.as_bytes()), O::Deferred);
     assert_eq!(counted(&DUPLICATE_SCAN_READS), before, "a set bit: no scan");
-    let all_spent = utxo_tx(5, &[(3, 0, 60 + CX_FEE)], None, &[Ok(60)]);
+    let all_spent = utxo_tx(6, &[(4, 0, 60 + CX_FEE)], None, &[Ok(60)]);
     assert_eq!(submit(&mut bc, all_spent.as_bytes()), O::Deferred);
     assert!(
         counted(&DUPLICATE_SCAN_READS) > before,
@@ -233,21 +233,21 @@ fn the_utxo_equivalence_scan_runs_only_when_every_input_is_spent() {
 #[test]
 fn a_key_already_in_the_mempool_is_a_duplicate() {
     let (mut bc, _) = faulty_utxo_genesis();
-    let t = zero_transfer(3, 1, 0);
-    let bumped = transfer_by(0, 1, 0, 5, 3, TEST_TRANSFER_FEE + 9, 1, 0);
+    let t = zero_transfer(4, 1, 0);
+    let bumped = transfer_by(0, 1, 0, 5, 4, TEST_TRANSFER_FEE + 9, 1, 0);
     // Node #1 is funded by the mint: a transfer of more than it holds waits.
     let short = transfer_by(
         1,
         NODE_ONE_KEY,
         0,
         NODE_ONE_FUNDS,
-        3,
+        4,
         TEST_TRANSFER_FEE,
         0,
         0,
     );
-    let u1 = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
-    let u2 = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Ok(60)]);
+    let u1 = utxo_tx(5, &[(4, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
+    let u2 = utxo_tx(5, &[(4, 0, 60 + CX_FEE)], None, &[Ok(60)]);
     assert_eq!(submit(&mut bc, t.as_bytes()), O::AcceptedToMempool);
     assert_eq!(submit(&mut bc, t.as_bytes()), O::DuplicateInMempool);
     assert_eq!(submit(&mut bc, bumped.as_bytes()), O::DuplicateInMempool);
@@ -272,21 +272,21 @@ fn a_key_already_in_the_mempool_is_a_duplicate() {
 #[test]
 fn what_a_later_chain_can_cure_is_deferred() {
     let (mut bc, _) = faulty_utxo_genesis();
-    let unknown = transfer_by(5, 0x35, 0, 5, 3, TEST_TRANSFER_FEE, 0, 0);
-    let target = transfer_by(0, 1, 0, 5, 3, TEST_TRANSFER_FEE, 7, 0);
+    let unknown = transfer_by(5, 0x35, 0, 5, 4, TEST_TRANSFER_FEE, 0, 0);
+    let target = transfer_by(0, 1, 0, 5, 4, TEST_TRANSFER_FEE, 7, 0);
     let short = transfer_by(
         1,
         NODE_ONE_KEY,
         0,
         NODE_ONE_FUNDS,
-        3,
+        4,
         TEST_TRANSFER_FEE,
         0,
         0,
     );
-    let later_slot = registration_tx(3, 0, 3, 0x33);
-    let future_anchor = zero_transfer(4, 1, 0);
-    let future_utxo = utxo_tx(5, &[(4, 0, 60 + CX_FEE)], None, &[Ok(60)]);
+    let later_slot = registration_tx(4, 0, 3, 0x33);
+    let future_anchor = zero_transfer(5, 1, 0);
+    let future_utxo = utxo_tx(6, &[(5, 0, 60 + CX_FEE)], None, &[Ok(60)]);
     for (case, bytes) in [
         ("an unknown initializer", unknown.as_bytes()),
         ("an unknown vote target", target.as_bytes()),
@@ -308,26 +308,26 @@ fn what_a_later_chain_can_cure_is_deferred() {
 #[test]
 fn what_no_later_chain_cures_is_rejected() {
     let (mut bc, _) = faulty_utxo_genesis();
-    let forged = transfer_by(0, 2, 0, 5, 3, TEST_TRANSFER_FEE, 1, 0);
-    let forged_unknown_target = transfer_by(0, 2, 0, 5, 3, TEST_TRANSFER_FEE, 7, 0);
-    let self_vote = zero_transfer(3, 0, 0);
-    let cheap = transfer_by(0, 1, 0, 5, 3, TEST_TRANSFER_FEE - 1, 1, 0);
-    let mispriced = registration_tx_priced(3, 0, 2, 0x32, 99, 1);
-    let taken_slot = registration_tx(3, 0, 1, 0x39);
+    let forged = transfer_by(0, 2, 0, 5, 4, TEST_TRANSFER_FEE, 1, 0);
+    let forged_unknown_target = transfer_by(0, 2, 0, 5, 4, TEST_TRANSFER_FEE, 7, 0);
+    let self_vote = zero_transfer(4, 0, 0);
+    let cheap = transfer_by(0, 1, 0, 5, 4, TEST_TRANSFER_FEE - 1, 1, 0);
+    let mispriced = registration_tx_priced(4, 0, 2, 0x32, 99, 1);
+    let taken_slot = registration_tx(4, 0, 1, 0x39);
     let mut no_output = moonblokz_chain_types::ComplexTransaction::new(1);
     no_output
-        .add_balance_input(3, 0, CX_FEE, 0, &[0u8; SIGNATURE_SIZE])
+        .add_balance_input(4, 0, CX_FEE, 0, &[0u8; SIGNATURE_SIZE])
         .ok()
         .expect("input");
-    let overspend = utxo_tx_vote(1, 4, &[], Some((0, 5)), &[Err((1, 6))]);
+    let overspend = utxo_tx_vote(1, 5, &[], Some((0, 5)), &[Err((1, 6))]);
     // The registration and the balance-input arms of the signature-first
     // order (DEC-350): forged, voting for a node that does not exist (#7).
-    let honest = registration_tx_priced(3, 0, 2, 0x32, TEST_REGISTRATION_PRICE, 7);
+    let honest = registration_tx_priced(4, 0, 2, 0x32, TEST_REGISTRATION_PRICE, 7);
     let honest = TransactionView::from_bytes(honest.as_bytes()).expect("tx");
     let honest = honest.as_registration().expect("registration");
     let forged_registration = Registration::new(
         7,
-        3,
+        4,
         0,
         2,
         TEST_REGISTRATION_PRICE,
@@ -338,13 +338,13 @@ fn what_no_later_chain_cures_is_rejected() {
     );
     let forged_input = utxo_tx_signed(
         7,
-        4,
+        5,
         &[],
         Some((0, 5 + CX_FEE)),
         &[Err((1, 5))],
         &other_key(),
     );
-    let carry_forward = utxo_tx(4, &[], None, &[Ok(5)]);
+    let carry_forward = utxo_tx(5, &[], None, &[Ok(5)]);
     for (case, bytes) in [
         ("a forged signature", forged.as_bytes()),
         (
@@ -380,21 +380,21 @@ fn a_partly_applied_complex_transaction_is_restored() {
     // inputs votes for neither (no self-vote).
     let (mut bc, mint) = faulty_utxo_genesis();
     let (mut replica, _) = faulty_utxo_genesis();
-    let reg = registration_tx(3, 0, 2, 0x32);
-    let b4 = by_top(
+    let reg = registration_tx(4, 0, 2, 0x32);
+    let b5 = by_top(
         &bc,
-        &tx_block(4, mint.view().hash(), 0, |b| {
+        &tx_block(5, mint.view().hash(), 0, |b| {
             b.add_registration(&reg).ok().expect("registration");
         }),
     );
     for node in [&mut bc, &mut replica] {
-        assert_eq!(receive(node, &b4), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(receive(node, &b5), ReceiveBlockOutcome::AcceptedSilently);
     }
     let mut cx = moonblokz_chain_types::ComplexTransaction::new(2);
-    cx.add_balance_input(4, 0, 100 + CX_FEE, 0, &[0u8; SIGNATURE_SIZE])
+    cx.add_balance_input(5, 0, 100 + CX_FEE, 0, &[0u8; SIGNATURE_SIZE])
         .ok()
         .expect("input");
-    cx.add_balance_input(4, 1, 2 * NODE_ONE_FUNDS, 0, &[0u8; SIGNATURE_SIZE])
+    cx.add_balance_input(5, 1, 2 * NODE_ONE_FUNDS, 0, &[0u8; SIGNATURE_SIZE])
         .ok()
         .expect("input");
     // The fee is exactly `CX_FEE`: node #1's input is short, not the fee.
@@ -558,15 +558,15 @@ fn intake_is_deterministic_and_reads_no_clock() {
     let run = |now: u64| {
         let (mut bc, _) = faulty_utxo_genesis();
         let txs = [
-            zero_transfer(3, 1, 0),
-            zero_transfer(3, 1, 0),
-            zero_transfer(3, 0, 1),
+            zero_transfer(4, 1, 0),
+            zero_transfer(4, 1, 0),
+            zero_transfer(4, 0, 1),
             transfer_by(
                 1,
                 NODE_ONE_KEY,
                 0,
                 NODE_ONE_FUNDS,
-                3,
+                4,
                 TEST_TRANSFER_FEE,
                 0,
                 0,
@@ -591,11 +591,11 @@ fn intake_is_deterministic_and_reads_no_clock() {
 /// Deferred; a reference above `h + W` is beyond the horizon (the addendum).
 #[test]
 fn a_future_reference_is_judged_in_full() {
-    let (mut bc, _) = faulty_utxo_genesis(); // h = 3, W = 16
-    let valid = zero_transfer(10, 1, 0);
-    let forged = transfer_by(0, 2, 0, 5, 10, TEST_TRANSFER_FEE, 1, 0);
-    let self_vote = transfer_by(1, NODE_ONE_KEY, 0, 5, 10, TEST_TRANSFER_FEE, 1, 0);
-    let overspend = utxo_tx_vote(1, 11, &[], Some((0, 5)), &[Err((1, 6))]);
+    let (mut bc, _) = faulty_utxo_genesis(); // h = 4, W = 16
+    let valid = zero_transfer(11, 1, 0);
+    let forged = transfer_by(0, 2, 0, 5, 11, TEST_TRANSFER_FEE, 1, 0);
+    let self_vote = transfer_by(1, NODE_ONE_KEY, 0, 5, 11, TEST_TRANSFER_FEE, 1, 0);
+    let overspend = utxo_tx_vote(1, 12, &[], Some((0, 5)), &[Err((1, 6))]);
     for (case, bytes) in [
         ("forged", forged.as_bytes()),
         ("a self-vote", self_vote.as_bytes()),
@@ -609,9 +609,9 @@ fn a_future_reference_is_judged_in_full() {
         O::DuplicateInMempool,
         "its key is searched"
     );
-    // The horizon: `h + W = 19` is the last reference judged.
-    let at_horizon = zero_transfer(19, 1, 1);
-    let beyond = zero_transfer(20, 1, 1);
+    // The horizon: `h + W = 20` is the last reference judged.
+    let at_horizon = zero_transfer(20, 1, 1);
+    let beyond = zero_transfer(21, 1, 1);
     assert_eq!(submit(&mut bc, at_horizon.as_bytes()), O::Deferred);
     assert_eq!(submit(&mut bc, beyond.as_bytes()), O::Rejected);
     assert_eq!(bc.mempool.entry_count(), 2);
@@ -623,12 +623,12 @@ fn a_future_reference_is_judged_in_full() {
 #[test]
 fn a_registration_copy_under_another_sponsor_does_not_block_it() {
     let (mut bc, _) = faulty_utxo_genesis();
-    let genuine = registration_tx(3, 0, 2, 0x32);
+    let genuine = registration_tx(4, 0, 2, 0x32);
     let view = TransactionView::from_bytes(genuine.as_bytes()).expect("tx");
     let reg = view.as_registration().expect("registration");
     let copy = Registration::new(
         1,
-        3,
+        4,
         9,
         2,
         TEST_REGISTRATION_PRICE,
@@ -656,11 +656,11 @@ fn a_registration_copy_under_another_sponsor_does_not_block_it() {
 #[test]
 fn what_no_chain_can_create_is_rejected() {
     let (mut bc, _) = faulty_utxo_genesis();
-    let receiver = transfer_by(0, 1, 16, 5, 3, TEST_TRANSFER_FEE, 1, 0);
-    let target = transfer_by(0, 1, 0, 5, 3, TEST_TRANSFER_FEE, 16, 0);
+    let receiver = transfer_by(0, 1, 16, 5, 4, TEST_TRANSFER_FEE, 1, 0);
+    let target = transfer_by(0, 1, 0, 5, 4, TEST_TRANSFER_FEE, 16, 0);
     let twice = utxo_tx(
-        4,
-        &[(3, 0, 60 + CX_FEE), (3, 0, 60 + CX_FEE)],
+        5,
+        &[(4, 0, 60 + CX_FEE), (4, 0, 60 + CX_FEE)],
         None,
         &[Err((1, 120 + CX_FEE))],
     );
@@ -671,7 +671,7 @@ fn what_no_chain_can_create_is_rejected() {
     ] {
         assert_eq!(submit(&mut bc, bytes), O::Rejected, "{case}");
     }
-    let below_cap = transfer_by(0, 1, 15, 5, 3, TEST_TRANSFER_FEE, 1, 0);
+    let below_cap = transfer_by(0, 1, 15, 5, 4, TEST_TRANSFER_FEE, 1, 0);
     assert_eq!(submit(&mut bc, below_cap.as_bytes()), O::Deferred);
 }
 
@@ -682,8 +682,8 @@ fn what_no_chain_can_create_is_rejected() {
 fn a_later_forged_input_is_not_hidden_by_an_earlier_curable_one() {
     let (mut bc, _) = faulty_utxo_genesis();
     // Node #1's balance input signed with the universal test key, not node
-    // #1's own: forged. The UTXO input names output 5 of #3, which #3 lacks.
-    let tx = utxo_tx_vote(0, 4, &[(3, 5, CX_FEE)], Some((1, 5)), &[Err((0, 5))]);
+    // #1's own: forged. The UTXO input names output 5 of #4, which #4 lacks.
+    let tx = utxo_tx_vote(0, 5, &[(4, 5, CX_FEE)], Some((1, 5)), &[Err((0, 5))]);
     assert_eq!(submit(&mut bc, tx.as_bytes()), O::Rejected);
     assert_eq!(bc.mempool.entry_count(), 0);
 }
@@ -694,11 +694,11 @@ fn a_later_forged_input_is_not_hidden_by_an_earlier_curable_one() {
 fn a_broken_walk_in_the_utxo_precheck_is_a_fault() {
     let (mut bc, _) = faulty_utxo_genesis();
     let head = bc.active_chain_head_idx;
-    let spend = utxo_tx(4, &[(2, 0, CX_FEE)], None, &[Err((1, 1))]);
+    let spend = utxo_tx(5, &[(2, 0, CX_FEE)], None, &[Err((1, 1))]);
     let view = TransactionView::from_bytes(spend.as_bytes()).expect("tx");
     let parent = bc.blocks.get(head).expect("the head").parent_ref();
     bc.blocks.delete(parent);
-    assert_eq!(bc.already_confirmed(&view, head, 4), Err(()));
+    assert_eq!(bc.already_confirmed(&view, head, 5), Err(()));
 }
 
 /// RD4.3: a UTXO input's amount or address signature that disagrees with the
@@ -783,32 +783,32 @@ fn utxo_content_is_final_below_the_switch_bound() {
 fn every_outcome_leaves_the_projection_as_it_was() {
     let (mut bc, mint) = faulty_utxo_genesis();
     let (mut replica, _) = faulty_utxo_genesis();
-    let confirmed = zero_transfer(3, 1, 0);
-    let b4 = by_top(
+    let confirmed = zero_transfer(4, 1, 0);
+    let b5 = by_top(
         &bc,
-        &tx_block(4, mint.view().hash(), 0, |b| {
+        &tx_block(5, mint.view().hash(), 0, |b| {
             b.add_node_transfer(&confirmed).ok().expect("transfer");
         }),
     );
     for node in [&mut bc, &mut replica] {
-        assert_eq!(receive(node, &b4), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(receive(node, &b5), ReceiveBlockOutcome::AcceptedSilently);
     }
-    let accepted = zero_transfer(4, 1, 1);
-    let spend = utxo_tx(5, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
-    // Node #1 holds its funds and #4's fee (it created #4, the top after
-    // #3, I-10, Story 8.2): one unit more is short.
+    let accepted = zero_transfer(5, 1, 1);
+    let spend = utxo_tx(6, &[(4, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
+    // Node #1 holds its funds and #5's fee (it created #5, the top after
+    // #4, I-10, Story 8.2): one unit more is short.
     let short = transfer_by(
         1,
         NODE_ONE_KEY,
         0,
         NODE_ONE_FUNDS + u64::from(TEST_TRANSFER_FEE) + 1,
-        4,
+        5,
         TEST_TRANSFER_FEE,
         0,
         0,
     );
-    let cheap = transfer_by(0, 1, 0, 5, 4, TEST_TRANSFER_FEE - 1, 1, 2);
-    let self_vote = zero_transfer(4, 0, 3);
+    let cheap = transfer_by(0, 1, 0, 5, 5, TEST_TRANSFER_FEE - 1, 1, 2);
+    let self_vote = zero_transfer(5, 0, 3);
     for (case, bytes, outcome) in [
         ("a transfer", accepted.as_bytes(), O::AcceptedToMempool),
         ("a UTXO spend", spend.as_bytes(), O::AcceptedToMempool),
@@ -844,17 +844,17 @@ fn every_outcome_leaves_the_projection_as_it_was() {
 #[test]
 fn a_confirmed_key_matches_its_initializers_resignings_only() {
     let (mut bc, mint) = faulty_utxo_genesis();
-    let confirmed = zero_transfer(3, 1, 0);
-    let b4 = by_top(
+    let confirmed = zero_transfer(4, 1, 0);
+    let b5 = by_top(
         &bc,
-        &tx_block(4, mint.view().hash(), 0, |b| {
+        &tx_block(5, mint.view().hash(), 0, |b| {
             b.add_node_transfer(&confirmed).ok().expect("transfer");
         }),
     );
-    assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
-    let other_vote = transfer_by(0, 1, 0, 5, 3, TEST_TRANSFER_FEE, 0, 0);
-    let other_vote_and_fee = transfer_by(0, 1, 0, 5, 3, TEST_TRANSFER_FEE + 3, 0, 0);
-    let key_under_node_one = registration_tx(3, 1, 2, NODE_ONE_KEY);
+    assert_eq!(receive(&mut bc, &b5), ReceiveBlockOutcome::AcceptedSilently);
+    let other_vote = transfer_by(0, 1, 0, 5, 4, TEST_TRANSFER_FEE, 0, 0);
+    let other_vote_and_fee = transfer_by(0, 1, 0, 5, 4, TEST_TRANSFER_FEE + 3, 0, 0);
+    let key_under_node_one = registration_tx(4, 1, 2, NODE_ONE_KEY);
     for (case, bytes) in [
         ("another vote", other_vote.as_bytes()),
         ("another vote and fee", other_vote_and_fee.as_bytes()),
@@ -865,7 +865,7 @@ fn a_confirmed_key_matches_its_initializers_resignings_only() {
     ] {
         assert_eq!(submit(&mut bc, bytes), O::AlreadyConfirmed, "{case}");
     }
-    let copied = transfer_by(1, NODE_ONE_KEY, 0, 5, 3, TEST_TRANSFER_FEE, 0, 0);
+    let copied = transfer_by(1, NODE_ONE_KEY, 0, 5, 4, TEST_TRANSFER_FEE, 0, 0);
     assert_eq!(
         submit(&mut bc, copied.as_bytes()),
         O::AcceptedToMempool,
@@ -879,10 +879,10 @@ fn a_confirmed_key_matches_its_initializers_resignings_only() {
 #[test]
 fn a_fee_bumped_balance_only_complex_is_a_mempool_duplicate() {
     let (mut bc, _) = faulty_utxo_genesis();
-    let cx = utxo_tx_vote(1, 4, &[], Some((0, 5 + CX_FEE)), &[Err((1, 5))]);
-    let bumped = utxo_tx_vote(1, 4, &[], Some((0, 5 + CX_FEE)), &[Err((1, 4))]);
-    let revoted = utxo_tx(4, &[], Some((0, 5 + CX_FEE)), &[Err((1, 5))]);
-    let other_amount = utxo_tx_vote(1, 4, &[], Some((0, 6 + CX_FEE)), &[Err((1, 6))]);
+    let cx = utxo_tx_vote(1, 5, &[], Some((0, 5 + CX_FEE)), &[Err((1, 5))]);
+    let bumped = utxo_tx_vote(1, 5, &[], Some((0, 5 + CX_FEE)), &[Err((1, 4))]);
+    let revoted = utxo_tx(5, &[], Some((0, 5 + CX_FEE)), &[Err((1, 5))]);
+    let other_amount = utxo_tx_vote(1, 5, &[], Some((0, 6 + CX_FEE)), &[Err((1, 6))]);
     assert_eq!(submit(&mut bc, cx.as_bytes()), O::AcceptedToMempool);
     assert_eq!(submit(&mut bc, bumped.as_bytes()), O::DuplicateInMempool);
     assert_eq!(submit(&mut bc, revoted.as_bytes()), O::DuplicateInMempool);
@@ -921,17 +921,17 @@ fn a_registrations_acceptance_window_starts_at_the_tail() {
 fn a_later_slot_registration_is_accepted_once_its_slot_arrives() {
     let (mut bc, mint) = faulty_utxo_genesis();
     let (mut fresh, _) = faulty_utxo_genesis();
-    let later = registration_tx(3, 0, 3, 0x33);
+    let later = registration_tx(4, 0, 3, 0x33);
     assert_eq!(submit(&mut bc, later.as_bytes()), O::Deferred);
-    let slot_two = registration_tx(3, 0, 2, 0x32);
-    let b4 = by_top(
+    let slot_two = registration_tx(4, 0, 2, 0x32);
+    let b5 = by_top(
         &bc,
-        &tx_block(4, mint.view().hash(), 0, |b| {
+        &tx_block(5, mint.view().hash(), 0, |b| {
             b.add_registration(&slot_two).ok().expect("registration");
         }),
     );
     for node in [&mut bc, &mut fresh] {
-        assert_eq!(receive(node, &b4), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(receive(node, &b5), ReceiveBlockOutcome::AcceptedSilently);
     }
     assert_eq!(
         submit(&mut bc, later.as_bytes()),
@@ -955,7 +955,7 @@ fn a_registration_price_off_by_one_either_way_is_rejected() {
         (TEST_REGISTRATION_PRICE - 1, O::Rejected),
         (TEST_REGISTRATION_PRICE, O::AcceptedToMempool),
     ] {
-        let reg = registration_tx_priced(3, 0, 2, 0x32, price, 1);
+        let reg = registration_tx_priced(4, 0, 2, 0x32, price, 1);
         assert_eq!(submit(&mut bc, reg.as_bytes()), outcome, "price {price}");
     }
 }
@@ -1018,7 +1018,7 @@ fn node_zero_voting_for_itself_is_accepted_only_while_alone() {
 }
 
 /// A storage read fault in the dry-run is the node's own, never a verdict
-/// (DEC-350): a UTXO spend of the mint's (3, 0), whose bit is set — so the
+/// (DEC-350): a UTXO spend of the mint's (4, 0), whose bit is set — so the
 /// already-confirmed scan reads nothing (DEC-353) — meets the fault when the
 /// step resolves the output, and is Deferred with no trace; readable again,
 /// its retry is a mempool duplicate.
@@ -1027,8 +1027,8 @@ fn a_dry_run_read_fault_defers() {
     use crate::approval::test_seams::{DUPLICATE_SCAN_READS, counted};
     let (mut bc, _) = faulty_utxo_genesis();
     let (replica, _) = faulty_utxo_genesis();
-    bc.storage.failing_read_slot = bc.active_chain_head_idx; // the mint, #3
-    let spend = utxo_tx(4, &[(3, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
+    bc.storage.failing_read_slot = bc.active_chain_head_idx; // the mint, #4
+    let spend = utxo_tx(5, &[(4, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
     let before = counted(&DUPLICATE_SCAN_READS);
     assert_eq!(submit(&mut bc, spend.as_bytes()), O::Deferred);
     assert_eq!(counted(&DUPLICATE_SCAN_READS), before, "no scan read");
@@ -1044,15 +1044,15 @@ fn a_dry_run_read_fault_defers() {
 #[test]
 fn an_overflow_is_rejected() {
     let (mut bc, mint) = faulty_utxo_genesis();
-    let transfer = transfer_by(0, 1, 0, u64::MAX, 3, TEST_TRANSFER_FEE, 1, 0);
-    let registration = registration_tx_priced(3, 0, 2, 0x32, u64::MAX, 1);
+    let transfer = transfer_by(0, 1, 0, u64::MAX, 4, TEST_TRANSFER_FEE, 1, 0);
+    let registration = registration_tx_priced(4, 0, 2, 0x32, u64::MAX, 1);
     let prev = mint.view().hash();
     for (case, block, bytes) in [
         (
             "a transfer",
             by_top(
                 &bc,
-                &tx_block(4, prev, 0, |b| {
+                &tx_block(5, prev, 0, |b| {
                     b.add_node_transfer(&transfer).ok().expect("transfer");
                 }),
             ),
@@ -1062,7 +1062,7 @@ fn an_overflow_is_rejected() {
             "a registration",
             by_top(
                 &bc,
-                &tx_block(4, prev, 0, |b| {
+                &tx_block(5, prev, 0, |b| {
                     b.add_registration(&registration)
                         .ok()
                         .expect("registration");

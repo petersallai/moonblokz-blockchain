@@ -524,7 +524,9 @@ fn capped_config_builder(w: u32, cap: u32) -> ChainConfigPayloadBuilder {
 /// AC10: at a Ready head extension a registration at `max_node_count` is
 /// exact evidence, and one below it is accepted and seeds its key. The cap
 /// is the chain's 2, far below the build's `MAX_NODES` (16), so only the
-/// chain rule can refuse it.
+/// chain rule can refuse it. A registration is not clean, so the second one
+/// sits at #4, above node #0's transfer on the clean slot #3 (DEC-502),
+/// which votes for node #1: node #1, the top at #4 (I-10), creates it.
 #[test]
 fn fr6_registration_at_the_node_cap_is_evidence_in_ready() {
     let (crypto, storage, chain_config) = test_backends();
@@ -542,13 +544,18 @@ fn fr6_registration_at_the_node_cap_is_evidence_in_ready() {
     );
     assert_eq!(head_of(&bc).1, one.view().hash());
     assert!(bc.node_info.is_seeded(1), "an id below the cap registers");
+    let clean = transfer_vote(3, one.view().hash(), 0, 7, 1);
+    assert_eq!(
+        receive(&mut bc, &clean),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
 
-    let two = register(3, one.view().hash(), 2, 0x32);
+    let two = by_top(&bc, &register(4, clean.view().hash(), 2, 0x32));
     assert_eq!(
         receive(&mut bc, &two),
         ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
     );
-    assert_eq!(head_of(&bc).1, one.view().hash());
+    assert_eq!(head_of(&bc).1, clean.view().hash());
     assert!(!bc.node_info.is_seeded(2));
     assert_eq!(bc.node_info.max_known_node_id(), 1);
 
@@ -561,11 +568,14 @@ fn fr6_registration_at_the_node_cap_is_evidence_in_ready() {
         .ok()
         .expect("genesis succeeds");
     let one = register(2, wide_genesis.block_one.view().hash(), 1, 0x31);
-    assert_eq!(
-        receive(&mut wide, &one),
-        ReceiveBlockOutcome::AcceptedSilently
-    );
-    let two = register(3, one.view().hash(), 2, 0x32);
+    let clean = transfer_vote(3, one.view().hash(), 0, 7, 1);
+    for block in [&one, &clean] {
+        assert_eq!(
+            receive(&mut wide, block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    let two = by_top(&wide, &register(4, clean.view().hash(), 2, 0x32));
     assert_eq!(
         receive(&mut wide, &two),
         ReceiveBlockOutcome::AcceptedSilently
@@ -579,8 +589,8 @@ fn fr6_registration_at_the_node_cap_is_evidence_in_ready() {
 #[test]
 fn fr6_registration_at_the_node_cap_is_evidence_in_the_pass() {
     let mut bc = new_test_chain();
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
-    let anchor = balance_block(100, cfg_hash, &[(1, 500, 10, 0x31)], TEST_MAX_NODES - 1);
+    let base = admit_window_base(&mut bc);
+    let anchor = balance_block(100, base, &[(1, 500, 10, 0x31)], TEST_MAX_NODES - 1);
     bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     let reg = registration_block(101, anchor.view().hash(), 1, TEST_MAX_NODES, 0x43);
@@ -602,8 +612,8 @@ fn fr6_registration_at_the_node_cap_is_evidence_in_the_pass() {
 #[test]
 fn fr6_registration_just_below_the_node_cap_registers() {
     let mut bc = new_test_chain();
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
-    let anchor = balance_block(100, cfg_hash, &[(1, 500, 10, 0x31)], TEST_MAX_NODES - 2);
+    let base = admit_window_base(&mut bc);
+    let anchor = balance_block(100, base, &[(1, 500, 10, 0x31)], TEST_MAX_NODES - 2);
     bc.tier1_admit(&anchor.view(), &anchor.view().hash())
         .expect("anchor admitted");
     let reg = registration_block(101, anchor.view().hash(), 1, TEST_MAX_NODES - 1, 0x43);
@@ -620,8 +630,8 @@ fn fr6_registration_just_below_the_node_cap_registers() {
 #[test]
 fn fr6_balance_block_at_the_node_cap_is_evidence() {
     let mut bc = new_test_chain();
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
-    let over = balance_block(100, cfg_hash, &[(1, 500, 10, 0x31)], TEST_MAX_NODES);
+    let base = admit_window_base(&mut bc);
+    let over = balance_block(100, base, &[(1, 500, 10, 0x31)], TEST_MAX_NODES);
     let oi = bc
         .tier1_admit(&over.view(), &over.view().hash())
         .expect("admitted");
@@ -636,8 +646,8 @@ fn fr6_balance_block_at_the_node_cap_is_evidence() {
     );
 
     let mut bc = new_test_chain();
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
-    let at_limit = balance_block(100, cfg_hash, &[(1, 500, 10, 0x31)], TEST_MAX_NODES - 1);
+    let base = admit_window_base(&mut bc);
+    let at_limit = balance_block(100, base, &[(1, 500, 10, 0x31)], TEST_MAX_NODES - 1);
     let ai = bc
         .tier1_admit(&at_limit.view(), &at_limit.view().hash())
         .expect("admitted");

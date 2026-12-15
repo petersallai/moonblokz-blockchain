@@ -36,6 +36,30 @@ pub(super) struct HeadMark {
     hash: [u8; 32],
 }
 
+impl HeadMark {
+    /// The identity of the block at `idx`; the zero hash when there is none.
+    pub(super) fn of<const MAX_BLOCKS: usize, const UTXO_BYTES: usize>(
+        blocks: &BlockTable<MAX_BLOCKS, UTXO_BYTES>,
+        idx: u32,
+    ) -> Self {
+        HeadMark {
+            idx,
+            hash: blocks.get(idx).map_or([0; 32], |entry| *entry.hash()),
+        }
+    }
+}
+
+/// What a root's [`Blockchain::begin_call`] marks on the stack: the active
+/// head (DEC-444), the grace anchor, the active block below the awaited
+/// position (DEC-489), and the head the grace marker was last set against
+/// (code review RD3), moved on by each grace restart in the root.
+#[derive(Clone, Copy)]
+pub(super) struct CallStart {
+    pub(super) head: HeadMark,
+    pub(super) anchor: HeadMark,
+    pub(super) grace_head: HeadMark,
+}
+
 impl<
     Crypto: CryptoTrait,
     Storage: StorageTrait,
@@ -63,11 +87,7 @@ impl<
 {
     /// The active head's identity now; the zero hash when there is none.
     pub(super) fn head_mark(&self) -> HeadMark {
-        let idx = self.active_chain_head_idx;
-        HeadMark {
-            idx,
-            hash: self.blocks.get(idx).map_or([0; 32], |entry| *entry.hash()),
-        }
+        HeadMark::of(&self.blocks, self.active_chain_head_idx)
     }
 
     /// The start of every state-changing root: the head the root's
@@ -75,12 +95,18 @@ impl<
     /// replenishment step (DEC-461) — a scheduled request whose instant has
     /// passed while the content was at or above the threshold is cancelled, so
     /// the root that drops it below draws a fresh jitter instead of firing at
-    /// once. One `fill_bound` pass, only in that case.
-    pub(super) fn begin_call(&mut self, now: u64) -> HeadMark {
+    /// once. One `fill_bound` pass, only in that case. The grace anchor is
+    /// marked beside the head (DEC-489).
+    pub(super) fn begin_call(&mut self, now: u64) -> CallStart {
         if self.replenishment_at <= now && !self.replenishment_below() {
             self.replenishment_at = u64::MAX;
         }
-        self.head_mark()
+        let head = self.head_mark();
+        CallStart {
+            head,
+            anchor: self.anchor_mark(),
+            grace_head: head,
+        }
     }
 
     /// The end of every state-changing root (AR4; DEC-444, DEC-448, DEC-450,
@@ -88,24 +114,27 @@ impl<
     /// hash — the head was accepted in this call: `t_accept = now` (also when
     /// none is recorded yet), and the next block's obligation is computed
     /// again (also after a failed computation, at most one read per call).
-    /// Then the end-of-root replenishment rule. Returns the call's
+    /// Then the end-of-root replenishment rule, and the grace origin on its
+    /// fill pass (DEC-488). Returns the call's
     /// [`NextCall`]; `creation` and `release_refused` are what the tick's own
     /// attempts leave (every other root passes `Creation::Open`, `false`).
     pub(super) fn settle_call(
         &mut self,
-        before: HeadMark,
+        mut before: CallStart,
         now: u64,
         creation: Creation,
         release_refused: bool,
     ) -> NextCall {
-        let changed = self.head_mark() != before;
+        let changed = self.head_mark() != before.head;
         if changed || self.t_accept == T_ACCEPT_UNSET {
             self.t_accept = now;
         }
         if changed || self.next_obligation.is_none() {
             self.next_obligation = self.obligation_for_next_block();
         }
-        let below = self.settle_replenishment(now);
+        let fill = self.settle_replenishment(now);
+        self.settle_grace(&mut before, now, fill);
+        let below = fill.is_some_and(|(_, reaches)| !reaches);
         self.next_call(now, creation, release_refused, below)
     }
 
@@ -138,11 +167,18 @@ impl<
         };
         let replenishment =
             (below && self.replenishment_at != u64::MAX).then_some(self.replenishment_at);
-        [recovery, create, release, evidence, replenishment]
-            .into_iter()
-            .flatten()
-            .min()
-            .map_or(NextCall::Idle, NextCall::At)
+        [
+            recovery,
+            create,
+            release,
+            evidence,
+            self.grace_term(),
+            replenishment,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map_or(NextCall::Idle, NextCall::At)
     }
 
     /// FR46 (DEC-461) — whether the mempool content is below the fill
@@ -151,18 +187,27 @@ impl<
     /// limit. `s` is the next sequence, the head's + 1 saturating at the FR53
     /// ceiling (the measure, not a creation).
     pub(super) fn replenishment_below(&self) -> bool {
+        self.next_fill().is_some_and(|(_, reaches)| !reaches)
+    }
+
+    /// The fill level of the next block, `S_head + 1` saturating at the FR53
+    /// ceiling: [`Self::fill_level`]; `None` outside Ready.
+    fn next_fill(&self) -> Option<(usize, bool)> {
         if !self.is_ready() {
-            return false;
+            return None;
         }
-        let (Some(head), Some((percent, _, _))) = (
-            self.blocks.get(self.active_chain_head_idx),
-            self.creation_parameters(),
-        ) else {
-            return false;
-        };
+        let head = self.blocks.get(self.active_chain_head_idx)?;
+        self.fill_level(head.sequence().saturating_add(1))
+    }
+
+    /// FR45's RAM bound for block `s` ([`Self::fill_bound`], (1) and (3)):
+    /// its candidate count and whether its payload reaches ID 20 % of the
+    /// limit — the replenishment measure and the grace origin's (DEC-488).
+    pub(super) fn fill_level(&self, s: u32) -> Option<(usize, bool)> {
+        let (percent, _, _) = self.creation_parameters()?;
         let limit = self.enforceable_block_size_limit() as usize;
-        self.fill_bound(head.sequence().saturating_add(1))
-            .is_some_and(|(_, bound)| !reaches_threshold(bound, limit, percent))
+        self.fill_bound(s)
+            .map(|(count, bound)| (count, reaches_threshold(bound, limit, percent)))
     }
 
     /// ID 22 at the head's chain-info.
@@ -181,10 +226,11 @@ impl<
     /// request waits a uniform `j ∈ [0, ID 22]` from the `replenishment`
     /// stream; at or above it a past instant is cancelled and a future one
     /// kept (an excursion above never brings a request sooner than ID 22
-    /// after the last); outside Ready nothing is scheduled. Whether the
-    /// content is below.
-    fn settle_replenishment(&mut self, now: u64) -> bool {
-        let below = self.replenishment_below();
+    /// after the last); outside Ready nothing is scheduled. The fill level
+    /// the rule measured ([`Self::next_fill`]), for the grace origin.
+    fn settle_replenishment(&mut self, now: u64) -> Option<(usize, bool)> {
+        let fill = self.next_fill();
+        let below = fill.is_some_and(|(_, reaches)| !reaches);
         if !self.is_ready() {
             self.replenishment_at = u64::MAX;
         } else if below {
@@ -197,7 +243,7 @@ impl<
         } else if self.replenishment_at <= now {
             self.replenishment_at = u64::MAX;
         }
-        below
+        fill
     }
 
     /// The tick's replenishment arm (precedence (5)): below the threshold

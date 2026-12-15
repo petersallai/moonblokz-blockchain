@@ -62,7 +62,7 @@ fn creator(local: u32) -> SupportChain {
 
 /// The ID 20 percentage that two transfers reach and one does not, against
 /// the code-baked 2015 B limit.
-fn two_transfer_percent() -> u8 {
+pub(super) fn two_transfer_percent() -> u8 {
     let two = 2 + 2 * NODE_TRANSFER_SIZE;
     let percent = (two * 100 / 2015) as u8;
     assert!(2 + NODE_TRANSFER_SIZE < usize::from(percent) * 2015 / 100);
@@ -139,7 +139,9 @@ fn same_state<S: StorageTrait, T: StorageTrait>(a: &Chain16<S>, b: &Chain16<T>) 
 // --- AC1: the creation root and its gates -----------------------------------------
 
 /// AC1 (DEC-440) — the top of the head's creator order creates; the second
-/// ranked node, holding the same candidate, does not and arms nothing.
+/// ranked node, holding the same candidate, does not: its only term is the
+/// grace schedule's first expiry (Story 8.5, DEC-491), not the top's
+/// creation instant.
 #[test]
 fn only_the_top_creates() {
     let tx = pay(10, F, 1);
@@ -154,14 +156,16 @@ fn only_the_top_creates() {
     assert_eq!(block.view().creator(), 1);
     assert_eq!(txs_of(&block), [tx.as_bytes().to_vec()]);
 
+    let expiry = second.rank_instant(1).expect("armed by the candidate");
+    assert!(expiry > INTERVAL, "after the top's creation instant");
     assert_eq!(
         at(submit_at(&mut second, pay(11, F, 2).as_bytes(), 0).1),
-        None,
+        Some(expiry),
         "no creation call for a node that is not the top"
     );
     let (block, next) = tick(&mut second, INTERVAL);
     assert!(block.is_none());
-    assert_eq!(at(next), None);
+    assert_eq!(at(next), Some(expiry));
 }
 
 /// AC1 (DEC-446, M8) — a node whose signing key is not its registered key
@@ -176,7 +180,11 @@ fn a_node_signing_with_another_key_or_unregistered_creates_nothing() {
     assert!(admitted(&bc.vote_engine, 1, 0), "precondition: the top");
     let (outcome, next) = submit_at(&mut bc, pay(10, F, 1).as_bytes(), 0);
     assert_eq!(outcome, O::AcceptedToMempool);
-    assert_eq!(at(next), None);
+    // Story 8.5 (DEC-491): only the grace expiry, for the support arm.
+    assert_eq!(
+        at(next),
+        Some(bc.rank_instant(1).expect("armed: the grace term"))
+    );
     assert!(tick(&mut bc, INTERVAL).0.is_none());
     assert_eq!(bc.blocks.len(), 6, "nothing built or stored");
 
@@ -872,18 +880,21 @@ fn fr13_agrees_on_a_cap_bound_block() {
     }
 }
 
-/// AC3 (3) (M3) and AC4 (M4) — a clean slot (DEC-265): on `W = 14` the
-/// horizon is 7, so #6 is a slot. With only an unclean candidate (a
+/// AC3 (3) (M3) and AC4 (M4) — a clean slot (DEC-265, DEC-502): a block
+/// at `s ≡ K − 1 (mod K)`, `K = clean_slot_spacing(H)`; on `TEST_W` the
+/// horizon is 8, so `K = 4` and #7 is a slot, created by node #5 after the
+/// clean #6 ([`support_to_clean_slot`]). With only an unclean candidate (a
 /// registration) nothing is created and no creation call is armed; with a
 /// clean transfer beside it the block holds the transfer alone, and the
 /// receiver does not choose the registration, though it pays more (FR13
 /// (f)).
 #[test]
 fn a_clean_slot_takes_only_clean_candidates() {
-    let (mut g, mut l, _) = support_chain_on(1, local_storage(1), 14, |_| {});
+    let (mut g, mut l, blocks) = support_chain_on(5, local_storage(5), TEST_W, |_| {});
+    support_to_clean_slot(&mut g, &mut l, &blocks[5]);
     park_clock(&mut g);
     park_clock(&mut l);
-    assert_eq!(l.verification_horizon(), Some(7));
+    assert_eq!(l.verification_horizon(), Some(TEST_H));
     let reg = registration_by(0, 6, key_of(6), 3 * REGISTRATION_SIZE as u64);
     let (_, next) = submit_at(&mut l, reg.as_bytes(), 0);
     assert_eq!(submit(&mut g, reg.as_bytes()), O::AcceptedToMempool);
@@ -894,7 +905,7 @@ fn a_clean_slot_takes_only_clean_candidates() {
     let clean = pay(10, F, 1);
     submit_both(&mut l, &mut g, &[clean.as_bytes()]);
     let block = tick(&mut l, INTERVAL).0.expect("created");
-    assert_eq!(block.view().sequence(), 6);
+    assert_eq!(block.view().sequence(), 7);
     assert_eq!(txs_of(&block), [clean.as_bytes().to_vec()]);
     assert!(silent(&receive(&mut g, &block)));
     assert!(in_pool(&g, reg.as_bytes()) && !is_deferred(&g, reg.as_bytes()));

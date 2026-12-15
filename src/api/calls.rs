@@ -38,8 +38,9 @@ impl<
     /// precedence (Story 8.4, DEC-409, DEC-458): (1) the FR9 pacing release
     /// ([`TickOutcome::RelayReleasedBlock`], DEC-456); (2) a created block —
     /// the approval evidence, then an FR45 ordinary block
-    /// ([`TickOutcome::SendCreatedBlock`], DEC-406, DEC-459); [(3) Story 8.5's
-    /// support]; (4) the FR19 parent-recovery request; (5) the FR46
+    /// ([`TickOutcome::SendCreatedBlock`], DEC-406, DEC-459); (3) the grace
+    /// expiry's support ([`TickOutcome::SendSupport`], DEC-491); (4) the FR19
+    /// parent-recovery request; (5) the FR46
     /// replenishment request. A behaviour due but not taken in this call
     /// keeps its term armed, so the `NextCall` is `At(t)` with `t ≤ now` (the
     /// earliest due term's instant), which calls back at once (code review
@@ -59,10 +60,12 @@ impl<
     /// creation term (code review P1).
     pub fn on_tick(&mut self, now: u64) -> CallResult<TickOutcome> {
         debug_assert!(!self.reevaluation_due, "consumed at every root");
-        let before = self.begin_call(now);
+        let mut before = self.begin_call(now);
         let release = self.release_tick(now);
         let created = match release {
-            Release::None | Release::Refused if !self.reentry_due && self.head_mark() == before => {
+            Release::None | Release::Refused
+                if !self.reentry_due && self.head_mark() == before.head =>
+            {
                 self.create_own_block(now)
             }
             _ => Err(Creation::Open),
@@ -79,9 +82,18 @@ impl<
             }
             (_, Ok(block)) => (TickOutcome::SendCreatedBlock(block), Creation::Open),
             (_, Err(creation)) => {
-                let outcome = match self.parent_recovery_tick(now) {
-                    TickOutcome::Idle => self.replenishment_tick(now).unwrap_or(TickOutcome::Idle),
-                    request => request,
+                // The release, a sibling's switch or a re-entry may have moved
+                // the anchor or the head: the arm runs on the origin the call
+                // now holds (code review RP1).
+                self.restart_grace_if_moved(&mut before, now, true);
+                let outcome = match self.grace_tick(now) {
+                    Some(support) => TickOutcome::SendSupport(support),
+                    None => match self.parent_recovery_tick(now) {
+                        TickOutcome::Idle => {
+                            self.replenishment_tick(now).unwrap_or(TickOutcome::Idle)
+                        }
+                        request => request,
+                    },
                 };
                 (outcome, creation)
             }

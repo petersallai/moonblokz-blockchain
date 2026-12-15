@@ -28,7 +28,8 @@ use moonblokz_chain_types::{
     TransactionView, TwinFactView,
 };
 use moonblokz_configuration::{
-    BuildLimits, ChainConfigTrait, ChainInfoSource, chain_info, limits_are_expressible,
+    BuildLimits, ChainConfigTrait, ChainInfoSource, chain_info, clean_slot_spacing,
+    limits_are_expressible,
 };
 use moonblokz_crypto::{
     AggregatedSignature, AggregatedSignatureTrait, CryptoTrait, MAX_AGGREGATED_SIGNATURES,
@@ -83,6 +84,7 @@ mod evidence;
 mod fact;
 mod forward;
 mod genesis;
+mod grace;
 mod mempool_drive;
 mod outcomes;
 mod pacing;
@@ -90,6 +92,7 @@ mod proposer;
 mod redissemination;
 mod restart;
 mod schedule;
+mod sibling;
 mod step;
 mod support;
 mod switch;
@@ -361,8 +364,8 @@ pub(crate) enum ValidationReason {
     /// FR27 (AC4 rule 4, D1): a run's non-evidence block above `p + H − 1`, or
     /// its evidence block above `p + H`.
     RunBound,
-    /// FR48 clean slot (AC4 rule 5, D8): a block at `s ≡ H − 1 (mod H)` that
-    /// is not clean.
+    /// FR48 clean slot (AC4 rule 5, D8, DEC-502): a block at
+    /// `s ≡ K − 1 (mod K)`, `K = clean_slot_spacing(H)`, that is not clean.
     SlotNotClean,
     /// I-10 / FR44 (Story 8.2, DEC-404, DEC-437): a normal-form block
     /// (`first_voted_node == creator`) outside an open deviation run whose
@@ -740,6 +743,14 @@ pub struct Blockchain<
     // (genesis takes none). The origin of trigger (b), `t_accept + ID 1`
     // (Story 8.4 measures pacing and 8.5 the grace schedule from it). 8 B.
     t_accept: u64,
+    // FR47 / DEC-488..491 (Story 8.5): the grace origin of the awaited
+    // position — `t_exp` while armed, `t_f` in a twin run, the restart's
+    // `now + ID 1` while unarmed (8 B) — its state (1 B) and the rank marker
+    // `g`: every rank up to it has had its held candidates evaluated (4 B).
+    // RAM only: a restart starts unarmed, as `t_accept` restarts.
+    grace_base: u64,
+    grace_state: grace::GraceState,
+    grace_marker: u32,
     // DEC-448 (Story 8.3): the essential-state obligation the next block on
     // the active head owes, exact (one read only for a `Utxo`-class drop).
     // It depends on the head alone, so it is computed where `t_accept` is

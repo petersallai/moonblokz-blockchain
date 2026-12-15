@@ -285,8 +285,8 @@ fn a_local_failure_on_a_small_early_block_is_deferred_unverified() {
     let (mut bc, mint) = faulty_utxo_genesis();
     clock(&mut bc);
     let mint_idx = bc.active_chain_head_idx;
-    let tx = utxo_tx(4, &[(3, 1, 40 + CX_FEE)], None, &[Err((1, 40))]);
-    let spend = by_top(&bc, &complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]));
+    let tx = utxo_tx(5, &[(4, 1, 40 + CX_FEE)], None, &[Err((1, 40))]);
+    let spend = by_top(&bc, &complex_tx_block(5, mint.view().hash(), 0, 0, &[&tx]));
     bc.storage.failing_read_slot = mint_idx;
     let (outcome, next) = bc.receive_block(spend.view(), T0 + 10);
     assert_eq!(outcome, deferred(I - 10));
@@ -304,7 +304,7 @@ fn a_local_failure_on_a_small_early_block_is_deferred_unverified() {
         "the release verifies its input signature"
     );
     assert_eq!(accepted(&bc, &spend), Some(true));
-    assert_eq!(head_of(&bc), (4, spend.view().hash()));
+    assert_eq!(head_of(&bc), (5, spend.view().hash()));
 }
 
 /// AC3 (M4, F3) — an orphan stored before its parent arrives is held a full
@@ -421,7 +421,8 @@ fn of_two_held_siblings_the_best_is_released_and_the_other_connected() {
     // Nothing else to release; the two siblings are one creator's, so the
     // side one is a twin of the new head and its fact block is due at once
     // (Story 8.6, DEC-477, DEC-478).
-    let (head, f) = bc.creation_gate().expect("the local node is the top");
+    let (head, f, rank) = bc.creation_gate(0).expect("the local node is the top");
+    assert_eq!(rank, 0, "the top");
     assert!(bc.due_twin_fact(head, f).is_some());
     assert_eq!(bc.release_call(T0 + I), None, "nothing else to release");
     assert_eq!(instant(next), Some(T0 + I), "the fact term, not a release");
@@ -447,7 +448,8 @@ fn a_full_sibling_is_promoted_and_the_held_one_connected() {
     assert_eq!(status_of(&bc, &x), Some(BlockStatus::Connected));
     // No release term; `x` and `f` are one creator's, so `x` is a twin of
     // the head and its fact block is due at once (Story 8.6, DEC-477).
-    let (head, at) = bc.creation_gate().expect("the local node is the top");
+    let (head, at, rank) = bc.creation_gate(0).expect("the local node is the top");
+    assert_eq!(rank, 0, "the top");
     assert!(bc.due_twin_fact(head, at).is_some());
     assert_eq!(bc.release_call(T0 + 20), None, "no release term");
     assert_eq!(instant(next), Some(T0 + 20), "the fact term, not a release");
@@ -734,9 +736,14 @@ fn a_release_comes_before_a_creation() {
     assert_eq!(relayed(&l, &outcome), Some(d6.view().hash()));
     assert_eq!(head_of(&l), (6, d6.view().hash()));
     // Code review P8: the call's `NextCall` is the registry on the new head
-    // — node #1 does not top the order at #7, so nothing is armed.
+    // — node #1 does not top the order at #7, so no creation is armed. The
+    // released `d6` opens a run at 6 on the same anchor #5, so position 6's
+    // grace schedule goes on (DEC-489), armed by the transfer: its first
+    // expiry is the call's term (Story 8.5, DEC-491).
     assert_eq!(l.creation_instant(T0 + I, Creation::Open), None);
-    assert_eq!(instant(next), Some(PARKED));
+    let expiry = l.rank_instant(1).expect("armed");
+    assert!(expiry > T0 + I);
+    assert_eq!(instant(next), Some(expiry));
 }
 
 /// AC5 (code review P8) — after a release the creation reads the new head,
