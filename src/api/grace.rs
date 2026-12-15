@@ -215,8 +215,9 @@ impl<
     /// now)`. `direct_fill` is the `(count, reaches)` pass the replenishment
     /// rule made for `S_head + 1`, the direct case's `P_g`; the run case makes
     /// its own at `P_g`. A twin schedule has no mempool gate. In the direct
-    /// case a round due at `P_g` (DEC-478's scan) arms an unarmed schedule as
-    /// a candidate does (DEC-500: the top has content to make, DEC-477), so
+    /// case a fact block due at `P_g` (DEC-478's scan, either kind) arms an
+    /// unarmed schedule as a candidate does (DEC-500, DEC-501: the top has
+    /// content to make, DEC-477), so
     /// a silent top is replaced with an empty mempool too; the scan runs only
     /// when no candidate armed it.
     pub(super) fn settle_grace(
@@ -238,7 +239,7 @@ impl<
             return;
         };
         if self.grace_state == GraceState::Unarmed
-            && (count > 0 || self.round_due_direct(self.active_chain_head_idx))
+            && (count > 0 || self.fact_due_direct(self.active_chain_head_idx))
         {
             self.grace_base = self.grace_base.max(now);
             self.grace_state = GraceState::Armed;
@@ -248,16 +249,16 @@ impl<
         }
     }
 
-    /// DEC-500 — whether a twin round is due at `S_head + 1` on the head
-    /// `head` (the direct case only: a run's position belongs to its
+    /// DEC-500, DEC-501 — whether a fact block is due at `S_head + 1` on the
+    /// head `head` (the direct case only: a run's position belongs to its
     /// creator).
-    fn round_due_direct(&self, head: u32) -> bool {
+    fn fact_due_direct(&self, head: u32) -> bool {
         self.active_open_run == NO_OPEN_RUN
             && self
                 .blocks
                 .get(head)
                 .and_then(|entry| crate::snake_chain::next_sequence(entry.sequence()))
-                .is_some_and(|f| self.due_twin_round(head, f).is_some())
+                .is_some_and(|f| self.due_twin_fact(head, f).is_some())
     }
 
     /// The instant rank `rank ≥ 1` is admitted, saturating; `None` while

@@ -85,8 +85,9 @@ impl<
     /// The sibling's preconditions: Ready; a run open at `p` whose opener
     /// `d1` is the head (the run is `d1` alone, so the head's balances are
     /// `p − 1`'s after `d1`'s payload — FR36's exact pre-credit state); `d1`
-    /// another proposer's deviation, not a twin fact block (DEC-490's
-    /// retries); the local node signs with its registered key, holds no own
+    /// another proposer's deviation, not a round-opening fact block (DEC-490's
+    /// retries; a penalty-only one has none, DEC-501; a failed read counts as
+    /// a round); the local node signs with its registered key, holds no own
     /// child of `p − 1` (DEC-451) and, by the order at `p − 1`, is below the
     /// top (DEC-496) within `k(now)`. `(d1, p − 1, consumed_votes)`. RAM
     /// first, then one header read, then one rewind.
@@ -96,7 +97,10 @@ impl<
             return None;
         }
         let d1 = self.blocks.get(head)?;
-        if d1.sequence() != p || d1.payload_type() == PAYLOAD_TYPE_TWIN_FACT {
+        if d1.sequence() != p
+            || (d1.payload_type() == PAYLOAD_TYPE_TWIN_FACT
+                && self.opens_round_at(head) != Ok(false))
+        {
             return None;
         }
         let anchor = d1.parent_ref();
@@ -183,6 +187,14 @@ impl<
                     builder.add_node_info(&info).ok()?;
                 }
                 builder.set_max_node_id(balances.max_node_id()).ok()?;
+            }
+            // DEC-501: a penalty-only fact block, byte-equal (its proof and
+            // `c`'s snapshot rest on the shared parent).
+            PAYLOAD_TYPE_TWIN_FACT => {
+                builder
+                    .twin_fact_payload_mut(view.payload().len())
+                    .ok()?
+                    .copy_from_slice(view.payload());
             }
             _ => return None,
         }

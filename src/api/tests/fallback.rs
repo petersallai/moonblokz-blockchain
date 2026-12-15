@@ -785,22 +785,6 @@ fn a_due_round_arms_the_schedule_with_an_empty_mempool() {
     assert_eq!(instant(&next), Some(I + W2), "rank 1's expiry");
 }
 
-/// DEC-500 — the scan's round for a lower rank: the penalty-only conflict
-/// (`f = s + H`) stays the top's.
-#[test]
-fn a_penalty_only_conflict_stays_the_tops() {
-    let (_, mut l, blocks) = fallback_chain(5);
-    let _ = l.receive_block(twin_of_a5(&blocks).view(), 10);
-    let head = l.active_chain_head_idx;
-    let h = l.verification_horizon().expect("H");
-    assert!(l.due_twin_fact_for(head, 6, 1).is_some(), "a round");
-    assert!(l.due_twin_fact_for(head, 5 + h, 0).is_some(), "the top's");
-    assert!(
-        l.due_twin_fact_for(head, 5 + h, 1).is_none(),
-        "penalty-only"
-    );
-}
-
 /// DEC-500 (FR71, DEC-283) — the top silent, rank 1 (node #5) opens the
 /// conflict's round at its first expiry in deviation form: the top and its
 /// snapshot, round 1 with round 1's members, `y`'s proof; a fresh peer
@@ -886,6 +870,32 @@ fn the_rank_one_round_is_approved_by_one_evidence() {
     );
 }
 
+/// DEC-500, DEC-501 — a lower rank's round opener is followed by a retry,
+/// never by DEC-200's byte-equal sibling: after #5's round 1, rank 2 (#0)
+/// makes round 2 at `t_f + 2 · ID 31` on the twin schedule.
+#[test]
+fn a_lower_ranks_round_is_followed_by_a_retry() {
+    let (_, mut l, blocks) = fallback_chain(5);
+    let y = twin_of_a5(&blocks);
+    let _ = l.receive_block(y.view(), 10);
+    let (outcome, _) = l.on_tick(I + W2);
+    let f = created(&l, &outcome).expect("round 1");
+    let (_, mut v, _) = fallback_chain(0);
+    let _ = v.receive_block(y.view(), 10);
+    let _ = v.receive_block(f.view(), I + W2);
+    assert_eq!((v.grace_state, v.grace_base), (GraceState::Twin, I + W2));
+    let at = I + W2 + 2 * S31;
+    let (outcome, _) = v.on_tick(at - 1);
+    assert!(created(&v, &outcome).is_none(), "not before rank 2");
+    let (outcome, _) = v.on_tick(at);
+    let retry = created(&v, &outcome).expect("the retry");
+    let (r, fv) = (retry.view(), f.view());
+    assert_eq!((r.sequence(), r.creator(), r.first_voted_node()), (6, 0, 1));
+    assert_ne!(r.payload(), fv.payload(), "not a copy");
+    let proof = TwinFactView::from_payload(r.payload()).expect("frames");
+    assert_eq!(proof.round(), Some(2));
+}
+
 /// DEC-500 (DEC-479) — a first opener that is a member of its own round
 /// supports it at the next tick: rank 2 (node #0), the top and rank 1
 /// silent, opens round 2 at its expiry; its own re-base must not hold its
@@ -905,14 +915,11 @@ fn a_member_first_opener_supports_its_own_round_at_once() {
     assert!(l.approval.holds_rank(j), "the self-support");
 }
 
-/// DEC-500 — a penalty-only conflict (`f = s + H`) neither arms the schedule
-/// nor is built by a lower rank: the tops at 6..=12 extend `a5`, `y` arrives,
-/// nothing arms; a candidate arms it and rank #5 makes the ordinary
-/// deviation at 13.
-#[test]
-fn a_penalty_only_conflict_leaves_the_fallback_ordinary() {
-    let (mut g, mut l, blocks) = fallback_chain(5);
-    let h = l.verification_horizon().expect("H");
+/// The tops' blocks 6..=`s + H − 1` on `a5`, so the next block `f = s + H`
+/// makes `y`'s conflict penalty-only.
+fn tops_to_the_late_side(blocks: &[Block; 6]) -> std::vec::Vec<Block> {
+    let (mut g, _, _) = fallback_chain(1);
+    let h = g.verification_horizon().expect("H");
     let mut run: std::vec::Vec<Block> = std::vec::Vec::new();
     for seq in 6..5 + h {
         let top = g.vote_engine.top_creator().expect("top");
@@ -922,27 +929,97 @@ fn a_penalty_only_conflict_leaves_the_fallback_ordinary() {
             top,
             700 + u64::from(seq),
         );
-        for node in [&mut g, &mut l] {
-            assert_eq!(receive(node, &block), ReceiveBlockOutcome::AcceptedSilently);
-        }
+        assert_eq!(
+            receive(&mut g, &block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
         run.push(block);
     }
-    let now = unpaced_now(&mut l);
-    let _ = l.receive_block(twin_of_a5(&blocks).view(), now);
-    let head = l.active_chain_head_idx;
-    assert!(l.due_twin_fact(head, 5 + h).is_some(), "penalty-only, due");
-    assert_eq!(l.grace_state, GraceState::Unarmed, "no arming");
+    run
+}
+
+/// Node `local` holding the tops' run and `y`, then `extra`.
+fn on_the_late_side(local: u32, run: &[Block], y: &Block, extra: &[&Block]) -> SupportChain {
+    let (_, mut bc, _) = fallback_chain(local);
+    for block in run.iter().chain([y]).chain(extra.iter().copied()) {
+        assert_eq!(
+            receive(&mut bc, block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    bc
+}
+
+/// DEC-501 — a penalty-only conflict (`f = s + H`) arms the schedule like a
+/// round, and the admitted lower rank (#5) makes the penalty-only fact block
+/// in deviation form: no members, no round, the deviation's accumulator
+/// open; a fresh peer judges it with I-43 in full.
+#[test]
+fn a_lower_rank_makes_the_penalty_only_fact_block() {
+    let (_, _, blocks) = fallback_chain(5);
+    let y = twin_of_a5(&blocks);
+    let run = tops_to_the_late_side(&blocks);
+    let mut l = on_the_late_side(5, &run, &y, &[]);
+    let f = run.last().expect("run").view().sequence() + 1;
+    assert!(l.due_twin_fact(l.active_chain_head_idx, f).is_some());
+    assert_eq!(l.grace_state, GraceState::Armed, "armed by the conflict");
     let rank = rank_of(&l.vote_engine, 5);
     assert!(rank > 0, "precondition: a lower rank");
-    submit_at(&mut l, &pay(10, F, 1), now + 1);
+    let top = l.vote_engine.top_creator().expect("top");
     let at = l.rank_instant(rank).expect("armed");
+    let (outcome, _) = l.on_tick(at - 1);
+    assert!(created(&l, &outcome).is_none(), "1 ms before");
     let (outcome, _) = l.on_tick(at);
-    let d = created(&l, &outcome).expect("the ordinary deviation");
-    let view = d.view();
+    let fact = created(&l, &outcome).expect("the penalty-only fact block");
+    let view = fact.view();
     assert_eq!(
-        (view.sequence(), view.creator(), view.payload_type()),
-        (5 + h, 5, PAYLOAD_TYPE_TRANSACTION)
+        (view.sequence(), view.creator(), view.first_voted_node()),
+        (f, 5, top)
     );
+    let proof = TwinFactView::from_payload(view.payload()).expect("frames");
+    assert_eq!((proof.m(), proof.round()), (0, None), "penalty-only");
+    assert_eq!(l.approval.deviation(), Some((f, &view.hash())));
+    let mut peer = on_the_late_side(0, &run, &y, &[]);
+    assert_eq!(fact_reason(&mut peer, &fact), None);
+}
+
+/// DEC-501 — a lower rank's penalty-only fact block whose creator goes
+/// silent is re-proposed by the next admitted rank as DEC-200's sibling,
+/// its payload byte-equal; a peer admits the sibling. On the late side the
+/// order at `f − 1` is #4 (the top), then #0, #1, #2.
+#[test]
+fn a_silent_penalty_only_proposer_gets_a_sibling() {
+    let (_, _, blocks) = fallback_chain(0);
+    let y = twin_of_a5(&blocks);
+    let run = tops_to_the_late_side(&blocks);
+    let mut l = on_the_late_side(0, &run, &y, &[]);
+    let ranks: std::vec::Vec<u32> = (0..3).map(|n| rank_of(&l.vote_engine, n)).collect();
+    assert_eq!(ranks, [1, 2, 3], "precondition: the order at f − 1");
+    let at = l.rank_instant(1).expect("armed");
+    let (outcome, _) = l.on_tick(at);
+    let fact = created(&l, &outcome).expect("rank 1's penalty-only fact block");
+    let mut v = on_the_late_side(1, &run, &y, &[&fact]);
+    let at = v.rank_instant(2).expect("armed");
+    let (outcome, _) = v.on_tick(at - 1);
+    assert!(created(&v, &outcome).is_none(), "not before rank 2");
+    let (outcome, _) = v.on_tick(at);
+    let sibling = created(&v, &outcome).expect("the sibling");
+    let (sv, fv) = (sibling.view(), fact.view());
+    assert_eq!(
+        (sv.sequence(), sv.creator(), sv.payload_type()),
+        (fv.sequence(), 1, PAYLOAD_TYPE_TWIN_FACT)
+    );
+    assert_eq!(sv.first_voted_node(), fv.first_voted_node());
+    assert_eq!(sv.previous_hash(), fv.previous_hash());
+    assert_eq!(sv.payload(), fv.payload(), "byte-equal");
+    let mut peer = on_the_late_side(2, &run, &y, &[&fact]);
+    assert_eq!(
+        receive(&mut peer, &sibling),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    assert!(peer.blocks.find(sv.sequence(), &sv.hash()).is_some());
+    let mut fresh = on_the_late_side(3, &run, &y, &[]);
+    assert_eq!(fact_reason(&mut fresh, &sibling), None, "I-43 in full");
 }
 
 /// DEC-500 — in an open run the position is its creator's: a round due at
@@ -958,6 +1035,6 @@ fn a_due_round_above_an_open_run_arms_nothing() {
     assert_eq!(peer.active_open_run, 6);
     let _ = peer.receive_block(twin_of_a5(&blocks).view(), I + W2 + 1);
     let head = peer.active_chain_head_idx;
-    assert!(peer.due_twin_round(head, 7).is_some(), "a round due at 7");
+    assert!(peer.due_twin_fact(head, 7).is_some(), "a round due at 7");
     assert_eq!(peer.grace_state, GraceState::Unarmed);
 }

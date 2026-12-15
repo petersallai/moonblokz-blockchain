@@ -149,28 +149,6 @@ impl<
         best.map(|(due, _)| due)
     }
 
-    /// DEC-500 — the fact block the local node of FR38 rank `rank` makes at
-    /// `f` on `head`: the conflict [`Self::due_twin_fact`] names, for the top
-    /// (rank 0) of either kind, for an admitted lower rank only a round (it
-    /// opens it in deviation form, round = its rank, DEC-283); a
-    /// penalty-only conflict stays the top's (its deviation form, an
-    /// ordinary deviation by Story 6.13 P1, is not built: DEC-500's open
-    /// item).
-    pub(super) fn due_twin_fact_for(&self, head: u32, f: u32, rank: u32) -> Option<DueFact> {
-        match rank {
-            0 => self.due_twin_fact(head, f),
-            _ => self.due_twin_round(head, f),
-        }
-    }
-
-    /// DEC-500 — the conflict [`Self::due_twin_fact`] names when it is a
-    /// round (`f ≤ s + H − 1`): DEC-481 puts every round before the
-    /// penalty-only conflict, so a penalty-only answer means no round is due.
-    pub(super) fn due_twin_round(&self, head: u32, f: u32) -> Option<DueFact> {
-        let due = self.due_twin_fact(head, f)?;
-        (fact_rank(due.s, f, self.verification_horizon()?) != u32::MAX).then_some(due)
-    }
-
     /// FR71 in the tick's created-block arm (DEC-477): at a round-capable
     /// `f`, first the round's members — none at `P` means no fact block is
     /// valid here, [`Creation::FactSkipped`] (DEC-487), before any read of the
@@ -242,6 +220,11 @@ impl<
             Ok(idx) if idx == self.active_chain_head_idx => {
                 if m > 0 {
                     self.approval.open(f, &hash, &members[..m]);
+                } else if rank > 0 {
+                    // DEC-501: a lower rank's penalty-only fact block is an
+                    // ordinary deviation (Story 6.13 P1), its accumulator
+                    // the deviation's.
+                    self.open_approval(idx);
                 }
                 Ok(StoredBlock { idx, hash })
             }
@@ -369,8 +352,9 @@ impl<
         builder.build_signed_into(&self.crypto, out).ok()
     }
 
-    /// DEC-500 — the deviation-form header fields of a round-opening fact
-    /// block at `f` by the admitted rank `round` on the head `f − 1`: the
+    /// DEC-500, DEC-501 — the deviation-form header fields of a fact block
+    /// at `f` by the admitted rank `round` on the head `f − 1` (a round's
+    /// index; a penalty-only block carries none): the
     /// live engine is the order at `f − 1`, so no rewind (a retry's
     /// [`Self::twin_retry_due`] needs one). FR45's reward at the head.
     fn opener_form(&self, c: u32, round: u32) -> Option<RetryForm> {

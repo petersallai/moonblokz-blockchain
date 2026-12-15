@@ -251,15 +251,21 @@ fn active_hash<S: StorageTrait>(bc: &Chain16<S>, seq: u32) -> [u8; 32] {
     *bc.blocks.get(active_at(bc, seq)).expect("held").hash()
 }
 
-/// AC1 — a node that is not the top has no fact term though the twin is
-/// held: on [`long_chain`]`(10)` node #1 makes block 11.
+/// AC1, DEC-500/501 — a node that is not the top makes no fact block
+/// before its rank is admitted: on [`long_chain`]`(10)` node #1 makes block
+/// 11; the held twin arms the schedule, and the fact term is the local
+/// rank's expiry, not `now`.
 #[test]
-fn a_node_that_is_not_the_top_has_no_fact_term() {
+fn a_node_that_is_not_the_top_waits_for_its_rank() {
     let (mut bc, a2, _) = long_chain(10);
     let y = twin_y(&a2);
     let (_, now, _) = receive_now(&mut bc, &y);
-    assert_eq!(bc.creation_gate(0), None);
-    assert_eq!(bc.creation_instant(now, Creation::Open), None);
+    assert_eq!(bc.creation_gate(now), None, "not admitted yet");
+    let (_, _, rank) = bc.creation_gate_open().expect("registered");
+    assert!(rank > 0);
+    let expiry = bc.rank_instant(rank).expect("armed by the twin");
+    assert!(expiry > now);
+    assert_eq!(bc.creation_instant(now, Creation::Open), Some(expiry));
 }
 
 /// AC1 — the intake that stores `y` at the entitled node returns

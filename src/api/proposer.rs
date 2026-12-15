@@ -526,9 +526,10 @@ impl<
         if self.reentry_due {
             return Err(Creation::Refused);
         }
-        // DEC-500: an admitted lower rank opens a due round too.
+        // DEC-500, DEC-501: an admitted lower rank makes the due fact block
+        // too, in deviation form.
         if let Some((head, f, rank)) = self.creation_gate(now)
-            && let Some(due) = self.due_twin_fact_for(head, f, rank)
+            && let Some(due) = self.due_twin_fact(head, f)
         {
             match self.emit_twin_fact(head, f, due, rank) {
                 // DEC-487: no valid fact block at this head; the ordinary
