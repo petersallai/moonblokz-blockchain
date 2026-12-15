@@ -21,8 +21,8 @@ pub(super) enum Twin {
     /// signature, for a caller that may mark it (DEC-157).
     Yes { verified_now: bool },
     /// A read failed, or the key was not derivable (only under pre-seed
-    /// trust, DEC-157): not evidence either way. A same-creator candidate is
-    /// never switched to in any case, so the caller holds.
+    /// trust, DEC-157): not evidence either way, so the producer builds
+    /// nothing (DEC-452).
     Unknown,
 }
 
@@ -160,79 +160,6 @@ impl<
         }
     }
 
-    /// FR70's hold (Story 6.12 AC3, D3, DEC-273): whether the switch toward
-    /// `head` would cross a same-parent twin of the active block. The RAM
-    /// checks come first: a candidate the FR58 bound refuses is not held here
-    /// (`switch_toward` refuses it, reading nothing), and one without an active
-    /// block above the common ancestor crosses no twin. A check that could not
-    /// complete (a read, the block index, an underivable key) holds, deleting
-    /// nothing. A forged candidate block is deleted with its descendants as
-    /// exact evidence (FR16), as the switch's pre-pass would, and the candidate
-    /// drops out without a second verification or a walk. Story 6.13 lifts
-    /// the hold for a candidate whose side holds an approved twin round
-    /// against the active twin (`approved_against`).
-    pub(super) fn twin_held(&mut self, head: u32) -> bool {
-        let Some(ancestor) = self.common_ancestor(head) else {
-            return false;
-        };
-        if !self.in_place_switch_allowed(ancestor) {
-            return false;
-        }
-        let Some(first) = self.blocks.get(ancestor).map(|entry| entry.sequence() + 1) else {
-            return false;
-        };
-        let (x, y) = match (
-            self.ancestor_at(head, first),
-            self.ancestor_at(self.active_chain_head_idx, first),
-        ) {
-            (Ok(Some(x)), Ok(Some(y))) => (x, y),
-            // A local index fault: no evidence, so hold.
-            (Err(_), _) | (_, Err(_)) => return true,
-            // No active block above the ancestor: no twin to cross.
-            _ => return false,
-        };
-        match self.twin_of(x, y) {
-            Twin::No => false,
-            Twin::Unknown => true,
-            Twin::Forged => {
-                // FR64 (Epic 11 `LogSink`): the deletion event, as for the
-                // pre-pass. Deferred — see deferred-work.md.
-                self.delete_offender(x, None);
-                true
-            }
-            Twin::Yes { verified_now } => {
-                if verified_now {
-                    self.blocks.mark_signature_verified(x);
-                }
-                // Story 6.13 AC7 (FR70, FR71; DEC-276): an approved twin round
-                // on the candidate's segment, against the active twin `y`,
-                // lifts the hold; FR21 then decides. The claim is verified on
-                // the switch's replay (DEC-259).
-                !self.approved_against(head, first, y)
-            }
-        }
-    }
-
-    /// FR22 with the FR70 hold (Story 6.12 AC3, D3, DEC-273): the head
-    /// [`Self::switch_target`] names, unless FR70 holds it; a held head drops
-    /// out of `candidates` and the next-ranked one is compared. Each round
-    /// removes a candidate, so there are at most two.
-    fn unheld_switch_target(&mut self, candidates: &mut [Option<u32>; 2]) -> Option<u32> {
-        while let Some(head) = self.switch_target(*candidates) {
-            if !self.twin_held(head) {
-                return Some(head);
-            }
-            // FR64 (Epic 11 `LogSink`): the FR70 hold, with the candidate head
-            // and the twin's `(c, s, P)`. Deferred — see deferred-work.md.
-            for candidate in candidates.iter_mut() {
-                if *candidate == Some(head) {
-                    *candidate = None;
-                }
-            }
-        }
-        None
-    }
-
     /// FR22's one comparison and the FR23 switch it may run. A switch whose
     /// restore failed leaves a chain shorter than the window and horizon that
     /// every ready-state rule assumes, so the node re-enters collecting
@@ -242,7 +169,7 @@ impl<
     pub(super) fn compare_and_switch(&mut self, candidates: [Option<u32>; 2]) {
         let mut candidates = candidates;
         for comparisons_left in [true, false] {
-            let Some(head) = self.unheld_switch_target(&mut candidates) else {
+            let Some(head) = self.switch_target(candidates) else {
                 return;
             };
             // Story 6.7 AC8: an evidence check on the walk whose projection

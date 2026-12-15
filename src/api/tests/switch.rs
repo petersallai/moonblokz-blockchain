@@ -63,9 +63,8 @@ fn fr22_side_extension_and_fork_that_outrank_switch() {
     // FORK from an older active block (#5) with a forged value: the top's
     // `f6` beside the active `d6` (an honest fork against the active branch,
     // FR70; against the side `n6`, by the same node #1, it is a twin, which
-    // the hold ignores: only a twin of an active block is held). The
-    // comparison picks it, the replay refuses it (I-09), and the active chain
-    // stays.
+    // FR21 compares like any candidate, DEC-503). The comparison picks it,
+    // the replay refuses it (I-09), and the active chain stays.
     let forged = u32::try_from(base + lifted + 1000).expect("a header value");
     let f6 = valued_by(6, blocks[5].view().hash(), forged, 22, 1, key_of(1));
     assert_eq!(receive(&mut bc, &f6), ReceiveBlockOutcome::AcceptedSilently);
@@ -340,13 +339,12 @@ fn fr22_admissibility_follows_the_w6_window() {
 
 /// AC10.7 / AC7 — the non-triggers compare nothing. A winning fork whose
 /// switch hit a local fault (its own block cannot be read back by the
-/// pre-pass; Story 6.3 AC6: kept, nothing deleted) stays a side head that
+/// replay; Story 6.3 AC6: kept, nothing deleted) stays a side head that
 /// would be attempted if compared — its forged value would be refused and
 /// deleted. Active extensions, direct and by continuation, leave it
 /// alone; a zero-valued side block compares only itself. The fork is
-/// honest (Story 6.12, FR70): node #0's `f3` beside node #1's `a3`, so the
-/// twin check reads `f3` once and passes it on to the switch, whose pre-pass
-/// then fails to read it.
+/// honest (Story 6.12, FR70): node #0's `f3` beside node #1's `a3`; the
+/// switch's pre-pass reads `f3` once, and its replay then fails to read it.
 #[test]
 fn fr22_non_triggers_compare_nothing() {
     let (mut bc, b1) = failing_genesis(16);
@@ -356,8 +354,8 @@ fn fr22_non_triggers_compare_nothing() {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
     let f3 = valued(3, a2.view().hash(), 5000, 20);
-    // `f3` is valued from the view in hand; the twin check reads it once,
-    // then the switch's pre-pass must read it back.
+    // `f3` is valued from the view in hand; the switch's pre-pass reads it
+    // once, then its replay must read it back.
     bc.storage.failing_slot = bc.blocks.next_free_index().expect("a free slot");
     bc.storage.reads_left.set(1);
     bc.storage.attempts.set(0);
@@ -366,7 +364,7 @@ fn fr22_non_triggers_compare_nothing() {
     assert_eq!(
         bc.storage.attempts.get(),
         4,
-        "the twin check, then the pre-pass failed, then the end-of-root twin \
+        "the pre-pass, then the replay failed, then the end-of-root twin \
          scans' creator reads: the origin's arming (DEC-500) and the creation \
          term (Story 8.6, DEC-478: the local node is the top)"
     );
@@ -401,8 +399,7 @@ fn fr22_non_triggers_compare_nothing() {
 /// read either (Story 6.1 D4). The switch the comparison then calls must
 /// read that tip to undo it: a local failure, kept with nothing deleted
 /// (Story 6.3 AC6). The fork is honest (Story 6.12, FR70): node #0's `g3`
-/// beside node #1's `a3`, below the failing tip `a4`, so the twin check
-/// (which reads `a3` and `g3`) passes it on to the switch.
+/// beside node #1's `a3`, below the failing tip `a4`.
 #[test]
 fn fr22_comparison_reads_nothing() {
     let (mut bc, b1) = faulty_genesis(16);
@@ -1818,24 +1815,19 @@ fn fr23_evidence_restores_and_deletes_the_offender() {
 /// backward walk, in the forward replay (a UTXO output below the common
 /// ancestor) and in the seed-source scan. The candidate switches at its
 /// next trigger. A save never happens: the switch writes nothing. Every
-/// fork is honest (Story 6.12, FR70): node #1's block beside node #0's tip,
-/// so the twin check passes it on to the switch.
+/// fork is honest (Story 6.12, FR70): node #1's block beside node #0's tip.
 #[test]
 fn fr23_local_failures_keep_the_candidate() {
-    // Backward walk: `z3` reads once (`s3`'s FORK valuation) and once for
-    // the FR70 twin check (another creator), then fails for the undo.
+    // Backward walk: `z3` reads once (`s3`'s FORK valuation), then fails
+    // for the undo (no FR70 hold reads it since Story 8.7, DEC-503).
     let (mut bc, _, a2, z3) = failing_zero_tip_chain();
     let s3 = alt(3, a2.view().hash(), 1, 1, 0, 8, false);
     bc.storage.failing_slot = slot(&bc, &z3);
-    bc.storage.reads_left.set(2);
+    bc.storage.reads_left.set(1);
     assert_eq!(receive(&mut bc, &s3), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&bc), (3, z3.view().hash()));
     assert_eq!(status_of(&bc, &s3), Some(BlockStatus::Connected), "kept");
-    assert_eq!(
-        bc.storage.attempts.get(),
-        3,
-        "valued, the twin check, then the undo failed"
-    );
+    assert_eq!(bc.storage.attempts.get(), 2, "valued, then the undo failed");
     bc.storage.failing_slot = NONE_REF;
     let si = slot(&bc, &s3);
     assert_eq!(
@@ -1845,9 +1837,9 @@ fn fr23_local_failures_keep_the_candidate() {
     );
     assert_eq!(head_of(&bc), (3, s3.view().hash()));
 
-    // No durable write (AC7): `s3`'s switch is kept once (the twin check
-    // cannot read it back: a local fault, which holds, Story 6.12), then
-    // runs with every save failing.
+    // No durable write (AC7): `s3`'s switch is kept once (the switch cannot
+    // read it back: a local fault, which keeps it), then runs with every
+    // save failing.
     let (mut bc, _, a2, z3) = faulty_zero_tip_chain();
     let s3 = alt(3, a2.view().hash(), 1, 1, 0, 8, false);
     bc.storage.failing_read_slot = bc.blocks.next_free_index().expect("a free slot");
@@ -1959,12 +1951,12 @@ fn fr23_restore_failure_reenters_collecting() {
             ReceiveBlockOutcome::AcceptedSilently
         );
         assert_eq!(status_of(&bc, &forged), None, "attempted once, deleted");
-        // A second forgery, now with `a3` readable three times only: the
-        // FORK valuation, the FR70 twin check (Story 6.12) and the undo;
+        // A second forgery, now with `a3` readable twice only: the FORK
+        // valuation and the undo (no FR70 hold reads it since Story 8.7);
         // the restore's re-read fails.
         let forged = resign(&heavier_sibling(&a2), 1, 2001, NODE_ONE_KEY);
         bc.storage.failing_slot = slot(&bc, &a3);
-        bc.storage.reads_left.set(3);
+        bc.storage.reads_left.set(2);
         bc.storage
             .failures_left
             .set(if transient { 1 } else { u32::MAX });
@@ -2167,8 +2159,7 @@ fn fr23_replay_binds_against_the_horizon() {
 
 /// AC11.9 / D5 — the pre-pass: a bad signature by a creator registered at
 /// or below the common ancestor is deleted before anything is touched (no
-/// undo, no restore; since Story 6.12 the FR22 twin check has read the old
-/// head's first divergent block once, see below); one by a creator
+/// undo, no restore, no read of the old branch); one by a creator
 /// registered above it is refused by the replay instead, which restores
 /// and deletes it.
 ///
@@ -2178,8 +2169,8 @@ fn fr23_replay_binds_against_the_horizon() {
 /// (`s3`), whose parent is off the active chain and keeps the tail bound.
 ///
 /// Rebased by Story 6.12 (FR70): both new branches are honest forks — node
-/// #0's `s3` and `k3` beside node #1's `a3` — and the FR22 twin check reads
-/// `a3`'s header once before the pre-pass runs.
+/// #0's `s3` and `k3` beside node #1's `a3`. Story 8.7 (DEC-503) removed the
+/// FR22 twin check's read of `a3`'s header.
 ///
 /// Rebased by Story 8.2 (I-10): the old tip is node #1's deviation `d3`
 /// ([`tie_fork`]), beside which node #0, the top at #3, creates `s3`; node
@@ -2214,7 +2205,7 @@ fn fr23_signature_prepass() {
         0x66,
     );
     bc.storage.failing_slot = slot(&bc, &a3);
-    bc.storage.reads_left.set(1);
+    bc.storage.reads_left.set(0);
     assert_eq!(
         receive(&mut bc, &bad),
         ReceiveBlockOutcome::AcceptedSilently
@@ -2223,9 +2214,9 @@ fn fr23_signature_prepass() {
     assert_eq!(head_of(&bc), (3, a3.view().hash()));
     assert_eq!(
         bc.storage.attempts.get(),
-        1,
-        "the fork already exists at s3: only the FR70 twin check reads a3's \
-         header; the pre-pass reads nothing of the old branch"
+        0,
+        "the fork already exists at s3: the pre-pass reads nothing of the \
+         old branch"
     );
     bc.storage.failing_slot = NONE_REF;
 

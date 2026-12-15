@@ -617,7 +617,8 @@ fn bound_builder(id: u8, program: &[u8]) -> ChainConfigPayloadBuilder {
 /// evidence and nothing is stored. A chain-info-bound one
 /// (`tx_fee_per_byte_min` or `registration_price` = `10 · count`) declines
 /// and its check is skipped: the same violation, which the served pre-state
-/// refuses, is stored as a side block (the switch replay judges it).
+/// refuses, is stored as a side block, and the switch replay judges it
+/// when FR21 ranks it above the head.
 #[test]
 fn tier_two_judges_a_literal_fee_or_price_and_skips_a_chain_info_bound_one() {
     let size = NODE_TRANSFER_SIZE as u32;
@@ -695,10 +696,19 @@ fn tier_two_judges_a_literal_fee_or_price_and_skips_a_chain_info_bound_one() {
             ReceiveBlockOutcome::AcceptedSilently,
             "chain-info {case}: Tier 2 declines"
         );
+        // The side block is a twin of the active #2 (node #0's, on #1), so
+        // FR21 decides (Story 8.7, DEC-503): a lighter one stays beside the
+        // head; a heavier one is switched toward, and the switch replay
+        // judges it and deletes it as exact evidence.
+        let expected = if tip_rank(&side).outranks(&tip_rank(&active)) {
+            None
+        } else {
+            Some(BlockStatus::Connected)
+        };
         assert_eq!(
             status_of(&bc, &side),
-            Some(BlockStatus::Connected),
-            "chain-info {case}: stored beside the head"
+            expected,
+            "chain-info {case}: stored beside the head, or judged by the replay"
         );
         assert_eq!(head_of(&bc), (2, active.view().hash()));
     }
