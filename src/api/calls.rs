@@ -85,7 +85,7 @@ impl<
                 // The release, a sibling's switch or a re-entry may have moved
                 // the anchor or the head: the arm runs on the origin the call
                 // now holds (code review RP1).
-                self.restart_grace_if_moved(&mut before, now);
+                self.restart_grace_if_moved(&mut before, now, true);
                 let outcome = match self.grace_tick(now) {
                     Some(support) => TickOutcome::SendSupport(support),
                     None => match self.parent_recovery_tick(now) {

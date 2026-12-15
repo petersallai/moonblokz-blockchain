@@ -149,6 +149,28 @@ impl<
         best.map(|(due, _)| due)
     }
 
+    /// DEC-500 — the fact block the local node of FR38 rank `rank` makes at
+    /// `f` on `head`: the conflict [`Self::due_twin_fact`] names, for the top
+    /// (rank 0) of either kind, for an admitted lower rank only a round (it
+    /// opens it in deviation form, round = its rank, DEC-283); a
+    /// penalty-only conflict stays the top's (its deviation form, an
+    /// ordinary deviation by Story 6.13 P1, is not built: DEC-500's open
+    /// item).
+    pub(super) fn due_twin_fact_for(&self, head: u32, f: u32, rank: u32) -> Option<DueFact> {
+        match rank {
+            0 => self.due_twin_fact(head, f),
+            _ => self.due_twin_round(head, f),
+        }
+    }
+
+    /// DEC-500 — the conflict [`Self::due_twin_fact`] names when it is a
+    /// round (`f ≤ s + H − 1`): DEC-481 puts every round before the
+    /// penalty-only conflict, so a penalty-only answer means no round is due.
+    pub(super) fn due_twin_round(&self, head: u32, f: u32) -> Option<DueFact> {
+        let due = self.due_twin_fact(head, f)?;
+        (fact_rank(due.s, f, self.verification_horizon()?) != u32::MAX).then_some(due)
+    }
+
     /// FR71 in the tick's created-block arm (DEC-477): at a round-capable
     /// `f`, first the round's members — none at `P` means no fact block is
     /// valid here, [`Creation::FactSkipped`] (DEC-487), before any read of the
@@ -166,6 +188,7 @@ impl<
         head: u32,
         f: u32,
         due: DueFact,
+        rank: u32,
     ) -> Result<StoredBlock, Creation> {
         let h = self.verification_horizon().ok_or(Creation::Refused)?;
         let mut members = [0u32; MAX_SUBGROUP];
@@ -173,7 +196,7 @@ impl<
             0
         } else {
             let m = self
-                .round_members(head, due, &mut members)
+                .round_members(head, due, rank, &mut members)
                 .ok_or(Creation::Refused)?;
             // I-43 rule 5: a round needs a member; with none at `P` no fact
             // block is valid at `f` (DEC-487: the ordinary block instead).
@@ -196,6 +219,12 @@ impl<
             Twin::No | Twin::Unknown => return Err(Creation::Refused),
         }
         let (header, payload_hash) = self.twin_proof(due.y).ok_or(Creation::Refused)?;
+        // DEC-500: a lower rank opens the round in deviation form (I-09: the
+        // top at `f − 1`, the head, and its snapshot), as a retry (DEC-282).
+        let form = match rank {
+            0 => None,
+            _ => Some(self.opener_form(due.c, rank).ok_or(Creation::Refused)?),
+        };
         let mut block = unbuilt_block();
         self.build_twin_fact_into(
             head,
@@ -203,7 +232,7 @@ impl<
             due.c,
             (&header, &payload_hash),
             &members[..m],
-            None,
+            form,
             &mut block,
         )
         .ok_or(Creation::Refused)?;
@@ -240,14 +269,15 @@ impl<
         Some((header, calculate_hash(view.payload())))
     }
 
-    /// Round 0's subgroup of the conflict at `head` (the normal-form opener
-    /// is the top, DEC-283): the one definition I-43 rule 6 compares with
-    /// ([`Self::twin_subgroup`], Story 8.6 AC10), under the Ready step's
-    /// projection.
+    /// Round `round`'s subgroup of the conflict at `head` (the opener's rank:
+    /// 0 for the top, DEC-283; a lower admitted rank's, DEC-500): the one
+    /// definition I-43 rule 6 compares with ([`Self::twin_subgroup`], Story
+    /// 8.6 AC10), under the Ready step's projection.
     fn round_members(
         &mut self,
         head: u32,
         due: DueFact,
+        round: u32,
         out: &mut [u32; MAX_SUBGROUP],
     ) -> Option<usize> {
         let (w, required_support) = {
@@ -263,7 +293,7 @@ impl<
         };
         self.twin_subgroup(
             head,
-            (due.s, due.c, 0),
+            (due.s, due.c, round),
             w,
             required_support,
             &projection,
@@ -337,6 +367,25 @@ impl<
         )
         .ok()?;
         builder.build_signed_into(&self.crypto, out).ok()
+    }
+
+    /// DEC-500 — the deviation-form header fields of a round-opening fact
+    /// block at `f` by the admitted rank `round` on the head `f − 1`: the
+    /// live engine is the order at `f − 1`, so no rewind (a retry's
+    /// [`Self::twin_retry_due`] needs one). FR45's reward at the head.
+    fn opener_form(&self, c: u32, round: u32) -> Option<RetryForm> {
+        let (_, _, mined_amount) = self.creation_parameters()?;
+        let engine = &self.vote_engine;
+        let grown = |node| engine.grown(engine.accumulated_vote_of(node)).ok();
+        let top = engine.top_creator()?;
+        Some(RetryForm {
+            consumed_votes: grown(self.local_node_id)?,
+            top,
+            top_votes: grown(top)?,
+            snapshot: grown(c)?,
+            round,
+            mined_amount,
+        })
     }
 
     /// DEC-490 (AC7) — builds, admits and hands out the twin retry `f_k`
@@ -535,17 +584,21 @@ impl<
     /// Its own frame (the evaluation's signing and reads stay out of the
     /// tick's root frame: Story 8.6 footprint, bls-min-sig node peak).
     #[inline(never)]
-    pub(super) fn make_self_support(&mut self, now: u64) -> Creation {
+    pub(super) fn make_self_support(&mut self) -> Creation {
         let local = self.local_node_id;
         let (Some(fact), Some(j)) = (self.own_twin_round(), self.approval.rank_of(local)) else {
             return Creation::Refused;
         };
         // AC7: a retry is a deviation, its `first_voted_node` the top at
-        // `f − 1`, so the grace check runs as for a received retry.
+        // `f − 1`. The own opener was made only when admitted (the creation
+        // gate, the retry's rank check) and its round lives only while the
+        // anchor does, so no grace check: on the twin schedule its own
+        // re-base set, a lower rank's first opener would wait `k · ID 31`
+        // (DEC-500).
         let Some((_, first_voted)) = self.header_at(fact) else {
             return Creation::Refused;
         };
-        match self.evaluate_twin_support(fact, local, first_voted, GraceCheck::At(now)) {
+        match self.evaluate_twin_support(fact, local, first_voted, GraceCheck::Admitted) {
             Some(support) => {
                 self.approval.store(j, &support.support_signature);
                 Creation::Open

@@ -126,8 +126,17 @@ impl<
     /// re-base (D3) and its end (RD2). `start` is the root's marks, moved to
     /// the current anchor and head, so a second call in the same root
     /// restarts nothing (the intake runs it before its support decision,
-    /// `receive_block`; the tick before its expiry arm, `on_tick`).
-    pub(super) fn restart_grace_if_moved(&mut self, start: &mut CallStart, now: u64) {
+    /// `receive_block`; the tick before its expiry arm, `on_tick`). The
+    /// intake passes `rebase_twin = false`: a round opener it judges is
+    /// admitted by the schedule it was created under — a lower rank's first
+    /// opener by the ordinary one, which its own re-base would replace
+    /// (DEC-500); a retry's schedule was re-based at an earlier root's end.
+    pub(super) fn restart_grace_if_moved(
+        &mut self,
+        start: &mut CallStart,
+        now: u64,
+        rebase_twin: bool,
+    ) {
         let anchor = self.anchor_mark();
         let head = self.head_mark();
         let moved = head != start.grace_head;
@@ -147,7 +156,7 @@ impl<
         match self.grace_state {
             GraceState::Twin if !self.twin_opener_held() => self.restart_origin(now),
             GraceState::Twin => {}
-            _ if self.twin_run_open() => {
+            _ if rebase_twin && self.twin_run_open() => {
                 self.grace_base = now;
                 self.grace_state = GraceState::Twin;
                 self.grace_marker = 0;
@@ -205,14 +214,18 @@ impl<
     /// armed; armed and the bound at the ID 20 threshold, `min(grace_base,
     /// now)`. `direct_fill` is the `(count, reaches)` pass the replenishment
     /// rule made for `S_head + 1`, the direct case's `P_g`; the run case makes
-    /// its own at `P_g`. A twin schedule has no mempool gate.
+    /// its own at `P_g`. A twin schedule has no mempool gate. In the direct
+    /// case a round due at `P_g` (DEC-478's scan) arms an unarmed schedule as
+    /// a candidate does (DEC-500: the top has content to make, DEC-477), so
+    /// a silent top is replaced with an empty mempool too; the scan runs only
+    /// when no candidate armed it.
     pub(super) fn settle_grace(
         &mut self,
         start: &mut CallStart,
         now: u64,
         direct_fill: Option<(usize, bool)>,
     ) {
-        self.restart_grace_if_moved(start, now);
+        self.restart_grace_if_moved(start, now, true);
         if self.grace_state == GraceState::Twin || self.grace_position().is_none() {
             return;
         }
@@ -224,13 +237,27 @@ impl<
         let Some((count, reaches)) = fill else {
             return;
         };
-        if self.grace_state == GraceState::Unarmed && count > 0 {
+        if self.grace_state == GraceState::Unarmed
+            && (count > 0 || self.round_due_direct(self.active_chain_head_idx))
+        {
             self.grace_base = self.grace_base.max(now);
             self.grace_state = GraceState::Armed;
         }
         if self.grace_state == GraceState::Armed && reaches {
             self.grace_base = self.grace_base.min(now);
         }
+    }
+
+    /// DEC-500 — whether a twin round is due at `S_head + 1` on the head
+    /// `head` (the direct case only: a run's position belongs to its
+    /// creator).
+    fn round_due_direct(&self, head: u32) -> bool {
+        self.active_open_run == NO_OPEN_RUN
+            && self
+                .blocks
+                .get(head)
+                .and_then(|entry| crate::snake_chain::next_sequence(entry.sequence()))
+                .is_some_and(|f| self.due_twin_round(head, f).is_some())
     }
 
     /// The instant rank `rank ≥ 1` is admitted, saturating; `None` while

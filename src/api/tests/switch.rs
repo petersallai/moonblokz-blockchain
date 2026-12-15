@@ -365,9 +365,10 @@ fn fr22_non_triggers_compare_nothing() {
     bc.storage.failing_slot = NONE_REF;
     assert_eq!(
         bc.storage.attempts.get(),
-        3,
+        4,
         "the twin check, then the pre-pass failed, then the end-of-root twin \
-         scan's creator read (Story 8.6, DEC-478: the local node is the top)"
+         scans' creator reads: the origin's arming (DEC-500) and the creation \
+         term (Story 8.6, DEC-478: the local node is the top)"
     );
     assert_eq!(status_of(&bc, &f3), Some(BlockStatus::Connected), "kept");
     assert_eq!(head_of(&bc), (3, a3.view().hash()));

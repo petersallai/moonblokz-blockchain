@@ -679,13 +679,14 @@ impl<
         // Story 6.4 (FR12, D3): support is decided once, here, on the state
         // the node now holds, and replaces `AcceptedSilently` only in the
         // return value. Story 8.5: on the grace origin of the anchor the call
-        // ends on — restarted first when this call moved it (DEC-489).
+        // ends on — restarted first when this call moved it (DEC-489); the
+        // twin re-base waits for the root's end (DEC-500).
         if outcome == ReceiveBlockOutcome::AcceptedSilently
             && self.is_ready()
             && let Some((sequence, hash)) = admitted_key
             && let Some(x_idx) = self.blocks.find(sequence, &hash)
         {
-            self.restart_grace_if_moved(&mut before, now);
+            self.restart_grace_if_moved(&mut before, now, false);
             if let Some(message) = self.evaluate_support(
                 x_idx,
                 block.creator(),

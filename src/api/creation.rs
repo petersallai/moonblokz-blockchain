@@ -150,18 +150,18 @@ impl<
     /// (a past instant calls back at once) — only while
     /// [`Self::creation_gate_open`] holds and the bound counts a candidate.
     /// For a local node below the top, never before its rank's grace expiry
-    /// (FR47, Story 8.5 AC5), and nothing while the schedule is unarmed.
+    /// (FR47, Story 8.5 AC5), and nothing while the schedule is unarmed; such
+    /// a node's due fact block is a round only (DEC-500).
     pub(super) fn creation_instant(&self, now: u64, creation: Creation) -> Option<u64> {
         let (head, s, rank) = self.creation_gate_open()?;
         let earliest = match rank {
             0 => 0,
             _ => self.rank_instant(rank)?,
         };
-        if rank == 0
-            && !matches!(creation, Creation::FactSkipped { .. })
-            && self.due_twin_fact(head, s).is_some()
+        if !matches!(creation, Creation::FactSkipped { .. })
+            && self.due_twin_fact_for(head, s, rank).is_some()
         {
-            return Some(now);
+            return Some(now.max(earliest));
         }
         let (count, bound) = self.fill_bound(s)?;
         if count == 0 {

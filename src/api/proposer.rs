@@ -507,7 +507,7 @@ impl<
     /// block that became the active head.
     pub(super) fn create_own_block(&mut self, now: u64) -> Result<StoredBlock, Creation> {
         if self.self_support_due() {
-            return Err(self.make_self_support(now));
+            return Err(self.make_self_support());
         }
         if let Some(tip) = self.evidence_tip(now) {
             return self.emit_evidence(tip);
@@ -526,10 +526,11 @@ impl<
         if self.reentry_due {
             return Err(Creation::Refused);
         }
-        if let Some((head, f, 0)) = self.creation_gate(now)
-            && let Some(due) = self.due_twin_fact(head, f)
+        // DEC-500: an admitted lower rank opens a due round too.
+        if let Some((head, f, rank)) = self.creation_gate(now)
+            && let Some(due) = self.due_twin_fact_for(head, f, rank)
         {
-            match self.emit_twin_fact(head, f, due) {
+            match self.emit_twin_fact(head, f, due, rank) {
                 // DEC-487: no valid fact block at this head; the ordinary
                 // block instead, the fact term disarmed for this call.
                 Err(Creation::FactSkipped { .. }) => {}
