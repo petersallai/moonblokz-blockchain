@@ -120,35 +120,14 @@ impl<
                     .active_snake_chain_window()
                     .is_ok_and(|(tail, head)| tail <= p && p <= head)
         });
-        // A round-opening fact block (a failed read defers to its arm, whose
-        // membership read then defers too); a penalty-only one is an ordinary
-        // deviation (code review P1).
-        let twin = on_chain.is_some_and(|idx| self.is_twin_round(idx));
-        if let Some(e_idx) = on_chain.filter(|_| twin) {
-            // Story 6.13 AC5: a twin round's support — membership in the
-            // block's carried subgroup; the deviation's (iii) and (iv-c) do not
-            // apply.
-            if !self.on_chain_twin_support_holds(e_idx, p, supporter, proposer) {
-                return None;
-            }
-        } else if let Some(d_idx) = on_chain {
+        // A fact block in deviation form is an ordinary deviation (code
+        // review P1, DEC-501 (a)).
+        if let Some(d_idx) = on_chain {
             // The accumulator's rank lookup replaces (iv-b) only while it is
             // live: a dead one is cleared at the hook and the support is a
             // plain relay, which (iv-b) still classifies.
             let own = self.is_own_tuple(p, &hash, proposer) && self.approval_live_ram().is_some();
             if !self.on_chain_support_holds(d_idx, p, supporter, proposer, own) {
-                return None;
-            }
-        } else if let Some(x_idx) = self
-            .blocks
-            .find(p, &hash)
-            .filter(|&idx| self.is_twin_round(idx))
-        {
-            // A held twin round off the active chain (a retry beside the
-            // first opener): its carried subgroup decides. The (iv-c) stop
-            // does not apply — the top's own opener at `p` is the round it
-            // retries, not a reason to stop (code review P3).
-            if self.twin_member(x_idx, supporter, proposer) == Some(false) {
                 return None;
             }
         } else if self.is_ready() {
@@ -258,9 +237,8 @@ impl<
     /// blocks stop (D5: a planted unverified block must not silence a
     /// deviation), and a failed read never discards (local I/O is not
     /// evidence). The proposer's own evidence, once admitted, makes it false:
-    /// the FR27 release. A twin retry (DEC-490) has no `u` stop: the top's
-    /// block at `p` is the round it retries, as a supporter judges it
-    /// (`support_is_acceptable`, Story 8.6 code review P3).
+    /// the FR27 release. A fact block in deviation form gets the same `u`
+    /// stop as any deviation (DEC-183, DEC-501 (a), DEC-503).
     fn approval_live_reads(&self, d_idx: u32) -> bool {
         self.approval_live_reads_with(d_idx, self.header_at(d_idx).map(|(_, u)| u))
     }
@@ -274,10 +252,9 @@ impl<
         let (p, parent) = (entry.sequence(), entry.parent_ref());
         !self.holds_own_evidence(d_idx, p)
             && self.holds_evidence_at(p) != Some(true)
-            && (entry.payload_type() == PAYLOAD_TYPE_TWIN_FACT
-                || u.is_none_or(|u| {
-                    self.creator_block_at(parent, p, u, [d_idx, d_idx], true) != Some(true)
-                }))
+            && u.is_none_or(|u| {
+                self.creator_block_at(parent, p, u, [d_idx, d_idx], true) != Some(true)
+            })
     }
 
     /// Story 6.7 AC10 (D3) — whether a held evidence block descends from the
@@ -641,14 +618,6 @@ impl<
         if !self.is_ready() || !self.active_set.is_valid() {
             return None;
         }
-        // Story 6.13 AC5: a round-opening fact block's round has its own
-        // arm. A penalty-only one in deviation form is an ordinary deviation
-        // (code review P1); a failed read supports nothing.
-        if self.blocks.get(x_idx)?.payload_type() == PAYLOAD_TYPE_TWIN_FACT
-            && self.opens_round_at(x_idx).ok()?
-        {
-            return self.evaluate_twin_support(x_idx, x_creator, x_first_voted, grace);
-        }
         let w = self.active_chain_length()?;
         let required_support = self.chain_config.active_configuration()?.required_support();
         let x = self.blocks.get(x_idx)?;
@@ -664,9 +633,7 @@ impl<
         // (3) Non-conflict (D8); `x` verified against the key at `p − 1` (D3)
         // on the active block at `p − 1`.
         let key = NonConflictRing::key_of(&x_hash);
-        let ring = self
-            .non_conflict
-            .check(RING_KIND_SUPPORT, x_creator, p, key);
+        let ring = self.non_conflict.check(x_creator, p, key);
         if ring == RingCheck::Conflict || !x_verified {
             return None;
         }
@@ -741,11 +708,7 @@ impl<
         }
 
         // Emission (AC7): record, then sign in its own frame.
-        if ring == RingCheck::Free
-            && !self
-                .non_conflict
-                .insert(RING_KIND_SUPPORT, x_creator, p, key)
-        {
+        if ring == RingCheck::Free && !self.non_conflict.insert(x_creator, p, key) {
             return None;
         }
         let bytes = support_message_bytes(x_creator, p, &x_hash);

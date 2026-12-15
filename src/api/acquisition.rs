@@ -1208,10 +1208,10 @@ impl<
     ///   in [`Self::check_run_rules`], I-09's deviation `first_voted_node` in
     ///   the vote crate's `check_header`. Both ask only when the comparison
     ///   would refuse.
-    /// - An approval evidence block's step 3, `p` = the deviation (DEC-262),
-    ///   and a twin-fact opener's rank, `p` = the fact block. There it gates
-    ///   only the vote-dependent parts (DEC-396): the subgroup and the
-    ///   aggregate are judged wherever their window lies in the segment.
+    /// - An approval evidence block's step 3, `p` = the deviation (DEC-262).
+    ///   There it gates only the vote-dependent parts (DEC-396): the subgroup
+    ///   and the aggregate are judged wherever their window lies in the
+    ///   segment.
     ///
     /// Always true in a complete projection. In a window-anchored FR3 pass it
     /// needs an authoritative watermark (without one the registered set itself

@@ -43,10 +43,8 @@ impl<
     /// creator's blocks, and `A'` is not empty.
     ///
     /// Story 8.5 calls it when the local node creates a deviation block
-    /// (Story 8.3 creates normal-form blocks only); nothing does before it.
-    /// A deviation's only: the own round-opening twin fact block opens the
-    /// accumulator with the members it carries (Story 8.6, DEC-479), not
-    /// with this `ranked_subgroup`.
+    /// (Story 8.3 creates normal-form blocks only), a twin fact block in
+    /// deviation form included (DEC-501 (a)); nothing does before it.
     pub(crate) fn open_approval(&mut self, d_idx: u32) -> bool {
         let mut members = [0u32; MAX_SUBGROUP];
         let Some((p, hash, m)) = self.ranked_subgroup(d_idx, &mut members) else {
@@ -174,10 +172,9 @@ impl<
     }
 
     /// The ranked subgroup core under a given `seed` over the voting set
-    /// `member` (ADR-015): the deviation's ([`Self::rank_subgroup`]) and the
-    /// twin round's (Story 6.13 T4 (c)). `m = subgroup_size(required_support,
-    /// |set|)` and the `m` smallest node values in rank order into `out`; `None`
-    /// for an empty set.
+    /// `member` (ADR-015), the deviation's ([`Self::rank_subgroup`]). `m =
+    /// subgroup_size(required_support, |set|)` and the `m` smallest node
+    /// values in rank order into `out`; `None` for an empty set.
     pub(super) fn rank_members(
         &self,
         member: impl Fn(u32) -> bool,
@@ -268,15 +265,9 @@ impl<
         if !self.approval.is_complete() || !self.approval_live_reads_with(d_idx, Some(u)) {
             return None;
         }
-        // DEC-284: a round opened by the top (a twin fact block, round 0)
-        // sums the top too, as `judge_evidence` does (Story 8.6 AC7).
-        let (p, direct, twin) = {
+        let (p, direct) = {
             let d = self.blocks.get(d_idx)?;
-            (
-                d.sequence(),
-                d.is_on_active_chain(),
-                d.payload_type() == PAYLOAD_TYPE_TWIN_FACT,
-            )
+            (d.sequence(), d.is_on_active_chain())
         };
         let tip = self.blocks.get(tip_idx)?;
         let (tip_seq, tip_hash) = (tip.sequence(), *tip.hash());
@@ -362,15 +353,9 @@ impl<
             if engine.top_creator() != Some(u) {
                 return false;
             }
-            let Ok(Some((supporter_vote_sum, _))) = deviation_sum(
-                engine,
-                last_node,
-                local,
-                vote_scale,
-                r_eff as u64,
-                cv_d,
-                twin,
-            ) else {
+            let Ok(Some((supporter_vote_sum, _))) =
+                deviation_sum(engine, last_node, local, vote_scale, r_eff as u64, cv_d)
+            else {
                 return false;
             };
             for n in 0..=last_node {
@@ -491,28 +476,24 @@ impl<
         Some((tip, obligation))
     }
 
-    /// The tick's created-block arm (precedence (2), DEC-458): the opener's
-    /// own support when due (DEC-479, timing (ii): after the fact block's
-    /// send, no block); else the approval evidence when
-    /// [`Self::evidence_tip`] says so; else a due twin fact block (DEC-477),
-    /// the next block instead of ordinary content; else the FR45 ordinary
-    /// block ([`Self::create_block`]). The self-support and the evidence lie
-    /// only inside the own run, the fact block and the ordinary block only
-    /// outside any run (the creation gate), so they never compete. A fact build that fails locally does not fall through
-    /// to an ordinary block (DEC-452); a round with no member at `P`, where
-    /// no fact block is valid, does (DEC-487). `evidence_tip` reads the accumulator's liveness in
-    /// full (`approval_step` → `approval_live`, both halves), so an
-    /// accumulator a peer's evidence or a `u` block at `p` killed arms no
-    /// evidence call and never starves the ordinary block. `Ok` only for a
-    /// block that became the active head.
+    /// The tick's created-block arm (precedence (2), DEC-458): the approval
+    /// evidence when [`Self::evidence_tip`] says so; else DEC-200's sibling
+    /// when due; else a due twin fact block (DEC-477), the next block instead
+    /// of ordinary content; else the FR45 ordinary block
+    /// ([`Self::create_block`]). The evidence and the sibling lie only inside
+    /// a run, the fact block and the ordinary block only outside any run (the
+    /// creation gate), so they never compete. A fact build that fails locally
+    /// does not fall through to an ordinary block (DEC-452).
+    /// `evidence_tip` reads the accumulator's liveness in full
+    /// (`approval_step` → `approval_live`, both halves), so an accumulator a
+    /// peer's evidence or a `u` block at `p` killed arms no evidence call and
+    /// never starves the ordinary block. `Ok` only for a block that became
+    /// the active head.
     pub(super) fn create_own_block(&mut self, now: u64) -> Result<StoredBlock, Creation> {
-        if self.self_support_due() {
-            return Err(self.make_self_support());
-        }
         if let Some(tip) = self.evidence_tip(now) {
             return self.emit_evidence(tip);
         }
-        // A failed restore inside either due check ends the creation arm
+        // A failed restore inside the due check ends the creation arm
         // (DEC-452); the tick re-enters after it (code review RP4).
         if let Some(created) = self.create_sibling(now) {
             return created;
@@ -520,28 +501,12 @@ impl<
         if self.reentry_due {
             return Err(Creation::Refused);
         }
-        if let Some(created) = self.create_twin_retry(now) {
-            return created;
-        }
-        if self.reentry_due {
-            return Err(Creation::Refused);
-        }
-        // DEC-500, DEC-501: an admitted lower rank makes the due fact block
-        // too, in deviation form.
+        // DEC-501 (a): an admitted lower rank makes the due fact block too,
+        // in deviation form.
         if let Some((head, f, rank)) = self.creation_gate(now)
             && let Some(due) = self.due_twin_fact(head, f)
         {
-            match self.emit_twin_fact(head, f, due, rank) {
-                // DEC-487: no valid fact block at this head; the ordinary
-                // block instead, the fact term disarmed for this call.
-                Err(Creation::FactSkipped { .. }) => {}
-                built => return built,
-            }
-            return match self.create_block(now) {
-                Err(Creation::Open) => Err(Creation::FactSkipped { fill_short: false }),
-                Err(Creation::FillShort) => Err(Creation::FactSkipped { fill_short: true }),
-                created => created,
-            };
+            return self.emit_twin_fact(head, f, due, rank);
         }
         self.create_block(now)
     }
@@ -852,13 +817,10 @@ impl<
     /// 2. an unreadable tail: `Hold` (never taken as no obligation);
     /// 3. no obligation due: `Evidence` once `r_eff` supports are held, else
     ///    `Hold` — the evidence is never paced;
-    /// 4. a twin run (the opener a twin fact block, its cached type; Story
-    ///    8.6, DEC-277 (a)) with an obligation due and the package incomplete:
-    ///    `Hold` at every `now` — it makes no block until complete;
-    /// 5. a replay due that would leave the evidence no position by `p + H`
+    /// 4. a replay due that would leave the evidence no position by `p + H`
     ///    (`p ≤ tip_seq + 1 − H`; the run bound, complete or not, Story 6.7 D1):
     ///    `Hold` (D6), so supports keep arriving and nothing drops;
-    /// 6. otherwise the replay, once FR29's `deviation_replay_insertion_delay_ms`
+    /// 5. otherwise the replay, once FR29's `deviation_replay_insertion_delay_ms`
     ///    (read at the active head's post-state, DEC-197) has passed since
     ///    `last_emit_ms`: `Replay`, or `WaitUntil` that instant.
     ///
@@ -882,10 +844,6 @@ impl<
             Err(TailUnreadable) => return ApprovalStep::Hold,
             Ok(TailObligation::None) if complete => return ApprovalStep::Evidence,
             Ok(TailObligation::None) => return ApprovalStep::Hold,
-            // DEC-277 (a): a twin run makes no block until its package is
-            // complete — every replay is held; the round's opener is the
-            // accumulator's `d`, a twin fact block (its cached type, RAM).
-            Ok(_) if !complete && self.own_twin_round().is_some() => return ApprovalStep::Hold,
             Ok(_) => {}
         }
         let (Some(h), Some(configuration)) = (

@@ -1120,17 +1120,15 @@ fn valued_children_of_alternative(d: &Block, e_alt: &Block) -> (Block, Block) {
     (x8, x9)
 }
 
-/// Story 6.12 (FR70, DEC-273) — a second valid evidence of one deviation
-/// is a twin: `e` and `e'` are the proposer's two children of `d` (FR16
-/// admits only its blocks above `d`). FR21 ranks the twin branch above the
-/// active one at `e'`, `x8` or `x9` (which, depends on the scheme's hashes and
-/// sizes; the pre-6.12 test switched under every scheme); it is held
-/// wherever it is compared, the node stays on the evidence it adopted first, `e'` is never
-/// judged (no aggregate verification), and the values are exact. An honest proposer
-/// never builds it (`holds_own_evidence`); Story 6.13's verdict lifts the
-/// hold.
+/// Stories 6.12, 8.7 (FR70, DEC-503) — a second valid evidence of one
+/// deviation is a twin: `e` and `e'` are the proposer's two children of `d`
+/// (FR16 admits only its blocks above `d`). There is no hold: FR21 decides,
+/// and the twin branch, extended by `x8` and `x9`, outranks the evidence
+/// adopted first under every scheme, so the node switches to it; the
+/// switch's replay judges `e'` (one aggregate verification), and the values
+/// are exact. An honest proposer never builds it (`holds_own_evidence`).
 #[test]
-fn a_second_evidence_of_one_deviation_is_a_held_twin() {
+fn a_second_evidence_of_one_deviation_is_a_twin_fr21_decides() {
     let (d, e, members) = evidence_by(2);
     let e_alt = alternative_evidence(&d, &e, &members);
     let (x8, x9) = valued_children_of_alternative(&d, &e_alt);
@@ -1138,33 +1136,25 @@ fn a_second_evidence_of_one_deviation_is_a_held_twin() {
     assert_eq!(built.serialized_bytes(), e.serialized_bytes());
     assert_eq!(receive(&mut g, &e), ReceiveBlockOutcome::AcceptedSilently);
     let verified = counted(&AGGREGATE_VERIFICATIONS);
+    for block in [&e_alt, &x8, &x9] {
+        assert_eq!(
+            receive(&mut g, block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    assert_eq!(head_of(&g), (9, x9.view().hash()), "FR21 switched");
     assert_eq!(
-        receive(&mut g, &e_alt),
-        ReceiveBlockOutcome::AcceptedSilently
+        entry_of(&g, &e).map(|entry| entry.0),
+        Some(BlockStatus::Connected)
     );
-    let alt_i = g.blocks.find(7, &e_alt.view().hash()).expect("held");
-    let ranked_alt = g.switch_target([Some(alt_i), None]).is_some();
-    assert_eq!(head_of(&g), (7, e.view().hash()), "held");
-    assert_eq!(receive(&mut g, &x8), ReceiveBlockOutcome::AcceptedSilently);
-    let x8i = g.blocks.find(8, &x8.view().hash()).expect("held");
-    let ranked_x8 = g.switch_target([Some(x8i), None]).is_some();
-    assert_eq!(receive(&mut g, &x9), ReceiveBlockOutcome::AcceptedSilently);
-    let x9i = g.blocks.find(9, &x9.view().hash()).expect("held");
-    let ranked_x9 = g.switch_target([Some(x9i), None]).is_some();
-    assert!(
-        ranked_alt || ranked_x8 || ranked_x9,
-        "FR21 ranks the twin branch first at one admission"
-    );
-    assert_eq!(head_of(&g), (7, e.view().hash()), "still held");
-    assert!(entry_of(&g, &e).expect("held").1);
     assert_eq!(
-        entry_of(&g, &e_alt).map(|entry| (entry.0, entry.1)),
-        Some((BlockStatus::Connected, false))
+        entry_of(&g, &e_alt).map(|entry| entry.0),
+        Some(BlockStatus::Active)
     );
     assert_eq!(
         counted(&AGGREGATE_VERIFICATIONS) - verified,
-        0,
-        "e' is never judged"
+        1,
+        "e' judged once, on the switch"
     );
     assert_eq!(g.active_branch_value, window_value(&g));
 }
@@ -2607,4 +2597,23 @@ fn a_restore_verifies_no_registration_again() {
     // re-added copies on the kept chain at the restore's end (DEC-371).
     assert_eq!(counted(&TX_SIGNATURE_VERIFICATIONS) - signatures, 2 * d_txs);
     assert_eq!(g.active_branch_value, value);
+}
+
+/// Story 8.7 AC7 (F3, DEC-503; M7) — DEC-216's value refuses `k = 0` for
+/// every deviation: a proposer no node ranks above (the top itself) has no
+/// value, while any lower rank has one with its `k` ranks above it. The
+/// twin retries' exemption (`top_allowed`) went with them.
+#[test]
+fn a_deviation_sum_with_no_rank_above_the_proposer_is_refused() {
+    let (g, _, _) = support_chain(0);
+    let engine = &g.vote_engine;
+    let last_node = g.node_info.max_known_node_id();
+    let top = engine.top_creator().expect("a top");
+    let sum = |proposer| crate::api::evidence::deviation_sum(engine, last_node, proposer, 1, 1, 0);
+    assert_eq!(sum(top), Ok(None), "k = 0");
+    let lower = (0..=last_node).find(|&n| n != top).expect("a lower rank");
+    let Ok(Some((_, k))) = sum(lower) else {
+        panic!("a lower rank has a value");
+    };
+    assert!(k >= 1);
 }

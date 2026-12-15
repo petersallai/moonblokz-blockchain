@@ -42,15 +42,6 @@ pub(super) enum Creation {
     /// state-changing call, so a persistent fault cannot turn into a signing
     /// loop (DEC-452).
     Refused,
-    /// Story 8.6 RD1 (DEC-487): the due twin conflict's round has no member
-    /// at `P` (I-43 rule 5), so no fact block is valid at this head; the
-    /// ordinary block was attempted instead and `fill_short` is that
-    /// attempt's [`Creation::FillShort`]. The fact term is not armed again by
-    /// this call, so an unchanged state cannot loop on it.
-    FactSkipped {
-        /// The ordinary attempt stayed below its threshold.
-        fill_short: bool,
-    },
 }
 
 /// Trigger (a): the payload (`2 + Σ len`, FR9's "actually-included payload
@@ -151,17 +142,14 @@ impl<
     /// [`Self::creation_gate_open`] holds and the bound counts a candidate.
     /// For a local node below the top, never before its rank's grace expiry
     /// (FR47, Story 8.5 AC5), and nothing while the schedule is unarmed; its
-    /// due fact block of either kind is made in deviation form (DEC-500,
-    /// DEC-501).
+    /// due fact block is made in deviation form (DEC-501 (a)).
     pub(super) fn creation_instant(&self, now: u64, creation: Creation) -> Option<u64> {
         let (head, s, rank) = self.creation_gate_open()?;
         let earliest = match rank {
             0 => 0,
             _ => self.rank_instant(rank)?,
         };
-        if !matches!(creation, Creation::FactSkipped { .. })
-            && self.due_twin_fact(head, s).is_some()
-        {
+        if self.due_twin_fact(head, s).is_some() {
             return Some(now.max(earliest));
         }
         let (count, bound) = self.fill_bound(s)?;
@@ -170,11 +158,7 @@ impl<
         }
         let (percent, interval, _) = self.creation_parameters()?;
         let limit = self.enforceable_block_size_limit() as usize;
-        let open = matches!(
-            creation,
-            Creation::Open | Creation::FactSkipped { fill_short: false }
-        );
-        let trigger = if open && reaches_threshold(bound, limit, percent) {
+        let trigger = if creation == Creation::Open && reaches_threshold(bound, limit, percent) {
             now
         } else {
             self.t_accept.saturating_add(u64::from(interval))
@@ -206,7 +190,7 @@ impl<
     /// head's creator order (DEC-440) and registered with the key it signs
     /// with (DEC-446: a comparison, no verification); the head holds no
     /// stored child the local node created (DEC-451); and no run is open at
-    /// the head (FR27, DEC-277 (a), DEC-281, DEC-484): a run's positions are
+    /// the head (FR27, DEC-281, DEC-484): a run's positions are
     /// its proposer's replays and its evidence, which the evidence path
     /// builds ([`Self::evidence_tip`]), never an ordinary or a fact block —
     /// inside another proposer's run the block would be refused, inside the

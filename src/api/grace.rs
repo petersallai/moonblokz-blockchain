@@ -11,23 +11,18 @@
 //! (FR45's RAM bound at `P_g` counts a candidate, the clean-slot filter
 //! included, DEC-492) `max(grace_base, now)`, armed; armed and at the fill
 //! threshold, `min(grace_base, now)`. Armed, `grace_base` is
-//! `t_exp = min(t_fill, max(t_accept + ID 1, t_first))`. A twin run open at
-//! `P_g` that the call did not start with on the same anchor re-bases it
-//! instead: `grace_base = t_f = now`, the twin schedule (DEC-490), with no
-//! mempool gate. Rank `k ≥ 1` of the creator order at `P_g − 1` is admitted
-//! at `t_exp + ID 2 + (k − 1) · ID 31`, or at `t_f + k · ID 31` in a twin
-//! run; the rank marker records which ranks' held candidates the expiry tick
-//! has evaluated (DEC-491). A head that moves on the same anchor restarts
-//! the marker (code review RD3): the candidates' evaluation context changed,
-//! and the ring keeps one support per block. A twin schedule is left, as at
-//! an anchor change, when the run's opener is no longer a fact block (code
-//! review RD2).
+//! `t_exp = min(t_fill, max(t_accept + ID 1, t_first))`. Rank `k ≥ 1` of the
+//! creator order at `P_g − 1` is admitted at `t_exp + ID 2 + (k − 1) · ID 31`;
+//! the rank marker records which ranks' held candidates the expiry tick has
+//! evaluated (DEC-491). A head that moves on the same anchor restarts the
+//! marker (code review RD3): the candidates' evaluation context changed, and
+//! the ring keeps one support per block.
 
 use super::schedule::{CallStart, HeadMark};
 use super::*;
 use crate::creator::{admitted, rank_of};
 
-/// The origin's state (DEC-488, DEC-490): one byte beside `grace_base`.
+/// The origin's state (DEC-488): one byte beside `grace_base`.
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum GraceState {
@@ -36,9 +31,6 @@ pub(super) enum GraceState {
     Unarmed,
     /// `grace_base` is `t_exp`: rank `k ≥ 1` at `t_exp + ID 2 + (k − 1) · ID 31`.
     Armed,
-    /// `grace_base` is `t_f`, the acceptance of the round-opening fact block
-    /// at `P_g`: rank `k ≥ 1` at `t_f + k · ID 31` (DEC-490).
-    Twin,
 }
 
 /// How [`Blockchain::evaluate_support`] learns the grace admission of the
@@ -121,22 +113,12 @@ impl<
     }
 
     /// The start of the origin's lifetime part of [`Self::settle_grace`]: the
-    /// not-Ready reset, the restart on an anchor change (D2), the marker's
-    /// restart on a head move over the same anchor (RD3), and the twin
-    /// re-base (D3) and its end (RD2). `start` is the root's marks, moved to
-    /// the current anchor and head, so a second call in the same root
-    /// restarts nothing (the intake runs it before its support decision,
-    /// `receive_block`; the tick before its expiry arm, `on_tick`). The
-    /// intake passes `rebase_twin = false`: a round opener it judges is
-    /// admitted by the schedule it was created under — a lower rank's first
-    /// opener by the ordinary one, which its own re-base would replace
-    /// (DEC-500); a retry's schedule was re-based at an earlier root's end.
-    pub(super) fn restart_grace_if_moved(
-        &mut self,
-        start: &mut CallStart,
-        now: u64,
-        rebase_twin: bool,
-    ) {
+    /// not-Ready reset, the restart on an anchor change (D2) and the marker's
+    /// restart on a head move over the same anchor (RD3). `start` is the
+    /// root's marks, moved to the current anchor and head, so a second call in
+    /// the same root restarts nothing (the intake runs it before its support
+    /// decision, `receive_block`; the tick before its expiry arm, `on_tick`).
+    pub(super) fn restart_grace_if_moved(&mut self, start: &mut CallStart, now: u64) {
         let anchor = self.anchor_mark();
         let head = self.head_mark();
         let moved = head != start.grace_head;
@@ -153,16 +135,6 @@ impl<
         } else if moved {
             self.grace_marker = 0;
         }
-        match self.grace_state {
-            GraceState::Twin if !self.twin_opener_held() => self.restart_origin(now),
-            GraceState::Twin => {}
-            _ if rebase_twin && self.twin_run_open() => {
-                self.grace_base = now;
-                self.grace_state = GraceState::Twin;
-                self.grace_marker = 0;
-            }
-            _ => {}
-        }
     }
 
     /// D2's restart: `grace_base = now + ID 1`, unarmed, marker 0.
@@ -175,59 +147,24 @@ impl<
         self.grace_marker = 0;
     }
 
-    /// The run's opener at the head, if a run is open.
-    fn run_opener(&self) -> Option<u32> {
-        let p = self.active_open_run;
-        if p == NO_OPEN_RUN {
-            return None;
-        }
-        self.ancestor_at(self.active_chain_head_idx, p)
-            .ok()
-            .flatten()
-    }
-
-    /// Whether a round-opening twin fact block opens the run at the head:
-    /// the cached type, then one read of the opener. Only a confirmed opener
-    /// counts; a failed read keeps the ordinary schedule, the later side
-    /// (code review RD2).
-    fn twin_run_open(&self) -> bool {
-        self.run_opener().is_some_and(|opener| {
-            self.blocks
-                .get(opener)
-                .is_some_and(|entry| entry.payload_type() == PAYLOAD_TYPE_TWIN_FACT)
-                && self.opens_round_at(opener) == Ok(true)
-        })
-    }
-
-    /// While twin: whether the run's opener is still a fact block, from the
-    /// cached type alone (a retry `f_k` is one, DEC-490). RAM.
-    fn twin_opener_held(&self) -> bool {
-        self.run_opener().is_some_and(|opener| {
-            self.blocks
-                .get(opener)
-                .is_some_and(|entry| entry.payload_type() == PAYLOAD_TYPE_TWIN_FACT)
-        })
-    }
-
     /// DEC-488 — the origin at a root's end, after [`Self::restart_grace_if_moved`]:
     /// unarmed and a candidate countable, `grace_base = max(grace_base, now)`,
     /// armed; armed and the bound at the ID 20 threshold, `min(grace_base,
     /// now)`. `direct_fill` is the `(count, reaches)` pass the replenishment
     /// rule made for `S_head + 1`, the direct case's `P_g`; the run case makes
-    /// its own at `P_g`. A twin schedule has no mempool gate. In the direct
-    /// case a fact block due at `P_g` (DEC-478's scan, either kind) arms an
-    /// unarmed schedule as a candidate does (DEC-500, DEC-501: the top has
-    /// content to make, DEC-477), so
-    /// a silent top is replaced with an empty mempool too; the scan runs only
-    /// when no candidate armed it.
+    /// its own at `P_g`. In the direct case a fact block due at `P_g`
+    /// (DEC-478's scan) arms an unarmed schedule as a candidate does (DEC-501
+    /// (a): the top has content to make, DEC-477), so a silent top is
+    /// replaced with an empty mempool too; the scan runs only when no
+    /// candidate armed it.
     pub(super) fn settle_grace(
         &mut self,
         start: &mut CallStart,
         now: u64,
         direct_fill: Option<(usize, bool)>,
     ) {
-        self.restart_grace_if_moved(start, now, true);
-        if self.grace_state == GraceState::Twin || self.grace_position().is_none() {
+        self.restart_grace_if_moved(start, now);
+        if self.grace_position().is_none() {
             return;
         }
         let fill = if self.active_open_run == NO_OPEN_RUN {
@@ -249,7 +186,7 @@ impl<
         }
     }
 
-    /// DEC-500, DEC-501 — whether a fact block is due at `S_head + 1` on the
+    /// DEC-501 (a) — whether a fact block is due at `S_head + 1` on the
     /// head `head` (the direct case only: a run's position belongs to its
     /// creator).
     fn fact_due_direct(&self, head: u32) -> bool {
@@ -269,7 +206,6 @@ impl<
         let first = match self.grace_state {
             GraceState::Unarmed => return None,
             GraceState::Armed => self.grace_base.saturating_add(u64::from(window)),
-            GraceState::Twin => self.grace_base.saturating_add(u64::from(step)),
         };
         let later = u64::from(rank.checked_sub(1)?).saturating_mul(u64::from(step));
         Some(first.saturating_add(later))
@@ -295,8 +231,8 @@ impl<
     }
 
     /// The registry's grace term (DEC-491): the instant rank `g + 1` is
-    /// admitted, while armed or twin and `g + 1` is within the roster. Arithmetic,
-    /// no read.
+    /// admitted, while armed and `g + 1` is within the roster. Arithmetic, no
+    /// read.
     pub(super) fn grace_term(&self) -> Option<u64> {
         let next = self.grace_marker.checked_add(1)?;
         if !self.is_ready() || next > self.node_info.max_known_node_id() {
@@ -447,8 +383,7 @@ impl<
                 .get(idx)
                 .map(|entry| NonConflictRing::key_of(entry.hash()))
                 .is_some_and(|key| {
-                    self.non_conflict.check(RING_KIND_SUPPORT, creator, p, key)
-                        == RingCheck::SameBlock
+                    self.non_conflict.check(creator, p, key) == RingCheck::SameBlock
                 });
             if same {
                 continue;
