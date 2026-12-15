@@ -594,31 +594,27 @@ pub(super) fn test_chain_on(builder: &mut ChainConfigPayloadBuilder) -> TestChai
     unsafe { bc_slot.assume_init() }
 }
 
-/// [`admit_chain_config_anchor`] for a [`rewarded_test_chain`]: the anchor
-/// carries the rewarded content and the reward as its `mined_amount`.
-pub(super) fn admit_rewarded_anchor(
-    bc: &mut TestChain,
-    seq: u32,
-    prev: [u8; 32],
-    reward: u32,
-) -> [u8; 32] {
-    admit_anchor_on(bc, seq, prev, &mut rewarded_config_builder(reward), reward)
+/// [`admit_window_base`] for a [`rewarded_test_chain`]: the anchor carries
+/// the rewarded content, and both blocks the reward as their `mined_amount`.
+pub(super) fn admit_rewarded_window_base(bc: &mut TestChain, reward: u32) -> [u8; 32] {
+    admit_window_base_on(bc, &mut rewarded_config_builder(reward), reward)
 }
 
-/// [`admit_chain_config_anchor`] for a [`test_chain_on`] `builder`: the anchor
-/// carries that content, its `mined_amount` the chain's `mining_reward`.
-pub(super) fn admit_anchor_on(
+/// [`admit_window_base`] for a [`test_chain_on`] `builder`: the anchor
+/// carries that content, and both blocks the chain's `mining_reward` as
+/// their `mined_amount`.
+pub(super) fn admit_window_base_on(
     bc: &mut TestChain,
-    seq: u32,
-    prev: [u8; 32],
     builder: &mut ChainConfigPayloadBuilder,
     mined: u32,
 ) -> [u8; 32] {
-    let cfg = chain_config_block_mined(seq, prev, builder, mined);
+    let cfg = chain_config_block_mined(98, [0xAB; 32], builder, mined);
     let hash = cfg.view().hash();
     bc.tier1_admit(&cfg.view(), &hash)
         .expect("chain-config anchor admitted");
-    hash
+    let filler = pre_seed_filler(99, hash, mined);
+    admit(bc, &filler);
+    filler.view().hash()
 }
 
 /// The test window with no fee ceiling (`tx_fee_per_byte_max = u64::MAX`),
@@ -633,12 +629,37 @@ pub(super) fn uncapped_fee_config_builder() -> ChainConfigPayloadBuilder {
     builder
 }
 
-pub(super) fn admit_chain_config_anchor(bc: &mut TestChain, seq: u32, prev: [u8; 32]) -> [u8; 32] {
-    let cfg = chain_config_anchor_block(seq, prev);
-    let hash = cfg.view().hash();
-    bc.tier1_admit(&cfg.view(), &hash)
-        .expect("chain-config anchor admitted");
-    hash
+/// The base of the `TEST_W` window-anchored segments, below the balance
+/// seed every such fixture puts at #100: the chain-config anchor
+/// ([`chain_config_anchor_block`]) at #98 and [`pre_seed_filler`] on the
+/// clean slot #99 (`s ≡ K − 1 (mod K)`, `K = clean_slot_spacing(TEST_H)` =
+/// 4, DEC-502), where no chain-config block may stand. Returns #99's hash.
+pub(super) fn admit_window_base(bc: &mut TestChain) -> [u8; 32] {
+    admit_window_base_on(bc, &mut window_config_builder(TEST_W), 0)
+}
+
+/// A clean block (DEC-265) at `seq` on `prev` for the pre-seed zone of a
+/// window-anchored segment, with `mined_amount` `mined`: node #0's
+/// self-transfer of nothing at the minimum fee. Below the first balance
+/// block node #0 is not seeded, so the transfer and the creator credit move
+/// no balance; its vote names the creator, node #0, whose reset clears it
+/// in the same block (and node #0's self-vote is judged only from the first
+/// balance block on); node #0 lies inside every watermark: as inert as the
+/// anchor below it.
+pub(super) fn pre_seed_filler(seq: u32, prev: [u8; 32], mined: u32) -> Block {
+    let nt = NodeTransfer::new_signed(
+        0,
+        seq - 1,
+        0,
+        0,
+        0,
+        TEST_TRANSFER_FEE,
+        0,
+        &Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("test key"),
+    );
+    tx_block(seq, prev, mined, |b| {
+        b.add_node_transfer(&nt).ok().expect("add node transfer");
+    })
 }
 
 pub(super) fn balance_block(
@@ -966,15 +987,16 @@ pub(super) fn admit(bc: &mut TestChain, block: &Block) -> u32 {
         .expect("block admitted")
 }
 
-/// The UTXO harness: a chain-config anchor at 99, then a balance block at
-/// 100 seeding node 1 with [`NODE_ONE_FUNDS`] (its mints and the fees of
-/// the spends that need one) and nodes 2 and 3 (the creator) with 0.
+/// The UTXO harness: the [`admit_window_base`] (#98 and #99), then a
+/// balance block at 100 seeding node 1 with [`NODE_ONE_FUNDS`] (its mints
+/// and the fees of the spends that need one) and nodes 2 and 3 (the
+/// creator) with 0.
 pub(super) fn utxo_test_chain() -> (TestChain, [u8; 32]) {
     let mut bc = new_test_chain();
-    let cfg_hash = admit_chain_config_anchor(&mut bc, 99, [0xAB; 32]);
+    let base = admit_window_base(&mut bc);
     let seed = balance_block(
         100,
-        cfg_hash,
+        base,
         &[
             (1, NODE_ONE_FUNDS, 0, 0x31),
             (2, 0, 0, 0x32),
@@ -1458,13 +1480,21 @@ impl<B: StorageTrait> StorageTrait for FaultyStorage<B> {
     }
 }
 
-/// [`utxo_genesis`] on a [`FaultyStorage`] whose faults are disarmed.
-pub(super) fn faulty_utxo_genesis() -> (Chain16<FaultyStorage>, Block) {
+/// The UTXO harness's [`FaultyStorage`]: nine block slots, one above the
+/// eight-slot test backend, for the clean block #3 that the UTXO genesis
+/// puts below its mint (DEC-502), so its tests keep the room above the mint
+/// they had.
+pub(super) type UtxoStorage = FaultyStorage<MemoryBackend<{ 9 * MAX_BLOCK_SIZE + 8000 }>>;
+
+/// The UTXO genesis on a [`UtxoStorage`] whose faults are disarmed: #2
+/// registers node #1, #3 is a clean block, #4 mints two UTXO outputs and
+/// funds node #1. Returns the node and the mint.
+pub(super) fn faulty_utxo_genesis() -> (Chain16<UtxoStorage>, Block) {
     faulty_utxo_genesis_seeded(0)
 }
 
 /// [`faulty_utxo_genesis`] on the construction seed `test_seed(seed)`.
-pub(super) fn faulty_utxo_genesis_seeded(seed: u64) -> (Chain16<FaultyStorage>, Block) {
+pub(super) fn faulty_utxo_genesis_seeded(seed: u64) -> (Chain16<UtxoStorage>, Block) {
     faulty_utxo_genesis_with(seed, window_config_builder(16))
 }
 
@@ -1473,17 +1503,22 @@ pub(super) fn faulty_utxo_genesis_seeded(seed: u64) -> (Chain16<FaultyStorage>, 
 pub(super) fn faulty_utxo_genesis_with(
     seed: u64,
     builder: ChainConfigPayloadBuilder,
-) -> (Chain16<FaultyStorage>, Block) {
+) -> (Chain16<UtxoStorage>, Block) {
     let crypto = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("key");
     let chain_config = empty_chain_config(TestChain::BUILD_LIMITS);
     let node_zero = *crypto.public_key().serialize();
+    let mut inner = MemoryBackend::<{ 9 * MAX_BLOCK_SIZE + 8000 }>::new();
+    inner
+        .init([1u8; PRIVATE_KEY_SIZE], 0, [0u8; INIT_PARAMS_SIZE])
+        .ok()
+        .expect("the test backend initializes");
     let storage = FaultyStorage {
-        inner: initialized_storage([1u8; PRIVATE_KEY_SIZE]),
+        inner,
         failing_read_slot: NONE_REF,
         fail_saves: false,
     };
-    let mut slot = core::mem::MaybeUninit::<Chain16<FaultyStorage>>::uninit();
-    Chain16::<FaultyStorage>::init(
+    let mut slot = core::mem::MaybeUninit::<Chain16<UtxoStorage>>::uninit();
+    Chain16::<UtxoStorage>::init(
         &mut slot,
         crypto,
         storage,
@@ -1498,23 +1533,49 @@ pub(super) fn faulty_utxo_genesis_with(
         .process_genesis(CURRENCY, builder.content())
         .ok()
         .expect("genesis");
-    let reg = register(2, genesis.block_one.view().hash(), 1, 0x31);
+    // #3 is a clean slot (DEC-265, DEC-502: `K = 4` under `TEST_H`), so the
+    // mint, which is not clean, sits at #4 above a clean block by node #1.
+    // Node #1 must be the FR38 top to create it (I-10), so #2, node #0's
+    // registration of node #1, also carries node #0's self-transfer of
+    // nothing voting for node #1 (node #0 may not vote for itself any more,
+    // DEC-190): #3 is worth `I(1000)` = 1100.
+    let reg_tx = registration_tx(1, 0, 1, NODE_ONE_KEY);
+    let credit = transfer_tx_vote(2, 0, 0, 1);
+    let reg = tx_block(2, genesis.block_one.view().hash(), 0, |b| {
+        b.add_registration(&reg_tx).ok().expect("add registration");
+        b.add_node_transfer(&credit).ok().expect("add transfer");
+    });
     assert_eq!(
         receive(&mut bc, &reg),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    // #3: node #0's self-transfer of nothing, its vote for the creator, node
+    // #1, wiped by its reset, so node #0 tops the order again at the mint.
+    // Its fee is node #1's, which the mint's funding then tops up to exactly
+    // `NODE_ONE_FUNDS`.
+    let clean = real_on(
+        &bc,
+        &transfer_vote(3, reg.view().hash(), 0, 0, 1),
+        1,
+        NODE_ONE_KEY,
+    );
+    assert_eq!(
+        receive(&mut bc, &clean),
         ReceiveBlockOutcome::AcceptedSilently
     );
     // Its vote credits node #1 once, so a block of node #1 above it is
     // worth `I(1000)` (Story 6.3: the side-branch fixtures need an active
     // branch their small free values do not outrank). It also funds node #1,
     // so node #1 can cast the votes for node #0 (DEC-190).
+    let funding = NODE_ONE_FUNDS - u64::from(TEST_TRANSFER_FEE);
     let mint_tx = utxo_tx_vote(
         1,
-        3,
+        4,
         &[],
-        Some((0, 100 + NODE_ONE_FUNDS + 3 * CX_FEE)),
-        &[Ok(60 + CX_FEE), Ok(40 + CX_FEE), Err((1, NODE_ONE_FUNDS))],
+        Some((0, 100 + funding + 3 * CX_FEE)),
+        &[Ok(60 + CX_FEE), Ok(40 + CX_FEE), Err((1, funding))],
     );
-    let mint = complex_tx_block(3, reg.view().hash(), 0, 0, &[&mint_tx]);
+    let mint = complex_tx_block(4, clean.view().hash(), 0, 0, &[&mint_tx]);
     assert_eq!(
         receive(&mut bc, &mint),
         ReceiveBlockOutcome::AcceptedSilently
@@ -1893,32 +1954,32 @@ pub(super) fn faulty_genesis(w: u32) -> (Chain16<FaultyStorage>, Block) {
     (bc, genesis.block_one)
 }
 
-/// [`faulty_utxo_genesis`] with one more active block, so the mint at #3
+/// [`faulty_utxo_genesis`] with one more active block, so the mint at #4
 /// is an older active block a side branch can fork from. Returns the node,
-/// the mint and #4.
-pub(super) fn utxo_side_fixture() -> (Chain16<FaultyStorage>, Block, Block) {
+/// the mint and #5.
+pub(super) fn utxo_side_fixture() -> (Chain16<UtxoStorage>, Block, Block) {
     let (mut bc, mint) = faulty_utxo_genesis();
     // Node #1's, credited once by the mint: worth `I(1000)` = 1100 (I-09),
     // above the free values the side blocks of these Tier 2 tests carry,
     // so none of them is switched to (Story 6.3).
     // Its transaction, node #1's, votes for node #0 (node #0 may not vote
     // for itself, DEC-190).
-    let b4 = real_on(
+    let b5 = real_on(
         &bc,
-        &tx_block(4, mint.view().hash(), 0, votes_by(4, 1, 0, 1, 7)),
+        &tx_block(5, mint.view().hash(), 0, votes_by(5, 1, 0, 1, 7)),
         1,
         NODE_ONE_KEY,
     );
-    assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
-    (bc, mint, b4)
+    assert_eq!(receive(&mut bc, &b5), ReceiveBlockOutcome::AcceptedSilently);
+    (bc, mint, b5)
 }
 
-/// A side block at `seq` on `prev` spending `(3, index)` with the declared
+/// A side block at `seq` on `prev` spending `(4, index)` with the declared
 /// `amount + CX_FEE` into one UTXO output of `amount` — the side mint's
 /// outputs are 60 and 40 plus [`CX_FEE`], so `amount` 60 / 40 is the right
 /// declaration and the spend pays the fixtures' complex fee.
 pub(super) fn side_spend(seq: u32, prev: [u8; 32], index: u16, amount: u64) -> Block {
-    let tx = utxo_tx(seq, &[(3, index, amount + CX_FEE)], None, &[Ok(amount)]);
+    let tx = utxo_tx(seq, &[(4, index, amount + CX_FEE)], None, &[Ok(amount)]);
     complex_tx_block(seq, prev, 0, 0, &[&tx])
 }
 
@@ -2255,6 +2316,25 @@ pub(super) fn support_chain_with<S: StorageTrait>(
 
 pub(super) fn support_chain(local: u32) -> (SupportChain, SupportChain, [Block; 6]) {
     support_chain_on(local, local_storage(local), 16, |_| {})
+}
+
+/// The support chain up to its first clean slot above the head (DEC-502):
+/// on `TEST_W` (`K = clean_slot_spacing(TEST_H)` = 4) the slots are
+/// `s ≡ K − 1 (mod K)`, #3, #7, …, so the next block #6 is not one. Node
+/// #1, the top at #5, creates the clean `n6` ([`normal_after`]) on `g` and
+/// `l`; its vote for its creator is wiped, so node #5 (credited by `a5`)
+/// tops the order at #6 and creates the slot #7. Returns `n6`.
+pub(super) fn support_to_clean_slot<S: StorageTrait>(
+    g: &mut SupportChain,
+    l: &mut Chain16<S>,
+    a5: &Block,
+) -> Block {
+    let n6 = normal_after(g, a5, 1, 60);
+    assert_eq!(receive(g, &n6), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(receive(l, &n6), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(g.vote_engine.top_creator(), Some(5), "node #5 creates #7");
+    assert!(crate::api::evidence::is_clean_slot(7, Some(TEST_H)));
+    n6
 }
 
 /// A deviation by `creator` on `prev` (the active head of `g`), its

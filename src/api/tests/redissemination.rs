@@ -4,7 +4,7 @@
 use super::super::redissemination::Bound;
 use super::super::step::transaction_fee;
 use super::intake::transfer_by;
-use super::mempool_drive::{accepted, hash_of, in_pool, n4_of, o4_of, submit};
+use super::mempool_drive::{accepted, hash_of, in_pool, n5_of, o5_of, submit};
 use super::switch::seeding_balance_block;
 use super::*;
 
@@ -35,7 +35,7 @@ fn block_of(seq: u32, prev: [u8; 32], txs: &[&NodeTransfer]) -> Block {
 }
 
 /// [`block_of`] by the top of `bc`'s creator order (I-10, Story 8.2), `bc`
-/// at `prev`: after the fixtures' #3 mint, node #1.
+/// at `prev`: after the fixtures' #4 mint, node #1.
 fn top_block_of<S: StorageTrait>(
     bc: &Chain16<S>,
     seq: u32,
@@ -212,20 +212,20 @@ fn content_class_and_replay() {
 #[test]
 fn a_higher_fee_transaction_left_behind_is_returned() {
     let (mut bc, mint) = faulty_utxo_genesis();
-    let (same, better) = (one(F, 3, 1), one(F + 1, 3, 2));
+    let (same, better) = (one(F, 4, 1), one(F + 1, 4, 2));
     for tx in [&same, &better] {
         assert_eq!(submit(&mut bc, tx.as_bytes()), O::AcceptedToMempool);
     }
-    let b4 = top_block_of(&bc, 4, mint.view().hash(), &[&own(F, 3, 9)]);
-    let hash = addendum(receive(&mut bc, &b4)).expect("an addendum");
+    let b5 = top_block_of(&bc, 5, mint.view().hash(), &[&own(F, 4, 9)]);
+    let hash = addendum(receive(&mut bc, &b5)).expect("an addendum");
     assert_eq!(hash, hash_of(better.as_bytes()));
     assert_eq!(
         bc.mempool_transaction(&hash)
             .map(|tx| tx.as_bytes().to_vec()),
         Some(better.as_bytes().to_vec())
     );
-    let b5 = top_block_of(&bc, 5, b4.view().hash(), &[&better]);
-    assert!(accepted(&receive(&mut bc, &b5)));
+    let b6 = top_block_of(&bc, 6, b5.view().hash(), &[&better]);
+    assert!(accepted(&receive(&mut bc, &b6)));
     assert!(bc.mempool_transaction(&hash).is_none(), "confirmed: gone");
 }
 
@@ -234,14 +234,14 @@ fn a_higher_fee_transaction_left_behind_is_returned() {
 #[test]
 fn an_own_candidate_comes_first() {
     let (mut bc, mint) = faulty_utxo_genesis();
-    let mine = own(F + 1, 3, 1);
-    let theirs = one(F + 50, 3, 2);
+    let mine = own(F + 1, 4, 1);
+    let theirs = one(F + 50, 4, 2);
     for tx in [&theirs, &mine] {
         assert_eq!(submit(&mut bc, tx.as_bytes()), O::AcceptedToMempool);
     }
-    let b4 = top_block_of(&bc, 4, mint.view().hash(), &[&own(F, 3, 9)]);
+    let b5 = top_block_of(&bc, 5, mint.view().hash(), &[&own(F, 4, 9)]);
     assert_eq!(
-        addendum(receive(&mut bc, &b4)),
+        addendum(receive(&mut bc, &b5)),
         Some(hash_of(mine.as_bytes()))
     );
 }
@@ -253,49 +253,49 @@ fn an_own_candidate_comes_first() {
 #[test]
 fn only_a_delivered_block_on_the_active_chain_triggers() {
     let (mut bc, mint) = faulty_utxo_genesis();
-    let better = one(10 * F, 3, 2);
+    let better = one(10 * F, 4, 2);
     assert_eq!(submit(&mut bc, better.as_bytes()), O::AcceptedToMempool);
-    let b4 = top_block_of(&bc, 4, mint.view().hash(), &[&own(F, 3, 9)]);
+    let b5 = top_block_of(&bc, 5, mint.view().hash(), &[&own(F, 4, 9)]);
     let mut follower = faulty_utxo_genesis().0;
     assert_eq!(
-        receive(&mut follower, &b4),
+        receive(&mut follower, &b5),
         ReceiveBlockOutcome::AcceptedSilently
     );
-    let b5 = top_block_of(&follower, 5, b4.view().hash(), &[&own(F, 4, 8)]);
+    let b6 = top_block_of(&follower, 6, b5.view().hash(), &[&own(F, 5, 8)]);
     assert_eq!(
-        receive(&mut bc, &b5),
+        receive(&mut bc, &b6),
         ReceiveBlockOutcome::AcceptedSilently,
         "an orphan"
     );
     assert_eq!(
-        addendum(receive(&mut bc, &b4)),
+        addendum(receive(&mut bc, &b5)),
         Some(hash_of(better.as_bytes())),
-        "b4 delivered, b5 promoted with it"
+        "b5 delivered, b6 promoted with it"
     );
 
     let (mut bc, mint) = faulty_utxo_genesis();
     assert_eq!(submit(&mut bc, better.as_bytes()), O::AcceptedToMempool);
-    let o4 = o4_of(&bc, &mint);
-    let n4 = n4_of(&mint);
+    let o5 = o5_of(&bc, &mint);
+    let n5 = n5_of(&mint);
     assert_eq!(
-        addendum(receive(&mut bc, &n4)),
+        addendum(receive(&mut bc, &n5)),
         Some(hash_of(better.as_bytes())),
-        "n4 joins the active chain"
+        "n5 joins the active chain"
     );
     assert_eq!(
-        receive(&mut bc, &o4),
+        receive(&mut bc, &o5),
         ReceiveBlockOutcome::AcceptedSilently,
-        "the lighter o4 stays a side block"
+        "the lighter o5 stays a side block"
     );
 
     let (mut bc, mint) = faulty_utxo_genesis();
-    let o4 = o4_of(&bc, &mint);
-    assert_eq!(receive(&mut bc, &o4), ReceiveBlockOutcome::AcceptedSilently);
+    let o5 = o5_of(&bc, &mint);
+    assert_eq!(receive(&mut bc, &o5), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(submit(&mut bc, better.as_bytes()), O::AcceptedToMempool);
     assert_eq!(
-        addendum(receive(&mut bc, &n4_of(&mint))),
+        addendum(receive(&mut bc, &n5_of(&mint))),
         Some(hash_of(better.as_bytes())),
-        "the switch to n4 brings it onto the active chain"
+        "the switch to n5 brings it onto the active chain"
     );
     assert!(in_pool(&bc, better.as_bytes()), "FR13 removes nothing");
 }
@@ -333,14 +333,14 @@ fn support_wins_and_the_stream_is_not_drawn() {
 #[test]
 fn the_choice_is_seeded_per_node() {
     let pool: std::vec::Vec<NodeTransfer> =
-        (0..6).map(|i| one(F + 1 + i, 3, u64::from(i))).collect();
+        (0..6).map(|i| one(F + 1 + i, 4, u64::from(i))).collect();
     let run = |seed: u64| {
         let (mut bc, mint) = faulty_utxo_genesis_seeded(seed);
         for tx in &pool {
             assert_eq!(submit(&mut bc, tx.as_bytes()), O::AcceptedToMempool);
         }
-        let b4 = top_block_of(&bc, 4, mint.view().hash(), &[&own(F, 3, 9)]);
-        addendum(receive(&mut bc, &b4)).expect("an addendum")
+        let b5 = top_block_of(&bc, 5, mint.view().hash(), &[&own(F, 4, 9)]);
+        addendum(receive(&mut bc, &b5)).expect("an addendum")
     };
     assert_eq!(run(1), run(1), "replayable from the seed");
     let mut picks: std::vec::Vec<[u8; 32]> = (0..8).map(run).collect();
@@ -350,8 +350,8 @@ fn the_choice_is_seeded_per_node() {
 
     let (mut bc, mint) = faulty_utxo_genesis();
     let stream = bc.redissemination.clone();
-    let b4 = top_block_of(&bc, 4, mint.view().hash(), &[&own(F, 3, 9)]);
-    assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
+    let b5 = top_block_of(&bc, 5, mint.view().hash(), &[&own(F, 4, 9)]);
+    assert_eq!(receive(&mut bc, &b5), ReceiveBlockOutcome::AcceptedSilently);
     assert!(bc.redissemination == stream, "no candidate, no draw");
 }
 
@@ -398,17 +398,17 @@ fn registration_at_fee(anchor: u32, id: u32, pk_byte: u8, fee: u64) -> Registrat
 #[test]
 fn a_candidate_the_block_invalidated_is_not_sent() {
     let (mut bc, mint) = faulty_utxo_genesis();
-    let mine = registration_at_fee(3, 2, 0x32, 2 * TEST_REGISTRATION_FEE);
+    let mine = registration_at_fee(4, 2, 0x32, 2 * TEST_REGISTRATION_FEE);
     assert_eq!(submit(&mut bc, mine.as_bytes()), O::AcceptedToMempool);
-    let theirs = registration_tx(3, 0, 2, 0x52);
-    let b4 = by_top(
+    let theirs = registration_tx(4, 0, 2, 0x52);
+    let b5 = by_top(
         &bc,
-        &tx_block(4, mint.view().hash(), 0, |b| {
+        &tx_block(5, mint.view().hash(), 0, |b| {
             b.add_registration(&theirs).ok().expect("registration");
         }),
     );
     assert_eq!(
-        receive(&mut bc, &b4),
+        receive(&mut bc, &b5),
         ReceiveBlockOutcome::AcceptedSilently,
         "chosen, dry-run, refused: no addendum"
     );
@@ -464,13 +464,13 @@ fn the_output_cap_is_the_greedy_turn() {
 #[test]
 fn the_blocks_own_and_replay_blocks() {
     let (mut bc, mint) = faulty_utxo_genesis();
-    let better = one(F + 5, 3, 1);
+    let better = one(F + 5, 4, 1);
     assert_eq!(submit(&mut bc, better.as_bytes()), O::AcceptedToMempool);
-    let b4 = top_block_of(&bc, 4, mint.view().hash(), &[&better, &own(F, 3, 9)]);
-    assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
+    let b5 = top_block_of(&bc, 5, mint.view().hash(), &[&better, &own(F, 4, 9)]);
+    assert_eq!(receive(&mut bc, &b5), ReceiveBlockOutcome::AcceptedSilently);
     assert!(!in_pool(&bc, better.as_bytes()));
 
-    let balance = seeding_balance_block(&bc, 5, b4.view().hash());
+    let balance = seeding_balance_block(&bc, 6, b5.view().hash());
     assert!(Bound::of(&balance.view(), None).is_none(), "replay content");
 }
 
@@ -483,22 +483,22 @@ fn the_blocks_own_and_replay_blocks() {
 fn refused_candidates_give_way_in_the_same_call() {
     let (mut bc, mint) = faulty_utxo_genesis();
     let copies: std::vec::Vec<Registration> = (0..3u8)
-        .map(|k| registration_at_fee(3, 2, 0x60 + k, (3 + u64::from(k)) * TEST_REGISTRATION_FEE))
+        .map(|k| registration_at_fee(4, 2, 0x60 + k, (3 + u64::from(k)) * TEST_REGISTRATION_FEE))
         .collect();
     for reg in &copies {
         assert_eq!(submit(&mut bc, reg.as_bytes()), O::AcceptedToMempool);
     }
-    let valid = one(F + 5, 3, 1);
+    let valid = one(F + 5, 4, 1);
     assert_eq!(submit(&mut bc, valid.as_bytes()), O::AcceptedToMempool);
-    let theirs = registration_tx(3, 0, 2, 0x52);
-    let b4 = by_top(
+    let theirs = registration_tx(4, 0, 2, 0x52);
+    let b5 = by_top(
         &bc,
-        &tx_block(4, mint.view().hash(), 0, |b| {
+        &tx_block(5, mint.view().hash(), 0, |b| {
             b.add_registration(&theirs).ok().expect("registration");
         }),
     );
     assert_eq!(
-        addendum(receive(&mut bc, &b4)),
+        addendum(receive(&mut bc, &b5)),
         Some(hash_of(valid.as_bytes())),
         "the valid one, in this call"
     );
@@ -521,34 +521,34 @@ fn refused_candidates_give_way_in_the_same_call() {
 fn the_chosen_candidates_verification_is_kept() {
     use crate::approval::test_seams::counted;
     let (mut bc, mint) = faulty_utxo_genesis();
-    let o4 = o4_of(&bc, &mint);
-    assert_eq!(receive(&mut bc, &o4), ReceiveBlockOutcome::AcceptedSilently);
-    let better = one(10 * F, 3, 2);
+    let o5 = o5_of(&bc, &mint);
+    assert_eq!(receive(&mut bc, &o5), ReceiveBlockOutcome::AcceptedSilently);
+    let better = one(10 * F, 4, 2);
     assert_eq!(submit(&mut bc, better.as_bytes()), O::AcceptedToMempool);
     assert!(bc.mempool.verified_by_hash(&hash_of(better.as_bytes())));
 
-    let n4 = n4_of(&mint);
+    let n5 = n5_of(&mint);
     assert_eq!(
-        addendum(receive(&mut bc, &n4)),
+        addendum(receive(&mut bc, &n5)),
         Some(hash_of(better.as_bytes())),
-        "the switch to n4 cleared its bit; FR13 chose it"
+        "the switch to n5 cleared its bit; FR13 chose it"
     );
     assert!(
         bc.mempool.verified_by_hash(&hash_of(better.as_bytes())),
         "the dry-run's verification is kept"
     );
 
-    let n5 = real_on(
+    let n6 = real_on(
         &bc,
-        &tx_block(5, n4.view().hash(), 0, |b| {
+        &tx_block(6, n5.view().hash(), 0, |b| {
             b.add_node_transfer(&better).ok().expect("transfer");
         }),
         0,
         1,
     );
     let before = counted(&TX_SIGNATURE_VERIFICATIONS);
-    assert!(accepted(&receive(&mut bc, &n5)));
-    assert_eq!(head_of(&bc).0, 5);
+    assert!(accepted(&receive(&mut bc, &n6)));
+    assert_eq!(head_of(&bc).0, 6);
     assert_eq!(
         counted(&TX_SIGNATURE_VERIFICATIONS) - before,
         0,

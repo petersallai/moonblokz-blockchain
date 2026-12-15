@@ -587,21 +587,23 @@ fn a_creator_and_a_non_creator_both_request() {
 
 /// AC7 — the snapshot is the includable set at the next sequence in FR45
 /// order, each value `crc32_ieee(hash)`, truncated to the caller's buffer.
-/// On `W = 14` (horizon 7) the next block #6 is a clean slot: an unclean
-/// registration, a future-anchored entry and a Deferred one — each ranked
-/// above the listed transfers — are left out. (Expiry is the same
-/// `includable` predicate, pinned by the fill's tests; no entry can expire
-/// at #6 on `W = 14`.)
+/// After the clean #6 ([`support_to_clean_slot`]) the next block #7 is a
+/// clean slot (`s ≡ K − 1 (mod K)`, `K = clean_slot_spacing(TEST_H)` = 4,
+/// DEC-502): an unclean registration, a future-anchored entry and a Deferred
+/// one — each ranked above the listed transfers — are left out. (Expiry is
+/// the same `includable` predicate, pinned by the fill's tests; no entry can
+/// expire at #7 on `W = 16`.)
 #[test]
 fn the_snapshot_lists_the_includable_set_in_fr45_order() {
-    let (_, mut l, _) = support_chain_on(1, local_storage(1), 14, |_| {});
+    let (mut g, mut l, blocks) = support_chain_on(1, local_storage(1), TEST_W, |_| {});
+    support_to_clean_slot(&mut g, &mut l, &blocks[5]);
     let (hi, mid, lo) = (pay(4 * F, 1), pay(3 * F, 2), pay(2 * F, 3));
     for tx in [&lo, &hi, &mid] {
         assert_eq!(submit(&mut l, tx.as_bytes()), O::AcceptedToMempool);
     }
     let reg = registration_by(0, 6, key_of(6), 100 * REGISTRATION_SIZE as u64);
     assert_eq!(submit(&mut l, reg.as_bytes()), O::AcceptedToMempool);
-    let future = transfer_by(0, 1, 1, 10, 6, 50 * F, 1, 4);
+    let future = transfer_by(0, 1, 1, 10, 7, 50 * F, 1, 4);
     let view = TransactionView::from_bytes(future.as_bytes()).expect("a transaction");
     assert!(matches!(
         l.mempool

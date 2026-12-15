@@ -315,7 +315,7 @@ fn the_total_is_exact_and_the_exposed_value_clamped() {
 fn a_failed_read_in_the_walk_is_local() {
     let (mut bc, mint) = faulty_utxo_genesis();
     let head = bc.active_chain_head_idx;
-    let mint_idx = bc.blocks.find(3, &mint.view().hash()).expect("#3");
+    let mint_idx = bc.blocks.find(4, &mint.view().hash()).expect("#4");
     assert_eq!(head, mint_idx);
     let parent = bc.blocks.get(head).expect("head").parent_ref();
     assert!(bc.circulating_currency_at(head, parent, true).is_some());
@@ -428,7 +428,7 @@ fn a_failed_ready_entry_walk_asks_for_the_re_entry() {
     let (mut bc, mint) = faulty_utxo_genesis();
     bc.establish_snake_chain_window();
     assert!(!bc.reentry_due, "a readable walk recounts");
-    let mint_idx = bc.blocks.find(3, &mint.view().hash()).expect("#3");
+    let mint_idx = bc.blocks.find(4, &mint.view().hash()).expect("#4");
     bc.storage.failing_read_slot = mint_idx;
     bc.establish_snake_chain_window();
     assert!(bc.reentry_due, "the failed walk escalates");

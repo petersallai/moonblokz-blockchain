@@ -880,18 +880,21 @@ fn fr13_agrees_on_a_cap_bound_block() {
     }
 }
 
-/// AC3 (3) (M3) and AC4 (M4) — a clean slot (DEC-265): on `W = 14` the
-/// horizon is 7, so #6 is a slot. With only an unclean candidate (a
+/// AC3 (3) (M3) and AC4 (M4) — a clean slot (DEC-265, DEC-502): a block
+/// at `s ≡ K − 1 (mod K)`, `K = clean_slot_spacing(H)`; on `TEST_W` the
+/// horizon is 8, so `K = 4` and #7 is a slot, created by node #5 after the
+/// clean #6 ([`support_to_clean_slot`]). With only an unclean candidate (a
 /// registration) nothing is created and no creation call is armed; with a
 /// clean transfer beside it the block holds the transfer alone, and the
 /// receiver does not choose the registration, though it pays more (FR13
 /// (f)).
 #[test]
 fn a_clean_slot_takes_only_clean_candidates() {
-    let (mut g, mut l, _) = support_chain_on(1, local_storage(1), 14, |_| {});
+    let (mut g, mut l, blocks) = support_chain_on(5, local_storage(5), TEST_W, |_| {});
+    support_to_clean_slot(&mut g, &mut l, &blocks[5]);
     park_clock(&mut g);
     park_clock(&mut l);
-    assert_eq!(l.verification_horizon(), Some(7));
+    assert_eq!(l.verification_horizon(), Some(TEST_H));
     let reg = registration_by(0, 6, key_of(6), 3 * REGISTRATION_SIZE as u64);
     let (_, next) = submit_at(&mut l, reg.as_bytes(), 0);
     assert_eq!(submit(&mut g, reg.as_bytes()), O::AcceptedToMempool);
@@ -902,7 +905,7 @@ fn a_clean_slot_takes_only_clean_candidates() {
     let clean = pay(10, F, 1);
     submit_both(&mut l, &mut g, &[clean.as_bytes()]);
     let block = tick(&mut l, INTERVAL).0.expect("created");
-    assert_eq!(block.view().sequence(), 6);
+    assert_eq!(block.view().sequence(), 7);
     assert_eq!(txs_of(&block), [clean.as_bytes().to_vec()]);
     assert!(silent(&receive(&mut g, &block)));
     assert!(in_pool(&g, reg.as_bytes()) && !is_deferred(&g, reg.as_bytes()));

@@ -675,10 +675,12 @@ fn approval_chain(
     });
     blocks.push(accept(&mut g, &regs));
     // Further registrations in a block of their own (seven do not fit one
-    // block under `bls-min-pk`), off the FR48 clean slots `s ≡ H − 1 (mod H)`.
+    // block under `bls-min-pk`), off the FR48 clean slots `s ≡ K − 1 (mod K)`,
+    // `K = clean_slot_spacing(H)` (DEC-502).
     if creators > CREATORS {
         let h = test_horizon(w);
-        while next_slot(&g).0 % h == h - 1 {
+        let k = moonblokz_configuration::clean_slot_spacing(h);
+        while next_slot(&g).0 % k == k - 1 {
             blocks.push(extend(&mut g, CREATORS));
         }
         let (s, prev) = next_slot(&g);

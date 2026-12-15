@@ -285,8 +285,8 @@ fn a_local_failure_on_a_small_early_block_is_deferred_unverified() {
     let (mut bc, mint) = faulty_utxo_genesis();
     clock(&mut bc);
     let mint_idx = bc.active_chain_head_idx;
-    let tx = utxo_tx(4, &[(3, 1, 40 + CX_FEE)], None, &[Err((1, 40))]);
-    let spend = by_top(&bc, &complex_tx_block(4, mint.view().hash(), 0, 0, &[&tx]));
+    let tx = utxo_tx(5, &[(4, 1, 40 + CX_FEE)], None, &[Err((1, 40))]);
+    let spend = by_top(&bc, &complex_tx_block(5, mint.view().hash(), 0, 0, &[&tx]));
     bc.storage.failing_read_slot = mint_idx;
     let (outcome, next) = bc.receive_block(spend.view(), T0 + 10);
     assert_eq!(outcome, deferred(I - 10));
@@ -304,7 +304,7 @@ fn a_local_failure_on_a_small_early_block_is_deferred_unverified() {
         "the release verifies its input signature"
     );
     assert_eq!(accepted(&bc, &spend), Some(true));
-    assert_eq!(head_of(&bc), (4, spend.view().hash()));
+    assert_eq!(head_of(&bc), (5, spend.view().hash()));
 }
 
 /// AC3 (M4, F3) — an orphan stored before its parent arrives is held a full

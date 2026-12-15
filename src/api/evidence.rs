@@ -144,7 +144,8 @@ pub(super) fn run_rules(
     slot_rule(block, h)
 }
 
-/// Story 6.7 AC4 rule 5 (D8, DEC-265): a block at `s ≡ H − 1 (mod H)` is
+/// Story 6.7 AC4 rule 5 (D8, DEC-265, DEC-502): a block at
+/// `s ≡ K − 1 (mod K)`, `K` the slot spacing of [`is_clean_slot`], is
 /// clean — an approval evidence block, or a transaction block with no
 /// registration and no UTXO output (a balance output leaves no obligation) —
 /// so its drop off the tail never carries an obligation. Configuration §6
@@ -170,10 +171,13 @@ pub(super) fn slot_rule(block: &BlockView<'_>, h: Option<u32>) -> Result<(), Val
     }
 }
 
-/// DEC-265: whether a block at `sequence` must be clean under the horizon
-/// `h` — `sequence ≡ H − 1 (mod H)`. No locked `H`, no slot.
+/// DEC-265, DEC-502: whether a block at `sequence` must be clean under the
+/// horizon `h` — `sequence ≡ K − 1 (mod K)`, `K = clean_slot_spacing(h)`
+/// (`⌊H/2⌋` from `H = 6`, else `H`). No locked `H`, no slot.
 pub(super) fn is_clean_slot(sequence: u32, h: Option<u32>) -> bool {
-    h.filter(|&h| h > 1).is_some_and(|h| sequence % h == h - 1)
+    h.map(clean_slot_spacing)
+        .filter(|&k| k > 1)
+        .is_some_and(|k| sequence % k == k - 1)
 }
 
 /// DEC-265, per transaction: no registration and no UTXO output. The one

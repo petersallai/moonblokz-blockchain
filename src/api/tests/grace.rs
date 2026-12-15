@@ -664,19 +664,20 @@ fn the_run_cases_rewind_follows_the_ram_checks() {
 
 // --- AC12: the clean slot -------------------------------------------------------
 
-/// AC12 (D5, DEC-492) / M15 — at a clean slot (6 with `H = 7`) a node
-/// holding only a non-clean transaction (a registration) has no origin; a
-/// clean one arriving starts `t_exp` at its arrival.
+/// AC12 (D5, DEC-492) / M15 — at a clean slot (#7 with `H = 8`: `s ≡ K − 1
+/// (mod K)`, `K = clean_slot_spacing(H)` = 4, DEC-502) a node holding only a
+/// non-clean transaction (a registration) has no origin; a clean one
+/// arriving starts `t_exp` at its arrival.
 #[test]
 fn at_a_clean_slot_only_a_clean_transaction_arms() {
-    let mut config = window_horizon_config_builder(14, 7);
+    let mut config = window_config_builder(TEST_W);
     config
         .add_literal(parameter::BLOCK_FILL_THRESHOLD_PERCENT, &[80])
         .ok()
         .expect("literal");
-    let (_, mut l, _) = support_chain_with(2, local_storage(2), config);
+    let (mut g, mut l, blocks) = support_chain_with(2, local_storage(2), config);
+    support_to_clean_slot(&mut g, &mut l, &blocks[5]);
     accepted_at_zero(&mut l);
-    assert!(crate::api::evidence::is_clean_slot(6, Some(7)));
     let registration = registration_tx(5, 0, 6, key_of(6));
     let view = TransactionView::from_bytes(registration.as_bytes()).expect("a registration");
     let (outcome, _) = l.receive_transaction(view, 10);

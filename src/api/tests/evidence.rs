@@ -399,16 +399,19 @@ fn the_run_bound_admits_replays_to_p_plus_h_minus_one() {
     );
 }
 
-/// AC4 rule 5 (D8): at a slot (`s ≡ H − 1`) a node-transfer block, an
+/// AC4 rule 5 (D8, DEC-502): at a slot (`s ≡ K − 1 (mod K)`,
+/// `K = clean_slot_spacing(H)`, 4 at `H = 8`) a node-transfer block, an
 /// evidence block and a complex transaction with only a balance output
 /// are clean; a registration, a UTXO output, a balance block and a
-/// chain-config block are not. Off the slots (`H − 2`, `H`, genesis) all
-/// pass, and without a locked `H` nothing is judged.
+/// chain-config block are not. The slots `K − 1`, `2K − 1` and `H + K − 1`
+/// are judged; off them (`K − 2`, `K`, `2K`, genesis) all pass, and without
+/// a locked `H` nothing is judged.
 #[test]
 fn a_slot_holds_only_clean_blocks() {
     let (_, e, _) = evidence_by(4);
     let ev = evidence_of(&e, 2);
     let h = TEST_H;
+    let k = moonblokz_configuration::clean_slot_spacing(h);
     let blocks = |seq: u32| -> [(Block, bool); 9] {
         let prev = [0x5A; 32];
         let utxo = utxo_tx(seq, &[], Some((1, 100)), &[Ok(60)]);
@@ -433,17 +436,17 @@ fn a_slot_holds_only_clean_blocks() {
             ),
         ]
     };
-    for (block, clean) in blocks(h - 1).iter().chain(&blocks(2 * h - 1)) {
+    for (block, clean) in [k - 1, 2 * k - 1, h + k - 1].into_iter().flat_map(blocks) {
         assert_eq!(
             slot_rule(&block.view(), Some(h)).is_ok(),
-            *clean,
+            clean,
             "at {}: type {}",
             block.view().sequence(),
             block.view().payload_type()
         );
         assert_eq!(slot_rule(&block.view(), None), Ok(()), "no locked H");
     }
-    for seq in [h - 2, h, 2 * h] {
+    for seq in [k - 2, k, 2 * k] {
         for (block, _) in blocks(seq) {
             assert_eq!(slot_rule(&block.view(), Some(h)), Ok(()), "off the slots");
         }
@@ -452,7 +455,8 @@ fn a_slot_holds_only_clean_blocks() {
     assert_eq!(slot_rule(&genesis.view(), Some(h)), Ok(()), "#0 is no slot");
 }
 
-/// AC4 rule 5 end to end: on Story 6.4's chain (`H = 8`) the slot #7
+/// AC4 rule 5 end to end: on Story 6.4's chain (`H = 8`, so
+/// `K = clean_slot_spacing(H)` = 4, DEC-502) the slot #7
 /// refuses a registration at intake and admits a transfer; a registration
 /// at #6, off the slot, passes the step.
 #[test]
@@ -756,7 +760,10 @@ fn the_run_walk_ends_at_genesis() {
 fn an_unreadable_ancestry_still_judges_the_slot_at_intake() {
     let (mut g, mut l, blocks) = support_chain_on(3, failing_storage(3), 16, |_| {});
     let h = l.verification_horizon().expect("locked");
-    assert_eq!(7 % h, h - 1, "#7 is a slot");
+    assert!(
+        crate::api::evidence::is_clean_slot(7, Some(h)),
+        "#7 is a slot"
+    );
     let d = deviation_after(&g, &blocks[5], 4, 1);
     assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
     plant(&mut l, &d, false, true);
