@@ -52,24 +52,28 @@
 //! **The creation variant (12.5).** Sessions on Story 6.4's support chain
 //! (`creator_chain`), as node 1 (the creator-order top at #5), node 5 (the
 //! second) or a subgroup member below node 5, each with its own key and
-//! registered: #1, #0, #2..=#4 unclocked, then CLOCK 0
-//! and #5, so the head's `t_accept` is the anchor, then the tick that sends
-//! the replenishment request the Ready entry scheduled. K1–K3 (AC2): the
-//! creator-order top's creating tick at trigger (a) from the full production
-//! pool, the same fill ending `FillShort` (ID 20 = 100 %), and a trigger-(b)
-//! tick on two transfers; each label states the included count. R (AC3, the
-//! direct case) and V (the run case): DEC-531's cheap root, a transfer
-//! referenced beyond `h + W` (`Rejected` before any signature check), eight
-//! times per state while the session arms one registry term after another;
-//! each MARK names the armed terms. V also times node 5's deviation tick, the
-//! subgroup's supports and the evidence-emission tick. G1 / G2 (AC4): the
-//! grace-expiry tick that emits a support, at subgroup sizes 3 and 1 (ID 10
-//! at its default and at 1), and a `sibling_due` tick. The records are
-//! built beside a mirror node that replays each as it is pushed
-//! (`Builder`), so a record can depend on what the node made (a created
-//! block's hash, the subgroup); creation is deterministic (Schnorr signs
-//! with zero auxiliary randomness, BLS deterministically), which the
-//! self-check's fresh replay confirms.
+//! registered: #1, #0 and the rest but the head unclocked, then CLOCK 0 and
+//! the head (#5; #12 in RT), so its `t_accept` is the anchor, then the tick
+//! that sends the replenishment request the Ready entry scheduled. K1–K3
+//! (AC2): the creator-order top's creating tick at trigger (a) from the full
+//! production pool, the same fill ending `FillShort` (ID 20 = 100 %), K2's
+//! fill on the pool's first entries only (K2b: the same included count,
+//! fewer skipped entries), and a trigger-(b) tick on two transfers; each
+//! label states the included count. R (AC3, the direct case) and V (the run
+//! case): DEC-531's cheap root, a transfer referenced beyond `h + W`
+//! (`Rejected` before any signature check), eight times per state while the
+//! session arms one registry term after another; each MARK names the armed
+//! terms. R6–R8 run the direct case on a longer world (RT, #0..=#12) whose
+//! chain records two twin conflicts, so the scan's real-twin candidates
+//! walk to a fact block (`d=` entries) and make none due. V also times node
+//! 5's deviation tick, the subgroup's supports and the evidence-emission
+//! tick. G1 / G2 (AC4): the grace-expiry tick that emits a support, at
+//! subgroup sizes 3 and 1 (ID 10 at its default and at 1), and a
+//! `sibling_due` tick. The records are built beside a mirror node that
+//! replays each as it is pushed (`Builder`), so a record can depend on what
+//! the node made (a created block's hash, the subgroup); creation is
+//! deterministic (Schnorr signs with zero auxiliary randomness, BLS
+//! deterministically), which the self-check's fresh replay confirms.
 //!
 //! **Self-check.** Before writing, the records are replayed through a host
 //! node with the bench's semantics and a profile as close to production as
@@ -78,9 +82,14 @@
 //! duplicate scan must make exactly the reads its label states, and every
 //! cheap root of the registry series must leave exactly the registry terms
 //! its MARK names armed (`Armed`, read through the functions `next_call`
-//! calls). No outcome depends on `MAX_NODES`, `SNAKE_CHAIN_LENGTH_MAX` or
-//! `MAX_BLOCKS` beyond capacity (the chains declare at most 16 nodes, `W ≤
-//! 16` and keep at most `W + H = 24` blocks). The 12.3 variants depend on no
+//! calls). In the creation variant every timed record of a clock session
+//! must return the `NextCall` the builder's mirror saw (`Record::next`).
+//! The file's session rules hold: an IDENTITY is followed by nothing but
+//! MARKs before its ERASE, a TICK runs only in a clock session, and a
+//! session's CLOCK offsets never decrease. No outcome depends on
+//! `MAX_NODES`, `SNAKE_CHAIN_LENGTH_MAX` or `MAX_BLOCKS` beyond capacity (the
+//! chains declare at most 16 nodes, `W ≤ 16` and keep at most `W + H = 24`
+//! blocks). The 12.3 variants depend on no
 //! seed: their self-check node runs on another seed than the bench's, and no
 //! record fills the mempool past its capacity (the FR33 eviction draw) —
 //! FR13's draw picks *which* entry, never *whether*. The creation variant's
@@ -102,6 +111,7 @@
 //! own offset.
 
 use super::creation::{creator_chain, pay};
+use super::fact::fact_at;
 use super::*;
 use crate::api::creation::Creation;
 use crate::creator::rank_of;
@@ -204,6 +214,10 @@ struct Record {
     scan_reads: Option<u32>,
     /// The deadline-registry terms the record's root leaves armed.
     armed: Option<Armed>,
+    /// The `next=` text the creation variant's builder mirror saw for a
+    /// timed record inside a clock session (Story 12.5 AC1): the
+    /// self-check's fresh replay must report the same.
+    next: Option<String>,
 }
 
 #[derive(Default)]
@@ -220,6 +234,7 @@ impl Inputs {
             payload: payload.to_vec(),
             scan_reads: None,
             armed: None,
+            next: None,
         });
     }
 
@@ -299,6 +314,7 @@ fn kind_of(block: &Block) -> &'static str {
         PAYLOAD_TYPE_BALANCE => "balance",
         PAYLOAD_TYPE_CHAIN_CONFIG => "config",
         PAYLOAD_TYPE_APPROVAL => "evidence",
+        PAYLOAD_TYPE_TWIN_FACT => "fact",
         _ => "other",
     }
 }
@@ -959,6 +975,10 @@ struct Builder {
     inputs: Inputs,
     mirror: Replay,
     stepped: usize,
+    /// A host-only call ([`Self::fill_check`]) moved the mirror past the
+    /// file: the next record but its MARK must be the ERASE that opens a
+    /// new session (review P6), so no record runs on the diverged node.
+    diverged: bool,
 }
 
 impl Builder {
@@ -967,16 +987,28 @@ impl Builder {
             inputs: Inputs::default(),
             mirror: Replay::new(BENCH_SEED, true),
             stepped: 0,
+            diverged: false,
         }
     }
 
     /// Replays the records pushed since the last call; the last one's code.
+    /// Each timed record inside a clock session keeps the `next=` text the
+    /// mirror saw, which the self-check's fresh replay must repeat (AC1).
     fn sync(&mut self) -> Option<u8> {
         let mut code = None;
         while self.stepped < self.inputs.records.len() {
             let i = self.stepped;
+            let kind = self.inputs.records[i].kind;
+            if self.diverged {
+                assert!(
+                    matches!(kind, KIND_MARK | KIND_ERASE),
+                    "record {i}: kind {kind:#x} after a host-only call; an ERASE must follow"
+                );
+                self.diverged = kind != KIND_ERASE;
+            }
             code = self.mirror.step(i, &self.inputs.records[i]);
             let record = &mut self.inputs.records[i];
+            record.next = self.mirror.last_next.take();
             if let Some(code) = code
                 && record.expect == 0
                 && record.kind != KIND_ERASE
@@ -1053,16 +1085,32 @@ impl Builder {
     }
 
     /// DEC-531's cheap root, [`Q_REPS`] times under one MARK naming the
-    /// armed terms, each repetition checked to leave exactly `armed`.
-    fn q_series(&mut self, step: &str, armed: Armed) {
+    /// armed terms (then `extra`), each repetition checked to leave exactly
+    /// `armed`.
+    fn q_series(&mut self, step: &str, armed: Armed, extra: &str) {
         assert_eq!(self.armed(), armed, "{step}: the state arms these terms");
-        self.mark(&std::format!("{step} Q x{Q_REPS} {}", armed.tag()));
+        self.mark(&std::format!("{step} Q x{Q_REPS} {}{extra}", armed.tag()));
         let q = far_transfer();
         for _ in 0..Q_REPS {
             self.inputs.push(KIND_TX, TX_REJECTED, q.as_bytes());
             self.inputs.records.last_mut().expect("pushed").armed = Some(armed);
             self.sync();
         }
+    }
+
+    /// Host only, the session's last call: the same fill as the session's
+    /// `FillShort` tick, at trigger (b)'s instant, creates, and includes
+    /// `included` transactions. The mirror then stands past the file, so the
+    /// next record must open a new session ([`Self::diverged`]).
+    fn fill_check(&mut self, phase: &str, included: usize) {
+        let at = self.anchor() + I;
+        let (outcome, _) = self.mirror.node().on_tick(at);
+        let TickOutcome::SendCreatedBlock(created) = outcome else {
+            panic!("{phase}'s fill at trigger (b): {outcome:?}");
+        };
+        self.mirror.stored = Some(created);
+        self.diverged = true;
+        assert_eq!(tx_count(&self.created()), included, "{phase} fills as K1");
     }
 
     /// The block the last tick created, read back.
@@ -1120,16 +1168,18 @@ fn creation_pool() -> Vec<NodeTransfer> {
         .collect()
 }
 
-/// One session on Story 6.4's support chain `blocks` (#0..=#5): ERASE, #1,
-/// #0 and #2..=#4 unclocked (2^32 ms apart, so nothing is paced), then the
-/// session's first CLOCK at offset 0 and #5 — the head accepted at the
-/// anchor, `t_accept = anchor`. Then the tick that sends the replenishment
-/// request the Ready entry scheduled (its jitter was drawn at `#0`'s
-/// `virtual_now`, long past), so the next one waits ID 22 (DEC-461).
-fn world(b: &mut Builder, phase: &str, blocks: &[Block; 6]) {
+/// One session on Story 6.4's support chain `blocks` (#0..=#5, or the
+/// longer twin world #0..=#12, [`twin_world`]): ERASE, #1, #0 and the rest
+/// but the last unclocked (2^32 ms apart, so nothing is paced), then the
+/// session's first CLOCK at offset 0 and the last block — the head accepted
+/// at the anchor, `t_accept = anchor`. Then the tick that sends the
+/// replenishment request the Ready entry scheduled (its jitter was drawn at
+/// `#0`'s `virtual_now`, long past), so the next one waits ID 22 (DEC-461).
+fn world(b: &mut Builder, phase: &str, blocks: &[Block]) {
+    let (head, below) = blocks.split_last().expect("a chain");
     b.inputs.erase(&std::format!("{phase} erase"));
     b.sync();
-    for block in genesis_order(&blocks[..5]) {
+    for block in genesis_order(below) {
         let label = std::format!(
             "{phase} #{} {}",
             block.view().sequence(),
@@ -1138,8 +1188,13 @@ fn world(b: &mut Builder, phase: &str, blocks: &[Block; 6]) {
         b.block(&label, block, BLOCK_SILENT);
     }
     b.clock(0);
-    b.block(&std::format!("{phase} #5 tx"), &blocks[5], BLOCK_SILENT);
-    assert_eq!(b.node().t_accept, b.anchor(), "#5 accepted at the anchor");
+    let label = std::format!("{phase} #{} {}", head.view().sequence(), kind_of(head));
+    b.block(&label, head, BLOCK_SILENT);
+    assert_eq!(
+        b.node().t_accept,
+        b.anchor(),
+        "the head accepted at the anchor"
+    );
     b.tick(
         &std::format!("{phase} tick replenishment"),
         TICK_REPLENISHMENT,
@@ -1161,9 +1216,13 @@ fn fill(b: &mut Builder, phase: &str, pool: &[NodeTransfer]) {
 /// K2: the same pool bytes in the same order on the chain whose ID 20 is
 /// 100 % — no fill reaches it, so the tick at the same offset pays the
 /// same fill and ends `FillShort` (DEC-452): nothing signed, nothing
-/// admitted. K3: an idle tick on the empty pool, then two transfers and the
-/// tick at trigger (b), `t_accept + ID 1 + 1`. Each creating tick's label
-/// states the block's transaction count.
+/// admitted. K2b (AC2, the walk per skipped candidate): K2 on the pool's
+/// first entries only — K1's `n` and the fewest more that keep K2's
+/// registry terms — so the same `n` are included and K2 − K2b is the walk
+/// over the entries K2 has beyond. K3: an idle tick on the empty pool, then
+/// two transfers and the tick at trigger (b), `t_accept + ID 1 + 1`. Each
+/// creating or fill-short tick's label states the included count `n` (and
+/// the fill-short ticks the pool's entries).
 fn creation_sessions(b: &mut Builder, blocks: &[Block; 6]) {
     let pool = creation_pool();
     b.identity(1);
@@ -1185,31 +1244,23 @@ fn creation_sessions(b: &mut Builder, blocks: &[Block; 6]) {
 
     // ID 20 accepts at most 100 (a percentage).
     let (_, _, short) = creator_chain(1, 100);
-    world(b, "K2", &short);
-    fill(b, "K2", &pool);
-    b.clock(20);
-    let (head, stored) = (b.node().head_mark(), b.node().blocks.len());
-    let at = b.mark("K2 tick fillshort");
-    b.record(KIND_TICK, TICK_IDLE, &[]);
-    let now = b.now();
-    let anchor = b.anchor();
-    assert!(b.node().head_mark() == head, "nothing admitted");
-    assert_eq!(b.node().blocks.len(), stored, "nothing stored");
-    assert_eq!(
-        b.node().creation_instant(now, Creation::FillShort),
-        Some(anchor + I),
-        "FillShort: only trigger (b)'s instant"
-    );
-    // Host only, the session's last call: the same fill at trigger (b)'s
-    // instant creates, and includes as many as K1's. The next record opens
-    // a new session, so the mirror's extra call is never replayed.
-    let (outcome, _) = b.mirror.node().on_tick(anchor + I);
-    let TickOutcome::SendCreatedBlock(created) = outcome else {
-        panic!("K2's fill at trigger (b): {outcome:?}");
-    };
-    b.mirror.stored = Some(created);
-    assert_eq!(tx_count(&b.created()), included, "K2 fills as K1");
-    b.relabel(at, &std::format!("K2 tick fillshort n={included}"));
+    let k2 = fill_short(b, "K2", &short, &pool, included);
+    // K2b: the pool's first entries, the `n` K1 and K2 include and the
+    // fewest more whose RAM bound (`fill_bound`) still reaches ID 20 = 100 %
+    // as K2's does, so the tick's registry terms are K2's (its `NextCall`
+    // the same) and K2 − K2b is the walk over the entries K2 has beyond.
+    let limit = b.node().enforceable_block_size_limit() as usize;
+    let entries = (included..=pool.len())
+        .find(|&p| {
+            let bound = 2 + pool[..p]
+                .iter()
+                .map(|tx| tx.as_bytes().len())
+                .sum::<usize>();
+            crate::api::creation::reaches_threshold(bound, limit, 100)
+        })
+        .expect("the full pool reaches it");
+    let k2b = fill_short(b, "K2b", &short, &pool[..entries], included);
+    assert_eq!(k2b, k2, "K2b's registry terms are K2's");
 
     world(b, "K3", blocks);
     b.clock(5);
@@ -1227,6 +1278,39 @@ fn creation_sessions(b: &mut Builder, blocks: &[Block; 6]) {
     b.relabel(at, &std::format!("K3 tick create n={n}"));
 }
 
+/// A `FillShort` session (K2, K2b) on `short` (ID 20 = 100 %): `pool`, then
+/// the tick at offset 20 pays the fill and ends `FillShort` — nothing
+/// admitted, nothing stored, only trigger (b)'s instant left — then the
+/// host-only check that the same fill includes `included`
+/// ([`Builder::fill_check`]). The tick's `next=` text.
+fn fill_short(
+    b: &mut Builder,
+    phase: &str,
+    short: &[Block; 6],
+    pool: &[NodeTransfer],
+    included: usize,
+) -> String {
+    world(b, phase, short);
+    fill(b, phase, pool);
+    b.clock(20);
+    let (head, stored) = (b.node().head_mark(), b.node().blocks.len());
+    b.tick(
+        &std::format!("{phase} tick fillshort n={included} pool={}", pool.len()),
+        TICK_IDLE,
+    );
+    let next = b.inputs.records.last().and_then(|r| r.next.clone());
+    let (now, anchor) = (b.now(), b.anchor());
+    assert!(b.node().head_mark() == head, "nothing admitted");
+    assert_eq!(b.node().blocks.len(), stored, "nothing stored");
+    assert_eq!(
+        b.node().creation_instant(now, Creation::FillShort),
+        Some(anchor + I),
+        "FillShort: only trigger (b)'s instant"
+    );
+    b.fill_check(phase, included);
+    next.expect("a clock session")
+}
+
 /// R and V (AC3, AC4): node 5, the second of the support chain's creator
 /// order at #5 (node 1 the top), so its creation waits for its grace
 /// expiry and the creation and grace terms arm together; a held child by
@@ -1236,13 +1320,14 @@ fn creation_sessions(b: &mut Builder, blocks: &[Block; 6]) {
 /// replenishment request scheduled), (1) a Stored head awaiting its parent
 /// (its first request sent), (2) an accepted candidate (creation at trigger
 /// (b) with the gate open, grace armed), (3) node 1's small block at #6,
-/// held by FR9 pacing, (4) / (5) one / two twin-scan candidates.
+/// held by FR9 pacing, (4) / (5) one / two twin-scan candidates; then (6)
+/// to (8), the real twins on the longer RT world ([`twin_session`]).
 ///
 /// V, the run case: the candidate as in R, then the tick at rank 1's expiry
 /// creates node 5's own deviation (its accumulator opens), a Stored head
 /// arrives (its request sent), the subgroup's supports complete the
-/// accumulator, the cheap root runs with the evidence term armed, and the
-/// tick emits the approval evidence.
+/// accumulator, the cheap root runs with the evidence term armed (no
+/// release term: see below), and the tick emits the approval evidence.
 fn registry_sessions(b: &mut Builder, g: &SupportChain, blocks: &[Block; 6]) {
     b.identity(5);
     assert_eq!(rank_of(&g.vote_engine, 5), 1, "node 5 is second at #5");
@@ -1253,7 +1338,7 @@ fn registry_sessions(b: &mut Builder, g: &SupportChain, blocks: &[Block; 6]) {
         ..Armed::default()
     };
     b.clock(10);
-    b.q_series("R0", base);
+    b.q_series("R0", base, "");
     b.clock(20);
     b.block("R1 orphan #9", &orphan(), 0);
     // The request the Stored head is due for at once, so the recovery
@@ -1265,7 +1350,7 @@ fn registry_sessions(b: &mut Builder, g: &SupportChain, blocks: &[Block; 6]) {
         ..base
     };
     b.clock(30);
-    b.q_series("R1", recovery);
+    b.q_series("R1", recovery, "");
     b.clock(40);
     b.mark("R2 tx candidate");
     b.tx(&pay(10, TEST_TRANSFER_FEE, 1), TX_ACCEPTED);
@@ -1281,7 +1366,7 @@ fn registry_sessions(b: &mut Builder, g: &SupportChain, blocks: &[Block; 6]) {
         Some(anchor + I + W2),
         "trigger (b), not before rank 1's expiry"
     );
-    b.q_series("R2", candidate);
+    b.q_series("R2", candidate, "");
     b.clock(60);
     let held = normal_after(g, &blocks[5], 1, 60);
     b.block("R3 #6 held by the top", &held, BLOCK_DEFERRED);
@@ -1290,7 +1375,7 @@ fn registry_sessions(b: &mut Builder, g: &SupportChain, blocks: &[Block; 6]) {
         ..candidate
     };
     b.clock(70);
-    b.q_series("R3", all);
+    b.q_series("R3", all, "");
     // (4), (5): held siblings of #5 by other creators than #5's (node 3):
     // twin-scan candidates in `[f − H, f − 1]` (`due_twin_fact` reads two
     // headers each) that make no fact block due, so the creation term stays
@@ -1328,8 +1413,10 @@ fn registry_sessions(b: &mut Builder, g: &SupportChain, blocks: &[Block; 6]) {
             Some(anchor + I + W2),
             "no fact block due"
         );
-        b.q_series(&std::format!("R{} tw{n}", 3 + n), all);
+        b.q_series(&std::format!("R{} tw{n}", 3 + n), all, "");
     }
+
+    twin_session(b);
 
     world(b, "V", blocks);
     b.clock(40);
@@ -1368,16 +1455,178 @@ fn registry_sessions(b: &mut Builder, g: &SupportChain, blocks: &[Block; 6]) {
         let support = support_by(member, 5, 6, view.hash());
         b.record(KIND_SUPPORT, SUPPORT_ACCEPTED, &body_of(&support));
     }
+    // The run case's exact armed set (review P6). No release term: inside
+    // node 5's own open run every block but its own replays and evidence is
+    // refused at intake (I-11, DEC-484 `RunContent`), before FR9 could hold
+    // it, and a child of `d` cannot exist before `d`, whose hash carries
+    // node 5's signature — so the head never has a held child here.
     b.clock(expiry + 20);
-    let armed = b.armed();
-    assert!(
-        armed.evidence && armed.recovery && !armed.creation,
-        "{armed:?}"
-    );
-    b.q_series("V", armed);
+    let run_case = Armed {
+        replenishment: true,
+        recovery: true,
+        grace: true,
+        evidence: true,
+        ..Armed::default()
+    };
+    b.q_series("V", run_case, "");
     b.clock(expiry + 30);
     b.tick("V tick evidence", TICK_CREATED);
     assert_eq!(b.created().view().payload_type(), PAYLOAD_TYPE_APPROVAL);
+}
+
+/// A real twin of the active block `x` (DEC-503: a held sibling by `x`'s
+/// own creator): the same parent and header vote fields, so the same FR21
+/// value, a node-#0 vote for `target` (its amount from `from`) instead of
+/// `x`'s content, and FR21-lighter than `x`, so it stays a side branch.
+fn real_twin(x: &Block, target: u32, from: u64) -> Block {
+    let view = x.view();
+    let seq = view.sequence();
+    let prev: [u8; 32] = view.previous_hash().try_into().expect("32 bytes");
+    let c = view.creator();
+    lighter_twin(x, from, |salt| {
+        let template = tx_block(seq, prev, 0, votes_to(seq, target, 1, salt));
+        reheader(
+            &template,
+            c,
+            view.consumed_votes(),
+            view.first_voted_node(),
+            view.consumed_votes_from_first_voted_node(),
+            key_of(c),
+        )
+    })
+}
+
+/// The twin world (RD1 (a)): Story 6.4's support chain extended by
+/// its creator-order tops from #5 to #12, the head. #6 is the fact block
+/// for node 3's real twin `y5` of `a5` (`(3, 5)`), #7..=#11 fillers, #12
+/// the fact block for the real twin `y11` of #11 — so, at the head #12,
+/// `fact_unique` (`api/fact.rs`) ends its walk at #12 for `y11` (1 entry)
+/// and at #6 for `y5` (7 entries, the farthest a fact block for a twin in
+/// the scan's `[f − H, f − 1]` can lie at `H = 8`), each with one read.
+/// Both twins lie in the scan's window `[5, 12]` at `f = 13`. Returns the
+/// builder at #12, the chain #0..=#12 and the twins `[y11, y5]` (the
+/// nearer fact block first).
+fn twin_world() -> (SupportChain, Vec<Block>, [Block; 2]) {
+    let (mut g, _, blocks) = creator_chain(1, 80);
+    let y5 = real_twin(&blocks[5], 1, 7_000);
+    let f6 = fact_at(&g, 5, blocks[5].view().hash(), &y5);
+    assert_eq!(receive(&mut g, &f6), ReceiveBlockOutcome::AcceptedSilently);
+    let mut chain = Vec::from(blocks);
+    chain.push(f6);
+    while head_of(&g).0 < 11 {
+        chain.push(filler(&mut g, CREATORS));
+    }
+    let x11 = chain.last().expect("#11");
+    let y11 = real_twin(x11, 2, 8_000);
+    let f12 = fact_at(&g, 11, x11.view().hash(), &y11);
+    assert_eq!(receive(&mut g, &f12), ReceiveBlockOutcome::AcceptedSilently);
+    chain.push(f12);
+    assert_eq!(head_of(&g).0, 12);
+    (g, chain, [y11, y5])
+}
+
+/// The real twin `twin` as `due_twin_fact`'s candidate on `node`'s head:
+/// held off the active chain, its parent active, the active block at its
+/// sequence `s` by the same creator `c` — so `fact_unique` runs — and the
+/// fact block for `(c, s)` already on the active chain, the first block on
+/// the walk down from the head whose FR72 filter names `c`: one read ends
+/// the walk, and no fact block is due. Returns the walk's length `d` in
+/// entries (the head is the first).
+fn twin_walk(node: &BenchChain, twin: &Block) -> u32 {
+    let view = twin.view();
+    let (s, c) = (view.sequence(), view.creator());
+    let y = node.blocks.find(s, &view.hash()).expect("the twin held");
+    let entry = node.blocks.get(y).expect("held");
+    let parent = node
+        .blocks
+        .get(entry.parent_ref())
+        .expect("its parent held");
+    assert!(!entry.is_on_active_chain() && parent.is_on_active_chain());
+    let head = node.active_chain_head_idx;
+    let x = node
+        .ancestor_at(head, s)
+        .ok()
+        .flatten()
+        .expect("the active block at s");
+    assert_eq!(
+        node.header_at(x).map(|(creator, _)| creator),
+        Some(c),
+        "a real twin: the active block's own creator"
+    );
+    let (mut cur, mut d) = (head, 0);
+    loop {
+        let entry = node.blocks.get(cur).expect("an active block");
+        d += 1;
+        if entry.equivocator_filter() == Some(c as u16) {
+            break;
+        }
+        cur = entry.parent_ref();
+    }
+    assert_eq!(
+        node.fact_unique(head, d, c, s),
+        Ok(false),
+        "(c, s) recorded"
+    );
+    assert_eq!(node.fact_unique(head, d - 1, c, s), Ok(true), "at d");
+    let f = node.blocks.get(head).expect("the head").sequence() + 1;
+    assert!(node.due_twin_fact(head, f).is_none(), "no fact block due");
+    d
+}
+
+/// R6–R8 (RD1 (a)), the direct case with real twins: node 5 on the twin
+/// world's head #12 ([`twin_world`]), below the top there, with a candidate
+/// (creation at trigger (b) not before its rank's expiry, grace armed), and
+/// the cheap root at (6) no twin, (7) `y11` held (`fact_unique` walks
+/// `d = 1`), (8) `y5` held too (`d = 7`). Each twin costs `ancestor_at`
+/// down to its sequence (`d + 1` entries here), two header reads, the walk
+/// and one fact-block read; R7 − R6 and R8 − R7 differ by the two RAM walks
+/// alone (6 entries each). The creation term stays trigger (b)'s instant
+/// throughout.
+fn twin_session(b: &mut Builder) {
+    let (g, chain, twins) = twin_world();
+    // Node 5 holds no credit at #12: below the top, so its creation waits
+    // for its rank's grace expiry, as in R.
+    let rank = rank_of(&g.vote_engine, 5);
+    assert!(rank >= 1, "node 5 is not the top at #12");
+    world(b, "RT", &chain);
+    b.clock(10);
+    b.mark("RT tx candidate");
+    b.tx(&pay(10, TEST_TRANSFER_FEE, 1), TX_ACCEPTED);
+    let armed = Armed {
+        replenishment: true,
+        creation: true,
+        grace: true,
+        ..Armed::default()
+    };
+    let creation = |b: &Builder| {
+        let (now, anchor) = (b.now(), b.anchor());
+        let expiry = b.node().rank_instant(rank).expect("grace armed");
+        assert_eq!(
+            b.node().creation_instant(now, Creation::Open),
+            Some((anchor + I).max(expiry)),
+            "trigger (b), not before node 5's rank's expiry; no fact block due"
+        );
+    };
+    b.clock(20);
+    creation(b);
+    b.q_series("R6", armed, " d=0 tw=0");
+    for (n, twin) in (1u64..).zip(&twins) {
+        let view = twin.view();
+        b.clock(20 + 10 * n);
+        b.block(
+            &std::format!("R{} #{} twin by {}", 6 + n, view.sequence(), view.creator()),
+            twin,
+            BLOCK_SILENT,
+        );
+        let d = twin_walk(b.node(), twin);
+        b.clock(25 + 10 * n);
+        creation(b);
+        b.q_series(
+            &std::format!("R{}", 6 + n),
+            armed,
+            &std::format!(" d={d} tw={n}"),
+        );
+    }
 }
 
 /// The subgroup of node 5's deviation `d@6` on `blocks`, as its own node
@@ -1400,10 +1649,12 @@ fn subgroup_of(blocks: &[Block; 6], d: &Block) -> Vec<u32> {
 /// node 5, so it creates nothing): it opens a run, and no support is due at
 /// intake. The tick at the expiry evaluates `d` (a child of the anchor #5 at
 /// `P_g = 6`, its creator now admitted) and emits the support. The label
-/// states the subgroup size `m`.
-fn grace_session(b: &mut Builder, phase: &str, g: &SupportChain, blocks: &[Block; 6]) {
+/// states the subgroup size, which must be `m` (review P6: the two sessions
+/// give the per-member slope only at two sizes).
+fn grace_session(b: &mut Builder, phase: &str, m: usize, g: &SupportChain, blocks: &[Block; 6]) {
     let d = deviation_after(g, &blocks[5], 5, 1);
     let members = subgroup_of(blocks, &d);
+    assert_eq!(members.len(), m, "{phase}: the subgroup size");
     let local = [3, 4, 0, 2]
         .into_iter()
         .find(|n| members.contains(n))
@@ -1448,7 +1699,7 @@ fn generate_creation() -> Inputs {
     let (g, _, blocks) = creator_chain(1, 80);
     creation_sessions(&mut b, &blocks);
     registry_sessions(&mut b, &g, &blocks);
-    grace_session(&mut b, "G1", &g, &blocks);
+    grace_session(&mut b, "G1", 3, &g, &blocks);
     let (g2, _, blocks2) = support_chain_on(3, local_storage(3), TEST_W, |c| {
         c.add_literal(parameter::BLOCK_FILL_THRESHOLD_PERCENT, &[80])
             .ok()
@@ -1457,7 +1708,7 @@ fn generate_creation() -> Inputs {
             .ok()
             .expect("a one-byte literal is well-formed");
     });
-    grace_session(&mut b, "G2", &g2, &blocks2);
+    grace_session(&mut b, "G2", 1, &g2, &blocks2);
     b.inputs
 }
 
@@ -1623,6 +1874,15 @@ struct Replay {
     offset: u64,
     /// The block the last tick created or released.
     stored: Option<StoredBlock>,
+    /// The last timed record's `next=` text inside a clock session (`None`
+    /// otherwise): the builder copies it into the record ([`Record::next`]).
+    last_next: Option<String>,
+    /// Whether every record's `next=` text must equal the one the builder's
+    /// mirror recorded (the creation variant's self-check, AC1).
+    check_next: bool,
+    /// An IDENTITY was read and no ERASE has taken it yet: the session is
+    /// over, so only MARKs (and another IDENTITY) may come before the ERASE.
+    awaiting_erase: bool,
     tsv: String,
 }
 
@@ -1642,6 +1902,9 @@ impl Replay {
             anchor: None,
             offset: 0,
             stored: None,
+            last_next: None,
+            check_next: false,
+            awaiting_erase: false,
             tsv,
         }
     }
@@ -1663,6 +1926,15 @@ impl Replay {
     fn step(&mut self, i: usize, record: &Record) -> Option<u8> {
         let payload = record.payload.as_slice();
         let label = self.label.clone();
+        self.last_next = None;
+        // An IDENTITY ends the session (Story 12.5 review P6): nothing runs
+        // on the old node, and no CLOCK or RESTART, before the ERASE that
+        // takes the new identity.
+        assert!(
+            !self.awaiting_erase || matches!(record.kind, KIND_MARK | KIND_IDENTITY | KIND_ERASE),
+            "record {i} ({label}): kind {:#x} between an IDENTITY and its ERASE",
+            record.kind
+        );
         if matches!(record.kind, KIND_ERASE | KIND_RESTART) {
             // A new session: clock mode off; the opening record itself runs
             // at `virtual_now`.
@@ -1675,6 +1947,7 @@ impl Replay {
             KIND_IDENTITY => {
                 let id = u32::from_le_bytes(payload[..4].try_into().expect("4"));
                 self.identity = Some((id, payload[4..].try_into().expect("a private key")));
+                self.awaiting_erase = true;
                 return None;
             }
             KIND_MARK => {
@@ -1682,8 +1955,16 @@ impl Replay {
                 return None;
             }
             KIND_CLOCK => {
+                let offset = u64::from_le_bytes(payload.try_into().expect("an 8-byte offset"));
+                // The session's clock never runs backwards (review P6); the
+                // first CLOCK of a session follows the reset offset 0.
+                assert!(
+                    offset >= self.offset,
+                    "record {i} ({label}): CLOCK {offset} below the session's {}",
+                    self.offset
+                );
                 self.anchor.get_or_insert(virtual_now(i));
-                self.offset = u64::from_le_bytes(payload.try_into().expect("an 8-byte offset"));
+                self.offset = offset;
                 return None;
             }
             KIND_ERASE => {
@@ -1694,6 +1975,7 @@ impl Replay {
                     .ok()
                     .expect("storage initializes");
                 let mut fresh = bench_node(storage, identity, self.seed);
+                self.awaiting_erase = false;
                 let code = restart_code(&fresh.initialize_from_storage(now).0);
                 assert_eq!(
                     code, 1,
@@ -1730,6 +2012,12 @@ impl Replay {
                 (code, Some(next))
             }
             KIND_TICK => {
+                // `on_tick` outside a clock session would run 2^32 ms after
+                // the last record: every term due (review P6).
+                assert!(
+                    self.anchor.is_some(),
+                    "record {i} ({label}): TICK outside a clock session"
+                );
                 let (outcome, next) = self.node().on_tick(now);
                 let code = tick_code(&outcome);
                 self.stored = match outcome {
@@ -1762,13 +2050,19 @@ impl Replay {
             "{i}\t{}\t{label}\t{block_sigs}\t{tx_sigs}\t{aggregates}\t{scan_reads}",
             record.kind
         ));
+        self.last_next = match (self.anchor, next) {
+            (Some(anchor), Some(next)) => Some(next_text(anchor, &next)),
+            _ => None,
+        };
+        if self.check_next {
+            assert_eq!(
+                self.last_next, record.next,
+                "record {i} ({label}): NextCall against the builder's mirror"
+            );
+        }
         if self.next_column {
-            let next = match (self.anchor, next) {
-                (Some(anchor), Some(next)) => next_text(anchor, &next),
-                _ => String::from("-"),
-            };
             self.tsv.push('\t');
-            self.tsv.push_str(&next);
+            self.tsv.push_str(self.last_next.as_deref().unwrap_or("-"));
         }
         self.tsv.push('\n');
         Some(code)
@@ -1798,6 +2092,7 @@ fn self_check(inputs: &Inputs, seed: [u8; 32], next_column: bool) -> String {
         "IDENTITY is the first record"
     );
     let mut replay = Replay::new(seed, next_column);
+    replay.check_next = next_column;
     for (i, record) in inputs.records.iter().enumerate() {
         replay.step(i, record);
     }
