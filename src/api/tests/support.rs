@@ -408,7 +408,6 @@ fn no_support_after_the_head_advanced_past_the_horizon() {
         set_grace_admits(true);
         let (g, mut pl, blocks) = short_run_chain_on(4, long_storage(4));
         let x = deviation_after(&g, &blocks[22], 4, 1);
-        drop(g);
         assert_eq!(receive(&mut pl, &x), ReceiveBlockOutcome::AcceptedSilently);
         let x_idx = pl.active_chain_head_idx;
         accumulate_package(&mut pl, &x, x_idx);
@@ -424,7 +423,6 @@ fn no_support_after_the_head_advanced_past_the_horizon() {
             .expect("complete");
         assert_eq!(evidence.view().sequence(), CONFIG_RUN_P + SHORT_H, "p + H");
         descendants.push(evidence);
-        drop(pl);
         let mut l = peer_of(2, &blocks);
         for block in descendants.iter().rev() {
             assert_eq!(
@@ -442,7 +440,6 @@ fn no_support_after_the_head_advanced_past_the_horizon() {
             CONFIG_RUN_P + SHORT_H,
             "the drive promoted the descendants"
         );
-        drop(l);
         let mut first = peer_of(2, &blocks);
         assert!(support_for(&mut first, &x).is_some(), "the control");
         set_grace_admits(false);
