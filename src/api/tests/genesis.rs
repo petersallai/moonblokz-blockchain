@@ -74,6 +74,7 @@ fn init_sets_expected_defaults() {
         grace_base,
         grace_state,
         grace_marker,
+        last_emit_ms,
         next_obligation,
         active_chain_head_idx,
         tentative_config_block_idx,
@@ -118,6 +119,7 @@ fn init_sets_expected_defaults() {
         "Story 8.5: no origin yet"
     );
     assert_eq!(*grace_marker, 0);
+    assert_eq!(*last_emit_ms, 0, "Story 9.2: no own emission yet");
     assert!(next_obligation.is_none());
     assert_eq!(*active_chain_head_idx, NONE_REF);
     assert_eq!(*tentative_config_block_idx, NONE_REF);
@@ -243,6 +245,7 @@ fn init_is_equivalent_to_new() {
         grace_base,
         grace_state,
         grace_marker,
+        last_emit_ms,
         next_obligation,
         active_chain_head_idx,
         tentative_config_block_idx,
@@ -278,6 +281,7 @@ fn init_is_equivalent_to_new() {
         grace_base: spec_grace_base,
         grace_state: spec_grace_state,
         grace_marker: spec_grace_marker,
+        last_emit_ms: spec_last_emit_ms,
         next_obligation: spec_next_obligation,
         active_chain_head_idx: spec_active_chain_head_idx,
         tentative_config_block_idx: spec_tentative_config_block_idx,
@@ -325,6 +329,7 @@ fn init_is_equivalent_to_new() {
     assert_eq!(grace_base, spec_grace_base);
     assert_eq!(grace_state, spec_grace_state);
     assert_eq!(grace_marker, spec_grace_marker);
+    assert_eq!(last_emit_ms, spec_last_emit_ms);
     assert_eq!(next_obligation, spec_next_obligation);
     assert!(redissemination == spec_redissemination);
     assert_eq!(replenishment_at, spec_replenishment_at);

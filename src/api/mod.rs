@@ -5,16 +5,13 @@
 //! this crate is generic over it and never names a concrete implementation
 //! (FR56).
 //!
-//! Story 1.3 scope: trait seams (`CryptoTrait`/`StorageTrait`/
-//! `ChainConfigTrait`), construction-time init parameters
-//! (`local_node_id`/`node_zero_public_key`/`node_seed`), and the
-//! Xoshiro-rooted replay seam. The full 18-method method set and outcome
-//! enums arrive in Story 1.4+ per architecture §3.1–§3.6.
+//! The public methods and their outcome enums (architecture §3.1–§3.6) are
+//! defined here; their logic sits in this module's child files.
 //!
 //! Replay determinism — the module performs **no internal wall-clock reads
 //! and no internal entropy source**. Callers supply `node_seed: [u8; 32]` at
-//! construction and `now: u64` to every time-dependent state-changing method
-//! (forthcoming); the one-shot `process_genesis` bootstrap schedules nothing and
+//! construction and `now: u64` to every time-dependent state-changing method;
+//! the one-shot `process_genesis` bootstrap schedules nothing and
 //! takes no timestamp. The same construction inputs + the same event sequence
 //! therefore yield identical state (FR62 / FR63 precondition).
 
@@ -90,6 +87,7 @@ mod outcomes;
 mod pacing;
 mod proposer;
 mod redissemination;
+mod replay;
 mod restart;
 mod schedule;
 mod sibling;
@@ -663,9 +661,6 @@ enum ConfigPreload {
 /// (FR56), identical on every node of a chain, and acceptance refuses a chain
 /// whose `W` exceeds the capacity (FR8). Every site that means "the window"
 /// reads `W` through the configuration handle.
-// Fields are consumed by the state-changing methods landing in Story 1.4+;
-// silencing dead_code here keeps the scaffold clean.
-#[allow(dead_code)]
 pub struct Blockchain<
     Crypto: CryptoTrait,
     Storage: StorageTrait,
@@ -746,6 +741,12 @@ pub struct Blockchain<
     grace_base: u64,
     grace_state: grace::GraceState,
     grace_marker: u32,
+    // FR29 / DEC-459 (Story 9.2): when the local node last emitted a block
+    // on its own deviation branch — the deviation itself, in every form, or
+    // a run replay — the replay-insertion term's origin (ID 27). Set where an
+    // own accumulator opens and at each own run replay; 0 after a restart,
+    // where no accumulator survives. 8 B.
+    last_emit_ms: u64,
     // DEC-448 (Story 8.3): the essential-state obligation the next block on
     // the active head owes, exact (one read only for a `Utxo`-class drop).
     // It depends on the head alone, so it is computed where `t_accept` is

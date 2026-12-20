@@ -55,8 +55,10 @@ impl<
     ///
     /// The other FR9 Tier 2 items join here and in the shared head step
     /// together: `mined_amount` (7.2, below), the FR56 fee policy and the
-    /// registration price (7.3, below), the approval threshold (6.7), the
-    /// structural `snake_chain` checks (9.2 / 9.3 / 9.5 / 6.6).
+    /// registration price (7.3, below), the approval threshold (6.7), and
+    /// of the structural `snake_chain` checks only the chain-config drop's
+    /// kind (9.2, DEC-515, below); the SeedSource and Utxo bindings stay
+    /// Tier 3 (9.3 / 9.5).
     /// Registration-key uniqueness is Tier 3 on a side branch (D6).
     pub(super) fn tier2_check(
         &self,
@@ -87,6 +89,28 @@ impl<
                 slot_rule(view, h).map_err(invalid)?;
                 return Err(ProcessingError::StorageRead);
             }
+        }
+        // DEC-515: a chain-config drop binds the kind here, RAM only (the
+        // dropped slot's payload flag on the block's own ancestry; the bytes
+        // are the head step's / Tier 3's, DEC-512). Skipped while `s < W` or
+        // `W` is unknown. No ancestor (`Ok(None)`: the walk passes the
+        // retained root) or a failed lookup is no evidence: the block stays
+        // Stored and Tier 3 judges it at the switch. They arise (DEC-511) for
+        // a side head still pending its parent's judgement, a Stored block
+        // left unjudged by a read fault, a re-entry to Collecting that cleared
+        // the tree's marks, and an FR22 pass in the same call that moved the
+        // root. SeedSource and Utxo drops stay Tier 3 (9.3 / 9.5).
+        if let Some(dropped) = self
+            .active_chain_length()
+            .and_then(|w| view.sequence().checked_sub(w))
+            .and_then(|s| self.ancestor_at(parent_idx, s).ok().flatten())
+            && self
+                .blocks
+                .get(dropped)
+                .is_some_and(|entry| entry.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG)
+            && tail_drop_binding(TailObligation::ChainConfig, view) == TailBinding::Invalid
+        {
+            return Err(invalid(ValidationReason::TailDropUnpreserved));
         }
         let Some(txs) = view.transactions() else {
             return Ok(());
@@ -236,11 +260,20 @@ impl<
     /// DEC-204 — the block an extension of `head` at `S_head + 1` drops: block
     /// `S_head + 1 − W`, wherever the walk stands — the tail when the window is
     /// full, a block below a window a chain-switch backward walk shortened
-    /// otherwise (Story 6.14's horizon). `Ok(None)` while `S_head + 1 < W` (the
-    /// growth phase drops nothing); `Err` when either end or the dropped block
-    /// is not retained, a local failure. RAM only. Shared by the extension's
-    /// FR48 gate, the FR12 replay-completion check (Story 6.4 AC5.4) and the
-    /// creator's obligation gate (Story 8.3, DEC-448).
+    /// otherwise (Story 6.14's horizon), and a block above `tail` when `head`
+    /// is an off-chain run tip above the active head (DEC-513, Story 9.2: the
+    /// creator's sibling-run classification passes the active tail). The
+    /// tail shortcut is taken only at `S_head + 1 − S_tail = W` (Story 9.2:
+    /// at `≥ W` it named the tail for such a tip, a defect DEC-513's test
+    /// exposed). The earlier callers never see more: `W` is locked for the
+    /// chain's lifetime (FR8), the active window holds at most `W` blocks, and
+    /// a switch walk's virtual window is cut from it, so on the active head or
+    /// a walk's virtual tail the difference never exceeds `W`.
+    /// `Ok(None)` while `S_head + 1 < W` (the growth phase drops nothing);
+    /// `Err` when either end or the dropped block is not retained, a local
+    /// failure. RAM only. Shared by the extension's FR48 gate, the FR12
+    /// replay-completion check (Story 6.4 AC5.4) and the creator's obligation
+    /// gate (Story 8.3, DEC-448).
     pub(super) fn dropped_by_extension(
         &self,
         head: u32,
@@ -255,7 +288,7 @@ impl<
         if sequence < w {
             return Ok(None);
         }
-        if sequence.saturating_sub(tail_entry.sequence()) >= w {
+        if sequence.saturating_sub(tail_entry.sequence()) == w {
             return Ok(Some(tail));
         }
         match self.ancestor_at(head, sequence - w) {

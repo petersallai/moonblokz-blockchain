@@ -1303,7 +1303,8 @@ fn fill_short(
     assert!(b.node().head_mark() == head, "nothing admitted");
     assert_eq!(b.node().blocks.len(), stored, "nothing stored");
     assert_eq!(
-        b.node().creation_instant(now, Creation::FillShort),
+        b.node()
+            .creation_instant(now, Creation::FillShort, &mut None),
         Some(anchor + I),
         "FillShort: only trigger (b)'s instant"
     );
@@ -1362,7 +1363,7 @@ fn registry_sessions(b: &mut Builder, g: &SupportChain, blocks: &[Block; 6]) {
     b.clock(50);
     let (now, anchor) = (b.now(), b.anchor());
     assert_eq!(
-        b.node().creation_instant(now, Creation::Open),
+        b.node().creation_instant(now, Creation::Open, &mut None),
         Some(anchor + I + W2),
         "trigger (b), not before rank 1's expiry"
     );
@@ -1409,7 +1410,7 @@ fn registry_sessions(b: &mut Builder, g: &SupportChain, blocks: &[Block; 6]) {
         b.clock(75 + 10 * n);
         let (now, anchor) = (b.now(), b.anchor());
         assert_eq!(
-            b.node().creation_instant(now, Creation::Open),
+            b.node().creation_instant(now, Creation::Open, &mut None),
             Some(anchor + I + W2),
             "no fact block due"
         );
@@ -1465,7 +1466,7 @@ fn registry_sessions(b: &mut Builder, g: &SupportChain, blocks: &[Block; 6]) {
         replenishment: true,
         recovery: true,
         grace: true,
-        evidence: true,
+        run: true,
         ..Armed::default()
     };
     b.q_series("V", run_case, "");
@@ -1602,7 +1603,7 @@ fn twin_session(b: &mut Builder) {
         let (now, anchor) = (b.now(), b.anchor());
         let expiry = b.node().rank_instant(rank).expect("grace armed");
         assert_eq!(
-            b.node().creation_instant(now, Creation::Open),
+            b.node().creation_instant(now, Creation::Open, &mut None),
             Some((anchor + I).max(expiry)),
             "trigger (b), not before node 5's rank's expiry; no fact block due"
         );
@@ -1815,14 +1816,16 @@ fn verification_counts() -> [u32; 4] {
 /// armed after a root that passes `Creation::Open` (every root but a tick),
 /// each read through the function the registry calls: parent recovery
 /// (`next_parent_recovery_call`), creation (`creation_instant`), the FR9
-/// release (`release_call`), the approval evidence (`evidence_tip`), grace
-/// (`grace_term`) and replenishment (`replenishment_at` while below).
+/// release (`release_call`), the run (`run_step`: the approval evidence, a
+/// run replay or its FR29 wait, Story 9.2; tagged `evi` as in Story 12.5's
+/// results), grace (`grace_term`) and replenishment (`replenishment_at`
+/// while below).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Armed {
     recovery: bool,
     creation: bool,
     release: bool,
-    evidence: bool,
+    run: bool,
     grace: bool,
     replenishment: bool,
 }
@@ -1831,9 +1834,11 @@ impl Armed {
     fn of(bc: &BenchChain, now: u64) -> Self {
         Armed {
             recovery: matches!(bc.next_parent_recovery_call(), NextCall::At(_)),
-            creation: bc.creation_instant(now, Creation::Open).is_some(),
+            creation: bc
+                .creation_instant(now, Creation::Open, &mut None)
+                .is_some(),
             release: bc.release_call(now).is_some(),
-            evidence: bc.evidence_tip(now).is_some(),
+            run: bc.run_step(now).is_some(),
             grace: bc.grace_term().is_some(),
             replenishment: bc.replenishment_at != u64::MAX && bc.replenishment_below(),
         }
@@ -1847,7 +1852,7 @@ impl Armed {
             (self.creation, "cre"),
             (self.grace, "gra"),
             (self.release, "rel"),
-            (self.evidence, "evi"),
+            (self.run, "evi"),
         ];
         let armed: Vec<&str> = names
             .iter()

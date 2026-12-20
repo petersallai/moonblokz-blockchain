@@ -560,7 +560,7 @@ fn a_persistently_refused_release_does_not_spin_the_tick() {
     }
     let now = T0 + I;
     assert_eq!(
-        l.creation_instant(now, Creation::Open),
+        l.creation_instant(now, Creation::Open, &mut None),
         Some(now),
         "the creation is due with the release"
     );
@@ -730,7 +730,10 @@ fn a_release_comes_before_a_creation() {
     let (outcome, next) = l.receive_block(d6.view(), T0 + 10);
     assert_eq!(outcome, deferred(I - 10));
     assert_eq!(instant(next), Some(T0 + I), "both due at T0 + ID 1");
-    assert_eq!(l.creation_instant(T0 + 10, Creation::Open), Some(T0 + I));
+    assert_eq!(
+        l.creation_instant(T0 + 10, Creation::Open, &mut None),
+        Some(T0 + I)
+    );
 
     let (outcome, next) = l.on_tick(T0 + I);
     assert_eq!(relayed(&l, &outcome), Some(d6.view().hash()));
@@ -740,7 +743,7 @@ fn a_release_comes_before_a_creation() {
     // released `d6` opens a run at 6 on the same anchor #5, so position 6's
     // grace schedule goes on (DEC-489), armed by the transfer: its first
     // expiry is the call's term (Story 8.5, DEC-491).
-    assert_eq!(l.creation_instant(T0 + I, Creation::Open), None);
+    assert_eq!(l.creation_instant(T0 + I, Creation::Open, &mut None), None);
     let expiry = l.rank_instant(1).expect("armed");
     assert!(expiry > T0 + I);
     assert_eq!(instant(next), Some(expiry));

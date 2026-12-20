@@ -509,11 +509,12 @@ fn an_undone_balance_block_re_adds_nothing_and_clears_the_bits() {
 /// DEC-365 — a committed switch expires at the new head's bound: on `W = 6`
 /// the commit lands on #9 (the next block's bound is 4), so an entry
 /// anchored at 3 leaves and one anchored at 4 stays (the branch of
-/// `fr23_tail_advances_wait_for_the_commit`).
+/// `fr23_tail_advances_wait_for_the_commit`). (Story 9.2: the abandoned
+/// branch ends at node #0's deviation `b4` ([`w6_node_one_deviation`]): no
+/// run block can stand above it before `W`, where its positions owe nothing;
+/// the DEC-484 seam is retired.)
 #[test]
 fn a_committed_switch_expires_at_the_new_heads_bound() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
     let (mut fresh, _, b3) = w6_node_one_prefix();
     let n4 = real_on(
         &fresh,

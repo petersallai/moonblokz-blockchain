@@ -1,5 +1,6 @@
 //! Tests of `api/support.rs`.
 
+use super::fact::LongStorage;
 use super::*;
 
 // ---- Story 6.4: ADR-015 subgroup selection and FR12 support emission ----
@@ -323,25 +324,51 @@ fn no_support_with_a_full_ring() {
     set_grace_admits(false);
 }
 
-/// AC9 / M7 — `A` is taken at `p − 1`: node 5's deviation `d` and its own
-/// block above put node 5 into the window at the head, but not at #5, so
-/// node 5 does not endorse a sibling of `d`.
+/// AC9 / M7 — `A` is taken at `p − 1`: node 6's deviation `d` and its own
+/// run block above put node 6 into the window at the head, but not at #22,
+/// so node 6 does not endorse a sibling of `d`; node 5, in `A` at #22,
+/// does. (Story 9.2: re-homed on real chain-config drops — `d` at #23 on
+/// [`newcomer_chain`], node 6's replay #24 of the chain-config #8 above it;
+/// the DEC-484 seam is retired. Node 6, registered at #22, is the only node
+/// in no active set there: every other one creates in #7..=#22.)
 #[test]
 fn the_active_set_is_taken_at_the_parent() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
-    set_grace_admits(true);
-    let (mut g, mut l, blocks) = support_chain(5);
-    let d = deviation_after(&g, &blocks[5], 5, 1);
-    // `x` is built at #5, so its header names the top at `p − 1`.
-    let x = deviation_after(&g, &blocks[5], 2, 3);
-    let _ = receive(&mut g, &d);
-    assert_eq!(support_for(&mut l, &d), None, "local = proposer");
-    let d7 = normal_after(&g, &d, 5, 2);
-    assert_eq!(receive(&mut l, &d7), ReceiveBlockOutcome::AcceptedSilently);
-    assert!(l.active_set.count(5) > 0, "node 5 is in A at the head");
-    assert_eq!(support_for(&mut l, &x), None);
-    set_grace_admits(false);
+    roomy(|| {
+        let (g, mut l, blocks) = newcomer_chain(6);
+        let d = deviation_after(&g, &blocks[22], 6, 1);
+        // `x` is built at #22, so its header names the top at `p − 1`.
+        let x = deviation_after(&g, &blocks[22], 2, 3);
+        let r24 = run_replay_by(6, CONFIG_RUN_P + 1, d.view().hash());
+        assert_eq!(l.active_set.count(6), 0, "node 6 is not in A at #22");
+        set_grace_admits(true);
+        assert_eq!(support_for(&mut l, &d), None, "local = proposer");
+        assert_eq!(receive(&mut l, &r24), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(head_of(&l), (CONFIG_RUN_P + 1, r24.view().hash()));
+        assert!(l.active_set.count(6) > 0, "node 6 is in A at the head");
+        let evals = counted(&SUBGROUP_EVALS);
+        assert_eq!(support_for(&mut l, &x), None);
+        assert_eq!(
+            counted(&SUBGROUP_EVALS) - evals,
+            1,
+            "refused by check (7), `A'` at `p − 1`"
+        );
+        // The control: node 5, in `A` at #22, on the same head (its own
+        // support for `d` withheld, so its ring holds nothing at #23).
+        set_grace_admits(false);
+        let mut member = peer_of(5, &blocks);
+        for block in [&d, &r24] {
+            assert_eq!(
+                receive(&mut member, block),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+        }
+        set_grace_admits(true);
+        assert!(
+            support_for(&mut member, &x).is_some(),
+            "a member endorses x"
+        );
+        set_grace_admits(false);
+    });
 }
 
 /// Story 6.6 AC6 / D6 pin (flipped from 6.4's M5) — FR12's replay
@@ -364,52 +391,59 @@ fn support_ignores_an_obligation_due_above_the_deviation() {
 }
 
 /// AC9 — converted by Story 8.4 D3 (it pinned `p + H ≤ S_head` after the
-/// head advanced in the same call): `x` arrives after its eight descendants
-/// (`H = 8` on these `W = 16` chains). Its run admits only its creator's
-/// replays up to `p + H − 1` (Story 6.7 D4), so the eighth descendant, at
+/// head advanced in the same call): `x` arrives after its four descendants
+/// (`H = 4` on [`short_run_chain_on`]). Its run admits only its creator's
+/// replays up to `p + H − 1` (Story 6.7 D4), so the fourth descendant, at
 /// `p + H`, is `x`'s evidence: proposer #4 (`pl`) completes its package and
-/// builds it. The first seven are small but each has a stored child, and an
-/// evidence block never paces, so the continuation promotes all eight
-/// behind `x` (code review RD1): the head is past the horizon before the
-/// support is decided.
+/// builds it. Each of the first three has a stored child, and an evidence
+/// block never paces, so the continuation promotes all four behind
+/// `x` (code review RD1): the head is past the horizon before the support
+/// is decided. A node that receives `x` first endorses it. (Story 9.2:
+/// re-homed on real chain-config drops — `x` at #23, its replays #24..=#26
+/// of the chain-config #8..=#10 and its evidence at #27 = `p + H`; the
+/// DEC-484 seam is retired.)
 #[test]
 fn no_support_after_the_head_advanced_past_the_horizon() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
-    set_grace_admits(true);
-    let (mut g, mut pl, _, x, x_idx) = proposer_chain(4);
-    accumulate(&mut pl, &x, x_idx, 2);
-    let (_, mut l, _) = support_chain(3);
-    let _ = receive(&mut g, &x);
-    let mut descendants = core::array::from_fn::<Option<Block>, 8, _>(|_| None);
-    let mut prev_hash = x.view().hash();
-    for (i, slot) in descendants.iter_mut().enumerate() {
-        let seq = 7 + i as u32;
-        let block = if seq == 14 {
-            pl.build_evidence_block(pl.active_chain_head_idx)
-                .expect("complete")
-        } else {
-            let template = tx_block(seq, prev_hash, 0, votes_to(seq, 0, 1, 500 + seq as u64));
-            real_on(&g, &template, 4, key_of(4))
-        };
-        for node in [&mut g, &mut pl] {
-            assert_eq!(receive(node, &block), ReceiveBlockOutcome::AcceptedSilently);
+    roomy(|| {
+        set_grace_admits(true);
+        let (g, mut pl, blocks) = short_run_chain_on(4, long_storage(4));
+        let x = deviation_after(&g, &blocks[22], 4, 1);
+        assert_eq!(receive(&mut pl, &x), ReceiveBlockOutcome::AcceptedSilently);
+        let x_idx = pl.active_chain_head_idx;
+        accumulate_package(&mut pl, &x, x_idx);
+        let mut descendants = run_replays_on(4, &x, SHORT_H);
+        for replay in &descendants {
+            assert_eq!(
+                receive(&mut pl, replay),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
         }
-        prev_hash = block.view().hash();
-        *slot = Some(block);
-    }
-    for block in descendants.iter().rev().flatten() {
+        let evidence = pl
+            .build_evidence_block(pl.active_chain_head_idx)
+            .expect("complete");
+        assert_eq!(evidence.view().sequence(), CONFIG_RUN_P + SHORT_H, "p + H");
+        descendants.push(evidence);
+        let mut l = peer_of(2, &blocks);
+        for block in descendants.iter().rev() {
+            assert_eq!(
+                receive(&mut l, block),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+        }
+        // Code review RD1: every descendant but the last has a stored child,
+        // so none is held, and the last is the approval evidence: the
+        // continuation promotes them all before the support is decided (6.4
+        // AC9).
+        assert_eq!(support_for(&mut l, &x), None);
         assert_eq!(
-            receive(&mut l, block),
-            ReceiveBlockOutcome::AcceptedSilently
+            head_of(&l).0,
+            CONFIG_RUN_P + SHORT_H,
+            "the drive promoted the descendants"
         );
-    }
-    // Code review RD1: every descendant but the last has a stored child, so
-    // none is held, and the last is the approval evidence: the continuation
-    // promotes them all before the support is decided (6.4 AC9).
-    assert_eq!(support_for(&mut l, &x), None);
-    assert_eq!(head_of(&l).0, 14, "the drive promoted the descendants");
-    set_grace_admits(false);
+        let mut first = peer_of(2, &blocks);
+        assert!(support_for(&mut first, &x).is_some(), "the control");
+        set_grace_admits(false);
+    });
 }
 
 /// AC9 — `p ≤ F` after a restart: the restarted node's floor is its
@@ -853,27 +887,38 @@ fn only_a_support_from_the_m_smallest_is_accepted() {
 
 /// AC7 test 2 / N3 — (iv-a): an approval block above `d` on the active
 /// chain is its evidence, so a support for `d` is rejected; the subgroup
-/// half alone would accept it.
+/// half alone would accept it. (Story 9.2: re-homed on real chain-config
+/// drops — node 4's `x` at #23 on [`config_run_chain`], its replays
+/// #24..=#26 of the chain-config #8..=#10 and its real evidence at #27
+/// ([`config_run_evidence`]) in place of a run block stamped as one; the
+/// DEC-484 seam is retired. `A' = {0, 1, 2, 5}` at #22, all in the subgroup.)
 #[test]
 fn an_on_chain_support_after_the_evidence_is_rejected() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
-    let (mut g, mut r, _, x) = on_chain_receiver();
-    let _ = receive(&mut g, &x);
-    let y = normal_after(&g, &x, 4, 2);
-    assert_eq!(receive(&mut r, &y), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(head_of(&r).0, 7);
-    let h = x.view().hash();
-    assert_eq!(
-        intake(&mut r, &support_by(0, 4, 6, h)),
-        ReceiveSupportOutcome::Accepted
-    );
-    let y_idx = slot(&r, &y);
-    r.blocks.stamp_payload_type(y_idx, PAYLOAD_TYPE_APPROVAL);
-    assert_eq!(
-        intake(&mut r, &support_by(3, 4, 6, h)),
-        ReceiveSupportOutcome::Rejected
-    );
+    roomy(|| {
+        let (_, blocks, x, replays, e) = config_run_evidence(4);
+        let mut r = peer_of(2, &blocks);
+        for block in [&x].into_iter().chain(&replays) {
+            assert_eq!(
+                receive(&mut r, block),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+        }
+        assert_eq!(head_of(&r).0, CONFIG_RUN_P + 3);
+        let h = x.view().hash();
+        for supporter in [0, 1] {
+            assert_eq!(
+                intake(&mut r, &support_by(supporter, 4, CONFIG_RUN_P, h)),
+                ReceiveSupportOutcome::Accepted,
+                "node {supporter}"
+            );
+        }
+        assert_eq!(receive(&mut r, &e), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(head_of(&r), (CONFIG_RUN_P + 4, e.view().hash()));
+        assert_eq!(
+            intake(&mut r, &support_by(5, 4, CONFIG_RUN_P, h)),
+            ReceiveSupportOutcome::Rejected
+        );
+    });
 }
 
 /// AC1 — a node that refused its restart rejects everything and schedules
@@ -980,57 +1025,57 @@ fn a_support_below_the_tail_is_deferred() {
 
 /// AC7 test 3 — converted by Story 6.7 D4 (it pinned that at
 /// `p + H ≤ S_head` the subgroup half is deferred). `d`'s run admits only
-/// its creator's replays up to `p + H − 1` (W = 8, H = 4, `d` at 12, its
-/// creator's blocks at 13..=15): a fourth replay, at `p + H`, is refused
+/// its creator's replays up to `p + H − 1` (`H` = 4 on
+/// [`short_run_chain_on`], `d` at #23, its creator's replays #24..=#26 of
+/// the chain-config #8..=#10): a block at `p + H` (#27) is refused
 /// (`RunBound`), and a head at `p + H` is `d`'s evidence, which (iv-a)
 /// answers first, so the deferral is unreachable. At the last head before
-/// the bound the subgroup half runs (`u` is refused), and the watermark
-/// and the evidence half run as before.
+/// the bound the subgroup half runs (`u` is refused, a member accepted), and
+/// the watermark and the evidence half run as before. (Story 9.2: re-homed
+/// on real chain-config drops; the DEC-484 seam is retired.)
 #[test]
 fn a_run_ends_before_the_subgroup_half_defers() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
-    let (mut g, mut r, blocks) = long_support_chain(2);
-    let d = deviation_after(&g, &blocks[5], 4, 1);
-    assert_eq!(receive(&mut r, &d), ReceiveBlockOutcome::AcceptedSilently);
-    let _ = receive(&mut g, &d);
-    let both = |g: &mut SupportChain, r: &mut SupportChain, block: &Block| {
-        for node in [g, r] {
-            assert_eq!(receive(node, block), ReceiveBlockOutcome::AcceptedSilently);
+    roomy(|| {
+        let (mut g, mut r, blocks) = short_run_chain_on(2, long_storage(2));
+        let d = deviation_after(&g, &blocks[22], 4, 1);
+        let replays = run_replays_on(4, &d, SHORT_H);
+        for block in [&d].into_iter().chain(&replays) {
+            for node in [&mut g, &mut r] {
+                assert_eq!(receive(node, block), ReceiveBlockOutcome::AcceptedSilently);
+            }
         }
-    };
-    let y = normal_after(&g, &d, 4, 2);
-    both(&mut g, &mut r, &y);
-    let y14 = normal_after(&g, &y, 4, 3);
-    both(&mut g, &mut r, &y14);
-    let y15 = normal_after(&g, &y14, 4, 4);
-    both(&mut g, &mut r, &y15);
-    assert_eq!(head_of(&r).0, 15, "p + H − 1");
-    let over = normal_after(&g, &y15, 4, 5);
-    assert_eq!(step_reason(&mut r, &over), Some(ValidationReason::RunBound));
-    assert_eq!(
-        receive(&mut r, &over),
-        ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
-    );
-    let h = d.view().hash();
-    // `u` (node 1) is outside `A'`: the subgroup half runs and refuses it.
-    assert_eq!(
-        intake(&mut r, &support_by(1, 4, 12, h)),
-        ReceiveSupportOutcome::Rejected
-    );
-    for unknown in [9, 20] {
+        assert_eq!(head_of(&r).0, CONFIG_RUN_P + SHORT_H - 1, "p + H − 1");
+        let over = normal_after(&g, &replays[2], 4, 5);
+        assert_eq!(step_reason(&mut r, &over), Some(ValidationReason::RunBound));
         assert_eq!(
-            intake(&mut r, &support_by(unknown, 4, 12, h)),
-            ReceiveSupportOutcome::Rejected,
-            "node {unknown}"
+            receive(&mut r, &over),
+            ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
         );
-    }
-    let y_idx = slot(&r, &y);
-    r.blocks.stamp_payload_type(y_idx, PAYLOAD_TYPE_APPROVAL);
-    assert_eq!(
-        intake(&mut r, &support_by(3, 4, 12, h)),
-        ReceiveSupportOutcome::Rejected
-    );
+        let (p, h) = (CONFIG_RUN_P, d.view().hash());
+        // `u` (node 3) is outside `A'`: the subgroup half runs and refuses it.
+        assert_eq!(
+            intake(&mut r, &support_by(3, 4, p, h)),
+            ReceiveSupportOutcome::Rejected
+        );
+        assert_eq!(
+            intake(&mut r, &support_by(0, 4, p, h)),
+            ReceiveSupportOutcome::Accepted,
+            "a member of A'"
+        );
+        for unknown in [9, 20] {
+            assert_eq!(
+                intake(&mut r, &support_by(unknown, 4, p, h)),
+                ReceiveSupportOutcome::Rejected,
+                "node {unknown}"
+            );
+        }
+        let y_idx = slot(&r, &replays[0]);
+        r.blocks.stamp_payload_type(y_idx, PAYLOAD_TYPE_APPROVAL);
+        assert_eq!(
+            intake(&mut r, &support_by(5, 4, p, h)),
+            ReceiveSupportOutcome::Rejected
+        );
+    });
 }
 
 /// AC7 test 3 — converted by Story 6.7 D4 (it pinned that another
@@ -1572,4 +1617,39 @@ fn a_supporter_registered_above_the_parent_stays_deferred() {
         ReceiveSupportOutcome::Rejected,
         "at the watermark: verified"
     );
+}
+
+/// [`config_run_chain`] whose filler #22 also registers node 6 (its vote
+/// for node #3, #22's own target, so the order is unchanged: node #3 tops
+/// it): a node in no active set at #22. Returns the builder `g`, the node
+/// `local` (Ready on the same blocks) and the blocks #0..=#22.
+fn newcomer_chain(
+    local: u32,
+) -> (
+    Chain16<LongStorage>,
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+) {
+    let (_, _, mut blocks) = config_run_chain(local);
+    blocks.truncate(CONFIG_RUN_P as usize - 1);
+    let mut g = peer_of(0, &blocks);
+    let mut l = peer_of(local, &blocks);
+    let prev = blocks[21].view().hash();
+    let registration = registration_tx_priced(21, 0, 6, key_of(6), TEST_REGISTRATION_PRICE, 3);
+    let a22 = by_top(
+        &g,
+        &tx_block(22, prev, 0, |b| {
+            votes_to(22, 3, 1, 1022)(b);
+            b.add_registration(&registration)
+                .ok()
+                .expect("add registration");
+        }),
+    );
+    for chain in [&mut g, &mut l] {
+        assert_eq!(receive(chain, &a22), ReceiveBlockOutcome::AcceptedSilently);
+    }
+    blocks.push(a22);
+    assert_eq!(g.vote_engine.top_creator(), Some(3));
+    assert_eq!(l.node_info.max_known_node_id(), 6);
+    (g, l, blocks)
 }

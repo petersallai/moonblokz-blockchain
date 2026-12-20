@@ -235,13 +235,13 @@ fn a_failed_read_deletes_nothing() {
     assert_eq!(status_of(&bc, &a3), Some(BlockStatus::Active));
     assert_eq!(
         bc.storage.attempts.get(),
-        4,
-        "a3: the fork walk, the undo, two due_twin_fact scans"
+        3,
+        "a3: the fork walk, the undo, the root's one due_twin_fact scan (DEC-532)"
     );
     assert_eq!(
         bc.storage.reads.get() - reads,
-        9,
-        "a2 + b1 (Tier 2), a3 (walk), x + a3 (switch), 2 × (x + a3) (scans)"
+        7,
+        "a2 + b1 (Tier 2), a3 (walk), x + a3 (switch), x + a3 (the root's one scan, DEC-532)"
     );
 }
 

@@ -1,5 +1,6 @@
 //! Tests of `api/evidence.rs`.
 
+use super::fact::LongStorage;
 use super::*;
 
 // ---- Story 6.7: incoming approval-evidence validation ----
@@ -215,14 +216,17 @@ fn a_rebuilt_evidence_is_the_built_one() {
 /// a foreign creator, the proposer in deviation form, the proposer voting
 /// for another node with `consumed_votes = 0` (only `first_voted ≠
 /// creator` breaks the override form), the proposer with `consumed_votes ≠
-/// 0` (only `cv ≠ 0` breaks it).
-fn run_violations(g: &SupportChain, d: &Block) -> [(Block, ValidationReason); 4] {
-    let foreign = normal_after(g, d, 3, 71);
-    let deviation = deviation_after(g, d, 4, 72);
+/// 0` (only `cv ≠ 0` breaks it). Each is the byte-equal replay of the
+/// chain-config #8 its position #24 owes ([`config_run_chain`]), so FR48's
+/// binding passes and only the run rules refuse it.
+fn run_violations<S: StorageTrait>(g: &Chain16<S>, d: &Block) -> [(Block, ValidationReason); 4] {
+    let replay = || chain_config_anchor_block(CONFIG_RUN_P + 1, d.view().hash());
+    let foreign = real_on(g, &replay(), 3, key_of(3));
+    let deviation = deviation_on(g, &replay(), 4);
     assert_ne!(deviation.view().first_voted_node(), 4, "deviation form");
-    let other_vote = reheader(&normal_after(g, d, 4, 74), 4, 0, 3, 0, key_of(4));
+    let other_vote = reheader(&replay(), 4, 0, 3, 0, key_of(4));
     assert_eq!(other_vote.view().consumed_votes(), 0);
-    let consuming = reheader(&normal_after(g, d, 4, 73), 4, 7, 4, 0, key_of(4));
+    let consuming = reheader(&replay(), 4, 7, 4, 0, key_of(4));
     assert_eq!(d.view().creator(), 4);
     [
         (foreign, ValidationReason::RunCreator),
@@ -232,82 +236,106 @@ fn run_violations(g: &SupportChain, d: &Block) -> [(Block, ValidationReason); 4]
     ]
 }
 
+/// The builder `g` of [`config_run_chain`] (head #22) with node #4's
+/// deviation `d` at [`CONFIG_RUN_P`] received: the run is open, and its
+/// first position #24 owes the replay of the chain-config #8.
+fn config_run_opened() -> (Chain16<LongStorage>, Block) {
+    let (mut g, _, blocks) = config_run_chain(1);
+    let d = deviation_after(&g, &blocks[22], 4, 1);
+    assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(g.active_open_run, CONFIG_RUN_P);
+    assert_eq!(g.next_obligation, Some(TailObligation::ChainConfig));
+    (g, d)
+}
+
 /// AC4 rules 1–2 at intake on the direct extension of `d`: each violation
 /// is exact evidence, not stored; the proposer's override replay passes.
+/// (Story 9.2: re-homed on real chain-config drops — `d` at #23 on
+/// [`config_run_chain`], the violations and the replay at #24, which owes
+/// #8's replay; the DEC-484 seam is retired.)
 #[test]
 fn the_run_rules_refuse_a_direct_extension() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
-    let (mut g, _, _, d, _) = proposer_chain(4);
-    assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(g.active_open_run, 6);
-    for (block, reason) in run_violations(&g, &d) {
-        assert_eq!(step_reason(&mut g, &block), Some(reason));
+    roomy(|| {
+        let (mut g, d) = config_run_opened();
+        for (block, reason) in run_violations(&g, &d) {
+            assert_eq!(step_reason(&mut g, &block), Some(reason));
+            assert_eq!(
+                receive(&mut g, &block),
+                ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
+            );
+            assert_eq!(entry_of(&g, &block), None, "not stored");
+        }
+        let replay = run_replay_by(4, CONFIG_RUN_P + 1, d.view().hash());
+        assert_eq!(step_reason(&mut g, &replay), None);
         assert_eq!(
-            receive(&mut g, &block),
-            ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
+            receive(&mut g, &replay),
+            ReceiveBlockOutcome::AcceptedSilently
         );
-        assert_eq!(entry_of(&g, &block), None, "not stored");
-    }
-    let replay = normal_after(&g, &d, 4, 2);
-    assert_eq!(step_reason(&mut g, &replay), None);
-    assert_eq!(
-        receive(&mut g, &replay),
-        ReceiveBlockOutcome::AcceptedSilently
-    );
-    assert_eq!(head_of(&g), (7, replay.view().hash()));
-    assert_eq!(g.active_open_run, 6, "a replay keeps the run open");
+        assert_eq!(head_of(&g), (CONFIG_RUN_P + 1, replay.view().hash()));
+        assert_eq!(
+            g.active_open_run, CONFIG_RUN_P,
+            "a replay keeps the run open"
+        );
+    });
 }
 
 /// AC4 rules 1–2 at intake on a side block (Tier 2, the header walk): `d`
 /// is active below the replay head, and each violation beside the replay
-/// is refused.
+/// is refused. (Story 9.2: re-homed on real chain-config drops — `d` at
+/// #23 on [`config_run_chain`], the replay and the violations at #24; the
+/// DEC-484 seam is retired.)
 #[test]
 fn the_run_rules_refuse_a_side_block() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
-    let (mut g, _, _, d, _) = proposer_chain(4);
-    assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
-    let replay = normal_after(&g, &d, 4, 2);
-    assert_eq!(
-        receive(&mut g, &replay),
-        ReceiveBlockOutcome::AcceptedSilently
-    );
-    for (block, _) in run_violations(&g, &d) {
+    roomy(|| {
+        let (mut g, d) = config_run_opened();
+        let replay = run_replay_by(4, CONFIG_RUN_P + 1, d.view().hash());
         assert_eq!(
-            receive(&mut g, &block),
-            ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
+            receive(&mut g, &replay),
+            ReceiveBlockOutcome::AcceptedSilently
         );
-        assert_eq!(entry_of(&g, &block), None, "not stored");
-    }
-    assert_eq!(head_of(&g), (7, replay.view().hash()));
+        for (block, _) in run_violations(&g, &d) {
+            assert_eq!(
+                receive(&mut g, &block),
+                ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
+            );
+            assert_eq!(entry_of(&g, &block), None, "not stored");
+        }
+        assert_eq!(head_of(&g), (CONFIG_RUN_P + 1, replay.view().hash()));
+    });
 }
 
 /// AC4 at connect: a foreign block above the run that arrives before its
 /// parent is judged when the parent's arrival connects it (the stored
-/// child), and deleted.
+/// child), and deleted. (Story 9.2: re-homed on real chain-config drops —
+/// `d` at #23 on [`config_run_chain`], the replay at #24, the foreign block
+/// at #25 node #3's byte-equal replay of #9, so only the run rules refuse
+/// it; the DEC-484 seam is retired.)
 #[test]
 fn the_run_rules_judge_a_stored_child_at_connect() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
-    let (mut g, _, _, d, _) = proposer_chain(4);
-    assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
-    let replay = normal_after(&g, &d, 4, 2);
-    let foreign = normal_after(&g, &replay, 3, 3);
-    assert_eq!(
-        receive(&mut g, &foreign),
-        ReceiveBlockOutcome::AcceptedSilently,
-        "an orphan: its parent is not held"
-    );
-    assert!(entry_of(&g, &foreign).is_some());
-    assert_eq!(
-        receive(&mut g, &replay),
-        ReceiveBlockOutcome::AcceptedSilently
-    );
-    // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
-    release_held(&mut g);
-    assert_eq!(head_of(&g), (7, replay.view().hash()));
-    assert_eq!(entry_of(&g, &foreign), None, "deleted at connect");
+    roomy(|| {
+        let (mut g, d) = config_run_opened();
+        let replay = run_replay_by(4, CONFIG_RUN_P + 1, d.view().hash());
+        let foreign = real_on(
+            &g,
+            &chain_config_anchor_block(CONFIG_RUN_P + 2, replay.view().hash()),
+            3,
+            key_of(3),
+        );
+        assert_eq!(
+            receive(&mut g, &foreign),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "an orphan: its parent is not held"
+        );
+        assert!(entry_of(&g, &foreign).is_some());
+        assert_eq!(
+            receive(&mut g, &replay),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
+        release_held(&mut g);
+        assert_eq!(head_of(&g), (CONFIG_RUN_P + 1, replay.view().hash()));
+        assert_eq!(entry_of(&g, &foreign), None, "deleted at connect");
+    });
 }
 
 /// AC4 in the FR3 pass: a restart over storage holding a foreign block
@@ -485,39 +513,46 @@ fn a_ready_node_refuses_unclean_content_at_a_slot() {
 }
 
 /// AC4 (D4): `active_open_run` after each event — a deviation's commit
-/// opens it, a replay keeps it, the evidence (built over the replay:
-/// the rewind over two blocks) closes it, and the FR5 recovery resets it.
+/// opens it, a replay keeps it, the evidence (built over the replays:
+/// the rewind over four blocks) closes it, and the FR5 recovery resets it.
+/// (Story 9.2: re-homed on real chain-config drops — node #4's `d` at #23
+/// on [`config_run_chain`], its replays #24..=#26 of #8..=#10, its evidence
+/// at #27; the DEC-484 seam is retired.)
 #[test]
 fn the_open_run_follows_the_head() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
-    let (mut g, mut l, _, d, d_idx) = proposer_chain(4);
-    assert_eq!(g.active_open_run, NO_OPEN_RUN);
-    assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(g.active_open_run, 6);
-    let replay = normal_after(&g, &d, 4, 2);
-    for node in [&mut g, &mut l] {
-        assert_eq!(
-            receive(node, &replay),
-            ReceiveBlockOutcome::AcceptedSilently
-        );
-    }
-    assert_eq!(g.active_open_run, 6);
-    accumulate(&mut l, &d, d_idx, 2);
-    let tip = l.active_chain_head_idx;
-    let e = l
-        .build_evidence_block(tip)
-        .expect("evidence over the replay");
-    assert_eq!(e.view().sequence(), 8);
-    let verified = counted(&AGGREGATE_VERIFICATIONS);
-    assert_eq!(receive(&mut g, &e), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(head_of(&g), (8, e.view().hash()));
-    assert_eq!(counted(&AGGREGATE_VERIFICATIONS) - verified, 1);
-    assert_eq!(g.active_open_run, NO_OPEN_RUN);
-    l.lifecycle_phase = LifecyclePhase::Processing;
-    assert_eq!(l.active_open_run, 6);
-    l.recover_from_failed_pass(ProcessingError::StorageRead, NONE_REF);
-    assert_eq!(l.active_open_run, NO_OPEN_RUN, "FR5 resets it");
+    roomy(|| {
+        let (mut g, mut l, blocks) = config_run_chain(4);
+        let d = deviation_after(&g, &blocks[22], 4, 1);
+        assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
+        let d_idx = slot(&l, &d);
+        assert_eq!(g.active_open_run, NO_OPEN_RUN);
+        assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(g.active_open_run, CONFIG_RUN_P);
+        for replay in run_replays_by(4, &d) {
+            for node in [&mut g, &mut l] {
+                assert_eq!(
+                    receive(node, &replay),
+                    ReceiveBlockOutcome::AcceptedSilently
+                );
+            }
+            assert_eq!(g.active_open_run, CONFIG_RUN_P);
+        }
+        accumulate_package(&mut l, &d, d_idx);
+        let tip = l.active_chain_head_idx;
+        let e = l
+            .build_evidence_block(tip)
+            .expect("evidence over the replays");
+        assert_eq!(e.view().sequence(), CONFIG_RUN_P + 4);
+        let verified = counted(&AGGREGATE_VERIFICATIONS);
+        assert_eq!(receive(&mut g, &e), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(head_of(&g), (CONFIG_RUN_P + 4, e.view().hash()));
+        assert_eq!(counted(&AGGREGATE_VERIFICATIONS) - verified, 1);
+        assert_eq!(g.active_open_run, NO_OPEN_RUN);
+        l.lifecycle_phase = LifecyclePhase::Processing;
+        assert_eq!(l.active_open_run, CONFIG_RUN_P);
+        l.recover_from_failed_pass(ProcessingError::StorageRead, NONE_REF);
+        assert_eq!(l.active_open_run, NO_OPEN_RUN, "FR5 resets it");
+    });
 }
 
 /// AC4 (D4): a window-anchored pass trusts rules 1–4 while the run state
@@ -579,8 +614,8 @@ fn an_unknown_run_state_trusts_rules_one_to_four() {
 
 /// `check_run_rules` for `block` on a scratch child of the head, and the
 /// storage reads it made.
-fn run_rule_reads(
-    bc: &mut Chain16<FailingSupportStorage>,
+fn run_rule_reads<const N: usize>(
+    bc: &mut Chain16<FailingReadStorage<N>>,
     block: &Block,
 ) -> (Result<(), ValidationReason>, u32) {
     let view = block.view();
@@ -606,8 +641,8 @@ fn run_rule_reason(verdict: Result<(), ProcessingError>) -> Result<(), Validatio
 }
 
 /// `deviation_run_at(idx)` and the storage reads it made.
-fn walk_reads(
-    bc: &Chain16<FailingSupportStorage>,
+fn walk_reads<const N: usize>(
+    bc: &Chain16<FailingReadStorage<N>>,
     idx: u32,
 ) -> (Result<Option<(u32, u32)>, ()>, u32) {
     let reads = bc.storage.reads.get();
@@ -618,42 +653,60 @@ fn walk_reads(
 /// AC4 (D4) read counts: the head's rules read nothing outside a run and
 /// `d`'s header once inside one; the side walk stops on a normal header
 /// (one read), walks a run to its `d`, and reads nothing above a type-4
-/// entry (the RAM flag).
+/// entry (the RAM flag). (Story 9.2: re-homed on real chain-config drops —
+/// node #4's `d` at #23 on [`config_run_chain_on`] over a failing
+/// [`LongStorage`]-sized backend, its replays #24..=#26 (the walk reads one
+/// header per replay, then `d`'s), its evidence at #27 planted on #26; the
+/// normal header is the top's #22. The DEC-484 seam is retired.)
 #[test]
 fn the_run_rules_read_only_inside_a_run() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
-    let (_, e, _) = evidence_by(4);
-    let (mut g, mut l, blocks) = support_chain_on(3, failing_storage(3), 16, |_| {});
-    let x6 = top_credits(&g, &blocks[5], &[2], 61);
-    assert_eq!(run_rule_reads(&mut l, &x6), (Ok(()), 0), "no run: RAM only");
-    let a4 = l.blocks.find(4, &blocks[4].view().hash()).expect("#4");
-    assert_ne!(blocks[4].view().consumed_votes(), 0);
-    assert_eq!(walk_reads(&l, a4), (Ok(None), 1), "a normal header ends it");
+    roomy(|| {
+        let (_, _, _, _, e) = config_run_evidence(4);
+        let (g, mut l, blocks) = config_run_chain_on(3, failing_long_storage(3));
+        let prev = blocks[22].view().hash();
+        let x = by_top(
+            &g,
+            &tx_block(CONFIG_RUN_P, prev, 0, votes_to(CONFIG_RUN_P, 4, 1, 61)),
+        );
+        assert_eq!(run_rule_reads(&mut l, &x), (Ok(()), 0), "no run: RAM only");
+        let a22 = slot(&l, &blocks[22]);
+        assert_ne!(blocks[22].view().consumed_votes(), 0);
+        assert_eq!(
+            walk_reads(&l, a22),
+            (Ok(None), 1),
+            "a normal header ends it"
+        );
 
-    let d = deviation_after(&g, &blocks[5], 4, 1);
-    assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
-    let d_idx = l.active_chain_head_idx;
-    let replay = normal_after(&g, &d, 4, 2);
-    assert_eq!(run_rule_reads(&mut l, &replay), (Ok(()), 1), "d's header");
-    assert_eq!(walk_reads(&l, d_idx), (Ok(Some((6, 4))), 1));
-    assert_eq!(
-        receive(&mut l, &replay),
-        ReceiveBlockOutcome::AcceptedSilently
-    );
-    assert_eq!(
-        walk_reads(&l, l.active_chain_head_idx),
-        (Ok(Some((6, 4))), 2),
-        "the replay, then d"
-    );
-    plant_child(&mut l, &e, d_idx, true, true);
-    let e_idx = l.blocks.find(7, &e.view().hash()).expect("planted");
-    assert_eq!(
-        walk_reads(&l, e_idx),
-        (Ok(None), 0),
-        "a closed run: no read"
-    );
+        let d = deviation_after(&g, &blocks[22], 4, 1);
+        assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
+        let d_idx = l.active_chain_head_idx;
+        let replays = run_replays_by(4, &d);
+        assert_eq!(
+            run_rule_reads(&mut l, &replays[0]),
+            (Ok(()), 1),
+            "d's header"
+        );
+        assert_eq!(walk_reads(&l, d_idx), (Ok(Some((CONFIG_RUN_P, 4))), 1));
+        for (k, replay) in replays.iter().enumerate() {
+            assert_eq!(
+                receive(&mut l, replay),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+            assert_eq!(
+                walk_reads(&l, l.active_chain_head_idx),
+                (Ok(Some((CONFIG_RUN_P, 4))), k as u32 + 2),
+                "the replays, then d"
+            );
+        }
+        let tip = l.active_chain_head_idx;
+        plant_child(&mut l, &e, tip, true, true);
+        let e_idx = slot(&l, &e);
+        assert_eq!(
+            walk_reads(&l, e_idx),
+            (Ok(None), 0),
+            "a closed run: no read"
+        );
+    });
 }
 
 /// AC4: a failed read in the side block's header walk is no evidence:
@@ -817,70 +870,74 @@ fn an_invalid_counter_is_a_local_fault() {
 /// Review (AC5 step 1) — the pass builds its own counter over the window
 /// at `p − 1`; a read fault there leaves it invalid: a local fault, no
 /// verdict and nothing verified. The control: the same pass without the
-/// fault accepts.
+/// fault accepts. (Story 9.2: re-homed on real chain-config drops — node
+/// #0's run at #23 on [`config_run_chain`], the fault at #12 in the window
+/// `#7..=#22` at `p − 1`; the DEC-484 seam is retired.)
 #[test]
 fn a_window_read_fault_in_the_pass_is_local() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
-    let (d, r, e, _) = replay_evidence();
-    let pass = || Projection {
-        counter_tail: u32::MAX,
-        ..Projection::COMPLETE
-    };
-    let mut l = failing_observer(&d, &r);
-    assert_eq!(judge_on(&mut l, &e, &pass()), Ok(()), "the control");
-    let mut l = failing_observer(&d, &r);
-    l.storage.failing_slot = l
-        .ancestor_at(l.active_chain_head_idx, 3)
-        .ok()
-        .flatten()
-        .expect("#3 in the window");
-    let verified = counted(&AGGREGATE_VERIFICATIONS);
-    assert_eq!(judge_on(&mut l, &e, &pass()), Err(None));
-    assert!(l.storage.attempts.get() > 0, "the window read was hit");
-    assert_eq!(counted(&AGGREGATE_VERIFICATIONS), verified);
+    roomy(|| {
+        let (blocks, d, replays, e, _) = replay_evidence();
+        let pass = || Projection {
+            counter_tail: u32::MAX,
+            ..Projection::COMPLETE
+        };
+        let mut l = failing_observer(&blocks, &d, &replays);
+        assert_eq!(judge_on(&mut l, &e, &pass()), Ok(()), "the control");
+        let mut l = failing_observer(&blocks, &d, &replays);
+        l.storage.failing_slot = l
+            .ancestor_at(l.active_chain_head_idx, 12)
+            .ok()
+            .flatten()
+            .expect("#12 in the window");
+        let verified = counted(&AGGREGATE_VERIFICATIONS);
+        assert_eq!(judge_on(&mut l, &e, &pass()), Err(None));
+        assert!(l.storage.attempts.get() > 0, "the window read was hit");
+        assert_eq!(counted(&AGGREGATE_VERIFICATIONS), verified);
+    });
 }
 
 /// Review (AC8) — a failed restore inside the FR3 pass is the pass's own
 /// local failure: it does not also mark the root's re-entry due (a
 /// second, spurious re-entry). Every read budget of `r` is tried; at least
 /// one hits the restore (the engine is left changed). The control: the
-/// same fault under Ready's projection marks it.
+/// same fault under Ready's projection marks it. (Story 9.2: re-homed on
+/// real chain-config drops — node #0's run at #23 on [`config_run_chain`],
+/// `r` its last replay #26; the DEC-484 seam is retired.)
 #[test]
 fn a_failed_restore_in_the_pass_marks_no_reentry() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
-    let (d, r, e, _) = replay_evidence();
-    for in_pass in [true, false] {
-        let mut restore_failures = 0;
-        for reads in 0..4 {
-            let mut l = failing_observer(&d, &r);
-            let projection = if in_pass {
-                Projection {
-                    counter_tail: u32::MAX,
-                    ..Projection::COMPLETE
+    roomy(|| {
+        let (blocks, d, replays, e, _) = replay_evidence();
+        for in_pass in [true, false] {
+            let mut restore_failures = 0;
+            for reads in 0..4 {
+                let mut l = failing_observer(&blocks, &d, &replays);
+                let projection = if in_pass {
+                    Projection {
+                        counter_tail: u32::MAX,
+                        ..Projection::COMPLETE
+                    }
+                } else {
+                    ready_projection(&l)
+                };
+                let before = engine_votes(&l);
+                l.storage.failing_slot = l.active_chain_head_idx;
+                l.storage.reads_left.set(reads);
+                l.storage.failures_left.set(1);
+                let verdict = judge_on(&mut l, &e, &projection);
+                let restore_failed = engine_votes(&l) != before;
+                if restore_failed {
+                    restore_failures += 1;
+                    assert_eq!(verdict, Err(None), "reads {reads}");
                 }
-            } else {
-                ready_projection(&l)
-            };
-            let before = engine_votes(&l);
-            l.storage.failing_slot = l.active_chain_head_idx;
-            l.storage.reads_left.set(reads);
-            l.storage.failures_left.set(1);
-            let verdict = judge_on(&mut l, &e, &projection);
-            let restore_failed = engine_votes(&l) != before;
-            if restore_failed {
-                restore_failures += 1;
-                assert_eq!(verdict, Err(None), "reads {reads}");
+                assert_eq!(
+                    l.reentry_due,
+                    restore_failed && !in_pass,
+                    "in the pass {in_pass}, reads {reads}"
+                );
             }
-            assert_eq!(
-                l.reentry_due,
-                restore_failed && !in_pass,
-                "in the pass {in_pass}, reads {reads}"
-            );
+            assert!(restore_failures > 0, "a restore failed (pass {in_pass})");
         }
-        assert!(restore_failures > 0, "a restore failed (pass {in_pass})");
-    }
+    });
 }
 
 // -- AC5 / AC6: the Tier-3 evidence check and the accepted mark --
@@ -1193,27 +1250,38 @@ fn a_switch_judges_the_evidence_of_the_new_branch() {
 }
 
 /// AC6 — a switch to an evidence block that lies below the old head's
-/// sequence: the active `x6..x8` (node 2's deviation and its run's
-/// replays — not the top at #5, so worth nothing, I-10) gives way to
-/// node 4's `d@6, e@7`, judged on the walk with the engine at `d`
-/// below the old head #8. (The window is not full on this fixture, so the
-/// counter's tail is #0 and the correction range is empty.)
+/// sequence: the active `x6..x8` (the top's blocks, worth less than the
+/// evidence's claim) gives way to node 4's `d@6, e@7`, judged on the walk
+/// with the engine at `d` below the old head #8. (The window is not full on
+/// this fixture, so the counter's tail is #0 and the correction range is
+/// empty.) (Story 9.2: the DEC-484 seam is retired. The old branch was node
+/// 2's deviation and two run blocks above it, worth nothing; a run block
+/// above `d` is valid only where its position owes a replay, so only on a
+/// chain past `W` — where FR21 admits no tip below the head (DEC-205,
+/// `is_admissible`). The test stays in the growth phase, the old branch the
+/// top's blocks, lighter by value.)
 #[test]
 fn a_switch_to_an_evidence_below_the_old_head() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
     let (d, e, _) = evidence_by(4);
     let (mut g, _, blocks) = support_chain(3);
-    let x6 = deviation_after(&g, &blocks[5], 2, 61);
-    assert_eq!(receive(&mut g, &x6), ReceiveBlockOutcome::AcceptedSilently);
-    let x7 = normal_after(&g, &x6, 2, 62);
-    assert_eq!(receive(&mut g, &x7), ReceiveBlockOutcome::AcceptedSilently);
-    let x8 = normal_after(&g, &x7, 2, 63);
-    assert_eq!(receive(&mut g, &x8), ReceiveBlockOutcome::AcceptedSilently);
-    for x in [&x6, &x7, &x8] {
-        assert_eq!(x.view().consumed_votes(), 0, "worth nothing");
+    let mut old: std::vec::Vec<Block> = std::vec::Vec::new();
+    let mut prev = blocks[5].view().hash();
+    for seq in 6..=8u32 {
+        // The top votes for itself (wiped): no node gains a credit.
+        let top = g.vote_engine.top_creator().expect("a top");
+        let x = by_top(
+            &g,
+            &tx_block(seq, prev, 0, votes_to(seq, top, 1, 60 + u64::from(seq))),
+        );
+        assert_eq!(receive(&mut g, &x), ReceiveBlockOutcome::AcceptedSilently);
+        prev = x.view().hash();
+        old.push(x);
     }
-    assert_eq!(head_of(&g), (8, x8.view().hash()));
+    assert!(
+        old.iter().map(v).sum::<u64>() < block_value::<16>(&e.view()),
+        "the old branch is lighter by value"
+    );
+    assert_eq!(head_of(&g), (8, prev));
     let verified = counted(&AGGREGATE_VERIFICATIONS);
     for block in [&d, &e] {
         assert_eq!(
@@ -1234,27 +1302,21 @@ fn a_switch_to_an_evidence_below_the_old_head() {
 /// AC6 / AC9 / AC4 — an aborted switch over a junk claim: `other`'s
 /// deviation with an evidence claiming `u64::MAX` (worth
 /// `value_cap::<16>()`) outweighs the active branch of `active` (its `d`
-/// and evidence, or its `d` and a replay: the run left open). The walk
-/// undoes the active blocks, refuses the junk at its Tier 3 (the vote
-/// sum, before any aggregate verification), restores, and deletes it. The
-/// restore verifies nothing again — no aggregate, and of the transaction
-/// signatures only the new branch's `d` — and every value and the open run
-/// are as before.
-fn junk_switch_case(active: u32, other: u32, with_evidence: bool) {
+/// and evidence). The walk undoes the active blocks, refuses the junk at
+/// its Tier 3 (the vote sum, before any aggregate verification), restores,
+/// and deletes it. The restore verifies nothing again — no aggregate, and
+/// of the transaction signatures only the new branch's `d` — and every
+/// value is as before. (The open-run case, `d` and its replays active, is
+/// [`an_aborted_switch_restores_an_open_run`], on real chain-config drops.)
+fn junk_switch_case(active: u32, other: u32) {
     let (d_other, e_other, _) = evidence_by(other);
     let junk = evidence_with(&e_other, 2, |ev| ev.supporter_vote_sum = u64::MAX);
     assert_eq!(block_value::<16>(&junk.view()), value_cap::<16>());
-    let (mut g, d, e) = evidence_observer(active);
-    let top = if with_evidence {
-        e
-    } else {
-        normal_after(&g, &d, active, 2)
-    };
+    let (mut g, _, top) = evidence_observer(active);
     assert_eq!(receive(&mut g, &top), ReceiveBlockOutcome::AcceptedSilently);
     let head = head_of(&g);
     assert_eq!(head, (7, top.view().hash()));
-    let run = if with_evidence { NO_OPEN_RUN } else { 6 };
-    assert_eq!(g.active_open_run, run);
+    assert_eq!(g.active_open_run, NO_OPEN_RUN);
     assert_eq!(
         receive(&mut g, &d_other),
         ReceiveBlockOutcome::AcceptedSilently
@@ -1279,7 +1341,7 @@ fn junk_switch_case(active: u32, other: u32, with_evidence: bool) {
     );
     assert_eq!(entry_of(&g, &junk), None, "deleted by the walk");
     assert_eq!(head_of(&g), head, "restored");
-    assert_eq!(g.active_open_run, run, "the exact inverse");
+    assert_eq!(g.active_open_run, NO_OPEN_RUN, "the exact inverse");
     assert_eq!(counted(&AGGREGATE_VERIFICATIONS), aggregates);
     let other_txs = d_other.view().transactions().expect("txs").iter().count() as u32;
     assert_eq!(
@@ -1301,14 +1363,99 @@ fn junk_switch_case(active: u32, other: u32, with_evidence: bool) {
 
 #[test]
 fn an_aborted_switch_restores_without_judging_again() {
-    junk_switch_case(4, 5, true);
+    junk_switch_case(4, 5);
 }
 
+/// The number of signers an evidence block's bitmap marks.
+fn signers_of(e: &Block) -> usize {
+    let payload = e.view().payload();
+    let m = usize::from(payload[APPROVAL_M_OFFSET]);
+    payload[APPROVAL_PREFIX_SIZE..APPROVAL_PREFIX_SIZE + m.div_ceil(8)]
+        .iter()
+        .map(|byte| byte.count_ones() as usize)
+        .sum()
+}
+
+/// [`junk_switch_case`] with the run left open: node #0's `d` at #23 on
+/// [`config_run_chain`] and its replays #24..=#26 of the chain-config
+/// #8..=#10 are the active branch (worth node #0's snapshot), node 4's
+/// `d_other` and its replays a lighter side branch (worth 0), and the junk
+/// node 4's evidence at #27 over them. The restore leaves the open run at
+/// #23 as before. (Story 9.2: re-homed on real chain-config drops — node #0
+/// is the active proposer, the only non-top holding votes at #22; the
+/// DEC-484 seam is retired.)
 #[test]
 fn an_aborted_switch_restores_an_open_run() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
-    junk_switch_case(5, 4, false);
+    roomy(|| {
+        let (_, _, d_other, other_replays, e_other) = config_run_evidence(4);
+        let junk = evidence_with(&e_other, signers_of(&e_other), |ev| {
+            ev.supporter_vote_sum = u64::MAX
+        });
+        assert_eq!(block_value::<16>(&junk.view()), value_cap::<16>());
+        let (g, mut l, blocks) = config_run_chain(1);
+        // Node #0's vote for node 5, as `d_other`'s for node 4 (the seam
+        // world's pair): on the kept chain the re-added copy of `d_other`'s
+        // transaction conflicts with `d`'s.
+        let prev = blocks[22].view().hash();
+        let d = deviation_on(
+            &g,
+            &tx_block(CONFIG_RUN_P, prev, 0, votes_by(CONFIG_RUN_P, 0, 5, 1, 1)),
+            0,
+        );
+        assert!(v(&d_other) < v(&d), "precondition: lighter by value");
+        let replays = run_replays_by(0, &d);
+        for block in core::iter::once(&d).chain(&replays) {
+            assert_eq!(
+                receive(&mut l, block),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+        }
+        let top = replays.last().expect("the run's head");
+        let head = head_of(&l);
+        assert_eq!(head, (CONFIG_RUN_P + 3, top.view().hash()));
+        assert_eq!(l.active_open_run, CONFIG_RUN_P);
+        for block in core::iter::once(&d_other).chain(&other_replays) {
+            assert_eq!(
+                receive(&mut l, block),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+        }
+        assert_eq!(head_of(&l), head, "d_other's branch alone is lighter");
+        let other_idx = slot(&l, other_replays.last().expect("its tip"));
+        let values = (
+            l.active_branch_value,
+            l.chain_heads.branch_value_of(other_idx),
+        );
+        assert_eq!(values.0, window_value(&l));
+        let (aggregates, signatures) = (
+            counted(&AGGREGATE_VERIFICATIONS),
+            counted(&TX_SIGNATURE_VERIFICATIONS),
+        );
+        assert_eq!(
+            receive(&mut l, &junk),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        assert_eq!(entry_of(&l, &junk), None, "deleted by the walk");
+        assert_eq!(head_of(&l), head, "restored");
+        assert_eq!(l.active_open_run, CONFIG_RUN_P, "the exact inverse");
+        assert_eq!(counted(&AGGREGATE_VERIFICATIONS), aggregates);
+        let other_txs = d_other.view().transactions().expect("txs").iter().count() as u32;
+        assert_eq!(
+            counted(&TX_SIGNATURE_VERIFICATIONS) - signatures,
+            other_txs,
+            "only d_other's, forward"
+        );
+        assert_eq!(
+            (
+                l.active_branch_value,
+                l.chain_heads.branch_value_of(other_idx)
+            ),
+            values
+        );
+        assert_eq!(l.active_branch_value, window_value(&l));
+        let (_, active, accepted, _) = entry_of(&l, top).expect("held");
+        assert!(active && accepted);
+    });
 }
 
 /// AC6: a local fault in the step (`d`'s header unreadable from its first
@@ -1708,6 +1855,92 @@ fn a_vote_trusted_evidence_checks_the_late_values_it_knows() {
         Ok(()),
         "the control"
     );
+}
+
+/// DEC-514 / DEC-536 (Story 9.2 review) — the late-node list names nodes
+/// ranked at `p − 1`, so its id range is the watermark there, not at the
+/// evidence's parent. Node #1's `d` at #28 on [`watermark_world`] registers
+/// node #6, and its evidence at #29 follows. A judge whose head is `d` knows
+/// nodes 0..=6, but only 0..=5 at `p − 1`. In the vote-trusted zone (no vote
+/// known, so no listed value is judged, DEC-397) a forged entry naming node
+/// #6 is refused by the range alone. With the range at the parent it would be
+/// accepted (mutant M7b). A fresh Ready judge refuses it at intake (exactly:
+/// not late) and accepts the real evidence (the control).
+#[test]
+fn a_late_entry_registered_inside_d_names_no_node_at_p_minus_one() {
+    roomy(|| {
+        let (g, mut l, blocks) = watermark_world();
+        let prev = blocks[27].view().hash();
+        let reg = registration_tx(27, 0, 6, 0x36);
+        let d = deviation_on(
+            &g,
+            &tx_block(28, prev, 0, |b| {
+                b.add_registration(&reg).ok().expect("add registration");
+            }),
+            1,
+        );
+        assert!(matches!(
+            receive(&mut l, &d),
+            ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+        ));
+        let d_idx = slot(&l, &d);
+        accumulate(&mut l, &d, d_idx, 1);
+        let (_, r_eff, _) = l.approval.counts();
+        let members: std::vec::Vec<u32> = l.approval.members().to_vec();
+        for &member in &members[1..usize::from(r_eff)] {
+            assert_eq!(
+                intake(&mut l, &support_by(member, 1, 28, d.view().hash())),
+                ReceiveSupportOutcome::Accepted
+            );
+        }
+        let now = l.t_accept;
+        let (outcome, _) = l.on_tick(now);
+        let e = created(&l, outcome);
+        assert_eq!(e.view().sequence(), 29);
+
+        let mut judge = peer_of(3, &blocks);
+        assert!(matches!(
+            receive(&mut judge, &d),
+            ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+        ));
+        assert_eq!(
+            head_of(&judge),
+            (28, d.view().hash()),
+            "the judge stands at d"
+        );
+        assert_eq!(judge.node_info.max_known_node_id(), 6, "d's registration");
+        assert_eq!(judge.watermark_below(28), Some(5), "the range at p − 1");
+
+        let signers = signers_of(&e);
+        let forged = evidence_with(&e, signers, |ev| ev.late.push((6, 0)));
+        let trusted = no_vote_known();
+        assert_eq!(judge_on(&mut judge, &e, &trusted), Ok(()), "the control");
+        assert_eq!(
+            judge_on(&mut judge, &forged, &trusted),
+            Err(Some(ValidationReason::EvidenceLateList)),
+            "node #6 names no node at p − 1"
+        );
+        // Exactly, on a fresh Ready judge at `d` (the scratch judgments above
+        // leave `judge` out of it): the forged list is refused at intake and
+        // not stored, the real evidence is accepted.
+        let mut ready = peer_of(3, &blocks);
+        assert!(matches!(
+            receive(&mut ready, &d),
+            ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+        ));
+        assert!(ready.is_ready());
+        assert_eq!(
+            receive(&mut ready, &forged),
+            ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence),
+            "exactly: node #6 is not late"
+        );
+        assert_eq!(entry_of(&ready, &forged), None, "not stored");
+        assert_eq!(
+            receive(&mut ready, &e),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "the control, exact"
+        );
+    });
 }
 
 /// RD1 (DEC-398) — where a vote is unknown at `p − 1`, the late list's shape
@@ -2401,31 +2634,37 @@ fn evidence_verdicts_are_replay_deterministic() {
 // -- Story 6.7 follow-up: the evidence check's local faults (N24a, N23),
 // the tentative intake (N31), the registration signature on restore (N35b) --
 
-/// Node 4's `d@6`, its replay `r@7`, its evidence `e@8` built over `r` (the
-/// rewind reads `r`), and node 2's sibling `x@6` (a later admission).
-fn replay_evidence() -> (Block, Block, Block, Block) {
-    let (mut g, mut l, blocks, d, d_idx) = proposer_chain(4);
-    let sibling = normal_after(&g, &blocks[5], 2, 91);
-    assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
-    let r = normal_after(&g, &d, 4, 2);
-    assert_eq!(receive(&mut l, &r), ReceiveBlockOutcome::AcceptedSilently);
-    accumulate(&mut l, &d, d_idx, 2);
-    let tip = l.active_chain_head_idx;
-    let e = l.build_evidence_block(tip).expect("evidence over r");
-    assert_eq!(e.view().sequence(), 8);
-    (d, r, e, sibling)
+/// Story 9.2 — node #0's run on [`config_run_chain`] ([`config_run_evidence`]):
+/// the blocks #0..=#22, its `d` at #23 (worth node #0's snapshot), its
+/// replays #24..=#26 of the chain-config #8..=#10, its evidence `e@27` built
+/// over them (the rewind reads the replays; `r`, the last, is the head
+/// below `e`), and node 4's sibling `x@23` (a later admission, worth 0:
+/// lighter than `d`'s branch by value, never by a tie).
+fn replay_evidence() -> (
+    std::vec::Vec<Block>,
+    Block,
+    std::vec::Vec<Block>,
+    Block,
+    Block,
+) {
+    let (g, blocks, d, replays, e) = config_run_evidence(0);
+    let sibling = normal_after(&g, &blocks[22], 4, 91);
+    assert!(v(&sibling) < v(&d), "precondition: lighter by value");
+    (blocks, d, replays, e, sibling)
 }
 
-/// Node 3 over a failing backend, Ready at `r` (`d`, `r` received).
-fn failing_observer(d: &Block, r: &Block) -> Chain16<FailingSupportStorage> {
-    let (_, mut l, _) = support_chain_on(3, failing_storage(3), 16, |_| {});
-    for block in [d, r] {
+/// Node 3 over a failing backend, Ready at `r` (the blocks, `d` and the
+/// replays received).
+fn failing_observer(blocks: &[Block], d: &Block, replays: &[Block]) -> Chain16<FailingLongStorage> {
+    let mut l = peer_on(3, failing_long_storage(3), blocks);
+    for block in core::iter::once(d).chain(replays) {
         assert_eq!(
             receive(&mut l, block),
             ReceiveBlockOutcome::AcceptedSilently
         );
     }
-    assert_eq!(head_of(&l), (7, r.view().hash()));
+    let r = replays.last().expect("a replay");
+    assert_eq!(head_of(&l), (CONFIG_RUN_P + 3, r.view().hash()));
     l
 }
 
@@ -2433,33 +2672,41 @@ fn failing_observer(d: &Block, r: &Block) -> Chain16<FailingSupportStorage> {
 /// `r`'s slot unreadable the projection cannot undo `r` (the run rules
 /// read only `d`'s header and pass), so the evidence is admitted Stored,
 /// unmarked and off the chain, the head unchanged; once the read works, a
-/// later admission's continuation judges it and accepts it.
+/// later admission's continuation judges it and accepts it. (Story 9.2:
+/// re-homed on real chain-config drops — node #0's run at #23 on
+/// [`config_run_chain`], `r` its last replay #26, `e` at #27; the DEC-484
+/// seam is retired.)
 #[test]
 fn an_unreadable_rewind_leaves_the_evidence_stored() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
-    let (d, r, e, sibling) = replay_evidence();
-    let mut l = failing_observer(&d, &r);
-    l.storage.failing_slot = l.active_chain_head_idx;
-    assert_eq!(receive(&mut l, &e), ReceiveBlockOutcome::AcceptedSilently);
-    assert!(l.storage.attempts.get() > 0, "the rewind read r");
-    let (status, active, accepted, _) = entry_of(&l, &e).expect("held, not deleted");
-    assert_eq!(
-        (status, active, accepted),
-        (BlockStatus::Stored, false, false),
-        "unjudged and unmarked"
-    );
-    assert_eq!(head_of(&l), (7, r.view().hash()));
-    assert!(l.is_ready());
-    l.storage.failing_slot = NONE_REF;
-    let verified = counted(&AGGREGATE_VERIFICATIONS);
-    assert_eq!(
-        receive(&mut l, &sibling),
-        ReceiveBlockOutcome::AcceptedSilently
-    );
-    assert_eq!(head_of(&l), (8, e.view().hash()), "judged and accepted");
-    assert_eq!(counted(&AGGREGATE_VERIFICATIONS) - verified, 1);
-    assert!(entry_of(&l, &e).expect("held").2);
+    roomy(|| {
+        let (blocks, d, replays, e, sibling) = replay_evidence();
+        let r = replays.last().expect("r");
+        let mut l = failing_observer(&blocks, &d, &replays);
+        l.storage.failing_slot = l.active_chain_head_idx;
+        assert_eq!(receive(&mut l, &e), ReceiveBlockOutcome::AcceptedSilently);
+        assert!(l.storage.attempts.get() > 0, "the rewind read r");
+        let (status, active, accepted, _) = entry_of(&l, &e).expect("held, not deleted");
+        assert_eq!(
+            (status, active, accepted),
+            (BlockStatus::Stored, false, false),
+            "unjudged and unmarked"
+        );
+        assert_eq!(head_of(&l), (CONFIG_RUN_P + 3, r.view().hash()));
+        assert!(l.is_ready());
+        l.storage.failing_slot = NONE_REF;
+        let verified = counted(&AGGREGATE_VERIFICATIONS);
+        assert_eq!(
+            receive(&mut l, &sibling),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        assert_eq!(
+            head_of(&l),
+            (CONFIG_RUN_P + 4, e.view().hash()),
+            "judged and accepted"
+        );
+        assert_eq!(counted(&AGGREGATE_VERIFICATIONS) - verified, 1);
+        assert!(entry_of(&l, &e).expect("held").2);
+    });
 }
 
 /// N23 (AC8) — a failed restore inside the evidence check escalates at the
@@ -2470,38 +2717,40 @@ fn an_unreadable_rewind_leaves_the_evidence_stored() {
 /// `receive_block` then re-enters collecting, whose spine re-derives the
 /// tree and reaches Ready again at the evidence. Nothing is deleted, the
 /// flag is consumed, and the engine equals a node that judged the evidence
-/// without a fault.
+/// without a fault. (Story 9.2: re-homed on real chain-config drops — node
+/// #0's run at #23 on [`config_run_chain`], `r` its last replay #26, `e` at
+/// #27; the DEC-484 seam is retired.)
 #[test]
 fn a_failed_restore_in_the_evidence_check_reenters_at_the_root() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
-    let (d, r, e, _) = replay_evidence();
-    let reference = {
-        let mut clean = failing_observer(&d, &r);
+    roomy(|| {
+        let (blocks, d, replays, e, _) = replay_evidence();
+        let reference = {
+            let mut clean = failing_observer(&blocks, &d, &replays);
+            assert_eq!(
+                receive(&mut clean, &e),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+            assert_eq!(head_of(&clean), (CONFIG_RUN_P + 4, e.view().hash()));
+            engine_votes(&clean)
+        };
+        let mut l = failing_observer(&blocks, &d, &replays);
+        l.storage.failing_slot = l.active_chain_head_idx;
+        l.storage.reads_left.set(1);
+        l.storage.failures_left.set(1);
+        assert_eq!(receive(&mut l, &e), ReceiveBlockOutcome::AcceptedSilently);
+        assert!(l.storage.attempts.get() >= 2, "the restore's read of r");
+        assert_eq!(l.storage.failures_left.get(), 0, "the fault was hit");
+        assert!(!l.reentry_due, "consumed at the root");
+        assert!(l.is_ready(), "the re-entry's spine reached Ready again");
+        assert_eq!(head_of(&l), (CONFIG_RUN_P + 4, e.view().hash()));
+        let (status, active, accepted, _) = entry_of(&l, &e).expect("not deleted");
+        assert!(status == BlockStatus::Active && active && accepted);
         assert_eq!(
-            receive(&mut clean, &e),
-            ReceiveBlockOutcome::AcceptedSilently
+            engine_votes(&l),
+            reference,
+            "re-derived, not the broken engine"
         );
-        assert_eq!(head_of(&clean), (8, e.view().hash()));
-        engine_votes(&clean)
-    };
-    let mut l = failing_observer(&d, &r);
-    l.storage.failing_slot = l.active_chain_head_idx;
-    l.storage.reads_left.set(1);
-    l.storage.failures_left.set(1);
-    assert_eq!(receive(&mut l, &e), ReceiveBlockOutcome::AcceptedSilently);
-    assert!(l.storage.attempts.get() >= 2, "the restore's read of r");
-    assert_eq!(l.storage.failures_left.get(), 0, "the fault was hit");
-    assert!(!l.reentry_due, "consumed at the root");
-    assert!(l.is_ready(), "the re-entry's spine reached Ready again");
-    assert_eq!(head_of(&l), (8, e.view().hash()));
-    let (status, active, accepted, _) = entry_of(&l, &e).expect("not deleted");
-    assert!(status == BlockStatus::Active && active && accepted);
-    assert_eq!(
-        engine_votes(&l),
-        reference,
-        "re-derived, not the broken engine"
-    );
+    });
 }
 
 /// N31 (AC4, FR9) — outside Ready, intake judges rules 1–3 only until the

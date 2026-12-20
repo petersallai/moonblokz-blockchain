@@ -361,7 +361,9 @@ fn snake_advance_refuses_a_tail_off_the_active_path() {
     let (mut bc, h) = w6_ready_on_segment(105);
     let b106 = w6_extension(&bc, 106, h[5]);
     extend_active_head(&mut bc, &b106, 0);
-    let fork = salted_linked_block(106, h[5], 9);
+    // #106 drops the chain-config #100, so the fork replays it too
+    // (DEC-515), under another header than `b106`'s.
+    let fork = revalue(&w6_config_anchor_block(106, h[5]), 1);
     let fork_idx = admit_fork(&mut bc, &fork);
     let len = bc.block_tree_len();
     let real_tail = bc.snake_chain_tail_idx;
@@ -1632,7 +1634,7 @@ fn w6_extended_to(head: u32) -> (W6Chain, Block) {
 }
 
 /// [`w6_extended_to`] as the local node `local`.
-fn w6_extended_to_as(local: u32, head: u32) -> (W6Chain, Block) {
+pub(super) fn w6_extended_to_as(local: u32, head: u32) -> (W6Chain, Block) {
     let (mut bc, h) = w6_ready_on_segment_as(local, CEILING_BASE, CEILING_BASE + 5);
     let mut prev = h[5];
     let mut top = None;
@@ -1856,14 +1858,18 @@ fn w6_submit_and_tick(bc: &mut W6Chain, tx: &NodeTransfer, now: u64) -> Option<u
     created
 }
 
-/// AC9 (DEC-448, M9) — the FR48 obligation of the block the next one would
-/// drop gates creation: below `W` (no drop) node #0 creates every head; at
-/// the head #5, #6 would drop #0 (a seed source, owed a balance replay) and
-/// at #6, #7 would drop the chain-config #1 (owed its replay): the node
-/// creates neither — the replays are Story 9.5's, so a peer's block extends
-/// the head instead; at #7, #8 drops the own #2, which owes nothing, and so
-/// on to #11; at #11, #12 would drop the balance block #6 (owed its replay).
-/// No creation instant is armed while a replay is owed.
+/// AC9 (DEC-448, M9), narrowed by Story 9.2 AC2 — the FR48 obligation of
+/// the block the next one would drop gates creation, except a chain-config
+/// replay: below `W` (no drop) node #0 creates every head; at the head #5,
+/// #6 would drop #0 (a seed source, owed a balance replay, Story 9.3): the
+/// node creates nothing, so a peer's block extends the head; at #6, #7
+/// drops the chain-config #1: the node makes its FR49 replay at once, the
+/// submitted transfer waiting (a replay is its own block, FR45); at #7, #8
+/// drops the own #2, which owes nothing, and so on to #11; at #11, #12
+/// would drop the balance block #6 (owed its replay). No creation instant
+/// is armed while a SeedSource replay is owed. FR50 trigger 2 is unbuilt
+/// (Story 9.4), so a pending chain-config replay's independence of it is
+/// this note, not a fixture (AC2).
 #[test]
 fn creation_waits_out_an_owed_replay() {
     let (mut founder, _, _) = w6_founder();
@@ -1889,11 +1895,19 @@ fn creation_waits_out_an_owed_replay() {
     let tx = founder_transfer(6, 7);
     assert_eq!(
         w6_submit_and_tick(&mut founder, &tx, now),
-        None,
-        "#1 owes its replay"
+        Some(7),
+        "#1's FR49 replay"
     );
-    let config = w6_config_anchor_block(7, w6_head_hash(&founder));
-    extend_active_head(&mut founder, &config, now + INTERVAL);
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    let head = founder
+        .view_retained(founder.active_chain_head_idx, &mut buf)
+        .expect("readable");
+    assert_eq!(head.payload_type(), PAYLOAD_TYPE_CHAIN_CONFIG);
+    assert_eq!(
+        founder.mempool.entry_count(),
+        2,
+        "the transfers submitted at #5 and #6 wait"
+    );
     now += 2 * INTERVAL;
     let tx = founder_transfer(7, 8);
     assert_eq!(
@@ -2015,7 +2029,7 @@ fn the_release_and_the_replenishment_run_at_the_sequence_ceiling() {
         moonblokz_mempool::AddResult::Admitted
     ));
     assert_eq!(
-        bc.creation_instant(released, crate::api::creation::Creation::Open),
+        bc.creation_instant(released, crate::api::creation::Creation::Open, &mut None),
         None,
         "no creation instant at the ceiling"
     );
@@ -2028,7 +2042,7 @@ fn the_release_and_the_replenishment_run_at_the_sequence_ceiling() {
     );
     // Code review P10: no evidence term past the last sequence, and the
     // parent recovery still runs at the ceiling.
-    assert_eq!(bc.evidence_tip(released), None);
+    assert_eq!(bc.run_step(released).map(|(tip, _)| tip), None);
     let orphan = w6_extension_at(CEILING_BASE, &bc, u32::MAX - 1, [9; 32]);
     // An orphan sibling of the ceiling head (its parent unknown).
     let (outcome, next) = bc.receive_block(orphan.view(), released);

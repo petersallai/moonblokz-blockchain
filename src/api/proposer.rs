@@ -3,6 +3,7 @@
 //! currency below the live position (Story 7.6) and the re-entry after a
 //! failed restore (Story 6.6).
 
+use super::twin::TwinScan;
 use super::*;
 
 impl<
@@ -174,7 +175,11 @@ impl<
     /// The ranked subgroup core under a given `seed` over the voting set
     /// `member` (ADR-015), the deviation's ([`Self::rank_subgroup`]). `m =
     /// subgroup_size(required_support, |set|)` and the `m` smallest node
-    /// values in rank order into `out`; `None` for an empty set.
+    /// values in rank order into `out`; `None` for an empty set. The
+    /// watermark where `node_info` stands (the head, or the evidence's tip)
+    /// only bounds the range (DEC-514): `member` is `A'` at `p − 1`, which
+    /// holds no node registered at or above `p` (it created no block below
+    /// `p`, so it is in no active set there).
     fn rank_members(
         &self,
         member: impl Fn(u32) -> bool,
@@ -322,7 +327,10 @@ impl<
         let late_at = fixed;
         let mut late_count = 0usize;
         let local = self.local_node_id;
-        let last_node = self.node_info.max_known_node_id().min(MAX_NODES as u32 - 1);
+        // DEC-514: the range of DEC-216's sum and the late list is `p − 1`'s,
+        // as the validator's; the active chain shares `d`'s ancestry below
+        // `p` in the sibling case too. Outside the projection (DEC-136).
+        let last_node = self.watermark_below(p)?.min(MAX_NODES as u32 - 1);
         let projected = self.vote_projection(d_idx, tip_idx, local, direct, |bc, at_tip| {
             let engine = &bc.vote_engine;
             let slot = |i: usize| late_at + APPROVAL_LATE_ENTRY_SIZE * i;
@@ -403,31 +411,48 @@ impl<
         Some(block)
     }
 
-    /// Story 8.4 AC6 (FR27, FR29; D6, DEC-459) — the evidence term: in Ready,
-    /// the tip of the local node's live run when its approval evidence is due
-    /// — the package is complete, the run's next extension owes no
-    /// obligation (`approval_step` → `Evidence`), the tip's next sequence is
-    /// below the FR53 ceiling (DEC-435), the local node signs with its
-    /// registered key (DEC-446), and no own evidence is held above `d` yet.
-    /// `Replay` / `WaitUntil` / `Hold` arm nothing: the FR29 replay term is
-    /// Story 9.2's.
-    pub(super) fn evidence_tip(&self, now: u64) -> Option<u32> {
-        if !self.is_ready() || !self.approval.is_complete() {
+    /// Story 8.4 AC6, Story 9.2 AC3 (FR27, FR29; D6, DEC-459) — the local
+    /// run's next step, one evaluation for the registry's run term and the
+    /// tick: in Ready, with the local node's accumulator live, signing with
+    /// its registered key (DEC-446), no own evidence held above `d` yet, and
+    /// the tip's next sequence below the FR53 ceiling (DEC-435), what
+    /// [`Self::approval_step`] answers at the run's tip, paced from
+    /// `last_emit_ms`: `Evidence` (never paced), or for a chain-config drop
+    /// `Replay` / `WaitUntil` (FR29's ID 27 term). `None` for `Hold`, and for
+    /// another kind's replay (Stories 9.3 / 9.5 build them).
+    ///
+    /// In the direct case (`d` on the active chain) an incomplete package
+    /// with no chain-config replay recorded as due answers `None` from RAM,
+    /// before the scans (`holds_own_evidence`, `holds_own_child`): with no
+    /// obligation `approval_step` holds until the package completes, and
+    /// another kind's replay answers `None` (Story 9.2 code review P18,
+    /// decided by the Project Lead). The sibling case has no such exit: its
+    /// obligation is known only once its tip is found.
+    pub(super) fn run_step(&self, now: u64) -> Option<(u32, ApprovalStep)> {
+        if !self.is_ready() {
             return None;
         }
         let d_idx = self.approval_live_ram()?;
-        let p = self.blocks.get(d_idx)?.sequence();
+        let d = self.blocks.get(d_idx)?;
+        if d.is_on_active_chain()
+            && !self.approval.is_complete()
+            && self.next_obligation != Some(TailObligation::ChainConfig)
+        {
+            return None;
+        }
+        let p = d.sequence();
         if !self.signs_with_registered_key() || self.holds_own_evidence(d_idx, p) {
             return None;
         }
         let (tip, obligation) = self.evidence_run_tip(d_idx, p)?;
         let tip_seq = self.blocks.get(tip)?.sequence();
         crate::snake_chain::next_sequence(tip_seq)?;
-        matches!(
-            self.approval_step(tip_seq, obligation, 0, now),
-            ApprovalStep::Evidence
-        )
-        .then_some(tip)
+        match self.approval_step(tip_seq, obligation, self.last_emit_ms, now) {
+            ApprovalStep::Hold => None,
+            ApprovalStep::Evidence => Some((tip, ApprovalStep::Evidence)),
+            step if obligation == Ok(TailObligation::ChainConfig) => Some((tip, step)),
+            _ => None,
+        }
     }
 
     /// The tip of the run on `d` at `d_idx` (sequence `p`) and the obligation
@@ -445,16 +470,26 @@ impl<
     /// stays Stored. The own blocks form one chain (DEC-275: no own twins), so
     /// the highest is unique. An unreadable header of any block above `d`
     /// gives `None` — building on a lower own block could twin the unread one.
-    /// A Stored own tip is Story 9.2's (deferred-work): no own block other
-    /// than the evidence is above `d` before its replays.
+    /// A Stored own tip above `d` gives `None` (RD-B, Story 9.2): it waits
+    /// for that block's judgement, since building on a lower own block would
+    /// twin it. The direct case likewise gives `None` while the head holds a
+    /// stored child of the local node's (DEC-451; Story 9.2 code review
+    /// RD2): an own replay a local fault left Stored under the head is
+    /// retried by the next admission's `drive_forward_extension`, and its
+    /// byte-equal rebuild would enter the table twice (`admit_created` does
+    /// no FR11 lookup).
     pub(super) fn evidence_run_tip(
         &self,
         d_idx: u32,
         p: u32,
     ) -> Option<(u32, Result<TailObligation, TailUnreadable>)> {
         if self.blocks.get(d_idx)?.is_on_active_chain() {
+            let head = self.active_chain_head_idx;
+            if self.holds_own_child(head) {
+                return None;
+            }
             let obligation = self.next_obligation.ok_or(TailUnreadable);
-            return Some((self.active_chain_head_idx, obligation));
+            return Some((head, obligation));
         }
         let mut tip = (p, d_idx);
         for idx in 0..MAX_BLOCKS as u32 {
@@ -467,6 +502,9 @@ impl<
             }
         }
         let tip = tip.1;
+        if tip != d_idx && self.blocks.get(tip)?.status() == BlockStatus::Stored {
+            return None;
+        }
         let w = self.active_chain_length()?;
         let obligation = match self.dropped_by_extension(tip, self.snake_chain_tail_idx, w) {
             Ok(None) => Ok(TailObligation::None),
@@ -477,21 +515,28 @@ impl<
     }
 
     /// The tick's created-block arm (precedence (2), DEC-458): the approval
-    /// evidence when [`Self::evidence_tip`] says so; else DEC-200's sibling
-    /// when due; else a due twin fact block (DEC-477), the next block instead
-    /// of ordinary content; else the FR45 ordinary block
+    /// evidence or a run replay when [`Self::run_step`] says so; else DEC-200's sibling
+    /// when due; else a due FR49 replay (Story 9.2), then a due twin fact
+    /// block (DEC-477), each the next block instead of ordinary content;
+    /// else the FR45 ordinary block
     /// ([`Self::create_block`]). The evidence and the sibling lie only inside
     /// a run, the fact block and the ordinary block only outside any run (the
     /// creation gate), so they never compete. A fact build that fails locally
     /// does not fall through to an ordinary block (DEC-452).
-    /// `evidence_tip` reads the accumulator's liveness in full
+    /// `run_step` reads the accumulator's liveness in full
     /// (`approval_step` → `approval_live`, both halves), so an accumulator a
     /// peer's evidence or a `u` block at `p` killed arms no evidence call and
     /// never starves the ordinary block. `Ok` only for a block that became
     /// the active head.
-    pub(super) fn create_own_block(&mut self, now: u64) -> Result<StoredBlock, Creation> {
-        if let Some(tip) = self.evidence_tip(now) {
-            return self.emit_evidence(tip);
+    pub(super) fn create_own_block(
+        &mut self,
+        now: u64,
+        scan: &mut Option<TwinScan>,
+    ) -> Result<StoredBlock, Creation> {
+        match self.run_step(now) {
+            Some((tip, ApprovalStep::Evidence)) => return self.emit_evidence(tip),
+            Some((tip, ApprovalStep::Replay)) => return self.emit_run_replay(tip, now),
+            _ => {}
         }
         // A failed restore inside the due check ends the creation arm
         // (DEC-452); the tick re-enters after it (code review RP4).
@@ -501,12 +546,17 @@ impl<
         if self.reentry_due {
             return Err(Creation::Refused);
         }
-        // DEC-501 (a): an admitted lower rank makes the due fact block too,
-        // in deviation form.
-        if let Some((head, f, rank)) = self.creation_gate(now)
-            && let Some(due) = self.due_twin_fact(head, f)
-        {
-            return self.emit_twin_fact(head, f, due, rank);
+        // FR45: a due FR49 replay first, then a due fact block (DEC-501 (a):
+        // an admitted lower rank makes either in deviation form).
+        if let Some((head, s, rank)) = self.creation_gate(now) {
+            if self.next_obligation == Some(TailObligation::ChainConfig) {
+                return self.emit_replay(head, s, rank, now);
+            }
+            if let Some(due) = self.due_twin_fact(head, s) {
+                return self.emit_twin_fact(head, s, due, rank, now);
+            }
+            // DEC-532: no fact due on this head; the root's settle reuses it.
+            *scan = Some(TwinScan::none_due(self.head_mark()));
         }
         self.create_block(now)
     }
@@ -575,8 +625,8 @@ impl<
     }
 
     /// FR27 / I-11 — the header of the block the local node puts on top of its
-    /// own deviation branch at `tip_seq` (`tip_hash`): the evidence block now,
-    /// Epic 9's replay blocks later. The FR27 overrides (`consumed_votes = 0`,
+    /// own deviation branch at `tip_seq` (`tip_hash`): the evidence block and
+    /// the run's FR49 replays (Story 9.2). The FR27 overrides (`consumed_votes = 0`,
     /// `first_voted_node = creator = local`, `consumed_votes_from_first_voted_node
     /// = 0`); the rest per FR45. `mined_amount` is FR45's `mining_reward` (ID 5)
     /// at the block's pre-state — the active head's post-state, bound through
@@ -827,8 +877,8 @@ impl<
     /// Precedence is not re-implemented here: an evidence block can only extend
     /// where the drop is clean (Story 9.1's binding), so rules 2 / 3 only read it.
     /// Consumers: Story 8.4 (the deadline and the emission), Stories 9.2–9.5
-    /// (the replay content); the FR29 replay term that acts on `Replay` /
-    /// `WaitUntil` is Story 9.2's (DEC-459).
+    /// (the replay content); the FR29 replay term (DEC-459) acts on `Replay` /
+    /// `WaitUntil` in the registry's run term and the tick.
     pub(crate) fn approval_step(
         &self,
         tip_seq: u32,

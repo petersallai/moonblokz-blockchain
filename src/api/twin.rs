@@ -38,6 +38,21 @@ struct FactForm {
     mined_amount: u32,
 }
 
+/// DEC-532 — one root's twin scan: whether a fact block was due at
+/// `S_head + 1` on the head `head` ([`Blockchain::fact_due_at_head`]).
+#[derive(Clone, Copy)]
+pub(super) struct TwinScan {
+    head: super::schedule::HeadMark,
+    due: bool,
+}
+
+impl TwinScan {
+    /// A scan on `head` that found no fact block due.
+    pub(super) fn none_due(head: super::schedule::HeadMark) -> Self {
+        TwinScan { head, due: false }
+    }
+}
+
 impl<
     Crypto: CryptoTrait,
     Storage: StorageTrait,
@@ -63,6 +78,31 @@ impl<
         MEMPOOL_MAX_ENTRIES,
     >
 {
+    /// DEC-532 — whether a fact block is due at `S_head + 1` on the active
+    /// head, scanned at most once per root: `scan` is the root's memo (a
+    /// local of its frame, nothing kept across roots), valid while the head
+    /// it was taken on is the head. The tick's own scan seeds it when the
+    /// tick created nothing; `settle_grace` and `creation_instant` share it.
+    /// A fact attempt (a due fact block the tick tried to build) leaves no
+    /// memo: its outcome may have changed what is due (a `Forged` twin is
+    /// deleted), so the settle scans the root's state once more.
+    pub(super) fn fact_due_at_head(&self, scan: &mut Option<TwinScan>) -> bool {
+        let head = self.head_mark();
+        if let Some(memo) = *scan
+            && memo.head == head
+        {
+            return memo.due;
+        }
+        let idx = self.active_chain_head_idx;
+        let due = self
+            .blocks
+            .get(idx)
+            .and_then(|entry| crate::snake_chain::next_sequence(entry.sequence()))
+            .is_some_and(|f| self.due_twin_fact(idx, f).is_some());
+        *scan = Some(TwinScan { head, due });
+        due
+    }
+
     /// DEC-478 — the twin conflict the next block `f` on `head` records, if
     /// any: an active block `x` at `s ∈ [max(1, f − H), f − 1]` with a held
     /// sibling `y` (same parent, same creator `c`, payload type 1..=5,
@@ -76,6 +116,8 @@ impl<
     /// signature is verified and nothing is kept: the tick settles an
     /// unverified `y`.
     pub(super) fn due_twin_fact(&self, head: u32, f: u32) -> Option<DueFact> {
+        #[cfg(test)]
+        crate::approval::test_seams::count(&crate::approval::test_seams::TWIN_SCANS);
         let (h, w) = (self.verification_horizon()?, self.active_chain_length()?);
         let low = f.saturating_sub(h).max(1);
         let mut best: Option<(DueFact, bool)> = None;
@@ -133,6 +175,7 @@ impl<
         f: u32,
         due: DueFact,
         rank: u32,
+        now: u64,
     ) -> Result<StoredBlock, Creation> {
         match self.twin_of(due.y, due.x) {
             Twin::Yes { verified_now } => {
@@ -155,28 +198,9 @@ impl<
         let mut block = unbuilt_block();
         self.build_twin_fact_into(head, f, due.c, (&header, &payload_hash), form, &mut block)
             .ok_or(Creation::Refused)?;
-        let view = block.view();
-        let hash = view.hash();
-        match self.admit_created(&view, &hash, head) {
-            Ok(idx) if idx == self.active_chain_head_idx => {
-                if rank > 0 {
-                    // DEC-501 (a): a lower rank's fact block is an ordinary
-                    // deviation (Story 6.13 P1), its accumulator the
-                    // deviation's.
-                    self.open_approval(idx);
-                }
-                Ok(StoredBlock { idx, hash })
-            }
-            Ok(_) => Err(Creation::Refused),
-            Err(err) => {
-                // The builder follows I-43: a refusal is a bug.
-                debug_assert!(
-                    !matches!(err, AdmitError::Rejected(_) | AdmitError::InvalidExtension),
-                    "a created fact block was refused"
-                );
-                Err(Creation::Refused)
-            }
-        }
+        // DEC-501 (a): a lower rank's fact block is an ordinary deviation
+        // (Story 6.13 P1), its accumulator the deviation's.
+        self.admit_own_head(&block, head, rank, now)
     }
 
     /// The proof of the twin at `y`: its header (signature included) and its

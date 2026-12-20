@@ -220,7 +220,7 @@ fn a_completing_support_emits_the_evidence_on_the_tick() {
     l.replenishment_at = PARKED;
     accumulate(&mut l, &d, d_idx, 1);
     let now = 7_777_777;
-    assert_eq!(l.evidence_tip(now), None, "incomplete");
+    assert_eq!(l.run_step(now).map(|(tip, _)| tip), None, "incomplete");
     let second = l.approval.members()[1];
     let message = support_by(second, 4, 6, d.view().hash());
     let body = body_of(&message);
@@ -266,7 +266,7 @@ fn an_incomplete_package_arms_no_evidence_call() {
     l.replenishment_at = PARKED;
     accumulate(&mut l, &d, d_idx, 1);
     let now = 7_777_777;
-    assert_eq!(l.evidence_tip(now), None);
+    assert_eq!(l.run_step(now).map(|(tip, _)| tip), None);
     let stored = l.blocks.len();
     let (outcome, _) = l.on_tick(now);
     assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
@@ -290,7 +290,7 @@ fn an_obligated_run_arms_no_evidence_call() {
     l.replenishment_at = PARKED;
     accumulate(&mut l, &d, d_idx, 2);
     let now = 7_777_777;
-    assert_eq!(l.evidence_tip(now), None, "obligated");
+    assert_eq!(l.run_step(now).map(|(tip, _)| tip), None, "obligated");
     let stored = l.blocks.len();
     let (outcome, next) = l.on_tick(now);
     assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
@@ -312,7 +312,11 @@ fn the_sibling_cases_evidence_is_admitted_under_its_tip_and_switched_to() {
     accumulate(&mut l, &d, d_idx, 2);
     let now = 7_777_777;
     assert_eq!(head_of(&l), (6, y.view().hash()));
-    assert_eq!(l.evidence_tip(now), Some(d_idx), "the run's tip is d");
+    assert_eq!(
+        l.run_step(now).map(|(tip, _)| tip),
+        Some(d_idx),
+        "the run's tip is d"
+    );
     let aggregates = counted(&AGGREGATE_VERIFICATIONS);
     let (outcome, next) = l.on_tick(now);
     let TickOutcome::SendCreatedBlock(created) = outcome else {
@@ -367,7 +371,11 @@ fn an_unjudged_foreign_block_above_d_does_not_carry_the_sibling_evidence() {
     l.replenishment_at = PARKED;
     accumulate(&mut l, &d, d_idx, 2);
     let now = 7_777_777;
-    assert_eq!(l.evidence_tip(now), Some(d_idx), "the run's tip is d");
+    assert_eq!(
+        l.run_step(now).map(|(tip, _)| tip),
+        Some(d_idx),
+        "the run's tip is d"
+    );
     let (outcome, _) = l.on_tick(now);
     let TickOutcome::SendCreatedBlock(created) = outcome else {
         panic!("the evidence block: {outcome:?}");
@@ -381,9 +389,10 @@ fn an_unjudged_foreign_block_above_d_does_not_carry_the_sibling_evidence() {
 /// Code review (2026-12-12), DEC-200's sibling case — an own block and
 /// another node's unjudged block at the same height above `d`: the own block
 /// is the run's tip whatever their slots (the foreign one sits in the higher
-/// slot, which the former sequence-then-slot choice would have taken). This
-/// pins the selection only: the own block is Stored here, and emitting on a
-/// Stored own tip is Story 9.2's (code review RD-B, deferred-work).
+/// slot, which the former sequence-then-slot choice would have taken).
+/// Story 9.2 AC4 (RD-B, deferred-work 1050): while that own tip is Stored,
+/// the run has no tip — building lower would twin it — and once it is
+/// Connected (judged) it is the tip again.
 #[test]
 fn the_sibling_run_tip_is_the_own_block_at_a_tied_height() {
     let (g, mut l, _, d, d_idx, _) = sibling_proposer();
@@ -395,13 +404,40 @@ fn the_sibling_run_tip_is_the_own_block_at_a_tied_height() {
         foreign_idx > own_idx,
         "the foreign block wins a slot tie-break"
     );
+    assert!(
+        l.evidence_run_tip(d_idx, 6).is_none(),
+        "RD-B: a Stored own tip waits for its judgement"
+    );
+    assert!(l.blocks.set_status(own_idx, BlockStatus::Connected));
     let (tip, _) = l.evidence_run_tip(d_idx, 6).expect("a tip");
     assert_eq!(tip, own_idx);
 }
 
+/// Story 9.2 AC4 (RD-B) — with a complete package and the own block above
+/// `d` Stored, the run step arms nothing and the tick builds nothing on `d`
+/// (it would twin the own block); judged Connected, the run step names it.
+/// (The build on a judged own tip: `the_sibling_runs_replays_are_built_at_
+/// its_off_chain_tip`, on real run blocks.)
+#[test]
+fn a_stored_own_tip_arms_no_evidence_until_it_is_judged() {
+    let (g, mut l, _, d, d_idx, _) = sibling_proposer();
+    l.replenishment_at = PARKED;
+    accumulate(&mut l, &d, d_idx, 2);
+    let own = normal_after(&g, &d, l.local_node_id, 11);
+    let own_idx = unjudged_child(&mut l, &own, d_idx);
+    let now = 7_777_777;
+    assert_eq!(l.run_step(now), None, "no term");
+    let stored = l.blocks.len();
+    let (outcome, _) = l.on_tick(now);
+    assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
+    assert_eq!(l.blocks.len(), stored, "nothing built on d");
+    assert!(l.blocks.set_status(own_idx, BlockStatus::Connected));
+    assert_eq!(l.run_step(now), Some((own_idx, ApprovalStep::Evidence)));
+}
+
 /// AC6, code review RD3 (premise checked) — an accumulator the reads kill (a
 /// validated `u` block at `p`) while its RAM half is still live arms no
-/// evidence call: `evidence_tip` reads both halves (`approval_step` →
+/// evidence call: `run_step` reads both halves (`approval_step` →
 /// `approval_live`), so no root returns `At(now)` for it and the tick
 /// builds nothing for it.
 #[test]
@@ -410,13 +446,17 @@ fn an_accumulator_the_reads_kill_arms_no_evidence_call() {
     l.replenishment_at = PARKED;
     accumulate(&mut l, &d, d_idx, 2);
     let now = 7_777_777;
-    assert_eq!(l.evidence_tip(now), Some(d_idx), "the control");
+    assert_eq!(
+        l.run_step(now).map(|(tip, _)| tip),
+        Some(d_idx),
+        "the control"
+    );
     let u = u_block(&blocks, &[&d]);
     let (outcome, next) = l.receive_block(u.view(), now);
     assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(l.approval_live_ram(), Some(d_idx), "the RAM half is live");
     assert!(!l.approval_live(), "the reads are not");
-    assert_eq!(l.evidence_tip(now), None);
+    assert_eq!(l.run_step(now).map(|(tip, _)| tip), None);
     assert_ne!(instant(next), Some(now), "no evidence call");
     let stored = l.blocks.len();
     let (outcome, next) = l.on_tick(now);
@@ -802,6 +842,12 @@ fn a_root_ending_outside_ready_clears_the_schedule() {
     bc.replenishment_at = T0 + 1_000;
     bc.lifecycle_phase = LifecyclePhase::Collecting;
     let before = bc.begin_call(T0);
-    let _ = bc.settle_call(before, T0, crate::api::creation::Creation::Open, false);
+    let _ = bc.settle_call(
+        before,
+        T0,
+        crate::api::creation::Creation::Open,
+        false,
+        None,
+    );
     assert_eq!(bc.replenishment_at, u64::MAX, "nothing scheduled");
 }

@@ -707,7 +707,7 @@ impl<
         }
         (
             outcome,
-            self.settle_call(before, now, Creation::Open, false),
+            self.settle_call(before, now, Creation::Open, false, None),
         )
     }
 }

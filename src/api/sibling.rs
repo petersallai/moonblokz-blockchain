@@ -49,11 +49,12 @@ impl<
     /// [`Creation::Refused`] (DEC-452).
     pub(super) fn create_sibling(&mut self, now: u64) -> Option<Result<StoredBlock, Creation>> {
         let (d1, anchor, consumed_votes) = self.sibling_due(now)?;
-        Some(self.emit_sibling(d1, anchor, consumed_votes))
+        Some(self.emit_sibling(d1, anchor, consumed_votes, now))
     }
 
     /// Builds the sibling into the one block slot, admits it under `p − 1`
-    /// through the FR22 comparison and opens the accumulator. Its own frame:
+    /// through the FR22 comparison, opens the accumulator and records `now`
+    /// as FR29's emission origin (DEC-459). Its own frame:
     /// the block stays out of the tick's created-block frame (the node's
     /// deepest path, Story 8.6 footprint).
     #[inline(never)]
@@ -62,6 +63,7 @@ impl<
         d1: u32,
         anchor: u32,
         consumed_votes: u32,
+        now: u64,
     ) -> Result<StoredBlock, Creation> {
         let mut block = unbuilt_block();
         self.build_sibling_into(d1, consumed_votes, &mut block)
@@ -79,39 +81,39 @@ impl<
             return Err(Creation::Refused);
         }
         self.open_approval(idx);
+        self.last_emit_ms = now;
         Ok(StoredBlock { idx, hash })
     }
 
-    /// The sibling's preconditions: Ready; a run open at `p` whose opener
-    /// `d1` is the head (the run is `d1` alone, so the head's balances are
-    /// `p − 1`'s after `d1`'s payload — FR36's exact pre-credit state); `d1`
-    /// another proposer's deviation, a twin fact block in deviation form
-    /// included (DEC-501 (b), DEC-505); the local node signs with its
-    /// registered key, holds no own child of `p − 1` (DEC-451) and, by the
-    /// order at `p − 1`, is below the top (DEC-496) within `k(now)`. `(d1,
-    /// p − 1, consumed_votes)`. RAM first, then one header read, then one
-    /// rewind.
+    /// The sibling's preconditions: Ready; the head lies in the run open at
+    /// `p` (DEC-534: its opener `d1 = ancestor_at(head, p)`, the head `d1`
+    /// or one of its creator's replays above it); `d1` another proposer's
+    /// deviation, a twin fact block in deviation form included (DEC-501 (b),
+    /// DEC-505); the local node signs with its registered key, holds no own
+    /// child of `p − 1` (DEC-451) and, by the order at `p − 1`, is below the
+    /// top (DEC-496) within `k(now)`. `(d1, p − 1, consumed_votes)`. RAM
+    /// first, then one header read, then one rewind of `d1 ..= head`.
     fn sibling_due(&mut self, now: u64) -> Option<(u32, u32, u32)> {
         let (p, head) = (self.active_open_run, self.active_chain_head_idx);
         if !self.is_ready() || p == NO_OPEN_RUN {
             return None;
         }
-        let d1 = self.blocks.get(head)?;
-        if d1.sequence() != p {
+        if self.blocks.get(head)?.sequence() < p {
             return None;
         }
-        let anchor = d1.parent_ref();
+        let d1 = self.ancestor_at(head, p).ok()??;
+        let anchor = self.blocks.get(d1)?.parent_ref();
         let k = self.grace_rank(now);
         if k == 0 || !self.signs_with_registered_key() || self.holds_own_child(anchor) {
             return None;
         }
         let local = self.local_node_id;
-        let (creator, top) = self.header_at(head)?;
+        let (creator, top) = self.header_at(d1)?;
         if creator == top || creator == local {
             return None;
         }
         let mut at_parent = None;
-        match self.vote_projection(head, head, creator, true, |bc, at_tip| {
+        match self.vote_projection(d1, head, creator, true, |bc, at_tip| {
             if !at_tip {
                 let engine = &bc.vote_engine;
                 at_parent = Some((
@@ -130,14 +132,19 @@ impl<
             }
         }
         let (rank, consumed_votes) = at_parent?;
-        (rank > 0 && rank <= k).then_some((head, anchor, consumed_votes?))
+        (rank > 0 && rank <= k).then_some((d1, anchor, consumed_votes?))
     }
 
     /// DEC-493 — `d1`'s payload under `d1`'s header with `creator`,
     /// `consumed_votes` and the signature replaced, signed into `out`; `None`
     /// on a failed read, an unsupported payload or FR36's credit overflow
     /// (the local balance after `d1`'s payload plus the block's credit).
-    /// Its own frame: the read buffer and the builder.
+    /// The balance is read at the head, also past the opener (DEC-534): the
+    /// run's blocks above `d1` are its creator's replays, which credit only
+    /// that creator; a balance replay restates `s − 1`'s balances, and a
+    /// carry-forward touches no account — so the local node's balance at the
+    /// head is still the one after `d1`'s payload, FR36's exact pre-credit
+    /// state. Its own frame: the read buffer and the builder.
     #[inline(never)]
     pub(super) fn build_sibling_into(
         &self,
@@ -148,12 +155,12 @@ impl<
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let view = self.view_retained(d1, &mut buf)?;
         let local = self.local_node_id;
-        let credit = u64::from(view.mined_amount())
-            .checked_add(fees_and_utxo_outputs(&view).0)?
-            .checked_add(replay_reward(&self.chain_config, &view))?;
-        if self.node_info.is_seeded(local) {
-            self.node_info.balance_of(local).checked_add(credit)?;
-        }
+        self.own_credit_fits(
+            0,
+            view.mined_amount(),
+            fees_and_utxo_outputs(&view).0,
+            replay_reward(&self.chain_config, &view),
+        )?;
         let mut builder = BlockBuilder::new().header(BlockHeader {
             version: view.version(),
             sequence: view.sequence(),
@@ -197,4 +204,72 @@ impl<
         }
         builder.build_signed_into(&self.crypto, out).ok()
     }
+
+    /// DEC-493 — FR36's pre-sign overflow check of a block the local node
+    /// creates: the local balance at the active head plus `extra` (0 on the
+    /// active head; on an off-chain own run the credits of the own blocks
+    /// between, see [`Self::own_branch_credit`] for when that is exact) plus
+    /// the block's credit ([`fr36_credit`]) stays within `u64`. Unchecked
+    /// for an unseeded local node (the pre-seed zone). The sibling
+    /// ([`Self::build_sibling_into`]) and the FR49 replay
+    /// ([`Self::build_chain_config_replay_into`]) share it; `None` on an
+    /// overflow.
+    pub(super) fn own_credit_fits(
+        &self,
+        extra: u64,
+        mined_amount: u32,
+        fees: u64,
+        replay: u64,
+    ) -> Option<()> {
+        let credit = fr36_credit(mined_amount, fees, replay)?.checked_add(extra)?;
+        let local = self.local_node_id;
+        if self.node_info.is_seeded(local) {
+            self.node_info.balance_of(local).checked_add(credit)?;
+        }
+        Some(())
+    }
+
+    /// The credit the local node's own blocks `p ..= tip` on an off-chain
+    /// run add above the active head's balance. Exact when the run's `d`
+    /// carries the active block at `p`'s payload — DEC-200's sibling, which
+    /// re-proposes `d1` (the head's balances are already after it, DEC-534),
+    /// the run's blocks above `d1` crediting only `d1`'s creator. For the
+    /// local node's own deviation `d` beside another block `y` at `p` the
+    /// head's balance holds `y`'s payload effects on the local node and
+    /// lacks `d`'s, so the check differs from the peers' exact Tier 3 by that
+    /// difference, only within it of `u64::MAX` (code review RD1: the exact
+    /// off-branch state is Story 9.3's differential mechanism, DEC-513). One
+    /// read per block, each in its own frame; `None` on a failed read, a
+    /// broken ancestry or an overflow.
+    pub(super) fn own_branch_credit(&self, tip: u32, p: u32) -> Option<u64> {
+        let tip_seq = self.blocks.get(tip)?.sequence();
+        let mut sum = 0u64;
+        for s in p..=tip_seq {
+            let idx = self.ancestor_at(tip, s).ok()??;
+            sum = sum.checked_add(self.block_credit(idx)?)?;
+        }
+        Some(sum)
+    }
+
+    /// FR36's credit of the block at `idx` to its creator ([`fr36_credit`]).
+    /// One read in its own frame.
+    #[inline(never)]
+    fn block_credit(&self, idx: u32) -> Option<u64> {
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        let view = self.view_retained(idx, &mut buf)?;
+        fr36_credit(
+            view.mined_amount(),
+            fees_and_utxo_outputs(&view).0,
+            replay_reward(&self.chain_config, &view),
+        )
+    }
+}
+
+/// FR36's credit of one block to its creator, `mined_amount + fees +
+/// replay_reward`; `None` on an overflow. The one sum the pre-sign check
+/// ([`Blockchain::own_credit_fits`]) and the own-branch credit share (AC1).
+fn fr36_credit(mined_amount: u32, fees: u64, replay: u64) -> Option<u64> {
+    u64::from(mined_amount)
+        .checked_add(fees)?
+        .checked_add(replay)
 }

@@ -168,7 +168,9 @@ pub(super) fn twin_chain() -> (TestChain, Block, Block, Block) {
 }
 
 /// Room for a chain past `s + W` (32 slots).
-pub(super) type LongStorage = MemoryBackend<{ 32 * MAX_BLOCK_SIZE + 8000 }>;
+/// [`LongStorage`]'s byte size, shared with its fault-injecting twin.
+pub(super) const LONG_STORAGE_BYTES: usize = 32 * MAX_BLOCK_SIZE + 8000;
+pub(super) type LongStorage = MemoryBackend<LONG_STORAGE_BYTES>;
 
 /// [`two_creator_chain`] over [`LongStorage`], extended to `last` with
 /// creators alternating (#0 at even sequences), each block crediting the
