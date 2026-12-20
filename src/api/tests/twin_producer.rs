@@ -437,24 +437,58 @@ fn a_near_miss_proof_is_verified_in_full_and_refused() {
 // --- AC7: a deviation run takes only due replays and its evidence (DEC-484) -------------
 
 /// Story 8.6 AC17 — a deviation run refuses its proposer's padding at a
-/// non-obligated position (6.6's `proposer_chain`: `d`'s run
-/// at 6, the proposer's normal-form block at 7).
+/// non-obligated position. (Story 9.2: re-homed on real chain-config drops
+/// — node 4's `d` at #23 on [`config_run_chain`]: its replays at the
+/// obligated #24..=#26 (the chain-config #8..=#10 dropped) are admitted,
+/// its normal-form padding at #27, which drops the clean slot #11 and owes
+/// nothing, passes rules 1–5 and is refused as run content — the step with
+/// #27 obligated would take it, so the obligation alone decides; the
+/// DEC-484 seam is retired.)
 #[test]
 fn a_deviation_run_refuses_padding_at_a_non_obligated_position() {
-    let (mut g, _, _, d, _) = proposer_chain(4);
+    let (mut g, _, blocks) = config_run_chain(4);
+    let d = deviation_after(&g, &blocks[22], 4, 1);
     assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(g.active_open_run, 6);
-    let padding = normal_after(&g, &d, 4, 2);
+    assert_eq!(g.active_open_run, CONFIG_RUN_P);
+    let replays = run_replays_by(4, &d);
+    for replay in &replays {
+        assert_eq!(
+            receive(&mut g, replay),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "an obligated position: the replay"
+        );
+    }
+    assert_eq!(g.active_open_run, CONFIG_RUN_P, "the run is still open");
+    assert_eq!(
+        g.next_obligation,
+        Some(TailObligation::None),
+        "#27 drops the clean slot #11: nothing owed"
+    );
+    let padding = normal_after(&g, &replays[2], 4, 2);
+    assert_eq!(
+        run_rules(
+            &padding.view(),
+            Some((CONFIG_RUN_P, 4)),
+            g.verification_horizon()
+        ),
+        Ok(()),
+        "rules 1–5 admit it"
+    );
+    assert_eq!(
+        step_reason_obligated(&mut g, &padding, Some(false)),
+        Some(ValidationReason::RunContent),
+        "a non-obligated position"
+    );
+    assert_eq!(
+        step_reason_obligated(&mut g, &padding, Some(true)),
+        None,
+        "the control: the obligation alone decides"
+    );
     assert_eq!(
         receive(&mut g, &padding),
         ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
     );
-    crate::approval::test_seams::set_run_positions_obligated();
-    assert_eq!(
-        receive(&mut g, &padding),
-        ReceiveBlockOutcome::AcceptedSilently,
-        "an obligated position: the replay"
-    );
+    assert_eq!(head_of(&g), (CONFIG_RUN_P + 3, replays[2].view().hash()));
 }
 
 // --- AR16 -------------------------------------------------------------------------------

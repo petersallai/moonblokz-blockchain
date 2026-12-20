@@ -1422,13 +1422,27 @@ pub(super) fn step_reason<S: StorageTrait>(
     bc: &mut Chain16<S>,
     block: &Block,
 ) -> Option<ValidationReason> {
+    step_reason_obligated(bc, block, None)
+}
+
+/// [`step_reason`] with the DEC-484 obligation of the block's position
+/// (`None`: unknown, the run-content rule trusted) as a head extension's
+/// driver hands it to the step (Story 9.2).
+pub(super) fn step_reason_obligated<S: StorageTrait>(
+    bc: &mut Chain16<S>,
+    block: &Block,
+    run_obligated: Option<bool>,
+) -> Option<ValidationReason> {
     let view = block.view();
     let idx = bc.blocks.next_free_index().expect("a free slot");
     let head = bc.active_chain_head_idx;
     let head_hash = *bc.blocks.get(head).expect("head").hash();
     bc.blocks
         .insert_at(idx, BlockEntry::new(view.hash(), head, view.sequence()));
-    let mut projection = Projection::COMPLETE;
+    let mut projection = Projection {
+        run_obligated,
+        ..Projection::COMPLETE
+    };
     let reason = match bc.derive_block(&view, idx, Some(head_hash), &mut projection) {
         Ok(_) => {
             bc.invert_transactions(&view, idx, usize::MAX);
@@ -3076,20 +3090,13 @@ pub(super) fn failing_long_storage(local: u32) -> FailingLongStorage {
 /// chain-config block the position drops (a byte-equal
 /// [`chain_config_anchor_block`], DEC-512).
 pub(super) fn run_replay_by(c: u32, seq: u32, prev: [u8; 32]) -> Block {
-    reheader(&chain_config_anchor_block(seq, prev), c, 0, c, 0, key_of(c))
+    run_replay_on(c, seq, prev, TEST_H)
 }
 
 /// Node `c`'s run replays #24..=#26 above `d` (at [`CONFIG_RUN_P`] on
 /// [`config_run_chain`]), each on the previous.
 pub(super) fn run_replays_by(c: u32, d: &Block) -> std::vec::Vec<Block> {
-    let mut replays: std::vec::Vec<Block> = std::vec::Vec::new();
-    let mut prev = d.view().hash();
-    for seq in CONFIG_RUN_P + 1..=CONFIG_RUN_P + 3 {
-        let replay = run_replay_by(c, seq, prev);
-        prev = replay.view().hash();
-        replays.push(replay);
-    }
-    replays
+    run_replays_on(c, d, TEST_H)
 }
 
 /// Opens `bc`'s accumulator on `d` and feeds every member's support up to
@@ -3151,17 +3158,67 @@ pub(super) fn config_run_chain_crediting<S: StorageTrait>(
     storage: S,
     top: u32,
 ) -> (Chain16<LongStorage>, Chain16<S>, std::vec::Vec<Block>) {
+    config_run_chain_horizon(local, storage, top, TEST_H)
+}
+
+/// The replay position `seq` (on `prev`) owes on a chain grown from
+/// [`config_run_chain`] (`chain` indexed by sequence), as [`top_through`]
+/// issues it: the chain-config block it drops re-issued, #16 → node #0's
+/// balance, #18 → the balances of nodes #1..=#5; `None` when it owes
+/// nothing.
+pub(super) fn owed_replay<S: StorageTrait>(
+    g: &Chain16<S>,
+    chain: &[Block],
+    seq: u32,
+    prev: [u8; 32],
+) -> Option<Block> {
+    let dropped = chain[seq.checked_sub(TEST_W)? as usize].view();
+    match dropped.sequence() {
+        _ if dropped.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG => {
+            Some(chain_config_anchor_block(seq, prev))
+        }
+        16 => Some(balance_snapshot(g, seq, prev, &[0])),
+        18 => Some(balance_snapshot(g, seq, prev, &[1, 2, 3, 4, 5])),
+        _ => None,
+    }
+}
+
+// --- Story 9.2: the run bound on real chain-config drops (`H` = 4) ----------
+
+/// The horizon of [`short_run_chain_on`]: the least legal one on `TEST_W`
+/// below `TEST_H` whose clean-slot spacing is still 4
+/// (`clean_slot_spacing(4)` = `H` below 6, configuration §6 check 21), so
+/// the slots stay `≡ 3 (mod 4)` and the run positions of a deviation at the
+/// slot [`CONFIG_RUN_P`] — #24..=#26 owing the chain-config replays of
+/// #8..=#10 — fill `p + 1 ..= p + H − 1`, and the evidence's position #27
+/// (a slot owing nothing) is `p + H`: the run bound itself.
+pub(super) const SHORT_H: u32 = 4;
+
+/// The chain-config block at `seq` on `prev` of a `TEST_W` chain declaring
+/// the horizon `h` ([`chain_config_anchor_block`]'s content at `TEST_H`).
+pub(super) fn horizon_anchor_block(seq: u32, prev: [u8; 32], h: u32) -> Block {
+    chain_config_block_from(seq, prev, &mut window_horizon_config_builder(TEST_W, h))
+}
+
+/// [`config_run_chain_crediting`] on the horizon `h`: the genesis and the
+/// chain-config blocks #8..=#10 and #17 declare `h` ([`horizon_anchor_block`]).
+pub(super) fn config_run_chain_horizon<S: StorageTrait>(
+    local: u32,
+    storage: S,
+    top: u32,
+    h: u32,
+) -> (Chain16<LongStorage>, Chain16<S>, std::vec::Vec<Block>) {
     let (mut g, mut l, prefix) = support_chain_built(
         long_storage(0),
         local,
         storage,
-        window_config_builder(TEST_W),
+        window_horizon_config_builder(TEST_W, h),
     );
     let mut blocks: std::vec::Vec<Block> = prefix.into_iter().collect();
     for seq in 6..CONFIG_RUN_P {
         let prev = blocks.last().expect("a block").view().hash();
         let template = match seq {
-            8..=10 | 17 => chain_config_anchor_block(seq, prev),
+            8..=10 | 17 => horizon_anchor_block(seq, prev, h),
             16 => balance_snapshot(&g, seq, prev, &[0]),
             18 => balance_snapshot(&g, seq, prev, &[1, 2, 3, 4, 5]),
             _ => {
@@ -3192,27 +3249,33 @@ pub(super) fn config_run_chain_crediting<S: StorageTrait>(
         blocks.push(block);
     }
     assert_eq!(head_of(&l).0, CONFIG_RUN_P - 1);
+    assert_eq!(l.verification_horizon(), Some(h));
     (g, l, blocks)
 }
 
-/// The replay position `seq` (on `prev`) owes on a chain grown from
-/// [`config_run_chain`] (`chain` indexed by sequence), as [`top_through`]
-/// issues it: the chain-config block it drops re-issued, #16 → node #0's
-/// balance, #18 → the balances of nodes #1..=#5; `None` when it owes
-/// nothing.
-pub(super) fn owed_replay<S: StorageTrait>(
-    g: &Chain16<S>,
-    chain: &[Block],
-    seq: u32,
-    prev: [u8; 32],
-) -> Option<Block> {
-    let dropped = chain[seq.checked_sub(TEST_W)? as usize].view();
-    match dropped.sequence() {
-        _ if dropped.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG => {
-            Some(chain_config_anchor_block(seq, prev))
-        }
-        16 => Some(balance_snapshot(g, seq, prev, &[0])),
-        18 => Some(balance_snapshot(g, seq, prev, &[1, 2, 3, 4, 5])),
-        _ => None,
+/// [`config_run_chain_on`] on the horizon [`SHORT_H`]: a deviation at
+/// [`CONFIG_RUN_P`] fills its run `p + 1 ..= p + H − 1` with the replays
+/// ([`run_replays_on`] at [`SHORT_H`]) and puts its evidence at `p + H`.
+pub(super) fn short_run_chain_on<S: StorageTrait>(
+    local: u32,
+    storage: S,
+) -> (Chain16<LongStorage>, Chain16<S>, std::vec::Vec<Block>) {
+    config_run_chain_horizon(local, storage, 1 + (CONFIG_RUN_P - 1) % 4, SHORT_H)
+}
+
+/// [`run_replay_by`] on a chain declaring the horizon `h`.
+pub(super) fn run_replay_on(c: u32, seq: u32, prev: [u8; 32], h: u32) -> Block {
+    reheader(&horizon_anchor_block(seq, prev, h), c, 0, c, 0, key_of(c))
+}
+
+/// [`run_replays_by`] on a chain declaring the horizon `h`.
+pub(super) fn run_replays_on(c: u32, d: &Block, h: u32) -> std::vec::Vec<Block> {
+    let mut replays: std::vec::Vec<Block> = std::vec::Vec::new();
+    let mut prev = d.view().hash();
+    for seq in CONFIG_RUN_P + 1..=CONFIG_RUN_P + 3 {
+        let replay = run_replay_on(c, seq, prev, h);
+        prev = replay.view().hash();
+        replays.push(replay);
     }
+    replays
 }
