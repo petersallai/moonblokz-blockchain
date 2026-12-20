@@ -322,7 +322,8 @@ fn fr22_admissibility_follows_the_w6_window() {
         None,
         "not admissible yet"
     );
-    let n106 = valued(106, n105.view().hash(), 0, 9);
+    // #106 drops the chain-config #100: the branch replays it (DEC-515).
+    let n106 = revalue(&w6_config_anchor_block(106, n105.view().hash()), 9);
     assert_eq!(
         bc.receive_block(n106.view(), 0).0,
         ReceiveBlockOutcome::AcceptedSilently
@@ -1995,9 +1996,11 @@ fn fr23_restore_failure_reenters_collecting() {
 /// AC11.7 / D3 — on W6 (`#0, #1, b2..=b5`, tail not advanced) the new
 /// branch from `b3` crosses `W`: its replay advances a virtual tail past
 /// #0, #1, `b2` and finally `b3`, the common ancestor. The failing case:
-/// `n7` skips the chain-config replay #1 needs (exact evidence) after the
-/// virtual tail passed #0, and the original branch is restored exactly,
-/// #0 still retained. The success case: the commit moves #0, #1, `b2` and
+/// #8's header breaks FR6 at Tier 3 (its snapshot is one above its
+/// creator's vote at #7) after the virtual tail passed #0 and #1, and the
+/// original branch is restored exactly, #0 still retained. (Story 9.2: it
+/// was `n7` skipping #1's chain-config replay, which DEC-515 now refuses at
+/// Tier 2, before any switch.) The success case: the commit moves #0, #1, `b2` and
 /// `b3`, the common ancestor, out of the window, and with it releases the
 /// abandoned branch — the release a failure after it could not have
 /// undone. The branch is `W` blocks long, so it runs on the fourteen-slot
@@ -2064,27 +2067,22 @@ fn fr23_tail_advances_wait_for_the_commit() {
         if last_is_replay {
             return [n4, n5, n6, n7, n8, n9];
         }
-        // The skipped replay, under the same headers above it (the switch
-        // never applies them).
-        let header_of = |template: Block, real: &Block| {
-            let creator = real.view().creator();
-            resign(
-                &template,
-                creator,
-                real.view().consumed_votes(),
-                key_of(creator),
-            )
-        };
-        let skip = tx_block(7, n6.view().hash(), 0, votes_by(7, 1, 0, 3, 52));
-        let s8 = header_of(
-            tx_block(8, skip.view().hash(), 0, votes_by(8, 1, 0, 3, 53)),
+        // `n8` with a forged snapshot (one above its creator's vote at #7),
+        // and `n9`'s header above it (the switch never applies it).
+        let creator = n8.view().creator();
+        let s8 = resign(
             &n8,
+            creator,
+            n8.view().consumed_votes() + 1,
+            key_of(creator),
         );
-        let s9 = header_of(
-            tx_block(9, s8.view().hash(), 0, votes_by(9, 1, 0, 3, 57)),
-            &n9,
+        let s9 = resign(
+            &tx_block(9, s8.view().hash(), 0, votes_by(9, 1, 0, 3, 57)),
+            n9.view().creator(),
+            n9.view().consumed_votes(),
+            key_of(n9.view().creator()),
         );
-        [n4, n5, n6, skip, s8, s9]
+        [n4, n5, n6, n7, s8, s9]
     };
     for last_is_replay in [false, true] {
         let (mut bc, _, b5) = w6_node_one_deviation();
@@ -2111,9 +2109,13 @@ fn fr23_tail_advances_wait_for_the_commit() {
         } else {
             assert_eq!(head_of(&bc), (5, b5.view().hash()), "restored");
             assert_eq!(bc.active_snake_chain_window(), Ok((0, 5)));
-            assert_eq!(status_of(&bc, &blocks[3]), None, "skipped replay: deleted");
-            assert_eq!(status_of(&bc, &blocks[4]), None, "with its descendant");
-            assert_eq!(status_of(&bc, &blocks[5]), None, "and the last one");
+            assert_eq!(
+                status_of(&bc, &blocks[4]),
+                None,
+                "the forged header: deleted"
+            );
+            assert_eq!(status_of(&bc, &blocks[5]), None, "with its descendant");
+            assert_eq!(status_of(&bc, &blocks[3]), Some(BlockStatus::Connected));
             assert_eq!(status_of(&bc, &blocks[2]), Some(BlockStatus::Connected));
             assert_same_projection(&bc, &replica, "restored after the advances");
             // Story 6.4 AC9 3c: the unwound virtual advances.

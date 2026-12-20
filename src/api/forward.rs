@@ -88,6 +88,28 @@ impl<
                 return Err(ProcessingError::StorageRead);
             }
         }
+        // DEC-515: a chain-config drop binds the kind here, RAM only (the
+        // dropped slot's payload flag on the block's own ancestry; the bytes
+        // are the head step's / Tier 3's, DEC-512). Skipped while `s < W` or
+        // `W` is unknown. No ancestor (`Ok(None)`: the walk passes the
+        // retained root) or a failed lookup is no evidence: the block stays
+        // Stored and Tier 3 judges it at the switch. They arise (DEC-511) for
+        // a side head still pending its parent's judgement, a Stored block
+        // left unjudged by a read fault, a re-entry to Collecting that cleared
+        // the tree's marks, and an FR22 pass in the same call that moved the
+        // root. SeedSource and Utxo drops stay Tier 3 (9.3 / 9.5).
+        if let Some(dropped) = self
+            .active_chain_length()
+            .and_then(|w| view.sequence().checked_sub(w))
+            .and_then(|s| self.ancestor_at(parent_idx, s).ok().flatten())
+            && self
+                .blocks
+                .get(dropped)
+                .is_some_and(|entry| entry.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG)
+            && tail_drop_binding(TailObligation::ChainConfig, view) == TailBinding::Invalid
+        {
+            return Err(invalid(ValidationReason::TailDropUnpreserved));
+        }
         let Some(txs) = view.transactions() else {
             return Ok(());
         };

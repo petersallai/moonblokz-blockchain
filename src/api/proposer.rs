@@ -174,7 +174,11 @@ impl<
     /// The ranked subgroup core under a given `seed` over the voting set
     /// `member` (ADR-015), the deviation's ([`Self::rank_subgroup`]). `m =
     /// subgroup_size(required_support, |set|)` and the `m` smallest node
-    /// values in rank order into `out`; `None` for an empty set.
+    /// values in rank order into `out`; `None` for an empty set. The
+    /// watermark where `node_info` stands (the head, or the evidence's tip)
+    /// only bounds the range (DEC-514): `member` is `A'` at `p − 1`, which
+    /// holds no node registered at or above `p` (it created no block below
+    /// `p`, so it is in no active set there).
     fn rank_members(
         &self,
         member: impl Fn(u32) -> bool,
@@ -322,7 +326,10 @@ impl<
         let late_at = fixed;
         let mut late_count = 0usize;
         let local = self.local_node_id;
-        let last_node = self.node_info.max_known_node_id().min(MAX_NODES as u32 - 1);
+        // DEC-514: the range of DEC-216's sum and the late list is `p − 1`'s,
+        // as the validator's; the active chain shares `d`'s ancestry below
+        // `p` in the sibling case too. Outside the projection (DEC-136).
+        let last_node = self.watermark_below(p)?.min(MAX_NODES as u32 - 1);
         let projected = self.vote_projection(d_idx, tip_idx, local, direct, |bc, at_tip| {
             let engine = &bc.vote_engine;
             let slot = |i: usize| late_at + APPROVAL_LATE_ENTRY_SIZE * i;

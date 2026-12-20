@@ -283,7 +283,6 @@ impl<
             u64::from(configuration.vote_scale().get()),
             configuration.block_size_limit(),
         );
-        let last_node = self.node_info.max_known_node_id().min(MAX_NODES as u32 - 1);
         // D5: a window-anchored pass checks only where it can — the window
         // condition first, so a `d` below the anchor is never resolved.
         let in_pass = projection.counter_tail == u32::MAX;
@@ -296,6 +295,17 @@ impl<
         {
             return Ok(());
         }
+        // DEC-514: the registered range at `p − 1`, walked from the
+        // evidence's parent (where `node_info` stands) down to `p`, outside
+        // the projection (DEC-136). The run rules bound the evidence by `p +
+        // H`, so `None` is a failed read: local.
+        let Some(parent) = self.blocks.get(idx).map(|entry| entry.parent_ref()) else {
+            return Err(ProcessingError::StorageRead);
+        };
+        let Some(watermark) = self.watermark_below_from(parent, p) else {
+            return Err(ProcessingError::StorageRead);
+        };
+        let last_node = watermark.min(MAX_NODES as u32 - 1);
         // DEC-396: the vote condition gates step 3 only.
         let votes_known = self.every_vote_known(p, projection);
         let tip = self

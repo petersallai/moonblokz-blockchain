@@ -361,7 +361,9 @@ fn snake_advance_refuses_a_tail_off_the_active_path() {
     let (mut bc, h) = w6_ready_on_segment(105);
     let b106 = w6_extension(&bc, 106, h[5]);
     extend_active_head(&mut bc, &b106, 0);
-    let fork = salted_linked_block(106, h[5], 9);
+    // #106 drops the chain-config #100, so the fork replays it too
+    // (DEC-515), under another header than `b106`'s.
+    let fork = revalue(&w6_config_anchor_block(106, h[5]), 1);
     let fork_idx = admit_fork(&mut bc, &fork);
     let len = bc.block_tree_len();
     let real_tail = bc.snake_chain_tail_idx;

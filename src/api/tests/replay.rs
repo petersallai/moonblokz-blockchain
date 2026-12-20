@@ -786,3 +786,250 @@ fn top_makes_no_sibling() {
     assert_eq!(l.approval.deviation(), None);
     assert_eq!(head_of(&l).0, 25, "with no sibling the run stays frozen");
 }
+
+// --- AC7: the evidence watermark at `p − 1` (DEC-514) -------------------------
+
+/// [`config_run_chain`] carried by the top through #27: #23 and #27 filler
+/// (clean slots), #24..=#26 the owed chain-config replays. #28 drops the
+/// filler #12, a position that owes nothing and is no slot.
+fn watermark_world() -> (
+    Chain16<LongStorage>,
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+) {
+    let (mut g, mut l, mut blocks) = config_run_chain(1);
+    for seq in 23..28u32 {
+        let prev = blocks.last().expect("a block").view().hash();
+        let template = match seq {
+            24..=26 => chain_config_anchor_block(seq, prev),
+            _ => tx_block(seq, prev, 0, votes_to(seq, 4, 1, 1000 + u64::from(seq))),
+        };
+        let block = by_top(&g, &template);
+        for chain in [&mut g, &mut l] {
+            assert_eq!(
+                receive(chain, &block),
+                ReceiveBlockOutcome::AcceptedSilently,
+                "#{seq}"
+            );
+        }
+        blocks.push(block);
+    }
+    l.replenishment_at = PARKED;
+    (g, l, blocks)
+}
+
+/// AC7 (DEC-514) — node #1 (a zero-vote proposer) deviates at #28 with `d`,
+/// which registers node #6; node #3's heavier deviation `y` at #28 registers
+/// nobody, so on the active branch the watermark stays 5 while on `d`'s it
+/// is 6. The builder (at the active head) and the validator (at `d`, the
+/// evidence's parent) both read the range at `p − 1` (5): the evidence on
+/// `d` at #29 is accepted by a peer's switch walk and in a fresh node's FR3
+/// pass over `d`'s branch.
+#[test]
+fn a_registration_inside_the_siblings_d_keeps_the_evidence_valid() {
+    roomy(watermark_evidence);
+}
+
+fn watermark_evidence() {
+    let (mut g, mut l, blocks) = watermark_world();
+    let prev = blocks[27].view().hash();
+    assert_eq!(l.node_info.max_known_node_id(), 5);
+    assert_eq!(
+        l.vote_engine.accumulated_vote_of(1),
+        0,
+        "a zero-vote proposer"
+    );
+    assert!(
+        l.vote_engine.accumulated_vote_of(3) > 0,
+        "y outweighs d by value"
+    );
+    let reg = registration_tx(27, 0, 6, 0x36);
+    let d = deviation_on(
+        &g,
+        &tx_block(28, prev, 0, |b| {
+            b.add_registration(&reg).ok().expect("add registration");
+        }),
+        1,
+    );
+    let y = deviation_on(&g, &tx_block(28, prev, 0, votes_to(28, 2, 1, 2028)), 3);
+    for chain in [&mut g, &mut l] {
+        for block in [&d, &y] {
+            assert!(matches!(
+                receive(chain, block),
+                ReceiveBlockOutcome::AcceptedSilently
+                    | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+            ));
+        }
+    }
+    assert_eq!(head_of(&l), (28, y.view().hash()), "y the heavier");
+    assert_eq!(l.node_info.max_known_node_id(), 5, "the active branch's");
+    let d_idx = slot(&l, &d);
+    accumulate(&mut l, &d, d_idx, 1);
+    let (_, r_eff, _) = l.approval.counts();
+    let members: std::vec::Vec<u32> = l.approval.members().to_vec();
+    for &member in &members[1..usize::from(r_eff)] {
+        assert_eq!(
+            intake(&mut l, &support_by(member, 1, 28, d.view().hash())),
+            ReceiveSupportOutcome::Accepted
+        );
+    }
+    let now = l.t_accept;
+    assert_eq!(l.run_step(now), Some((d_idx, ApprovalStep::Evidence)));
+    let (outcome, _) = l.on_tick(now);
+    let evidence = created(&l, outcome);
+    assert_eq!(evidence.view().sequence(), 29);
+    assert_eq!(head_of(&l), (29, evidence.view().hash()), "switched to d");
+    assert_eq!(l.node_info.max_known_node_id(), 6, "d's registration");
+    assert_eq!(
+        receive(&mut g, &evidence),
+        ReceiveBlockOutcome::AcceptedSilently,
+        "a peer's switch walk accepts the evidence"
+    );
+    assert_eq!(head_of(&g), head_of(&l));
+
+    let mut fresh = local_node(3, long_storage(3));
+    let mut tip = NONE_REF;
+    for block in [&blocks[1], &blocks[0]]
+        .into_iter()
+        .chain(&blocks[2..])
+        .chain([&d, &evidence])
+    {
+        tip = match fresh.tier1_admit(&block.view(), &block.view().hash()) {
+            Ok(idx) => idx,
+            Err(_) => panic!("admitted"),
+        };
+    }
+    assert!(
+        fresh.run_processing_pass(tip).is_ok(),
+        "the FR3 pass accepts the evidence"
+    );
+    assert_eq!(fresh.node_info.max_known_node_id(), 6);
+}
+
+// --- AC8: the Tier 2 ChainConfig kind check (DEC-515) -------------------------
+
+/// The top extends `g` and `l` from their head to `last`: each position's
+/// owed replay (the chain-config blocks re-issued, #16 → node #0's balance,
+/// #18 → the balances of nodes #1..=#5), filler crediting node #4 otherwise.
+fn top_through(
+    g: &mut Chain16<LongStorage>,
+    l: &mut Chain16<LongStorage>,
+    blocks: &mut std::vec::Vec<Block>,
+    last: u32,
+) {
+    for seq in blocks.len() as u32..=last {
+        let prev = blocks.last().expect("a block").view().hash();
+        let dropped = seq.checked_sub(TEST_W).map(|s| blocks[s as usize].view());
+        let template = match dropped {
+            Some(d) if d.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG => {
+                chain_config_anchor_block(seq, prev)
+            }
+            Some(d) if d.sequence() == 16 => balance_snapshot(g, seq, prev, &[0]),
+            Some(d) if d.sequence() == 18 => balance_snapshot(g, seq, prev, &[1, 2, 3, 4, 5]),
+            _ => tx_block(seq, prev, 0, votes_to(seq, 4, 1, 1000 + u64::from(seq))),
+        };
+        let block = by_top(g, &template);
+        for chain in [&mut *g, &mut *l] {
+            assert_eq!(
+                receive(chain, &block),
+                ReceiveBlockOutcome::AcceptedSilently,
+                "#{seq}"
+            );
+        }
+        blocks.push(block);
+    }
+}
+
+/// [`config_run_chain`] (head #22) with node #0's deviation `y` at #23 held
+/// beside the top's #23 (the head): `y` opens node #0's run, whose #24
+/// drops the chain-config #8.
+fn side_run_world() -> (Chain16<LongStorage>, std::vec::Vec<Block>, Block) {
+    let (mut g, mut l, mut blocks) = config_run_chain(2);
+    let prev = blocks[22].view().hash();
+    let y = deviation_on(&g, &tx_block(23, prev, 0, votes_to(23, 1, 1, 3023)), 0);
+    top_through(&mut g, &mut l, &mut blocks, 23);
+    assert_eq!(receive(&mut l, &y), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(
+        head_of(&l),
+        (23, blocks[23].view().hash()),
+        "y is a side block"
+    );
+    (l, blocks, y)
+}
+
+/// Node #0's override-form run block at `seq` on `prev`.
+fn run_block_of_zero(template: &Block) -> Block {
+    reheader(template, 0, 0, 0, 0, key_of(0))
+}
+
+/// AC8 (DEC-515) — at side intake a block of `y`'s run at #24, where the
+/// drop is the chain-config #8, is refused unless it is a chain-config
+/// block: a transaction block is evidence (`TailDropUnpreserved`) and
+/// nothing is stored; the chain-config replay is admitted, Connected.
+#[test]
+fn a_side_block_at_a_config_drop_must_be_a_config_block_at_intake() {
+    roomy(|| {
+        let (mut l, blocks, y) = side_run_world();
+        let prev = y.view().hash();
+        let bad = run_block_of_zero(&tx_block(24, prev, 0, votes_to(24, 2, 1, 4024)));
+        let free = l.blocks.next_free_index().expect("a free slot");
+        assert_eq!(
+            receive(&mut l, &bad),
+            ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
+        );
+        assert_eq!(l.blocks.next_free_index(), Some(free), "nothing stored");
+        let good = run_block_of_zero(&chain_config_anchor_block(24, prev));
+        assert_eq!(
+            receive(&mut l, &good),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        assert_eq!(status_of(&l, &good), Some(BlockStatus::Connected));
+        assert_eq!(
+            head_of(&l).1,
+            blocks[23].view().hash(),
+            "still a side branch"
+        );
+    });
+}
+
+/// AC8 (DEC-515) — the same transaction block arriving before `y` is held,
+/// and the connect walk that `y`'s arrival runs refuses and deletes it.
+#[test]
+fn a_side_block_at_a_config_drop_is_refused_in_the_connect_walk() {
+    roomy(|| {
+        let (mut g, mut l, mut blocks) = config_run_chain(2);
+        let prev = blocks[22].view().hash();
+        let y = deviation_on(&g, &tx_block(23, prev, 0, votes_to(23, 1, 1, 3023)), 0);
+        top_through(&mut g, &mut l, &mut blocks, 23);
+        let bad = run_block_of_zero(&tx_block(24, y.view().hash(), 0, votes_to(24, 2, 1, 4024)));
+        assert_eq!(
+            receive(&mut l, &bad),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "held"
+        );
+        assert!(status_of(&l, &bad).is_some());
+        assert_eq!(receive(&mut l, &y), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(status_of(&l, &bad), None, "refused and deleted in the walk");
+        assert_eq!(status_of(&l, &y), Some(BlockStatus::Connected));
+    });
+}
+
+/// AC8 (DEC-515's scope) — a SeedSource drop is still not judged at Tier 2:
+/// on the chain carried to #30, node #0's deviation `y` at #31 opens a side
+/// run whose #32 drops #16 (node #0's balance, its seed source); a
+/// transaction block there is admitted as a side block, left to Tier 3 (9.3).
+#[test]
+fn a_side_block_at_a_seed_source_drop_is_not_judged_at_tier_2() {
+    roomy(|| {
+        let (mut g, mut l, mut blocks) = config_run_chain(2);
+        top_through(&mut g, &mut l, &mut blocks, 30);
+        let prev = blocks[30].view().hash();
+        let y = deviation_on(&g, &tx_block(31, prev, 0, votes_to(31, 1, 1, 3031)), 0);
+        top_through(&mut g, &mut l, &mut blocks, 31);
+        assert_eq!(receive(&mut l, &y), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(blocks[16].view().payload_type(), PAYLOAD_TYPE_BALANCE);
+        let x = run_block_of_zero(&tx_block(32, y.view().hash(), 0, votes_to(32, 2, 1, 4032)));
+        assert_eq!(receive(&mut l, &x), ReceiveBlockOutcome::AcceptedSilently);
+        assert!(status_of(&l, &x).is_some(), "stored: Tier 3 judges it");
+    });
+}

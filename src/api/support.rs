@@ -494,17 +494,28 @@ impl<
     /// contiguous, one per registration, FR34). A read for each transaction
     /// block among them; `None` beyond the switch bound (`S_head − p ≥ H`,
     /// FR58: no switch reaches such a sibling) or on a failed read.
-    #[inline(never)]
     pub(super) fn watermark_below(&self, p: u32) -> Option<u32> {
-        let head = self.active_chain_head_idx;
-        let s_head = self.blocks.get(head)?.sequence();
-        if s_head.checked_add(1)?.checked_sub(p)? > self.verification_horizon()? {
+        self.watermark_below_from(self.active_chain_head_idx, p)
+    }
+
+    /// DEC-514 — [`Self::watermark_below`] relative to `tip`, the block
+    /// `node_info` stands at (the active head, or a judged block's parent in
+    /// the connect walk and the FR3 pass): `tip`'s watermark less every
+    /// registration in `p ..= S_tip` on `tip`'s chain. Inside a run only the
+    /// opener can carry a registration (replays carry none; DEC-449 keeps
+    /// them out of a carry-forward's complex transaction), so a run's walk
+    /// reads at most `d`. Its own frame (one read buffer): call it outside
+    /// any projection closure (DEC-136).
+    #[inline(never)]
+    pub(super) fn watermark_below_from(&self, tip: u32, p: u32) -> Option<u32> {
+        let s_tip = self.blocks.get(tip)?.sequence();
+        if s_tip.checked_add(1)?.checked_sub(p)? > self.verification_horizon()? {
             return None;
         }
         let mut watermark = self.node_info.max_known_node_id();
-        let mut cur = head;
+        let mut cur = tip;
         let mut buf = [0u8; MAX_BLOCK_SIZE];
-        for _ in p..=s_head {
+        for _ in p..=s_tip {
             let entry = self.blocks.get(cur)?;
             if entry.payload_type() == PAYLOAD_TYPE_TRANSACTION {
                 let view = self.view_retained(cur, &mut buf)?;
@@ -826,7 +837,10 @@ impl<
     /// `A' = A \ {proposer, u}` at `p − 1` and among its `m` smallest node
     /// values. `None` when a read the correction needs fails (local: 6.4 gives
     /// no support, intake defers); `Some(false)` is the only "not a member",
-    /// including a node beyond `max_known_node_id`. `A` at `p − 1` is the
+    /// including a node beyond `max_known_node_id`. The head's watermark,
+    /// not `p − 1`'s, only bounds the range (DEC-514): a node registered in
+    /// `p ..= S_head` created no block below `p`, so it is in no active set
+    /// at `p − 1` and `A'` excludes it. `A` at `p − 1` is the
     /// active set corrected on the fly (D2): the `above` active blocks in `[p,
     /// S_head]`, all by `creator_d`, leave it, and the blocks they dropped
     /// (`[p − W, S_head − W]`, in the horizon, one read each) return. Their

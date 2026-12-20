@@ -971,17 +971,18 @@ fn failing_proposer() -> (Chain16<FailingSupportStorage>, u32, u32) {
 fn the_rewind_restores_or_reenters_collecting() {
     // DEC-484: the run blocks above `d` stand for Epic 9's replays.
     crate::approval::test_seams::set_run_positions_obligated();
-    // `d`'s second read is the rewind's undo of `d` (after the builder's
-    // header read): fails, `d7` is re-applied.
+    // `d`'s third read is the rewind's undo of `d` (after the builder's
+    // header read and the DEC-514 watermark walk's): fails, `d7` is
+    // re-applied.
     let (mut l, d_idx, tip) = failing_proposer();
     let before = engine_votes(&l);
     l.storage.failing_slot = d_idx;
-    l.storage.reads_left.set(1);
+    l.storage.reads_left.set(2);
     assert!(l.build_evidence_block(tip).is_none());
     assert_eq!(engine_votes(&l), before);
     assert_eq!(
         l.storage.attempts.get(),
-        2,
+        3,
         "it failed at the rewind's undo of d"
     );
     assert!(l.is_ready());
@@ -994,10 +995,11 @@ fn the_rewind_restores_or_reenters_collecting() {
     );
     assert_eq!(engine_votes(&l), before);
 
-    // `d7`'s second read is the restore's re-apply: re-entry (DEC-205).
+    // `d7`'s third read is the restore's re-apply (after the DEC-514
+    // watermark walk's and the rewind's): re-entry (DEC-205).
     let (mut l, _, tip) = failing_proposer();
     l.storage.failing_slot = tip;
-    l.storage.reads_left.set(1);
+    l.storage.reads_left.set(2);
     assert!(l.build_evidence_block(tip).is_none());
     assert!(!l.is_ready(), "re-entered collecting");
     assert!(l.approval.deviation().is_none());
