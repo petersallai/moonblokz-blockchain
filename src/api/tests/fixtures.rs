@@ -2841,10 +2841,19 @@ pub(super) fn config_run_chain(
     Chain16<LongStorage>,
     std::vec::Vec<Block>,
 ) {
+    config_run_chain_on(local, long_storage(local))
+}
+
+/// [`config_run_chain`] with the local node over `storage` (a fault-injecting
+/// backend of [`LongStorage`]'s size, [`failing_long_storage`]).
+pub(super) fn config_run_chain_on<S: StorageTrait>(
+    local: u32,
+    storage: S,
+) -> (Chain16<LongStorage>, Chain16<S>, std::vec::Vec<Block>) {
     let (mut g, mut l, prefix) = support_chain_built(
         long_storage(0),
         local,
-        long_storage(local),
+        storage,
         window_config_builder(TEST_W),
     );
     let mut blocks: std::vec::Vec<Block> = prefix.into_iter().collect();
@@ -2862,13 +2871,16 @@ pub(super) fn config_run_chain(
             ),
         };
         let block = by_top(&g, &template);
-        for chain in [&mut g, &mut l] {
-            assert_eq!(
-                receive(chain, &block),
-                ReceiveBlockOutcome::AcceptedSilently,
-                "#{seq}"
-            );
-        }
+        assert_eq!(
+            receive(&mut g, &block),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "#{seq}"
+        );
+        assert_eq!(
+            receive(&mut l, &block),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "#{seq}"
+        );
         blocks.push(block);
     }
     assert_eq!(head_of(&l).0, CONFIG_RUN_P - 1);
@@ -2929,7 +2941,12 @@ pub(super) fn replay_world(
 /// A node `local` that received `blocks` (`#1`, `#0`, then in order), its
 /// replenishment request parked.
 pub(super) fn peer_of(local: u32, blocks: &[Block]) -> Chain16<LongStorage> {
-    let mut peer = local_node(local, long_storage(local));
+    peer_on(local, long_storage(local), blocks)
+}
+
+/// [`peer_of`] over `storage`.
+pub(super) fn peer_on<S: StorageTrait>(local: u32, storage: S, blocks: &[Block]) -> Chain16<S> {
+    let mut peer = local_node(local, storage);
     for block in [&blocks[1], &blocks[0]].into_iter().chain(&blocks[2..]) {
         assert_eq!(
             receive(&mut peer, block),
@@ -3079,4 +3096,89 @@ pub(super) fn side_run_world() -> (Chain16<LongStorage>, std::vec::Vec<Block>, B
 /// Node #0's override-form run block at `seq` on `prev`.
 pub(super) fn run_block_of_zero(template: &Block) -> Block {
     reheader(template, 0, 0, 0, 0, key_of(0))
+}
+
+/// [`failing_storage`] at [`LongStorage`]'s size: room for a chain past `W`
+/// ([`config_run_chain_on`]), unarmed.
+pub(super) type FailingLongStorage = FailingReadStorage<{ 32 * MAX_BLOCK_SIZE + 8000 }>;
+
+pub(super) fn failing_long_storage(local: u32) -> FailingLongStorage {
+    FailingReadStorage {
+        inner: long_storage(local),
+        failing_slot: NONE_REF,
+        reads_left: core::cell::Cell::new(0),
+        failures_left: core::cell::Cell::new(u32::MAX),
+        attempts: core::cell::Cell::new(0),
+        reads: core::cell::Cell::new(0),
+    }
+}
+
+/// Node `c`'s override-form run block at `seq` on `prev` replaying the
+/// chain-config block the position drops (a byte-equal
+/// [`chain_config_anchor_block`], DEC-512).
+pub(super) fn run_replay_by(c: u32, seq: u32, prev: [u8; 32]) -> Block {
+    reheader(&chain_config_anchor_block(seq, prev), c, 0, c, 0, key_of(c))
+}
+
+/// Node `c`'s run replays #24..=#26 above `d` (at [`CONFIG_RUN_P`] on
+/// [`config_run_chain`]), each on the previous.
+pub(super) fn run_replays_by(c: u32, d: &Block) -> std::vec::Vec<Block> {
+    let mut replays: std::vec::Vec<Block> = std::vec::Vec::new();
+    let mut prev = d.view().hash();
+    for seq in CONFIG_RUN_P + 1..=CONFIG_RUN_P + 3 {
+        let replay = run_replay_by(c, seq, prev);
+        prev = replay.view().hash();
+        replays.push(replay);
+    }
+    replays
+}
+
+/// Opens `bc`'s accumulator on `d` and feeds every member's support up to
+/// `r_eff`: the complete package.
+pub(super) fn accumulate_package<S: StorageTrait>(bc: &mut Chain16<S>, d: &Block, d_idx: u32) {
+    accumulate(bc, d, d_idx, 1);
+    let (p, proposer, h) = (d.view().sequence(), d.view().creator(), d.view().hash());
+    let (_, r_eff, _) = bc.approval.counts();
+    let members: std::vec::Vec<u32> = bc.approval.members().to_vec();
+    for &member in &members[1..usize::from(r_eff)] {
+        assert_eq!(
+            intake(bc, &support_by(member, proposer, p, h)),
+            ReceiveSupportOutcome::Accepted
+        );
+    }
+}
+
+/// Node `proposer`'s complete direct run on [`config_run_chain`]: its
+/// deviation `d` at [`CONFIG_RUN_P`] on #22, its replays #24..=#26 of the
+/// chain-config #8..=#10 ([`run_replays_by`]) and its evidence at #27 (a
+/// clean slot that owes nothing), built over them with the whole package.
+/// Returns the builder `g` (still at #22), the blocks #0..=#22, `d`, the
+/// replays and the evidence.
+pub(super) fn config_run_evidence(
+    proposer: u32,
+) -> (
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+    Block,
+    std::vec::Vec<Block>,
+    Block,
+) {
+    let (g, mut l, blocks) = config_run_chain(proposer);
+    let d = deviation_after(&g, &blocks[22], proposer, 1);
+    assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
+    let d_idx = l.active_chain_head_idx;
+    let replays = run_replays_by(proposer, &d);
+    for replay in &replays {
+        assert_eq!(
+            receive(&mut l, replay),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    accumulate_package(&mut l, &d, d_idx);
+    let tip = l.active_chain_head_idx;
+    let e = l
+        .build_evidence_block(tip)
+        .expect("evidence over the replays");
+    assert_eq!(e.view().sequence(), CONFIG_RUN_P + 4);
+    (g, blocks, d, replays, e)
 }
