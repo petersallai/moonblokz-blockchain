@@ -1,5 +1,6 @@
 //! Test fixtures used by more than one test file, in their original order.
 
+use super::creation::PARKED;
 use super::fact::LongStorage;
 use super::*;
 
@@ -2872,4 +2873,210 @@ pub(super) fn config_run_chain(
     }
     assert_eq!(head_of(&l).0, CONFIG_RUN_P - 1);
     (g, l, blocks)
+}
+
+// --- Story 9.2: worlds whose run positions drop chain-config blocks ---------
+
+/// The created block a tick returned, owned.
+pub(super) fn created<S: StorageTrait>(bc: &Chain16<S>, outcome: TickOutcome) -> Block {
+    let TickOutcome::SendCreatedBlock(created) = outcome else {
+        panic!("a created block: {outcome:?}");
+    };
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    let view = bc.stored_block(&created, &mut buf).expect("readable");
+    Block::from_bytes(view.serialized_bytes())
+        .ok()
+        .expect("a block")
+}
+
+/// FR29's insertion delay (ID 27) at `bc`'s head.
+pub(super) fn insertion_delay<S: StorageTrait>(bc: &Chain16<S>) -> u64 {
+    let chain_info = bc.chain_info_at_head();
+    u64::from(
+        bc.chain_config
+            .active_configuration()
+            .expect("configured")
+            .with_chain_info(&chain_info)
+            .deviation_replay_insertion_delay_ms(),
+    )
+}
+
+/// [`config_run_chain`] carried to #23 by the top (node #4 at #24): #24
+/// drops the chain-config #8 and owes its replay. Ranks at #23: node #0 1,
+/// node #1 2, node #2 3. Returns `g`, `l` and the blocks #0..=#23.
+pub(super) fn replay_world(
+    local: u32,
+) -> (
+    Chain16<LongStorage>,
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+) {
+    let (mut g, mut l, mut blocks) = config_run_chain(local);
+    let a23 = by_top(
+        &g,
+        &tx_block(23, blocks[22].view().hash(), 0, votes_to(23, 4, 1, 1023)),
+    );
+    for chain in [&mut g, &mut l] {
+        assert_eq!(receive(chain, &a23), ReceiveBlockOutcome::AcceptedSilently);
+    }
+    blocks.push(a23);
+    l.replenishment_at = PARKED;
+    assert_eq!(l.next_obligation, Some(TailObligation::ChainConfig));
+    assert_eq!(l.vote_engine.top_creator(), Some(4));
+    (g, l, blocks)
+}
+
+/// A node `local` that received `blocks` (`#1`, `#0`, then in order), its
+/// replenishment request parked.
+pub(super) fn peer_of(local: u32, blocks: &[Block]) -> Chain16<LongStorage> {
+    let mut peer = local_node(local, long_storage(local));
+    for block in [&blocks[1], &blocks[0]].into_iter().chain(&blocks[2..]) {
+        assert_eq!(
+            receive(&mut peer, block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    peer.replenishment_at = PARKED;
+    peer
+}
+
+/// Runs `body` on a thread with a roomy stack: two [`LongStorage`] nodes
+/// and a run's blocks outgrow the default test thread's (as
+/// `bench_inputs`).
+pub(super) fn roomy(body: fn()) {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(body)
+        .expect("a test thread")
+        .join()
+        .expect("the test body passes");
+}
+
+pub(super) fn grown_of(bc: &Chain16<LongStorage>, n: u32) -> u32 {
+    bc.vote_engine
+        .grown(bc.vote_engine.accumulated_vote_of(n))
+        .expect("grown")
+}
+
+/// [`replay_world`] with node #0's run at #24 open on the local node `l`:
+/// `d1` is node #0's deviation-form replay of #8, and node #0's override-
+/// form replay of #9 at #25 is the run's head; then node #0 falls silent.
+pub(super) fn quiet_replay_run(
+    local: u32,
+) -> (
+    Chain16<LongStorage>,
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+) {
+    let (mut g, mut l, mut blocks) = replay_world(local);
+    let d1 = deviation_on(
+        &g,
+        &chain_config_anchor_block(24, blocks[23].view().hash()),
+        0,
+    );
+    let r25 = reheader(
+        &chain_config_anchor_block(25, d1.view().hash()),
+        0,
+        0,
+        0,
+        0,
+        key_of(0),
+    );
+    for chain in [&mut g, &mut l] {
+        for block in [&d1, &r25] {
+            assert!(matches!(
+                receive(chain, block),
+                ReceiveBlockOutcome::AcceptedSilently
+                    | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+            ));
+        }
+    }
+    assert_eq!(head_of(&l), (25, r25.view().hash()), "the run's head");
+    assert_eq!(l.active_open_run, 24);
+    blocks.push(d1);
+    blocks.push(r25);
+    (g, l, blocks)
+}
+
+/// [`config_run_chain`] carried by the top through #27: #23 and #27 filler
+/// (clean slots), #24..=#26 the owed chain-config replays. #28 drops the
+/// filler #12, a position that owes nothing and is no slot.
+pub(super) fn watermark_world() -> (
+    Chain16<LongStorage>,
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+) {
+    let (mut g, mut l, mut blocks) = config_run_chain(1);
+    for seq in 23..28u32 {
+        let prev = blocks.last().expect("a block").view().hash();
+        let template = match seq {
+            24..=26 => chain_config_anchor_block(seq, prev),
+            _ => tx_block(seq, prev, 0, votes_to(seq, 4, 1, 1000 + u64::from(seq))),
+        };
+        let block = by_top(&g, &template);
+        for chain in [&mut g, &mut l] {
+            assert_eq!(
+                receive(chain, &block),
+                ReceiveBlockOutcome::AcceptedSilently,
+                "#{seq}"
+            );
+        }
+        blocks.push(block);
+    }
+    l.replenishment_at = PARKED;
+    (g, l, blocks)
+}
+
+/// The top extends `g` and `l` from their head to `last`: each position's
+/// owed replay (the chain-config blocks re-issued, #16 → node #0's balance,
+/// #18 → the balances of nodes #1..=#5), filler crediting node #4 otherwise.
+pub(super) fn top_through(
+    g: &mut Chain16<LongStorage>,
+    l: &mut Chain16<LongStorage>,
+    blocks: &mut std::vec::Vec<Block>,
+    last: u32,
+) {
+    for seq in blocks.len() as u32..=last {
+        let prev = blocks.last().expect("a block").view().hash();
+        let dropped = seq.checked_sub(TEST_W).map(|s| blocks[s as usize].view());
+        let template = match dropped {
+            Some(d) if d.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG => {
+                chain_config_anchor_block(seq, prev)
+            }
+            Some(d) if d.sequence() == 16 => balance_snapshot(g, seq, prev, &[0]),
+            Some(d) if d.sequence() == 18 => balance_snapshot(g, seq, prev, &[1, 2, 3, 4, 5]),
+            _ => tx_block(seq, prev, 0, votes_to(seq, 4, 1, 1000 + u64::from(seq))),
+        };
+        let block = by_top(g, &template);
+        for chain in [&mut *g, &mut *l] {
+            assert_eq!(
+                receive(chain, &block),
+                ReceiveBlockOutcome::AcceptedSilently,
+                "#{seq}"
+            );
+        }
+        blocks.push(block);
+    }
+}
+
+/// [`config_run_chain`] (head #22) with node #0's deviation `y` at #23 held
+/// beside the top's #23 (the head): `y` opens node #0's run, whose #24
+/// drops the chain-config #8.
+pub(super) fn side_run_world() -> (Chain16<LongStorage>, std::vec::Vec<Block>, Block) {
+    let (mut g, mut l, mut blocks) = config_run_chain(2);
+    let prev = blocks[22].view().hash();
+    let y = deviation_on(&g, &tx_block(23, prev, 0, votes_to(23, 1, 1, 3023)), 0);
+    top_through(&mut g, &mut l, &mut blocks, 23);
+    assert_eq!(receive(&mut l, &y), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(
+        head_of(&l),
+        (23, blocks[23].view().hash()),
+        "y is a side block"
+    );
+    (l, blocks, y)
+}
+
+/// Node #0's override-form run block at `seq` on `prev`.
+pub(super) fn run_block_of_zero(template: &Block) -> Block {
+    reheader(template, 0, 0, 0, 0, key_of(0))
 }

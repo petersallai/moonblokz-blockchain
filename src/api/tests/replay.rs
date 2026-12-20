@@ -36,18 +36,6 @@ fn owing<S: StorageTrait>(bc: &mut Chain16<S>, b1: &Block) -> std::vec::Vec<Bloc
     above
 }
 
-/// The created block a tick returned, owned.
-fn created<S: StorageTrait>(bc: &Chain16<S>, outcome: TickOutcome) -> Block {
-    let TickOutcome::SendCreatedBlock(created) = outcome else {
-        panic!("a created block: {outcome:?}");
-    };
-    let mut buf = [0u8; MAX_BLOCK_SIZE];
-    let view = bc.stored_block(&created, &mut buf).expect("readable");
-    Block::from_bytes(view.serialized_bytes())
-        .ok()
-        .expect("a block")
-}
-
 /// AC1, AC2 (FR49, DEC-512, DEC-521) — with an empty mempool the top's
 /// creation term is `At(now)` (no fill), and the tick makes #1's replay at
 /// #7 in the normal form: its payload byte-equal to #1's, no transaction.
@@ -252,18 +240,6 @@ fn the_config_run_chain_owes_chain_config_replays_above_p() {
     }
 }
 
-/// FR29's insertion delay (ID 27) at `bc`'s head.
-fn insertion_delay<S: StorageTrait>(bc: &Chain16<S>) -> u64 {
-    let chain_info = bc.chain_info_at_head();
-    u64::from(
-        bc.chain_config
-            .active_configuration()
-            .expect("configured")
-            .with_chain_info(&chain_info)
-            .deviation_replay_insertion_delay_ms(),
-    )
-}
-
 /// AC1, AC3 (FR27, FR29; DEC-459, M3, M4) — node #2's direct run at #23 on
 /// [`config_run_chain`]: its positions #24..=#26 owe chain-config replays.
 /// From the deviation's emission (`last_emit_ms`) the first replay is due
@@ -338,6 +314,11 @@ fn the_direct_runs_replays_are_paced_by_fr29_and_the_evidence_is_not() {
     let evidence = created(&l, outcome);
     assert_eq!(evidence.view().payload_type(), PAYLOAD_TYPE_APPROVAL);
     assert_eq!(evidence.view().sequence(), CONFIG_RUN_P + 4);
+    // AC11 (deferred-work 675): the run's obligated positions end at the
+    // clean slot, where the evidence lands, within `p + H`.
+    let at = evidence.view().sequence();
+    assert!(crate::api::evidence::is_clean_slot(at, Some(TEST_H)));
+    assert!(at <= CONFIG_RUN_P + TEST_H);
     assert_eq!(
         receive(&mut g, &evidence),
         ReceiveBlockOutcome::AcceptedSilently,
@@ -521,63 +502,6 @@ fn a_sibling_owes_the_chain_config_replay_its_active_twin_carried() {
 
 // --- AC5 / AC6: the sibling past the opener (DEC-534), grace arming (DEC-535)
 
-/// [`config_run_chain`] carried to #23 by the top (node #4 at #24): #24
-/// drops the chain-config #8 and owes its replay. Ranks at #23: node #0 1,
-/// node #1 2, node #2 3. Returns `g`, `l` and the blocks #0..=#23.
-fn replay_world(
-    local: u32,
-) -> (
-    Chain16<LongStorage>,
-    Chain16<LongStorage>,
-    std::vec::Vec<Block>,
-) {
-    let (mut g, mut l, mut blocks) = config_run_chain(local);
-    let a23 = by_top(
-        &g,
-        &tx_block(23, blocks[22].view().hash(), 0, votes_to(23, 4, 1, 1023)),
-    );
-    for chain in [&mut g, &mut l] {
-        assert_eq!(receive(chain, &a23), ReceiveBlockOutcome::AcceptedSilently);
-    }
-    blocks.push(a23);
-    l.replenishment_at = PARKED;
-    assert_eq!(l.next_obligation, Some(TailObligation::ChainConfig));
-    assert_eq!(l.vote_engine.top_creator(), Some(4));
-    (g, l, blocks)
-}
-
-/// A node `local` that received `blocks` (`#1`, `#0`, then in order), its
-/// replenishment request parked.
-fn peer_of(local: u32, blocks: &[Block]) -> Chain16<LongStorage> {
-    let mut peer = local_node(local, long_storage(local));
-    for block in [&blocks[1], &blocks[0]].into_iter().chain(&blocks[2..]) {
-        assert_eq!(
-            receive(&mut peer, block),
-            ReceiveBlockOutcome::AcceptedSilently
-        );
-    }
-    peer.replenishment_at = PARKED;
-    peer
-}
-
-/// Runs `body` on a thread with a roomy stack: two [`LongStorage`] nodes
-/// and a run's blocks outgrow the default test thread's (as
-/// `bench_inputs`).
-fn roomy(body: fn()) {
-    std::thread::Builder::new()
-        .stack_size(64 << 20)
-        .spawn(body)
-        .expect("a test thread")
-        .join()
-        .expect("the test body passes");
-}
-
-fn grown_of(bc: &Chain16<LongStorage>, n: u32) -> u32 {
-    bc.vote_engine
-        .grown(bc.vote_engine.accumulated_vote_of(n))
-        .expect("grown")
-}
-
 /// AC1 (the fallback's form), AC6 (DEC-535, `armedFallbackMakesTheReplayTest`)
 /// — on [`replay_world`] the top (node #4) is silent and every mempool is
 /// empty. The owed replay arms the schedule, so rank 1 (node #0) makes it at
@@ -651,46 +575,6 @@ fn nothing_owed_and_an_empty_mempool_arm_no_fallback() {
         matches!(instant(next), None | Some(PARKED)),
         "no call but the parked request"
     );
-}
-
-/// [`replay_world`] with node #0's run at #24 open on the local node `l`:
-/// `d1` is node #0's deviation-form replay of #8, and node #0's override-
-/// form replay of #9 at #25 is the run's head; then node #0 falls silent.
-fn quiet_replay_run(
-    local: u32,
-) -> (
-    Chain16<LongStorage>,
-    Chain16<LongStorage>,
-    std::vec::Vec<Block>,
-) {
-    let (mut g, mut l, mut blocks) = replay_world(local);
-    let d1 = deviation_on(
-        &g,
-        &chain_config_anchor_block(24, blocks[23].view().hash()),
-        0,
-    );
-    let r25 = reheader(
-        &chain_config_anchor_block(25, d1.view().hash()),
-        0,
-        0,
-        0,
-        0,
-        key_of(0),
-    );
-    for chain in [&mut g, &mut l] {
-        for block in [&d1, &r25] {
-            assert!(matches!(
-                receive(chain, block),
-                ReceiveBlockOutcome::AcceptedSilently
-                    | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
-            ));
-        }
-    }
-    assert_eq!(head_of(&l), (25, r25.view().hash()), "the run's head");
-    assert_eq!(l.active_open_run, 24);
-    blocks.push(d1);
-    blocks.push(r25);
-    (g, l, blocks)
 }
 
 /// AC5 (DEC-534, `siblingPastTheOpenerConvergesTest`), AC6 (DEC-535 run
@@ -789,35 +673,6 @@ fn top_makes_no_sibling() {
 
 // --- AC7: the evidence watermark at `p − 1` (DEC-514) -------------------------
 
-/// [`config_run_chain`] carried by the top through #27: #23 and #27 filler
-/// (clean slots), #24..=#26 the owed chain-config replays. #28 drops the
-/// filler #12, a position that owes nothing and is no slot.
-fn watermark_world() -> (
-    Chain16<LongStorage>,
-    Chain16<LongStorage>,
-    std::vec::Vec<Block>,
-) {
-    let (mut g, mut l, mut blocks) = config_run_chain(1);
-    for seq in 23..28u32 {
-        let prev = blocks.last().expect("a block").view().hash();
-        let template = match seq {
-            24..=26 => chain_config_anchor_block(seq, prev),
-            _ => tx_block(seq, prev, 0, votes_to(seq, 4, 1, 1000 + u64::from(seq))),
-        };
-        let block = by_top(&g, &template);
-        for chain in [&mut g, &mut l] {
-            assert_eq!(
-                receive(chain, &block),
-                ReceiveBlockOutcome::AcceptedSilently,
-                "#{seq}"
-            );
-        }
-        blocks.push(block);
-    }
-    l.replenishment_at = PARKED;
-    (g, l, blocks)
-}
-
 /// AC7 (DEC-514) — node #1 (a zero-vote proposer) deviates at #28 with `d`,
 /// which registers node #6; node #3's heavier deviation `y` at #28 registers
 /// nobody, so on the active branch the watermark stays 5 while on `d`'s it
@@ -907,60 +762,6 @@ fn watermark_evidence() {
 }
 
 // --- AC8: the Tier 2 ChainConfig kind check (DEC-515) -------------------------
-
-/// The top extends `g` and `l` from their head to `last`: each position's
-/// owed replay (the chain-config blocks re-issued, #16 → node #0's balance,
-/// #18 → the balances of nodes #1..=#5), filler crediting node #4 otherwise.
-fn top_through(
-    g: &mut Chain16<LongStorage>,
-    l: &mut Chain16<LongStorage>,
-    blocks: &mut std::vec::Vec<Block>,
-    last: u32,
-) {
-    for seq in blocks.len() as u32..=last {
-        let prev = blocks.last().expect("a block").view().hash();
-        let dropped = seq.checked_sub(TEST_W).map(|s| blocks[s as usize].view());
-        let template = match dropped {
-            Some(d) if d.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG => {
-                chain_config_anchor_block(seq, prev)
-            }
-            Some(d) if d.sequence() == 16 => balance_snapshot(g, seq, prev, &[0]),
-            Some(d) if d.sequence() == 18 => balance_snapshot(g, seq, prev, &[1, 2, 3, 4, 5]),
-            _ => tx_block(seq, prev, 0, votes_to(seq, 4, 1, 1000 + u64::from(seq))),
-        };
-        let block = by_top(g, &template);
-        for chain in [&mut *g, &mut *l] {
-            assert_eq!(
-                receive(chain, &block),
-                ReceiveBlockOutcome::AcceptedSilently,
-                "#{seq}"
-            );
-        }
-        blocks.push(block);
-    }
-}
-
-/// [`config_run_chain`] (head #22) with node #0's deviation `y` at #23 held
-/// beside the top's #23 (the head): `y` opens node #0's run, whose #24
-/// drops the chain-config #8.
-fn side_run_world() -> (Chain16<LongStorage>, std::vec::Vec<Block>, Block) {
-    let (mut g, mut l, mut blocks) = config_run_chain(2);
-    let prev = blocks[22].view().hash();
-    let y = deviation_on(&g, &tx_block(23, prev, 0, votes_to(23, 1, 1, 3023)), 0);
-    top_through(&mut g, &mut l, &mut blocks, 23);
-    assert_eq!(receive(&mut l, &y), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(
-        head_of(&l),
-        (23, blocks[23].view().hash()),
-        "y is a side block"
-    );
-    (l, blocks, y)
-}
-
-/// Node #0's override-form run block at `seq` on `prev`.
-fn run_block_of_zero(template: &Block) -> Block {
-    reheader(template, 0, 0, 0, 0, key_of(0))
-}
 
 /// AC8 (DEC-515) — at side intake a block of `y`'s run at #24, where the
 /// drop is the chain-config #8, is refused unless it is a chain-config
@@ -1077,5 +878,218 @@ fn one_twin_scan_per_root() {
             assert!(!matches!(outcome, ReceiveBlockOutcome::Rejected(_)));
         });
         assert_eq!(scans, 0, "a due replay needs no scan");
+    });
+}
+
+// --- AC11: verification-only items, pinned ------------------------------------
+
+/// AC11 (AC5) — on [`replay_world`] (#24 owes #8's chain-config replay) a
+/// Ready node refuses an inbound extension that is no chain-config block
+/// (the extension gate's `TailDropUnpreserved`, evidence, nothing stored)
+/// and a chain-config block of other content (the step's
+/// `ChainConfigMismatch`); the byte-equal replay is admitted.
+#[test]
+fn a_ready_node_refuses_an_extension_that_does_not_replay_the_config() {
+    roomy(|| {
+        let (g, mut l, blocks) = replay_world(2);
+        let prev = blocks[23].view().hash();
+        let not_config = by_top(&g, &tx_block(24, prev, 0, votes_to(24, 1, 1, 5024)));
+        let free = l.blocks.next_free_index().expect("a free slot");
+        assert_eq!(
+            receive(&mut l, &not_config),
+            ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence),
+            "the extension's FR48 gate: TailDropUnpreserved"
+        );
+        assert_eq!(l.blocks.next_free_index(), Some(free), "nothing stored");
+        let other = by_top(
+            &g,
+            &chain_config_block_from(24, prev, &mut window_config_builder(2 * TEST_W)),
+        );
+        assert_ne!(other.view().payload(), blocks[8].view().payload());
+        assert_eq!(
+            step_reason(&mut l, &other),
+            Some(ValidationReason::ChainConfigMismatch)
+        );
+        let replay = by_top(&g, &chain_config_anchor_block(24, prev));
+        assert_eq!(
+            receive(&mut l, &replay),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    });
+}
+
+/// AC11 (deferred-work 635; FR29's order) — inside the FR3 pass an evidence
+/// at a run position that owes a chain-config replay is refused: node #2's
+/// run at #23 owes #8's replay at #24, and an evidence built straight on
+/// `d` there (bypassing the run step) is condemned by a fresh node's pass.
+#[test]
+fn the_fr3_pass_refuses_an_evidence_over_an_owed_replay() {
+    roomy(|| {
+        let (g, mut l, blocks) = config_run_chain(2);
+        let d = deviation_after(&g, &blocks[22], 2, 1);
+        assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
+        let d_idx = l.active_chain_head_idx;
+        accumulate(&mut l, &d, d_idx, 1);
+        let (_, r_eff, _) = l.approval.counts();
+        let members: std::vec::Vec<u32> = l.approval.members().to_vec();
+        for &member in &members[1..usize::from(r_eff)] {
+            assert_eq!(
+                intake(
+                    &mut l,
+                    &support_by(member, 2, CONFIG_RUN_P, d.view().hash())
+                ),
+                ReceiveSupportOutcome::Accepted
+            );
+        }
+        assert_eq!(l.next_obligation, Some(TailObligation::ChainConfig));
+        let evidence = l.build_evidence_block(d_idx).expect("built on d");
+        assert_eq!(evidence.view().sequence(), CONFIG_RUN_P + 1);
+        let mut fresh = local_node(3, long_storage(3));
+        let mut tip = NONE_REF;
+        for block in [&blocks[1], &blocks[0]]
+            .into_iter()
+            .chain(&blocks[2..])
+            .chain([&d, &evidence])
+        {
+            tip = match fresh.tier1_admit(&block.view(), &block.view().hash()) {
+                Ok(idx) => idx,
+                Err(_) => panic!("admitted at Tier 1"),
+            };
+        }
+        assert!(
+            matches!(
+                fresh.run_processing_pass(tip),
+                Err(ProcessingError::Invalid { .. })
+            ),
+            "the pass condemns it"
+        );
+    });
+}
+
+/// AC11 (deferred-work 666) — a slot block's drop classifies `None` end to
+/// end: carried by the top from #23 to #38 (`W` blocks), every head whose
+/// next position drops a clean slot (`≡ 3 (mod 4)`) owes nothing, and every
+/// head whose next position drops a chain-config block owes its replay.
+#[test]
+fn a_slot_blocks_drop_owes_nothing_over_w_blocks() {
+    roomy(|| {
+        let (mut g, mut l, mut blocks) = config_run_chain(2);
+        for last in 23..23 + TEST_W {
+            top_through(&mut g, &mut l, &mut blocks, last);
+            let dropped = (last + 1 - TEST_W) as usize;
+            let view = blocks[dropped].view();
+            let expected = if crate::api::evidence::is_clean_slot(dropped as u32, Some(TEST_H)) {
+                TailObligation::None
+            } else if view.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG {
+                TailObligation::ChainConfig
+            } else {
+                continue;
+            };
+            assert_eq!(
+                l.next_obligation,
+                Some(expected),
+                "head #{last} drops #{dropped}"
+            );
+        }
+    });
+}
+
+// --- AC13: FR63 determinism ---------------------------------------------------
+
+/// One event of [`direct_run_events`]: the created block's bytes, the
+/// `NextCall` instant, the head and the recorded obligation of its next
+/// position.
+type RunEvent = (
+    Option<std::vec::Vec<u8>>,
+    Option<u64>,
+    (u32, [u8; 32]),
+    Option<TailObligation>,
+);
+
+/// The direct run of `the_direct_runs_replays_are_paced_by_fr29_and_the_
+/// evidence_is_not` as a fixed event sequence: `d` and one support, then
+/// ticks every ID 27 / 2 from `d`'s emission, the remaining supports after
+/// the replays, and the evidence tick.
+fn direct_run_events() -> std::vec::Vec<RunEvent> {
+    let (g, mut l, blocks) = config_run_chain(2);
+    l.replenishment_at = PARKED;
+    let mut events = std::vec::Vec::new();
+    let d = deviation_after(&g, &blocks[22], 2, 1);
+    let at = unpaced_now(&mut l);
+    let (_, next) = l.receive_block(d.view(), at);
+    let record = |l: &Chain16<LongStorage>, block: Option<std::vec::Vec<u8>>, next: NextCall| {
+        (block, instant(next), head_of(l), l.next_obligation)
+    };
+    events.push(record(&l, None, next));
+    let d_idx = l.active_chain_head_idx;
+    accumulate(&mut l, &d, d_idx, 1);
+    let start = l.t_accept;
+    l.last_emit_ms = start;
+    let step = insertion_delay(&l) / 2;
+    for k in 1..=7u64 {
+        let (outcome, next) = l.on_tick(start + k * step);
+        let bytes = match outcome {
+            TickOutcome::SendCreatedBlock(_) => {
+                Some(created(&l, outcome).view().serialized_bytes().to_vec())
+            }
+            _ => None,
+        };
+        events.push(record(&l, bytes, next));
+    }
+    let (_, r_eff, _) = l.approval.counts();
+    let members: std::vec::Vec<u32> = l.approval.members().to_vec();
+    for &member in &members[1..usize::from(r_eff)] {
+        assert_eq!(
+            intake(
+                &mut l,
+                &support_by(member, 2, CONFIG_RUN_P, d.view().hash())
+            ),
+            ReceiveSupportOutcome::Accepted
+        );
+    }
+    let (outcome, next) = l.on_tick(start + 8 * step);
+    let bytes = match outcome {
+        TickOutcome::SendCreatedBlock(_) => {
+            Some(created(&l, outcome).view().serialized_bytes().to_vec())
+        }
+        _ => None,
+    };
+    events.push(record(&l, bytes, next));
+    events
+}
+
+/// AC13 (FR63) — the fixed event sequence of a run whose positions drop
+/// chain-config blocks, run twice from identical construction inputs, gives
+/// the same detection points (the recorded obligations), replay sequence,
+/// payload bytes, `NextCall` sequence and heads. The sequence holds the
+/// three replays and the evidence.
+#[test]
+fn a_replay_run_is_deterministic() {
+    roomy(|| {
+        let first = direct_run_events();
+        let second = direct_run_events();
+        assert!(first == second, "FR63: identical inputs, identical outputs");
+        let created: std::vec::Vec<u32> = first
+            .iter()
+            .filter_map(|(bytes, ..)| bytes.as_ref())
+            .map(|bytes| {
+                Block::from_bytes(bytes)
+                    .ok()
+                    .expect("a block")
+                    .view()
+                    .sequence()
+            })
+            .collect();
+        assert_eq!(
+            created,
+            [24, 25, 26, 27],
+            "three replays, then the evidence"
+        );
+        assert!(
+            first
+                .iter()
+                .any(|(.., obligation)| *obligation == Some(TailObligation::ChainConfig)),
+            "the detection point"
+        );
     });
 }
