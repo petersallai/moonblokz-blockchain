@@ -1857,6 +1857,92 @@ fn a_vote_trusted_evidence_checks_the_late_values_it_knows() {
     );
 }
 
+/// DEC-514 / DEC-536 (Story 9.2 review) — the late-node list names nodes
+/// ranked at `p − 1`, so its id range is the watermark there, not at the
+/// evidence's parent. Node #1's `d` at #28 on [`watermark_world`] registers
+/// node #6, and its evidence at #29 follows. A judge whose head is `d` knows
+/// nodes 0..=6, but only 0..=5 at `p − 1`. In the vote-trusted zone (no vote
+/// known, so no listed value is judged, DEC-397) a forged entry naming node
+/// #6 is refused by the range alone. With the range at the parent it would be
+/// accepted (mutant M7b). A fresh Ready judge refuses it at intake (exactly:
+/// not late) and accepts the real evidence (the control).
+#[test]
+fn a_late_entry_registered_inside_d_names_no_node_at_p_minus_one() {
+    roomy(|| {
+        let (g, mut l, blocks) = watermark_world();
+        let prev = blocks[27].view().hash();
+        let reg = registration_tx(27, 0, 6, 0x36);
+        let d = deviation_on(
+            &g,
+            &tx_block(28, prev, 0, |b| {
+                b.add_registration(&reg).ok().expect("add registration");
+            }),
+            1,
+        );
+        assert!(matches!(
+            receive(&mut l, &d),
+            ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+        ));
+        let d_idx = slot(&l, &d);
+        accumulate(&mut l, &d, d_idx, 1);
+        let (_, r_eff, _) = l.approval.counts();
+        let members: std::vec::Vec<u32> = l.approval.members().to_vec();
+        for &member in &members[1..usize::from(r_eff)] {
+            assert_eq!(
+                intake(&mut l, &support_by(member, 1, 28, d.view().hash())),
+                ReceiveSupportOutcome::Accepted
+            );
+        }
+        let now = l.t_accept;
+        let (outcome, _) = l.on_tick(now);
+        let e = created(&l, outcome);
+        assert_eq!(e.view().sequence(), 29);
+
+        let mut judge = peer_of(3, &blocks);
+        assert!(matches!(
+            receive(&mut judge, &d),
+            ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+        ));
+        assert_eq!(
+            head_of(&judge),
+            (28, d.view().hash()),
+            "the judge stands at d"
+        );
+        assert_eq!(judge.node_info.max_known_node_id(), 6, "d's registration");
+        assert_eq!(judge.watermark_below(28), Some(5), "the range at p − 1");
+
+        let signers = signers_of(&e);
+        let forged = evidence_with(&e, signers, |ev| ev.late.push((6, 0)));
+        let trusted = no_vote_known();
+        assert_eq!(judge_on(&mut judge, &e, &trusted), Ok(()), "the control");
+        assert_eq!(
+            judge_on(&mut judge, &forged, &trusted),
+            Err(Some(ValidationReason::EvidenceLateList)),
+            "node #6 names no node at p − 1"
+        );
+        // Exactly, on a fresh Ready judge at `d` (the scratch judgments above
+        // leave `judge` out of it): the forged list is refused at intake and
+        // not stored, the real evidence is accepted.
+        let mut ready = peer_of(3, &blocks);
+        assert!(matches!(
+            receive(&mut ready, &d),
+            ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+        ));
+        assert!(ready.is_ready());
+        assert_eq!(
+            receive(&mut ready, &forged),
+            ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence),
+            "exactly: node #6 is not late"
+        );
+        assert_eq!(entry_of(&ready, &forged), None, "not stored");
+        assert_eq!(
+            receive(&mut ready, &e),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "the control, exact"
+        );
+    });
+}
+
 /// RD1 (DEC-398) — where a vote is unknown at `p − 1`, the late list's shape
 /// is still judged, with no vote: the proposer is never listed, no id twice,
 /// a deviation run's list opens with `u` and is not empty, and (P8) an id one
