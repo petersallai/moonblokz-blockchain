@@ -156,7 +156,9 @@ impl<
     /// (DEC-478's scan) arms an unarmed schedule as a candidate does (DEC-501
     /// (a): the top has content to make, DEC-477), so a silent top is
     /// replaced with an empty mempool too; the scan runs only when no
-    /// candidate armed it.
+    /// candidate armed it. A chain-config replay due at `P_g` arms it too
+    /// (DEC-535), in the direct and the run case, before the fact scan (RAM
+    /// only).
     pub(super) fn settle_grace(
         &mut self,
         start: &mut CallStart,
@@ -176,7 +178,9 @@ impl<
             return;
         };
         if self.grace_state == GraceState::Unarmed
-            && (count > 0 || self.fact_due_direct(self.active_chain_head_idx))
+            && (count > 0
+                || self.replay_due_at_awaited()
+                || self.fact_due_direct(self.active_chain_head_idx))
         {
             self.grace_base = self.grace_base.max(now);
             self.grace_state = GraceState::Armed;
@@ -184,6 +188,28 @@ impl<
         if self.grace_state == GraceState::Armed && reaches {
             self.grace_base = self.grace_base.min(now);
         }
+    }
+
+    /// DEC-535 — whether `P_g` owes a chain-config replay (FR49): in the
+    /// direct case the recorded obligation of `S_head + 1`; in the run case
+    /// block `p − W` on the anchor's chain is a chain-config block (the
+    /// opener's position owed it, so the run's proposer had content to make).
+    /// RAM only: the slot's payload flag. Each later Epic 9 kind adds its own
+    /// condition here (9.3 / 9.4 / 9.5, DEC-519 / DEC-521). Configuration
+    /// check 21 keeps a chain-config drop off a clean slot, so DEC-492's
+    /// filter needs no case for it.
+    fn replay_due_at_awaited(&self) -> bool {
+        if self.active_open_run == NO_OPEN_RUN {
+            return self.next_obligation == Some(TailObligation::ChainConfig);
+        }
+        let Some((p, anchor)) = self.grace_position() else {
+            return false;
+        };
+        self.active_chain_length()
+            .and_then(|w| p.checked_sub(w))
+            .and_then(|s| self.ancestor_at(anchor, s).ok().flatten())
+            .and_then(|idx| self.blocks.get(idx))
+            .is_some_and(|entry| entry.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG)
     }
 
     /// DEC-501 (a) — whether a fact block is due at `S_head + 1` on the

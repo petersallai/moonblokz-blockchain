@@ -7,6 +7,7 @@
 //! #7 drops the chain-config #1 and owes its replay.
 
 use super::creation::PARKED;
+use super::fact::LongStorage;
 use super::pacing::instant;
 use super::*;
 use crate::api::creation::Creation;
@@ -476,9 +477,15 @@ fn a_sibling_owes_the_chain_config_replay_its_active_twin_carried() {
     let template = chain_config_anchor_block(24, a23.view().hash());
     let d = deviation_on(&g, &template, 2);
     let y = deviation_on(&g, &template, 0);
+    // The owed replay arms the grace schedule (DEC-535), so a peer may
+    // support either deviation.
     for chain in [&mut g, &mut l] {
         for block in [&d, &y] {
-            assert_eq!(receive(chain, block), ReceiveBlockOutcome::AcceptedSilently);
+            assert!(matches!(
+                receive(chain, block),
+                ReceiveBlockOutcome::AcceptedSilently
+                    | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+            ));
         }
     }
     assert_eq!(head_of(&l), (24, y.view().hash()), "y carries the replay");
@@ -510,4 +517,272 @@ fn a_sibling_owes_the_chain_config_replay_its_active_twin_carried() {
         ReceiveBlockOutcome::AcceptedSilently,
         "a peer admits the sibling's replay"
     );
+}
+
+// --- AC5 / AC6: the sibling past the opener (DEC-534), grace arming (DEC-535)
+
+/// [`config_run_chain`] carried to #23 by the top (node #4 at #24): #24
+/// drops the chain-config #8 and owes its replay. Ranks at #23: node #0 1,
+/// node #1 2, node #2 3. Returns `g`, `l` and the blocks #0..=#23.
+fn replay_world(
+    local: u32,
+) -> (
+    Chain16<LongStorage>,
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+) {
+    let (mut g, mut l, mut blocks) = config_run_chain(local);
+    let a23 = by_top(
+        &g,
+        &tx_block(23, blocks[22].view().hash(), 0, votes_to(23, 4, 1, 1023)),
+    );
+    for chain in [&mut g, &mut l] {
+        assert_eq!(receive(chain, &a23), ReceiveBlockOutcome::AcceptedSilently);
+    }
+    blocks.push(a23);
+    l.replenishment_at = PARKED;
+    assert_eq!(l.next_obligation, Some(TailObligation::ChainConfig));
+    assert_eq!(l.vote_engine.top_creator(), Some(4));
+    (g, l, blocks)
+}
+
+/// A node `local` that received `blocks` (`#1`, `#0`, then in order), its
+/// replenishment request parked.
+fn peer_of(local: u32, blocks: &[Block]) -> Chain16<LongStorage> {
+    let mut peer = local_node(local, long_storage(local));
+    for block in [&blocks[1], &blocks[0]].into_iter().chain(&blocks[2..]) {
+        assert_eq!(
+            receive(&mut peer, block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    peer.replenishment_at = PARKED;
+    peer
+}
+
+/// Runs `body` on a thread with a roomy stack: two [`LongStorage`] nodes
+/// and a run's blocks outgrow the default test thread's (as
+/// `bench_inputs`).
+fn roomy(body: fn()) {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(body)
+        .expect("a test thread")
+        .join()
+        .expect("the test body passes");
+}
+
+fn grown_of(bc: &Chain16<LongStorage>, n: u32) -> u32 {
+    bc.vote_engine
+        .grown(bc.vote_engine.accumulated_vote_of(n))
+        .expect("grown")
+}
+
+/// AC1 (the fallback's form), AC6 (DEC-535, `armedFallbackMakesTheReplayTest`)
+/// — on [`replay_world`] the top (node #4) is silent and every mempool is
+/// empty. The owed replay arms the schedule, so rank 1 (node #0) makes it at
+/// its first rank instant in deviation form (`first_voted_node` the top,
+/// both grown snapshots), byte-equal to #8, opens its accumulator and stamps
+/// the emission. A peer with an empty mempool (node #3, no `grace_admits`
+/// override) admits it and sends its support.
+#[test]
+fn a_silent_tops_replay_is_made_by_rank_one_in_deviation_form() {
+    roomy(rank_one_replays);
+}
+
+fn rank_one_replays() {
+    let (_, mut l, blocks) = replay_world(0);
+    assert_eq!(l.grace_state, GraceState::Armed, "armed by the owed replay");
+    assert_eq!(l.mempool.entry_count(), 0);
+    assert_eq!(crate::creator::rank_of(&l.vote_engine, 0), 1);
+    let at = l.rank_instant(1).expect("rank 1's instant");
+    let (top_cv, own_cv) = (grown_of(&l, 4), grown_of(&l, 0));
+    let (outcome, next) = l.on_tick(at - 1);
+    assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
+    assert_eq!(instant(next), Some(at), "the creation term");
+    let (outcome, _) = l.on_tick(at);
+    let replay = created(&l, outcome);
+    let view = replay.view();
+    assert_eq!(view.payload(), blocks[8].view().payload(), "byte-equal");
+    assert_eq!(
+        (
+            view.sequence(),
+            view.creator(),
+            view.first_voted_node(),
+            view.consumed_votes(),
+            view.consumed_votes_from_first_voted_node()
+        ),
+        (24, 0, 4, own_cv, top_cv),
+        "the deviation form"
+    );
+    assert_eq!(l.approval.deviation(), Some((24, &view.hash())));
+    assert_eq!(l.last_emit_ms, at, "the accumulator's emission");
+
+    let mut peer = peer_of(3, &blocks);
+    assert_eq!(peer.mempool.entry_count(), 0);
+    let t = peer
+        .rank_instant(1)
+        .expect("the peer's schedule is armed too");
+    let (outcome, _) = peer.receive_block(replay.view(), t);
+    let ReceiveBlockOutcome::AcceptedAndSendSupport(support) = outcome else {
+        panic!("a support: {outcome:?}");
+    };
+    assert_eq!(
+        (support.supporter_node_id, support.proposer_node_id),
+        (3, 0)
+    );
+    assert_eq!(head_of(&peer), (24, replay.view().hash()));
+}
+
+/// AC6 contrast (`silentTopStallsTest`) — at #22 nothing is owed at #23 and
+/// the mempool is empty: the schedule stays unarmed, rank 1 gets no
+/// instant, and the node has no call to make (its replenishment request is
+/// parked).
+#[test]
+fn nothing_owed_and_an_empty_mempool_arm_no_fallback() {
+    let (_, mut l, _) = config_run_chain(0);
+    l.replenishment_at = PARKED;
+    assert_eq!(l.next_obligation, Some(TailObligation::None));
+    assert_eq!(l.grace_state, GraceState::Unarmed);
+    assert_eq!(l.rank_instant(1), None);
+    let (outcome, next) = l.on_tick(l.t_accept + 1_000_000);
+    assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
+    assert!(
+        matches!(instant(next), None | Some(PARKED)),
+        "no call but the parked request"
+    );
+}
+
+/// [`replay_world`] with node #0's run at #24 open on the local node `l`:
+/// `d1` is node #0's deviation-form replay of #8, and node #0's override-
+/// form replay of #9 at #25 is the run's head; then node #0 falls silent.
+fn quiet_replay_run(
+    local: u32,
+) -> (
+    Chain16<LongStorage>,
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+) {
+    let (mut g, mut l, mut blocks) = replay_world(local);
+    let d1 = deviation_on(
+        &g,
+        &chain_config_anchor_block(24, blocks[23].view().hash()),
+        0,
+    );
+    let r25 = reheader(
+        &chain_config_anchor_block(25, d1.view().hash()),
+        0,
+        0,
+        0,
+        0,
+        key_of(0),
+    );
+    for chain in [&mut g, &mut l] {
+        for block in [&d1, &r25] {
+            assert!(matches!(
+                receive(chain, block),
+                ReceiveBlockOutcome::AcceptedSilently
+                    | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+            ));
+        }
+    }
+    assert_eq!(head_of(&l), (25, r25.view().hash()), "the run's head");
+    assert_eq!(l.active_open_run, 24);
+    blocks.push(d1);
+    blocks.push(r25);
+    (g, l, blocks)
+}
+
+/// AC5 (DEC-534, `siblingPastTheOpenerConvergesTest`), AC6 (DEC-535 run
+/// case, `armedSiblingMakesTheReplayTest`) — node #0's replay run at #24 is
+/// past its opener (its replay of #9 at #25 is the head) and node #0 is
+/// silent. Node #1's schedule, unarmed, is armed by the run case alone
+/// (block `p − W` = #8 is a chain-config block; empty mempool). At its rank
+/// instant node #1 makes the sibling of `d1` (its payload, node #1's
+/// snapshot at #23), opens its own accumulator and carries its run: the
+/// replays of #9 and #10, paced by FR29, then the evidence at #27, which
+/// switches node #1 to its branch. A peer admits every block and follows.
+#[test]
+fn a_silent_proposer_past_its_opener_gets_a_sibling_that_converges() {
+    roomy(sibling_converges);
+}
+
+fn sibling_converges() {
+    let (mut g, mut l, blocks) = quiet_replay_run(1);
+    let d1 = &blocks[24];
+    l.grace_state = GraceState::Unarmed;
+    let (outcome, _) = l.on_tick(l.t_accept);
+    assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
+    assert_eq!(l.grace_state, GraceState::Armed, "the run case arms it");
+    assert_eq!(l.mempool.entry_count(), 0);
+    // Node #1 is rank 2 by the order at `p − 1` (#23, [`replay_world`]).
+    let at = l.rank_instant(2).expect("an instant");
+    let (outcome, _) = l.on_tick(at);
+    let sibling = created(&l, outcome);
+    let view = sibling.view();
+    assert_eq!(
+        (view.sequence(), view.creator(), view.first_voted_node()),
+        (24, 1, d1.view().first_voted_node())
+    );
+    assert_eq!(view.previous_hash(), &blocks[23].view().hash()[..]);
+    assert_eq!(view.payload(), d1.view().payload(), "d1's content");
+    assert_eq!(l.approval.deviation(), Some((24, &view.hash())));
+    assert!(matches!(
+        receive(&mut g, &sibling),
+        ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+    ));
+    let (_, r_eff, _) = l.approval.counts();
+    let members: std::vec::Vec<u32> = l.approval.members().to_vec();
+    for &member in &members[..usize::from(r_eff)] {
+        assert_eq!(
+            intake(&mut l, &support_by(member, 1, 24, view.hash())),
+            ReceiveSupportOutcome::Accepted
+        );
+    }
+    let delay = insertion_delay(&l);
+    let mut emitted = at;
+    let mut own = Block::from_bytes(view.serialized_bytes())
+        .ok()
+        .expect("sibling");
+    for k in 0..2usize {
+        let due = emitted + delay;
+        let (outcome, _) = l.on_tick(due);
+        let replay = created(&l, outcome);
+        assert_eq!(replay.view().sequence(), 25 + k as u32);
+        assert_eq!(replay.view().previous_hash(), &own.view().hash()[..]);
+        assert_eq!(replay.view().payload(), blocks[9 + k].view().payload());
+        assert!(matches!(
+            receive(&mut g, &replay),
+            ReceiveBlockOutcome::AcceptedSilently
+        ));
+        emitted = due;
+        own = replay;
+    }
+    let (outcome, _) = l.on_tick(emitted);
+    let evidence = created(&l, outcome);
+    assert_eq!(evidence.view().payload_type(), PAYLOAD_TYPE_APPROVAL);
+    assert_eq!(head_of(&l), (27, evidence.view().hash()), "switched");
+    assert_eq!(
+        receive(&mut g, &evidence),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    assert_eq!(head_of(&g), head_of(&l), "a peer follows: converged");
+}
+
+/// AC5 (DEC-496; the as-built freeze on a variant with no sibling) — past
+/// the opener the top is still excluded: the top at #23 (node #4) makes no
+/// sibling of node #0's quiet replay run, however late, and the run stays
+/// frozen at its head.
+#[test]
+fn the_top_makes_no_sibling_past_the_opener() {
+    roomy(top_makes_no_sibling);
+}
+
+fn top_makes_no_sibling() {
+    let (_, mut l, _) = quiet_replay_run(4);
+    let late = l.t_accept + 10_000_000;
+    let (outcome, _) = l.on_tick(late);
+    assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
+    assert_eq!(l.approval.deviation(), None);
+    assert_eq!(head_of(&l).0, 25, "with no sibling the run stays frozen");
 }

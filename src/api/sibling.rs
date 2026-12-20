@@ -85,36 +85,35 @@ impl<
         Ok(StoredBlock { idx, hash })
     }
 
-    /// The sibling's preconditions: Ready; a run open at `p` whose opener
-    /// `d1` is the head (the run is `d1` alone, so the head's balances are
-    /// `p − 1`'s after `d1`'s payload — FR36's exact pre-credit state); `d1`
-    /// another proposer's deviation, a twin fact block in deviation form
-    /// included (DEC-501 (b), DEC-505); the local node signs with its
-    /// registered key, holds no own child of `p − 1` (DEC-451) and, by the
-    /// order at `p − 1`, is below the top (DEC-496) within `k(now)`. `(d1,
-    /// p − 1, consumed_votes)`. RAM first, then one header read, then one
-    /// rewind.
+    /// The sibling's preconditions: Ready; the head lies in the run open at
+    /// `p` (DEC-534: its opener `d1 = ancestor_at(head, p)`, the head `d1`
+    /// or one of its creator's replays above it); `d1` another proposer's
+    /// deviation, a twin fact block in deviation form included (DEC-501 (b),
+    /// DEC-505); the local node signs with its registered key, holds no own
+    /// child of `p − 1` (DEC-451) and, by the order at `p − 1`, is below the
+    /// top (DEC-496) within `k(now)`. `(d1, p − 1, consumed_votes)`. RAM
+    /// first, then one header read, then one rewind of `d1 ..= head`.
     fn sibling_due(&mut self, now: u64) -> Option<(u32, u32, u32)> {
         let (p, head) = (self.active_open_run, self.active_chain_head_idx);
         if !self.is_ready() || p == NO_OPEN_RUN {
             return None;
         }
-        let d1 = self.blocks.get(head)?;
-        if d1.sequence() != p {
+        if self.blocks.get(head)?.sequence() < p {
             return None;
         }
-        let anchor = d1.parent_ref();
+        let d1 = self.ancestor_at(head, p).ok()??;
+        let anchor = self.blocks.get(d1)?.parent_ref();
         let k = self.grace_rank(now);
         if k == 0 || !self.signs_with_registered_key() || self.holds_own_child(anchor) {
             return None;
         }
         let local = self.local_node_id;
-        let (creator, top) = self.header_at(head)?;
+        let (creator, top) = self.header_at(d1)?;
         if creator == top || creator == local {
             return None;
         }
         let mut at_parent = None;
-        match self.vote_projection(head, head, creator, true, |bc, at_tip| {
+        match self.vote_projection(d1, head, creator, true, |bc, at_tip| {
             if !at_tip {
                 let engine = &bc.vote_engine;
                 at_parent = Some((
@@ -133,14 +132,19 @@ impl<
             }
         }
         let (rank, consumed_votes) = at_parent?;
-        (rank > 0 && rank <= k).then_some((head, anchor, consumed_votes?))
+        (rank > 0 && rank <= k).then_some((d1, anchor, consumed_votes?))
     }
 
     /// DEC-493 — `d1`'s payload under `d1`'s header with `creator`,
     /// `consumed_votes` and the signature replaced, signed into `out`; `None`
     /// on a failed read, an unsupported payload or FR36's credit overflow
     /// (the local balance after `d1`'s payload plus the block's credit).
-    /// Its own frame: the read buffer and the builder.
+    /// The balance is read at the head, also past the opener (DEC-534): the
+    /// run's blocks above `d1` are its creator's replays, which credit only
+    /// that creator; a balance replay restates `s − 1`'s balances, and a
+    /// carry-forward touches no account — so the local node's balance at the
+    /// head is still the one after `d1`'s payload, FR36's exact pre-credit
+    /// state. Its own frame: the read buffer and the builder.
     #[inline(never)]
     pub(super) fn build_sibling_into(
         &self,
