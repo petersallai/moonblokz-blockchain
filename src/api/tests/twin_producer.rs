@@ -55,7 +55,7 @@ fn a_side_twin_makes_the_fact_block_due_at_once() {
         (due.y, due.x, due.c, due.s),
         (slot(&bc, &y), slot(&bc, &a3), 1, 3)
     );
-    assert_eq!(bc.creation_instant(77, Creation::Open), Some(77));
+    assert_eq!(bc.creation_instant(77, Creation::Open, &mut None), Some(77));
 }
 
 /// AC1 — without a twin nothing is due: the creation term waits for content.
@@ -65,7 +65,7 @@ fn no_twin_no_fact_term() {
     let (head, f, rank) = bc.creation_gate(0).expect("the top at a3");
     assert_eq!(rank, 0, "the top");
     assert!(bc.due_twin_fact(head, f).is_none());
-    assert_eq!(bc.creation_instant(77, Creation::Open), None);
+    assert_eq!(bc.creation_instant(77, Creation::Open, &mut None), None);
 }
 
 /// AC4 (I-43 rule 4b) — a conflict whose fact block is already in the
@@ -194,7 +194,10 @@ fn a_node_that_is_not_the_top_waits_for_its_rank() {
     assert!(rank > 0);
     let expiry = bc.rank_instant(rank).expect("armed by the twin");
     assert!(expiry > now);
-    assert_eq!(bc.creation_instant(now, Creation::Open), Some(expiry));
+    assert_eq!(
+        bc.creation_instant(now, Creation::Open, &mut None),
+        Some(expiry)
+    );
 }
 
 /// AC1 — the intake that stores `y` at the entitled node returns
@@ -205,7 +208,10 @@ fn the_intake_storing_the_twin_returns_at_now() {
     let y = twin_y(&a2);
     let (outcome, now, next) = receive_now(&mut bc, &y);
     assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(bc.creation_instant(now, Creation::Open), Some(now));
+    assert_eq!(
+        bc.creation_instant(now, Creation::Open, &mut None),
+        Some(now)
+    );
     assert!(
         super::creation::at(next).is_some_and(|at| at <= now),
         "the intake's NextCall is due"
@@ -273,7 +279,11 @@ fn a_forged_twin_is_deleted_by_the_tick_and_arms_nothing_again() {
     assert!(block.is_none(), "nothing built");
     assert_eq!(status_of(&bc, &forged), None, "deleted");
     assert!(bc.due_twin_fact(head, f).is_none());
-    assert_eq!(bc.creation_instant(100, Creation::Open), None, "no loop");
+    assert_eq!(
+        bc.creation_instant(100, Creation::Open, &mut None),
+        None,
+        "no loop"
+    );
 }
 
 /// AC1 (715 (2)) — a sibling stored without bit 5 (as while collecting) is
@@ -536,7 +546,11 @@ fn a_twin_pair_stored_before_its_parent_arms_once_connected() {
     for block in [&a3, &y] {
         let (outcome, now, _) = receive_now(&mut bc, block);
         assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
-        assert_eq!(bc.creation_instant(now, Creation::Open), None, "P unknown");
+        assert_eq!(
+            bc.creation_instant(now, Creation::Open, &mut None),
+            None,
+            "P unknown"
+        );
     }
     assert_eq!(receive(&mut bc, &a2), ReceiveBlockOutcome::AcceptedSilently);
     release_held(&mut bc);
@@ -546,7 +560,10 @@ fn a_twin_pair_stored_before_its_parent_arms_once_connected() {
     let due = bc.due_twin_fact(head, f).expect("the connected pair");
     assert_eq!((due.c, due.s), (1, 3));
     let now = unpaced_now(&mut bc);
-    assert_eq!(bc.creation_instant(now, Creation::Open), Some(now));
+    assert_eq!(
+        bc.creation_instant(now, Creation::Open, &mut None),
+        Some(now)
+    );
 }
 
 /// AC4 — a peer holding `y` verified whose read of `y` fails falls back to

@@ -811,6 +811,9 @@ pub(crate) mod test_seams {
         /// Reads of a held child of the proof's parent by DEC-480's match on
         /// this test thread (Story 8.6 AC4).
         pub(crate) static TWIN_MATCH_READS: Cell<u32> = const { Cell::new(0) };
+        /// DEC-478 twin scans (`due_twin_fact`) on this test thread (Story 9.2,
+        /// DEC-532: one per root).
+        pub(crate) static TWIN_SCANS: Cell<u32> = const { Cell::new(0) };
     }
 
     /// Declares, for this test thread, that the fixture's run blocks stand

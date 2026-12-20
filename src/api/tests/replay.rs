@@ -66,7 +66,7 @@ fn the_top_makes_the_replay_at_once_and_a_peer_admits_it() {
     );
     let now = bc.t_accept;
     assert_eq!(
-        bc.creation_instant(now, Creation::Open),
+        bc.creation_instant(now, Creation::Open, &mut None),
         Some(now),
         "At(now)"
     );
@@ -186,7 +186,7 @@ fn no_replay_is_made_before_its_drop() {
     }
     assert_eq!(bc.next_obligation, Some(TailObligation::SeedSource));
     let now = bc.t_accept;
-    assert_eq!(bc.creation_instant(now, Creation::Open), None);
+    assert_eq!(bc.creation_instant(now, Creation::Open, &mut None), None);
     let stored = bc.blocks.len();
     let (outcome, _) = bc.on_tick(now);
     assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
@@ -204,7 +204,7 @@ fn no_replay_is_made_at_the_sequence_ceiling() {
     bc.next_obligation = Some(TailObligation::ChainConfig);
     assert_eq!(bc.creation_gate_open(), None);
     let now = bc.t_accept;
-    assert_eq!(bc.creation_instant(now, Creation::Open), None);
+    assert_eq!(bc.creation_instant(now, Creation::Open, &mut None), None);
     let stored = bc.blocks.len();
     let (outcome, _) = bc.on_tick(now);
     assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
@@ -1031,5 +1031,51 @@ fn a_side_block_at_a_seed_source_drop_is_not_judged_at_tier_2() {
         let x = run_block_of_zero(&tx_block(32, y.view().hash(), 0, votes_to(32, 2, 1, 4032)));
         assert_eq!(receive(&mut l, &x), ReceiveBlockOutcome::AcceptedSilently);
         assert!(status_of(&l, &x).is_some(), "stored: Tier 3 judges it");
+    });
+}
+
+// --- AC10: one twin scan per root (DEC-532) -----------------------------------
+
+/// The twin scans `body` runs on this thread.
+fn twin_scans(body: impl FnOnce()) -> u32 {
+    use crate::approval::test_seams::{TWIN_SCANS, counted};
+    let before = counted(&TWIN_SCANS);
+    body();
+    counted(&TWIN_SCANS) - before
+}
+
+/// AC10 (DEC-532) — the local node is the top (node #3 at #22), so both the
+/// grace origin and the creation term ask whether a fact block is due: a
+/// non-tick root (a duplicate block's intake) with the schedule unarmed and
+/// an empty fill scans once; a tick that created nothing hands its scan to
+/// the settle, once in all; a root with a due chain-config replay scans
+/// nothing (the replay goes first, DEC-535 arms without the scan).
+#[test]
+fn one_twin_scan_per_root() {
+    roomy(|| {
+        let (_, mut l, blocks) = config_run_chain(3);
+        l.replenishment_at = PARKED;
+        assert_eq!(l.vote_engine.top_creator(), Some(3));
+        assert_eq!(l.grace_state, GraceState::Unarmed);
+        assert_eq!(l.mempool.entry_count(), 0);
+        let now = l.t_accept;
+        let scans = twin_scans(|| {
+            let (outcome, _) = l.receive_block(blocks[22].view(), now);
+            assert!(!matches!(outcome, ReceiveBlockOutcome::Rejected(_)));
+        });
+        assert_eq!(scans, 1, "a non-tick root");
+        let scans = twin_scans(|| {
+            let (outcome, _) = l.on_tick(now);
+            assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
+        });
+        assert_eq!(scans, 1, "a tick that created nothing");
+
+        let (_, mut l, blocks) = replay_world(4);
+        let now = l.t_accept;
+        let scans = twin_scans(|| {
+            let (outcome, _) = l.receive_block(blocks[23].view(), now);
+            assert!(!matches!(outcome, ReceiveBlockOutcome::Rejected(_)));
+        });
+        assert_eq!(scans, 0, "a due replay needs no scan");
     });
 }

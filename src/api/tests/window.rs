@@ -2029,7 +2029,7 @@ fn the_release_and_the_replenishment_run_at_the_sequence_ceiling() {
         moonblokz_mempool::AddResult::Admitted
     ));
     assert_eq!(
-        bc.creation_instant(released, crate::api::creation::Creation::Open),
+        bc.creation_instant(released, crate::api::creation::Creation::Open, &mut None),
         None,
         "no creation instant at the ceiling"
     );

@@ -1303,7 +1303,8 @@ fn fill_short(
     assert!(b.node().head_mark() == head, "nothing admitted");
     assert_eq!(b.node().blocks.len(), stored, "nothing stored");
     assert_eq!(
-        b.node().creation_instant(now, Creation::FillShort),
+        b.node()
+            .creation_instant(now, Creation::FillShort, &mut None),
         Some(anchor + I),
         "FillShort: only trigger (b)'s instant"
     );
@@ -1362,7 +1363,7 @@ fn registry_sessions(b: &mut Builder, g: &SupportChain, blocks: &[Block; 6]) {
     b.clock(50);
     let (now, anchor) = (b.now(), b.anchor());
     assert_eq!(
-        b.node().creation_instant(now, Creation::Open),
+        b.node().creation_instant(now, Creation::Open, &mut None),
         Some(anchor + I + W2),
         "trigger (b), not before rank 1's expiry"
     );
@@ -1409,7 +1410,7 @@ fn registry_sessions(b: &mut Builder, g: &SupportChain, blocks: &[Block; 6]) {
         b.clock(75 + 10 * n);
         let (now, anchor) = (b.now(), b.anchor());
         assert_eq!(
-            b.node().creation_instant(now, Creation::Open),
+            b.node().creation_instant(now, Creation::Open, &mut None),
             Some(anchor + I + W2),
             "no fact block due"
         );
@@ -1602,7 +1603,7 @@ fn twin_session(b: &mut Builder) {
         let (now, anchor) = (b.now(), b.anchor());
         let expiry = b.node().rank_instant(rank).expect("grace armed");
         assert_eq!(
-            b.node().creation_instant(now, Creation::Open),
+            b.node().creation_instant(now, Creation::Open, &mut None),
             Some((anchor + I).max(expiry)),
             "trigger (b), not before node 5's rank's expiry; no fact block due"
         );
@@ -1831,7 +1832,9 @@ impl Armed {
     fn of(bc: &BenchChain, now: u64) -> Self {
         Armed {
             recovery: matches!(bc.next_parent_recovery_call(), NextCall::At(_)),
-            creation: bc.creation_instant(now, Creation::Open).is_some(),
+            creation: bc
+                .creation_instant(now, Creation::Open, &mut None)
+                .is_some(),
             release: bc.release_call(now).is_some(),
             evidence: bc.run_step(now).map(|(tip, _)| tip).is_some(),
             grace: bc.grace_term().is_some(),

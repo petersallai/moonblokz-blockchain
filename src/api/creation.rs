@@ -19,6 +19,7 @@ use super::duplicate::inclusion_floor;
 use super::evidence::{is_clean_slot, is_clean_transaction};
 use super::mempool_drive::expired;
 use super::redissemination::utxo_outputs;
+use super::twin::TwinScan;
 use super::*;
 use crate::creator::rank_of;
 
@@ -144,15 +145,21 @@ impl<
     /// (FR47, Story 8.5 AC5), and nothing while the schedule is unarmed; its
     /// due fact block is made in deviation form (DEC-501 (a)). A due FR49
     /// replay goes first (FR45, Story 9.2): `At(now)` with no fill and no
-    /// twin scan, the replay at `s` and a due fact block at `s + 1`.
-    pub(super) fn creation_instant(&self, now: u64, creation: Creation) -> Option<u64> {
-        let (head, s, rank) = self.creation_gate_open()?;
+    /// twin scan, the replay at `s` and a due fact block at `s + 1`. The
+    /// scan is the root's one (`scan`, DEC-532; the gate's head is the
+    /// active head).
+    pub(super) fn creation_instant(
+        &self,
+        now: u64,
+        creation: Creation,
+        scan: &mut Option<TwinScan>,
+    ) -> Option<u64> {
+        let (_, s, rank) = self.creation_gate_open()?;
         let earliest = match rank {
             0 => 0,
             _ => self.rank_instant(rank)?,
         };
-        if self.next_obligation == Some(TailObligation::ChainConfig)
-            || self.due_twin_fact(head, s).is_some()
+        if self.next_obligation == Some(TailObligation::ChainConfig) || self.fact_due_at_head(scan)
         {
             return Some(now.max(earliest));
         }

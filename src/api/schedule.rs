@@ -13,6 +13,7 @@
 
 use super::creation::{Creation, reaches_threshold};
 use super::evidence::is_clean_slot;
+use super::twin::TwinScan;
 use super::*;
 use moonblokz_chain_types::{MAX_PAYLOAD_SIZE, MIN_TRANSACTION_SIZE};
 use rand_xoshiro::rand_core::RngCore;
@@ -124,6 +125,7 @@ impl<
         now: u64,
         creation: Creation,
         release_refused: bool,
+        mut scan: Option<TwinScan>,
     ) -> NextCall {
         let changed = self.head_mark() != before.head;
         if changed || self.t_accept == T_ACCEPT_UNSET {
@@ -133,9 +135,9 @@ impl<
             self.next_obligation = self.obligation_for_next_block();
         }
         let fill = self.settle_replenishment(now);
-        self.settle_grace(&mut before, now, fill);
+        self.settle_grace(&mut before, now, fill, &mut scan);
         let below = fill.is_some_and(|(_, reaches)| !reaches);
-        self.next_call(now, creation, release_refused, below)
+        self.next_call(now, creation, release_refused, below, &mut scan)
     }
 
     /// The one `NextCall` rule (AC1): the earliest of the armed terms; `Idle`
@@ -146,6 +148,7 @@ impl<
         creation: Creation,
         release_refused: bool,
         below: bool,
+        scan: &mut Option<TwinScan>,
     ) -> NextCall {
         let recovery = match self.next_parent_recovery_call() {
             NextCall::At(at) => Some(at),
@@ -154,7 +157,7 @@ impl<
         let (create, run) = match creation {
             Creation::Refused => (None, None),
             Creation::Open | Creation::FillShort => (
-                self.creation_instant(now, creation),
+                self.creation_instant(now, creation, scan),
                 self.run_step(now).map(|(_, step)| match step {
                     ApprovalStep::WaitUntil(at) => at,
                     _ => now,

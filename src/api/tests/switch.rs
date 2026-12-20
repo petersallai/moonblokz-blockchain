@@ -364,10 +364,11 @@ fn fr22_non_triggers_compare_nothing() {
     bc.storage.failing_slot = NONE_REF;
     assert_eq!(
         bc.storage.attempts.get(),
-        4,
+        3,
         "the pre-pass, then the replay failed, then the end-of-root twin \
-         scans' creator reads: the origin's arming (DEC-501 (a)) and the creation \
-         term (Story 8.6, DEC-478: the local node is the top)"
+         scan's creator read, shared by the origin's arming (DEC-501 (a)) and \
+         the creation term (Story 8.6, DEC-478: the local node is the top; \
+         DEC-532: one scan per root)"
     );
     assert_eq!(status_of(&bc, &f3), Some(BlockStatus::Connected), "kept");
     assert_eq!(head_of(&bc), (3, a3.view().hash()));

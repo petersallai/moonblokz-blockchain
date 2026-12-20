@@ -19,6 +19,7 @@
 //! the ring keeps one support per block.
 
 use super::schedule::{CallStart, HeadMark};
+use super::twin::TwinScan;
 use super::*;
 use crate::creator::{admitted, rank_of};
 
@@ -164,6 +165,7 @@ impl<
         start: &mut CallStart,
         now: u64,
         direct_fill: Option<(usize, bool)>,
+        scan: &mut Option<TwinScan>,
     ) {
         self.restart_grace_if_moved(start, now);
         if self.grace_position().is_none() {
@@ -178,9 +180,7 @@ impl<
             return;
         };
         if self.grace_state == GraceState::Unarmed
-            && (count > 0
-                || self.replay_due_at_awaited()
-                || self.fact_due_direct(self.active_chain_head_idx))
+            && (count > 0 || self.replay_due_at_awaited() || self.fact_due_direct(scan))
         {
             self.grace_base = self.grace_base.max(now);
             self.grace_state = GraceState::Armed;
@@ -213,15 +213,10 @@ impl<
     }
 
     /// DEC-501 (a) — whether a fact block is due at `S_head + 1` on the
-    /// head `head` (the direct case only: a run's position belongs to its
-    /// creator).
-    fn fact_due_direct(&self, head: u32) -> bool {
-        self.active_open_run == NO_OPEN_RUN
-            && self
-                .blocks
-                .get(head)
-                .and_then(|entry| crate::snake_chain::next_sequence(entry.sequence()))
-                .is_some_and(|f| self.due_twin_fact(head, f).is_some())
+    /// head (the direct case only: a run's position belongs to its creator),
+    /// on the root's one scan (DEC-532).
+    fn fact_due_direct(&self, scan: &mut Option<TwinScan>) -> bool {
+        self.active_open_run == NO_OPEN_RUN && self.fact_due_at_head(scan)
     }
 
     /// The instant rank `rank ≥ 1` is admitted, saturating; `None` while

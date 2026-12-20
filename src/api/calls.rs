@@ -62,11 +62,13 @@ impl<
         debug_assert!(!self.reevaluation_due, "consumed at every root");
         let mut before = self.begin_call(now);
         let release = self.release_tick(now);
+        // DEC-532: the creation arm's twin scan, handed to the settle.
+        let mut scan = None;
         let created = match release {
             Release::None | Release::Refused
                 if !self.reentry_due && self.head_mark() == before.head =>
             {
-                self.create_own_block(now)
+                self.create_own_block(now, &mut scan)
             }
             _ => Err(Creation::Open),
         };
@@ -100,7 +102,7 @@ impl<
         };
         (
             outcome,
-            self.settle_call(before, now, creation, release_refused),
+            self.settle_call(before, now, creation, release_refused, scan),
         )
     }
 
@@ -167,7 +169,7 @@ impl<
         };
         (
             outcome,
-            self.settle_call(before, now, Creation::Open, false),
+            self.settle_call(before, now, Creation::Open, false, None),
         )
     }
 
@@ -185,7 +187,7 @@ impl<
             let before = self.begin_call(now);
             return (
                 LocalTransactionOutcome::NotReady,
-                self.settle_call(before, now, Creation::Open, false),
+                self.settle_call(before, now, Creation::Open, false, None),
             );
         }
         todo!("FR55 ready-state local transaction creation — Epic 10")

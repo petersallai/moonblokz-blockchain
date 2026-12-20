@@ -3,6 +3,7 @@
 //! currency below the live position (Story 7.6) and the re-entry after a
 //! failed restore (Story 6.6).
 
+use super::twin::TwinScan;
 use super::*;
 
 impl<
@@ -503,7 +504,11 @@ impl<
     /// peer's evidence or a `u` block at `p` killed arms no evidence call and
     /// never starves the ordinary block. `Ok` only for a block that became
     /// the active head.
-    pub(super) fn create_own_block(&mut self, now: u64) -> Result<StoredBlock, Creation> {
+    pub(super) fn create_own_block(
+        &mut self,
+        now: u64,
+        scan: &mut Option<TwinScan>,
+    ) -> Result<StoredBlock, Creation> {
         match self.run_step(now) {
             Some((tip, ApprovalStep::Evidence)) => return self.emit_evidence(tip),
             Some((tip, ApprovalStep::Replay)) => return self.emit_run_replay(tip, now),
@@ -526,6 +531,8 @@ impl<
             if let Some(due) = self.due_twin_fact(head, s) {
                 return self.emit_twin_fact(head, s, due, rank, now);
             }
+            // DEC-532: no fact due on this head; the root's settle reuses it.
+            *scan = Some(TwinScan::none_due(self.head_mark()));
         }
         self.create_block(now)
     }

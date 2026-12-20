@@ -98,7 +98,10 @@ fn rank_two_creates_one_step_later() {
         Some(I + W2),
         "the first expiry's grace term"
     );
-    assert_eq!(l.creation_instant(10, Creation::Open), Some(I + W2 + S31));
+    assert_eq!(
+        l.creation_instant(10, Creation::Open, &mut None),
+        Some(I + W2 + S31)
+    );
     let (outcome, _) = l.on_tick(I + W2 + S31 - 1);
     assert!(created(&l, &outcome).is_none());
     let (outcome, _) = l.on_tick(I + W2 + S31);
