@@ -624,6 +624,11 @@ fn sibling_converges() {
         );
     }
     let delay = insertion_delay(&l);
+    assert_eq!(
+        l.run_step(at + delay - 1),
+        Some((slot(&l, &sibling), ApprovalStep::WaitUntil(at + delay))),
+        "FR29: the sibling's emission is the replay term's origin"
+    );
     let mut emitted = at;
     let mut own = Block::from_bytes(view.serialized_bytes())
         .ok()
@@ -962,6 +967,97 @@ fn the_fr3_pass_refuses_an_evidence_over_an_owed_replay() {
                 Err(ProcessingError::Invalid { .. })
             ),
             "the pass condemns it"
+        );
+    });
+}
+
+/// AC1 (FR36, DEC-493) — an off-chain run's replay checks the credit
+/// against the active head's balance plus the own branch's credit: node #2's
+/// run on its deviation `d` at #23 is held beside the heavier `y`, so `d`'s
+/// own credit is not in the head's balances. With the head balance plus the
+/// replay's credit fitting but `d`'s credit on top overflowing, the replay at
+/// #24 is refused (nothing stored); one unit less, it is made.
+#[test]
+fn an_off_chain_runs_replay_counts_its_own_branch_credit() {
+    roomy(|| {
+        let (g, mut l, blocks) = config_run_chain(2);
+        l.replenishment_at = PARKED;
+        let d = deviation_after(&g, &blocks[22], 2, 1);
+        let y = deviation_after(&g, &blocks[22], 0, 4);
+        for block in [&d, &y] {
+            assert_eq!(
+                receive(&mut l, block),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+        }
+        assert_eq!(
+            head_of(&l),
+            (CONFIG_RUN_P, y.view().hash()),
+            "y the heavier"
+        );
+        let d_idx = slot(&l, &d);
+        accumulate(&mut l, &d, d_idx, 1);
+        let extra = l.own_branch_credit(d_idx, CONFIG_RUN_P).expect("readable");
+        assert!(extra > 0, "d credits its creator");
+        let (_, _, mined) = l.creation_parameters().expect("parameters");
+        let reward = l
+            .chain_config
+            .active_configuration()
+            .expect("configured")
+            .replay_block_reward();
+        let credit = u64::from(mined) + reward;
+        let balance = l.node_info.balance_of(2);
+        l.node_info
+            .credit(2, u64::MAX - balance - credit - extra + 1);
+        let due = l.t_accept + insertion_delay(&l);
+        l.last_emit_ms = l.t_accept;
+        let stored = l.blocks.len();
+        let (outcome, _) = l.on_tick(due);
+        assert!(
+            !matches!(outcome, TickOutcome::SendCreatedBlock(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(l.blocks.len(), stored, "nothing signed or stored");
+        l.node_info.debit(2, 1);
+        let (outcome, _) = l.on_tick(due);
+        let replay = created(&l, outcome);
+        assert_eq!(replay.view().payload(), blocks[8].view().payload(), "fits");
+    });
+}
+
+/// AC11 (DEC-484, FR27) — inside the FR3 pass a non-evidence block at a run
+/// position that owes nothing is refused: node #4's run at #23 carries its
+/// replays of #8..=#10 at #24..=#26, and #27 drops the clean slot #11. A
+/// fresh node's pass over the run accepts it (the control) and condemns it
+/// with a transfer block of `d`'s creator at #27.
+#[test]
+fn the_fr3_pass_refuses_padding_at_a_non_obligated_run_position() {
+    roomy(|| {
+        let (g, _, blocks) = config_run_chain(4);
+        let d = deviation_after(&g, &blocks[22], 4, 1);
+        let replays = run_replays_by(4, &d);
+        let padding = normal_after(&g, &replays[2], 4, 2);
+        let pass = |extra: &[&Block]| {
+            let mut fresh = local_node(3, long_storage(3));
+            let mut tip = NONE_REF;
+            for block in [&blocks[1], &blocks[0]]
+                .into_iter()
+                .chain(&blocks[2..])
+                .chain([&d])
+                .chain(&replays)
+                .chain(extra.iter().copied())
+            {
+                tip = match fresh.tier1_admit(&block.view(), &block.view().hash()) {
+                    Ok(idx) => idx,
+                    Err(_) => panic!("admitted at Tier 1"),
+                };
+            }
+            fresh.run_processing_pass(tip)
+        };
+        assert!(pass(&[]).is_ok(), "the control: the run's replays pass");
+        assert!(
+            matches!(pass(&[&padding]), Err(ProcessingError::Invalid { .. })),
+            "the pass condemns the padding"
         );
     });
 }
