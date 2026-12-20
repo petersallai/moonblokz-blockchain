@@ -43,7 +43,8 @@ impl<
     /// `out`. Reads `dropped` into its own buffer, checks that it is a
     /// chain-config block, checks FR36's credit before signing (DEC-493,
     /// [`Self::own_credit_fits`]: `mined_amount` plus `replay_block_reward`,
-    /// a chain-config block carries no fee) and copies the whole payload.
+    /// a chain-config block carries no fee; `extra` the own branch's credit
+    /// on an off-chain run) and copies the whole payload.
     /// `None` on a failed read (DEC-320's release and re-fetch is Story
     /// 9.9's, DEC-525), another payload type, an overflow or a failed build:
     /// the caller's [`Creation::Refused`]. Its own frame: the read buffer
@@ -53,6 +54,7 @@ impl<
         &self,
         dropped: u32,
         header: BlockHeader,
+        extra: u64,
         out: &mut Block,
     ) -> Option<()> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
@@ -64,7 +66,7 @@ impl<
             .chain_config
             .active_configuration()?
             .replay_block_reward();
-        self.own_credit_fits(header.mined_amount, 0, reward)?;
+        self.own_credit_fits(extra, header.mined_amount, 0, reward)?;
         let mut builder = BlockBuilder::new().header(header);
         builder.set_chain_config_payload(view.payload()).ok()?;
         builder.build_signed_into(&self.crypto, out).ok()
@@ -82,6 +84,7 @@ impl<
         head: u32,
         s: u32,
         rank: u32,
+        now: u64,
     ) -> Result<StoredBlock, Creation> {
         let w = self.active_chain_length().ok_or(Creation::Refused)?;
         let Ok(Some(dropped)) = self.dropped_by_extension(head, self.snake_chain_tail_idx, w)
@@ -90,8 +93,64 @@ impl<
         };
         let header = self.creation_header(head, s, rank > 0)?;
         let mut block = unbuilt_block();
-        self.build_chain_config_replay_into(dropped, header, &mut block)
+        self.build_chain_config_replay_into(dropped, header, 0, &mut block)
             .ok_or(Creation::Refused)?;
-        self.admit_own_head(&block, head, rank)
+        self.admit_own_head(&block, head, rank, now)
+    }
+
+    /// FR27 / FR29 (DEC-459) — the replay on the local node's own run, at
+    /// its tip `tip` (the run step's `Replay`): the override form
+    /// ([`Self::post_deviation_header`]), `now` recorded as the emission
+    /// origin. On the active chain (the tip is the head) it must become the
+    /// head; on DEC-200's off-chain sibling run it is a side block, run
+    /// through the FR22 comparison and handed out as the sibling is
+    /// (DEC-494), its credit checked over the own branch
+    /// ([`Self::own_branch_credit`]). A failure is [`Creation::Refused`]
+    /// (DEC-452).
+    #[inline(never)]
+    pub(super) fn emit_run_replay(&mut self, tip: u32, now: u64) -> Result<StoredBlock, Creation> {
+        let refused = Creation::Refused;
+        let (Some(w), Some(entry), Some(d_idx)) = (
+            self.active_chain_length(),
+            self.blocks.get(tip),
+            self.approval_live_ram(),
+        ) else {
+            return Err(refused);
+        };
+        let (tip_seq, tip_hash) = (entry.sequence(), *entry.hash());
+        let direct = tip == self.active_chain_head_idx;
+        let Ok(Some(dropped)) = self.dropped_by_extension(tip, self.snake_chain_tail_idx, w) else {
+            return Err(refused);
+        };
+        let extra = if direct {
+            0
+        } else {
+            let p = self.blocks.get(d_idx).ok_or(refused)?.sequence();
+            self.own_branch_credit(tip, p).ok_or(refused)?
+        };
+        let header = self
+            .post_deviation_header(tip_seq, tip_hash)
+            .ok_or(refused)?;
+        let mut block = unbuilt_block();
+        self.build_chain_config_replay_into(dropped, header, extra, &mut block)
+            .ok_or(refused)?;
+        let view = block.view();
+        let hash = view.hash();
+        let idx = self.admit_created(&view, &hash, tip).map_err(|_| refused)?;
+        self.last_emit_ms = now;
+        if direct {
+            return if idx == self.active_chain_head_idx {
+                Ok(StoredBlock { idx, hash })
+            } else {
+                Err(refused)
+            };
+        }
+        if !self.reentry_due && idx != self.active_chain_head_idx {
+            self.compare_and_switch([Some(idx), None]);
+        }
+        if self.reentry_due {
+            return Err(refused);
+        }
+        Ok(StoredBlock { idx, hash })
     }
 }

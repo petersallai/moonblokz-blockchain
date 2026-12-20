@@ -237,6 +237,7 @@ impl<
             (&raw mut (*p).grace_base).write(0);
             (&raw mut (*p).grace_state).write(super::grace::GraceState::Unarmed);
             (&raw mut (*p).grace_marker).write(0);
+            (&raw mut (*p).last_emit_ms).write(0);
             (&raw mut (*p).next_obligation).write(None);
             (&raw mut (*p).active_chain_head_idx).write(NONE_REF);
             (&raw mut (*p).tentative_config_block_idx).write(NONE_REF);
@@ -301,6 +302,7 @@ impl<
             grace_base: 0,
             grace_state: super::grace::GraceState::Unarmed,
             grace_marker: 0,
+            last_emit_ms: 0,
             next_obligation: None,
             active_chain_head_idx: NONE_REF,
             tentative_config_block_idx: NONE_REF,

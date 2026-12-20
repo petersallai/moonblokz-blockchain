@@ -1815,7 +1815,7 @@ fn verification_counts() -> [u32; 4] {
 /// armed after a root that passes `Creation::Open` (every root but a tick),
 /// each read through the function the registry calls: parent recovery
 /// (`next_parent_recovery_call`), creation (`creation_instant`), the FR9
-/// release (`release_call`), the approval evidence (`evidence_tip`), grace
+/// release (`release_call`), the approval evidence (`run_step`), grace
 /// (`grace_term`) and replenishment (`replenishment_at` while below).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Armed {
@@ -1833,7 +1833,7 @@ impl Armed {
             recovery: matches!(bc.next_parent_recovery_call(), NextCall::At(_)),
             creation: bc.creation_instant(now, Creation::Open).is_some(),
             release: bc.release_call(now).is_some(),
-            evidence: bc.evidence_tip(now).is_some(),
+            evidence: bc.run_step(now).map(|(tip, _)| tip).is_some(),
             grace: bc.grace_term().is_some(),
             replenishment: bc.replenishment_at != u64::MAX && bc.replenishment_below(),
         }

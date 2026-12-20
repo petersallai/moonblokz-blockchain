@@ -198,7 +198,7 @@ impl<
     /// stored child the local node created (DEC-451); and no run is open at
     /// the head (FR27, DEC-281, DEC-484): a run's positions are
     /// its proposer's replays and its evidence, which the evidence path
-    /// builds ([`Self::evidence_tip`]), never an ordinary or a fact block —
+    /// builds ([`Self::run_step`]), never an ordinary or a fact block —
     /// inside another proposer's run the block would be refused, inside the
     /// node's own it would break the frozen run (another proposer's run gets
     /// DEC-200's sibling instead, [`Self::create_sibling`]). `(head, s,
@@ -299,12 +299,13 @@ impl<
         let (head, s, rank) = self.creation_gate(now).ok_or(Creation::Open)?;
         let mut block = unbuilt_block();
         self.assemble(head, s, now, rank > 0, &mut block)?;
-        self.admit_own_head(&block, head, rank)
+        self.admit_own_head(&block, head, rank, now)
     }
 
     /// Admits the block the local node built on the active head `head`
     /// through the shared core (DEC-446) and, from a rank below the top,
-    /// opens its accumulator (FR27; Story 8.5 AC5, DEC-501 (a)). `Ok` only
+    /// opens its accumulator (FR27; Story 8.5 AC5, DEC-501 (a)) and records
+    /// `now` as FR29's emission origin (DEC-459). `Ok` only
     /// when it became the active head; an `Extension::Local` step stores it
     /// under the head unemitted (DEC-451 then refuses a second child). Its
     /// builder guarantees validity (the fill, I-43, FR49's byte-equal copy),
@@ -315,6 +316,7 @@ impl<
         block: &Block,
         head: u32,
         rank: u32,
+        now: u64,
     ) -> Result<StoredBlock, Creation> {
         let view = block.view();
         let hash = view.hash();
@@ -322,6 +324,7 @@ impl<
             Ok(idx) if idx == self.active_chain_head_idx => {
                 if rank > 0 {
                     self.open_approval(idx);
+                    self.last_emit_ms = now;
                 }
                 Ok(StoredBlock { idx, hash })
             }

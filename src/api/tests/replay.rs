@@ -6,6 +6,8 @@
 //! its transfers and #6 a snapshot replaying #0 (FR50), so the next block
 //! #7 drops the chain-config #1 and owes its replay.
 
+use super::creation::PARKED;
+use super::pacing::instant;
 use super::*;
 use crate::api::creation::Creation;
 
@@ -233,4 +235,279 @@ fn a_due_replay_goes_before_a_due_fact_block() {
     let fact = created(&bc, outcome);
     assert_eq!(fact.view().sequence(), 8);
     assert_eq!(fact.view().payload_type(), PAYLOAD_TYPE_TWIN_FACT);
+}
+
+/// The [`config_run_chain`] world's geometry: the head #22 owes nothing at
+/// #23, and the blocks a run at #23 would drop at #24..=#26 are the
+/// chain-config #8..=#10.
+#[test]
+fn the_config_run_chain_owes_chain_config_replays_above_p() {
+    let (_, l, blocks) = config_run_chain(2);
+    assert_eq!(l.next_obligation, Some(TailObligation::None));
+    for (k, seq) in (8..=10).enumerate() {
+        let view = blocks[seq].view();
+        assert_eq!(view.payload_type(), PAYLOAD_TYPE_CHAIN_CONFIG, "#{seq}");
+        assert_eq!(seq as u32 + TEST_W, CONFIG_RUN_P + 1 + k as u32);
+    }
+}
+
+/// FR29's insertion delay (ID 27) at `bc`'s head.
+fn insertion_delay<S: StorageTrait>(bc: &Chain16<S>) -> u64 {
+    let chain_info = bc.chain_info_at_head();
+    u64::from(
+        bc.chain_config
+            .active_configuration()
+            .expect("configured")
+            .with_chain_info(&chain_info)
+            .deviation_replay_insertion_delay_ms(),
+    )
+}
+
+/// AC1, AC3 (FR27, FR29; DEC-459, M3, M4) — node #2's direct run at #23 on
+/// [`config_run_chain`]: its positions #24..=#26 owe chain-config replays.
+/// From the deviation's emission (`last_emit_ms`) the first replay is due
+/// ID 27 later (`WaitUntil`, the registry's term), each next one ID 27 after
+/// the previous; each is the override form, byte-equal to the block it
+/// replays, and a peer admits it. At #26 the next position owes nothing:
+/// with the package complete the evidence follows at once, never paced.
+#[test]
+fn the_direct_runs_replays_are_paced_by_fr29_and_the_evidence_is_not() {
+    let (mut g, mut l, blocks) = config_run_chain(2);
+    l.replenishment_at = PARKED;
+    let d = deviation_after(&g, &blocks[22], 2, 1);
+    for chain in [&mut g, &mut l] {
+        assert_eq!(receive(chain, &d), ReceiveBlockOutcome::AcceptedSilently);
+    }
+    assert_eq!(l.active_open_run, CONFIG_RUN_P);
+    let d_idx = l.active_chain_head_idx;
+    accumulate(&mut l, &d, d_idx, 1);
+    let delay = insertion_delay(&l);
+    assert!(delay > 0, "precondition: a pacing delay");
+    let mut emitted = l.t_accept;
+    l.last_emit_ms = emitted;
+    for k in 0..3usize {
+        let tip = l.active_chain_head_idx;
+        let due = emitted + delay;
+        assert_eq!(
+            l.run_step(due - 1),
+            Some((tip, ApprovalStep::WaitUntil(due))),
+            "replay {k}: paced"
+        );
+        let (outcome, next) = l.on_tick(due - 1);
+        assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
+        assert_eq!(instant(next), Some(due), "the run term");
+        let (outcome, _) = l.on_tick(due);
+        let replay = created(&l, outcome);
+        let view = replay.view();
+        assert_eq!(view.sequence(), CONFIG_RUN_P + 1 + k as u32);
+        assert_eq!(view.payload(), blocks[8 + k].view().payload(), "byte-equal");
+        assert_eq!(
+            (
+                view.creator(),
+                view.first_voted_node(),
+                view.consumed_votes(),
+                view.consumed_votes_from_first_voted_node()
+            ),
+            (2, 2, 0, 0),
+            "the override form"
+        );
+        assert_eq!(l.last_emit_ms, due);
+        assert_eq!(
+            receive(&mut g, &replay),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "a peer admits replay {k}"
+        );
+        emitted = due;
+    }
+    assert_eq!(l.run_step(emitted), None, "incomplete: hold");
+    let (_, r_eff, _) = l.approval.counts();
+    let members: std::vec::Vec<u32> = l.approval.members().to_vec();
+    for &member in &members[1..usize::from(r_eff)] {
+        assert_eq!(
+            intake(
+                &mut l,
+                &support_by(member, 2, CONFIG_RUN_P, d.view().hash())
+            ),
+            ReceiveSupportOutcome::Accepted
+        );
+    }
+    let tip = l.active_chain_head_idx;
+    assert_eq!(l.run_step(emitted), Some((tip, ApprovalStep::Evidence)));
+    let (outcome, _) = l.on_tick(emitted);
+    let evidence = created(&l, outcome);
+    assert_eq!(evidence.view().payload_type(), PAYLOAD_TYPE_APPROVAL);
+    assert_eq!(evidence.view().sequence(), CONFIG_RUN_P + 4);
+    assert_eq!(
+        receive(&mut g, &evidence),
+        ReceiveBlockOutcome::AcceptedSilently,
+        "a peer admits the evidence over the replays"
+    );
+}
+
+/// AC3, AC4, AC9 (DEC-200's off-chain case, DEC-513, RD-B) — node #2's
+/// deviation `d` at #23 is held beside node #0's deviation `y` on the
+/// same `u`, which outweighs it by value (no hash tie). The local run on `d` owes the drop at its #24: the
+/// classification at the off-chain tip is ChainConfig (exact off the active
+/// branch, DEC-513), so
+/// the run step paces a replay there (FR29), built on `d` in the override
+/// form, handed out while it stays a side block, and admitted by a peer.
+/// Its replays judged (Connected), the complete package's evidence is built
+/// on the own tip #26 (RD-B) and switches the node to `d`'s branch.
+#[test]
+fn the_sibling_runs_replays_are_built_at_its_off_chain_tip() {
+    let (mut g, mut l, blocks) = config_run_chain(2);
+    l.replenishment_at = PARKED;
+    let d = deviation_after(&g, &blocks[22], 2, 1);
+    let y = deviation_after(&g, &blocks[22], 0, 4);
+    assert!(
+        g.vote_engine.accumulated_vote_of(0) > g.vote_engine.accumulated_vote_of(2),
+        "precondition: y outweighs d by value, never by a hash tie"
+    );
+    for chain in [&mut g, &mut l] {
+        for block in [&d, &y] {
+            assert_eq!(receive(chain, block), ReceiveBlockOutcome::AcceptedSilently);
+        }
+    }
+    assert_eq!(
+        head_of(&l),
+        (CONFIG_RUN_P, y.view().hash()),
+        "y the heavier"
+    );
+    let d_idx = slot(&l, &d);
+    assert!(!l.blocks.get(d_idx).expect("d").is_on_active_chain());
+    accumulate(&mut l, &d, d_idx, 1);
+    let (tip, obligation) = l.evidence_run_tip(d_idx, CONFIG_RUN_P).expect("a tip");
+    assert_eq!(
+        (tip, obligation),
+        (d_idx, Ok(TailObligation::ChainConfig)),
+        "DEC-513: exact off the active branch"
+    );
+    let delay = insertion_delay(&l);
+    let mut emitted = l.t_accept;
+    l.last_emit_ms = emitted;
+    let mut own = Block::from_bytes(d.view().serialized_bytes())
+        .ok()
+        .expect("d");
+    for k in 0..3usize {
+        let due = emitted + delay;
+        let tip = slot(&l, &own);
+        assert_eq!(
+            l.run_step(due),
+            Some((tip, ApprovalStep::Replay)),
+            "replay {k}"
+        );
+        assert_eq!(
+            l.dropped_by_extension(tip, l.snake_chain_tail_idx, TEST_W),
+            Ok(Some(slot(&l, &blocks[8 + k]))),
+            "DEC-513: the exact block above the active tail"
+        );
+        let (outcome, _) = l.on_tick(due);
+        let replay = created(&l, outcome);
+        let view = replay.view();
+        assert_eq!(
+            view.previous_hash(),
+            &own.view().hash()[..],
+            "on the own tip"
+        );
+        assert_eq!(view.payload(), blocks[8 + k].view().payload());
+        assert_eq!((view.creator(), view.first_voted_node()), (2, 2));
+        assert_eq!(
+            status_of(&l, &replay),
+            Some(BlockStatus::Connected),
+            "a judged side block"
+        );
+        assert_eq!(
+            receive(&mut g, &replay),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "a peer admits replay {k}"
+        );
+        emitted = due;
+        own = replay;
+    }
+    let (_, r_eff, _) = l.approval.counts();
+    let members: std::vec::Vec<u32> = l.approval.members().to_vec();
+    for &member in &members[1..usize::from(r_eff)] {
+        assert_eq!(
+            intake(
+                &mut l,
+                &support_by(member, 2, CONFIG_RUN_P, d.view().hash())
+            ),
+            ReceiveSupportOutcome::Accepted
+        );
+    }
+    let own_idx = slot(&l, &own);
+    assert_eq!(l.run_step(emitted), Some((own_idx, ApprovalStep::Evidence)));
+    let (outcome, _) = l.on_tick(emitted);
+    let evidence = created(&l, outcome);
+    assert_eq!(evidence.view().payload_type(), PAYLOAD_TYPE_APPROVAL);
+    assert_eq!(evidence.view().previous_hash(), &own.view().hash()[..]);
+    assert_eq!(head_of(&l), (CONFIG_RUN_P + 4, evidence.view().hash()));
+    assert_eq!(
+        receive(&mut g, &evidence),
+        ReceiveBlockOutcome::AcceptedSilently,
+        "a peer admits the evidence"
+    );
+    assert_eq!(head_of(&g), head_of(&l), "and switches to d's branch");
+}
+
+/// AC9 (DEC-513) — on [`config_run_chain`] carried to #23 by the top, #24
+/// drops the chain-config #8. Node #0's deviation-form replay `y` at #24
+/// carries it on the active side; node #2's own replay `d` at #24 is its
+/// DEC-200 sibling, held beside the heavier `y` (by value, no hash tie).
+/// Both classifications give ChainConfig off the active branch: a peer's
+/// `extension_preserves` admits `d` as preserving its drop (support), and
+/// the local `evidence_run_tip` classifies `d`'s next position (#25 drops
+/// #9) as ChainConfig. The run carries that replay on `d`, a peer admits it.
+#[test]
+fn a_sibling_owes_the_chain_config_replay_its_active_twin_carried() {
+    let (mut g, mut l, blocks) = config_run_chain(2);
+    l.replenishment_at = PARKED;
+    let a23 = by_top(
+        &g,
+        &tx_block(23, blocks[22].view().hash(), 0, votes_to(23, 4, 1, 1023)),
+    );
+    for chain in [&mut g, &mut l] {
+        assert_eq!(receive(chain, &a23), ReceiveBlockOutcome::AcceptedSilently);
+    }
+    assert!(
+        g.vote_engine.accumulated_vote_of(0) > g.vote_engine.accumulated_vote_of(2),
+        "precondition: y outweighs d by value, never by a hash tie"
+    );
+    let template = chain_config_anchor_block(24, a23.view().hash());
+    let d = deviation_on(&g, &template, 2);
+    let y = deviation_on(&g, &template, 0);
+    for chain in [&mut g, &mut l] {
+        for block in [&d, &y] {
+            assert_eq!(receive(chain, block), ReceiveBlockOutcome::AcceptedSilently);
+        }
+    }
+    assert_eq!(head_of(&l), (24, y.view().hash()), "y carries the replay");
+    let dropped = slot(&g, &blocks[8]);
+    assert_eq!(
+        g.tail_obligation(dropped, true),
+        Ok(TailObligation::ChainConfig)
+    );
+    assert!(
+        g.extension_preserves(slot(&g, &d), dropped),
+        "a peer: d preserves its drop"
+    );
+    let d_idx = slot(&l, &d);
+    accumulate(&mut l, &d, d_idx, 1);
+    assert_eq!(
+        l.evidence_run_tip(d_idx, 24),
+        Some((d_idx, Ok(TailObligation::ChainConfig))),
+        "the local run: #25 drops #9"
+    );
+    l.last_emit_ms = l.t_accept;
+    let due = l.t_accept + insertion_delay(&l);
+    let (outcome, _) = l.on_tick(due);
+    let replay = created(&l, outcome);
+    assert_eq!(replay.view().sequence(), 25);
+    assert_eq!(replay.view().previous_hash(), &d.view().hash()[..]);
+    assert_eq!(replay.view().payload(), blocks[9].view().payload());
+    assert_eq!(
+        receive(&mut g, &replay),
+        ReceiveBlockOutcome::AcceptedSilently,
+        "a peer admits the sibling's replay"
+    );
 }

@@ -133,6 +133,7 @@ impl<
         f: u32,
         due: DueFact,
         rank: u32,
+        now: u64,
     ) -> Result<StoredBlock, Creation> {
         match self.twin_of(due.y, due.x) {
             Twin::Yes { verified_now } => {
@@ -157,7 +158,7 @@ impl<
             .ok_or(Creation::Refused)?;
         // DEC-501 (a): a lower rank's fact block is an ordinary deviation
         // (Story 6.13 P1), its accumulator the deviation's.
-        self.admit_own_head(&block, head, rank)
+        self.admit_own_head(&block, head, rank, now)
     }
 
     /// The proof of the twin at `y`: its header (signature included) and its

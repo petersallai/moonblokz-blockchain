@@ -747,6 +747,12 @@ pub struct Blockchain<
     grace_base: u64,
     grace_state: grace::GraceState,
     grace_marker: u32,
+    // FR29 / DEC-459 (Story 9.2): when the local node last emitted a block
+    // on its own deviation branch — the deviation itself, in every form, or
+    // a run replay — the replay-insertion term's origin (ID 27). Set where an
+    // own accumulator opens and at each own run replay; 0 after a restart,
+    // where no accumulator survives. 8 B.
+    last_emit_ms: u64,
     // DEC-448 (Story 8.3): the essential-state obligation the next block on
     // the active head owes, exact (one read only for a `Utxo`-class drop).
     // It depends on the head alone, so it is computed where `t_accept` is

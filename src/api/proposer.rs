@@ -403,16 +403,17 @@ impl<
         Some(block)
     }
 
-    /// Story 8.4 AC6 (FR27, FR29; D6, DEC-459) — the evidence term: in Ready,
-    /// the tip of the local node's live run when its approval evidence is due
-    /// — the package is complete, the run's next extension owes no
-    /// obligation (`approval_step` → `Evidence`), the tip's next sequence is
-    /// below the FR53 ceiling (DEC-435), the local node signs with its
-    /// registered key (DEC-446), and no own evidence is held above `d` yet.
-    /// `Replay` / `WaitUntil` / `Hold` arm nothing: the FR29 replay term is
-    /// Story 9.2's.
-    pub(super) fn evidence_tip(&self, now: u64) -> Option<u32> {
-        if !self.is_ready() || !self.approval.is_complete() {
+    /// Story 8.4 AC6, Story 9.2 AC3 (FR27, FR29; D6, DEC-459) — the local
+    /// run's next step, one evaluation for the registry's run term and the
+    /// tick: in Ready, with the local node's accumulator live, signing with
+    /// its registered key (DEC-446), no own evidence held above `d` yet, and
+    /// the tip's next sequence below the FR53 ceiling (DEC-435), what
+    /// [`Self::approval_step`] answers at the run's tip, paced from
+    /// `last_emit_ms`: `Evidence` (never paced), or for a chain-config drop
+    /// `Replay` / `WaitUntil` (FR29's ID 27 term). `None` for `Hold`, and for
+    /// another kind's replay (Stories 9.3 / 9.5 build them).
+    pub(super) fn run_step(&self, now: u64) -> Option<(u32, ApprovalStep)> {
+        if !self.is_ready() {
             return None;
         }
         let d_idx = self.approval_live_ram()?;
@@ -423,11 +424,12 @@ impl<
         let (tip, obligation) = self.evidence_run_tip(d_idx, p)?;
         let tip_seq = self.blocks.get(tip)?.sequence();
         crate::snake_chain::next_sequence(tip_seq)?;
-        matches!(
-            self.approval_step(tip_seq, obligation, 0, now),
-            ApprovalStep::Evidence
-        )
-        .then_some(tip)
+        match self.approval_step(tip_seq, obligation, self.last_emit_ms, now) {
+            ApprovalStep::Hold => None,
+            ApprovalStep::Evidence => Some((tip, ApprovalStep::Evidence)),
+            step if obligation == Ok(TailObligation::ChainConfig) => Some((tip, step)),
+            _ => None,
+        }
     }
 
     /// The tip of the run on `d` at `d_idx` (sequence `p`) and the obligation
@@ -445,8 +447,9 @@ impl<
     /// stays Stored. The own blocks form one chain (DEC-275: no own twins), so
     /// the highest is unique. An unreadable header of any block above `d`
     /// gives `None` — building on a lower own block could twin the unread one.
-    /// A Stored own tip is Story 9.2's (deferred-work): no own block other
-    /// than the evidence is above `d` before its replays.
+    /// A Stored own tip above `d` gives `None` (RD-B, Story 9.2): it waits
+    /// for that block's judgement, since building on a lower own block would
+    /// twin it.
     pub(super) fn evidence_run_tip(
         &self,
         d_idx: u32,
@@ -467,6 +470,9 @@ impl<
             }
         }
         let tip = tip.1;
+        if tip != d_idx && self.blocks.get(tip)?.status() == BlockStatus::Stored {
+            return None;
+        }
         let w = self.active_chain_length()?;
         let obligation = match self.dropped_by_extension(tip, self.snake_chain_tail_idx, w) {
             Ok(None) => Ok(TailObligation::None),
@@ -477,7 +483,7 @@ impl<
     }
 
     /// The tick's created-block arm (precedence (2), DEC-458): the approval
-    /// evidence when [`Self::evidence_tip`] says so; else DEC-200's sibling
+    /// evidence or a run replay when [`Self::run_step`] says so; else DEC-200's sibling
     /// when due; else a due FR49 replay (Story 9.2), then a due twin fact
     /// block (DEC-477), each the next block instead of ordinary content;
     /// else the FR45 ordinary block
@@ -485,14 +491,16 @@ impl<
     /// a run, the fact block and the ordinary block only outside any run (the
     /// creation gate), so they never compete. A fact build that fails locally
     /// does not fall through to an ordinary block (DEC-452).
-    /// `evidence_tip` reads the accumulator's liveness in full
+    /// `run_step` reads the accumulator's liveness in full
     /// (`approval_step` → `approval_live`, both halves), so an accumulator a
     /// peer's evidence or a `u` block at `p` killed arms no evidence call and
     /// never starves the ordinary block. `Ok` only for a block that became
     /// the active head.
     pub(super) fn create_own_block(&mut self, now: u64) -> Result<StoredBlock, Creation> {
-        if let Some(tip) = self.evidence_tip(now) {
-            return self.emit_evidence(tip);
+        match self.run_step(now) {
+            Some((tip, ApprovalStep::Evidence)) => return self.emit_evidence(tip),
+            Some((tip, ApprovalStep::Replay)) => return self.emit_run_replay(tip, now),
+            _ => {}
         }
         // A failed restore inside the due check ends the creation arm
         // (DEC-452); the tick re-enters after it (code review RP4).
@@ -506,10 +514,10 @@ impl<
         // an admitted lower rank makes either in deviation form).
         if let Some((head, s, rank)) = self.creation_gate(now) {
             if self.next_obligation == Some(TailObligation::ChainConfig) {
-                return self.emit_replay(head, s, rank);
+                return self.emit_replay(head, s, rank, now);
             }
             if let Some(due) = self.due_twin_fact(head, s) {
-                return self.emit_twin_fact(head, s, due, rank);
+                return self.emit_twin_fact(head, s, due, rank, now);
             }
         }
         self.create_block(now)

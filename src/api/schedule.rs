@@ -151,11 +151,14 @@ impl<
             NextCall::At(at) => Some(at),
             NextCall::Idle => None,
         };
-        let (create, evidence) = match creation {
+        let (create, run) = match creation {
             Creation::Refused => (None, None),
             Creation::Open | Creation::FillShort => (
                 self.creation_instant(now, creation),
-                self.evidence_tip(now).map(|_| now),
+                self.run_step(now).map(|(_, step)| match step {
+                    ApprovalStep::WaitUntil(at) => at,
+                    _ => now,
+                }),
             ),
         };
         let release = if release_refused {
@@ -169,7 +172,7 @@ impl<
             recovery,
             create,
             release,
-            evidence,
+            run,
             self.grace_term(),
             replenishment,
         ]

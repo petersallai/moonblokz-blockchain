@@ -744,10 +744,10 @@ impl ApprovalAccumulator {
     }
 }
 
-/// FR29 / FR27 (Story 6.6 AC8) — what the proposer's branch does next.
-// Read by Story 8.4's evidence emission; the `Replay` / `WaitUntil` arms are
-// Story 9.2's (DEC-459).
-#[cfg_attr(not(test), allow(dead_code))]
+/// FR29 / FR27 (Story 6.6 AC8) — what the proposer's branch does next: the
+/// run-step evaluation's answer (Story 9.2, DEC-459), read by the registry's
+/// run term and the tick.
+#[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) enum ApprovalStep {
     /// Emit the approval evidence block now: it is never delayed by the pacing (FR29)

@@ -236,11 +236,16 @@ impl<
     /// DEC-204 — the block an extension of `head` at `S_head + 1` drops: block
     /// `S_head + 1 − W`, wherever the walk stands — the tail when the window is
     /// full, a block below a window a chain-switch backward walk shortened
-    /// otherwise (Story 6.14's horizon). `Ok(None)` while `S_head + 1 < W` (the
-    /// growth phase drops nothing); `Err` when either end or the dropped block
-    /// is not retained, a local failure. RAM only. Shared by the extension's
-    /// FR48 gate, the FR12 replay-completion check (Story 6.4 AC5.4) and the
-    /// creator's obligation gate (Story 8.3, DEC-448).
+    /// otherwise (Story 6.14's horizon), and a block above `tail` when `head`
+    /// is an off-chain run tip above the active head (DEC-513, Story 9.2: the
+    /// creator's sibling-run classification passes the active tail). On the
+    /// active head or a walk's virtual tail `S_head + 1 − S_tail` never
+    /// exceeds `W`, so the tail shortcut is taken only at equality.
+    /// `Ok(None)` while `S_head + 1 < W` (the growth phase drops nothing);
+    /// `Err` when either end or the dropped block is not retained, a local
+    /// failure. RAM only. Shared by the extension's FR48 gate, the FR12
+    /// replay-completion check (Story 6.4 AC5.4) and the creator's obligation
+    /// gate (Story 8.3, DEC-448).
     pub(super) fn dropped_by_extension(
         &self,
         head: u32,
@@ -255,7 +260,7 @@ impl<
         if sequence < w {
             return Ok(None);
         }
-        if sequence.saturating_sub(tail_entry.sequence()) >= w {
+        if sequence.saturating_sub(tail_entry.sequence()) == w {
             return Ok(Some(tail));
         }
         match self.ancestor_at(head, sequence - w) {

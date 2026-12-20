@@ -2040,7 +2040,7 @@ fn the_release_and_the_replenishment_run_at_the_sequence_ceiling() {
     );
     // Code review P10: no evidence term past the last sequence, and the
     // parent recovery still runs at the ceiling.
-    assert_eq!(bc.evidence_tip(released), None);
+    assert_eq!(bc.run_step(released).map(|(tip, _)| tip), None);
     let orphan = w6_extension_at(CEILING_BASE, &bc, u32::MAX - 1, [9; 32]);
     // An orphan sibling of the ceiling head (its parent unknown).
     let (outcome, next) = bc.receive_block(orphan.view(), released);

@@ -1,5 +1,6 @@
 //! Test fixtures used by more than one test file, in their original order.
 
+use super::fact::LongStorage;
 use super::*;
 
 pub(super) type TestChain = Blockchain<
@@ -2290,7 +2291,18 @@ pub(super) fn support_chain_with<S: StorageTrait>(
     storage: S,
     config: ChainConfigPayloadBuilder,
 ) -> (SupportChain, Chain16<S>, [Block; 6]) {
-    let mut g = local_node(0, local_storage(0));
+    support_chain_built(local_storage(0), local, storage, config)
+}
+
+/// [`support_chain_with`] with the builder `g` over `g_storage` (Story 9.2:
+/// room for a chain past `W`, [`config_run_chain`]).
+pub(super) fn support_chain_built<GS: StorageTrait, S: StorageTrait>(
+    g_storage: GS,
+    local: u32,
+    storage: S,
+    config: ChainConfigPayloadBuilder,
+) -> (Chain16<GS>, Chain16<S>, [Block; 6]) {
+    let mut g = local_node(0, g_storage);
     let genesis = g
         .process_genesis(CURRENCY, config.content())
         .ok()
@@ -2321,7 +2333,7 @@ pub(super) fn support_chain_with<S: StorageTrait>(
     let a2 = real_on(&g, &regs, 0, 1);
     // Each block is by the creator-order top of its parent (I-10, DEC-437):
     // `votes` are `(initializer, target, n)` groups of self-transfers.
-    let next = |g: &mut SupportChain,
+    let next = |g: &mut Chain16<GS>,
                 l: &mut Chain16<S>,
                 prev: &Block,
                 creator: u32,
@@ -2377,14 +2389,24 @@ pub(super) fn support_to_clean_slot<S: StorageTrait>(
 
 /// A deviation by `creator` on `prev` (the active head of `g`), its
 /// transaction from `salt`.
-pub(super) fn deviation_after(g: &SupportChain, prev: &Block, creator: u32, salt: u64) -> Block {
+pub(super) fn deviation_after<S: StorageTrait>(
+    g: &Chain16<S>,
+    prev: &Block,
+    creator: u32,
+    salt: u64,
+) -> Block {
     let seq = prev.view().sequence() + 1;
     let template = tx_block(seq, prev.view().hash(), 0, votes_to(seq, creator, 1, salt));
     deviation_on(g, &template, creator)
 }
 
 /// A normal-form block by `creator` on `prev` (the active head of `g`).
-pub(super) fn normal_after(g: &SupportChain, prev: &Block, creator: u32, salt: u64) -> Block {
+pub(super) fn normal_after<S: StorageTrait>(
+    g: &Chain16<S>,
+    prev: &Block,
+    creator: u32,
+    salt: u64,
+) -> Block {
     let seq = prev.view().sequence() + 1;
     let template = tx_block(seq, prev.view().hash(), 0, votes_to(seq, creator, 1, salt));
     real_on(g, &template, creator, key_of(creator))
@@ -2393,7 +2415,12 @@ pub(super) fn normal_after(g: &SupportChain, prev: &Block, creator: u32, salt: u
 /// The next normal-form block on `prev` (the active head of `g`) by the
 /// top of `g`'s creator order (I-10, Story 8.2), one credit for each of
 /// `targets`, its transactions from `salt`.
-pub(super) fn top_credits(g: &SupportChain, prev: &Block, targets: &[u32], salt: u64) -> Block {
+pub(super) fn top_credits<S: StorageTrait>(
+    g: &Chain16<S>,
+    prev: &Block,
+    targets: &[u32],
+    salt: u64,
+) -> Block {
     let seq = prev.view().sequence() + 1;
     let template = tx_block(seq, prev.view().hash(), 0, |b| {
         for (i, &target) in targets.iter().enumerate() {
@@ -2765,4 +2792,84 @@ pub(super) fn failing_two_creator_chain() -> (Chain16<FailingReadStorage>, Block
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
     (bc, b1, a2, a3)
+}
+
+// ===================================================================
+// Story 9.2 — a support chain past `W` whose run positions owe
+// chain-config replays (FR49, DEC-484)
+// ===================================================================
+
+/// A [`LongStorage`] initialized with node `local`'s key.
+pub(super) fn long_storage(local: u32) -> LongStorage {
+    let mut storage = LongStorage::new();
+    storage
+        .init(
+            [key_of(local); PRIVATE_KEY_SIZE],
+            0,
+            [0u8; INIT_PARAMS_SIZE],
+        )
+        .ok()
+        .expect("the test backend initializes");
+    storage
+}
+
+/// The sequence of a deviation on [`config_run_chain`]'s head (a clean
+/// slot): its run positions `CONFIG_RUN_P + 1 ..= CONFIG_RUN_P + 3` drop the
+/// chain-config blocks #8..=#10, and `CONFIG_RUN_P + 4` (a slot) the filler
+/// #11 — the evidence's position.
+pub(super) const CONFIG_RUN_P: u32 = 23;
+
+/// Story 9.2 (F9) — the Story 6.4 support chain ([`support_chain_built`],
+/// `W` = 16, `H` = 8, the clean slots `≡ 3 (mod 4)`) carried past `W` on
+/// [`LongStorage`]: chain-config blocks by the top at #8..=#10 (three is
+/// the most between two slots: a chain-config block is never clean, and
+/// configuration check 21 keeps its drop off a slot), filler by the top, and
+/// the replays the chain owes past `W` — #16 node #0's balance (it drops
+/// #0), #17 the chain-config replay (it drops #1), #18 the balances of nodes
+/// #1..=#5 (it drops `a2`, their seed source) — up to the head #22. A
+/// deviation at [`CONFIG_RUN_P`] drops the filler #7 (nothing owed); its run
+/// positions #24..=#26 drop the chain-config #8..=#10, so each owes a
+/// chain-config replay, and #27 drops the filler #11. Every block is the
+/// top's (I-10); the filler credits nodes #1..=#4 in turn. Returns the
+/// builder `g`, the local node `l` (Ready on the same blocks) and the blocks
+/// #0..=#22.
+pub(super) fn config_run_chain(
+    local: u32,
+) -> (
+    Chain16<LongStorage>,
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+) {
+    let (mut g, mut l, prefix) = support_chain_built(
+        long_storage(0),
+        local,
+        long_storage(local),
+        window_config_builder(TEST_W),
+    );
+    let mut blocks: std::vec::Vec<Block> = prefix.into_iter().collect();
+    for seq in 6..CONFIG_RUN_P {
+        let prev = blocks.last().expect("a block").view().hash();
+        let template = match seq {
+            8..=10 | 17 => chain_config_anchor_block(seq, prev),
+            16 => balance_snapshot(&g, seq, prev, &[0]),
+            18 => balance_snapshot(&g, seq, prev, &[1, 2, 3, 4, 5]),
+            _ => tx_block(
+                seq,
+                prev,
+                0,
+                votes_to(seq, 1 + seq % 4, 1, 1000 + u64::from(seq)),
+            ),
+        };
+        let block = by_top(&g, &template);
+        for chain in [&mut g, &mut l] {
+            assert_eq!(
+                receive(chain, &block),
+                ReceiveBlockOutcome::AcceptedSilently,
+                "#{seq}"
+            );
+        }
+        blocks.push(block);
+    }
+    assert_eq!(head_of(&l).0, CONFIG_RUN_P - 1);
+    (g, l, blocks)
 }
