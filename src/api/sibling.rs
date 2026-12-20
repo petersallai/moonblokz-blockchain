@@ -206,11 +206,10 @@ impl<
     }
 
     /// DEC-493 — FR36's pre-sign overflow check of a block the local node
-    /// creates: the local balance at the active head plus `extra` (the
-    /// block's exact pre-credit state: `extra` is 0 on the active head, and
-    /// on an off-chain own run the credits of the own blocks between, see
-    /// [`Self::own_branch_credit`]) plus the block's credit,
-    /// `mined_amount + fees + replay_reward`, stays within `u64`. Unchecked
+    /// creates: the local balance at the active head plus `extra` (0 on the
+    /// active head; on an off-chain own run the credits of the own blocks
+    /// between, see [`Self::own_branch_credit`] for when that is exact) plus
+    /// the block's credit ([`fr36_credit`]) stays within `u64`. Unchecked
     /// for an unseeded local node (the pre-seed zone). The sibling
     /// ([`Self::build_sibling_into`]) and the FR49 replay
     /// ([`Self::build_chain_config_replay_into`]) share it; `None` on an
@@ -222,10 +221,7 @@ impl<
         fees: u64,
         replay: u64,
     ) -> Option<()> {
-        let credit = u64::from(mined_amount)
-            .checked_add(fees)?
-            .checked_add(replay)?
-            .checked_add(extra)?;
+        let credit = fr36_credit(mined_amount, fees, replay)?.checked_add(extra)?;
         let local = self.local_node_id;
         if self.node_info.is_seeded(local) {
             self.node_info.balance_of(local).checked_add(credit)?;
@@ -234,12 +230,17 @@ impl<
     }
 
     /// The credit the local node's own blocks `p ..= tip` on an off-chain
-    /// run add above the active head's balance: its DEC-200 sibling carries
-    /// `d1`'s payload (the head's balances are already after it, DEC-534),
-    /// and the run's blocks above `d1` on the active chain credit only `d1`'s
-    /// creator, so the local balance at `tip` is the head's plus these
-    /// credits. One read per block, each in its own frame; `None` on a
-    /// failed read, a broken ancestry or an overflow.
+    /// run add above the active head's balance. Exact when the run's `d`
+    /// carries the active block at `p`'s payload — DEC-200's sibling, which
+    /// re-proposes `d1` (the head's balances are already after it, DEC-534),
+    /// the run's blocks above `d1` crediting only `d1`'s creator. For the
+    /// local node's own deviation `d` beside another block `y` at `p` the
+    /// head's balance holds `y`'s payload effects on the local node and
+    /// lacks `d`'s, so the check differs from the peers' exact Tier 3 by that
+    /// difference, only within it of `u64::MAX` (code review RD1: the exact
+    /// off-branch state is Story 9.3's differential mechanism, DEC-513). One
+    /// read per block, each in its own frame; `None` on a failed read, a
+    /// broken ancestry or an overflow.
     pub(super) fn own_branch_credit(&self, tip: u32, p: u32) -> Option<u64> {
         let tip_seq = self.blocks.get(tip)?.sequence();
         let mut sum = 0u64;
@@ -250,14 +251,25 @@ impl<
         Some(sum)
     }
 
-    /// FR36's credit of the block at `idx` to its creator: `mined_amount +
-    /// fees + replay_reward`. One read in its own frame.
+    /// FR36's credit of the block at `idx` to its creator ([`fr36_credit`]).
+    /// One read in its own frame.
     #[inline(never)]
     fn block_credit(&self, idx: u32) -> Option<u64> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let view = self.view_retained(idx, &mut buf)?;
-        u64::from(view.mined_amount())
-            .checked_add(fees_and_utxo_outputs(&view).0)?
-            .checked_add(replay_reward(&self.chain_config, &view))
+        fr36_credit(
+            view.mined_amount(),
+            fees_and_utxo_outputs(&view).0,
+            replay_reward(&self.chain_config, &view),
+        )
     }
+}
+
+/// FR36's credit of one block to its creator, `mined_amount + fees +
+/// replay_reward`; `None` on an overflow. The one sum the pre-sign check
+/// ([`Blockchain::own_credit_fits`]) and the own-branch credit share (AC1).
+fn fr36_credit(mined_amount: u32, fees: u64, replay: u64) -> Option<u64> {
+    u64::from(mined_amount)
+        .checked_add(fees)?
+        .checked_add(replay)
 }

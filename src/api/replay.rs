@@ -62,6 +62,9 @@ impl<
         if view.payload_type() != PAYLOAD_TYPE_CHAIN_CONFIG {
             return None;
         }
+        // FR36 (c): the replay always earns the reward, read directly — the
+        // dropped block's own `replay_reward` is 0 when it is block #0's
+        // chain-config (FR36-exempt at genesis).
         let reward = self
             .chain_config
             .active_configuration()?
@@ -91,7 +94,11 @@ impl<
         else {
             return Err(Creation::Refused);
         };
-        let header = self.creation_header(head, s, rank > 0)?;
+        // A missing head entry or parameters is a local failure here too
+        // (code review P1): `Open` would re-arm the due replay at `now`.
+        let header = self
+            .creation_header(head, s, rank > 0)
+            .map_err(|_| Creation::Refused)?;
         let mut block = unbuilt_block();
         self.build_chain_config_replay_into(dropped, header, 0, &mut block)
             .ok_or(Creation::Refused)?;
@@ -105,8 +112,9 @@ impl<
     /// head; on DEC-200's off-chain sibling run it is a side block, run
     /// through the FR22 comparison and handed out as the sibling is
     /// (DEC-494), its credit checked over the own branch
-    /// ([`Self::own_branch_credit`]). A failure is [`Creation::Refused`]
-    /// (DEC-452).
+    /// ([`Self::own_branch_credit`]). `now` becomes the origin only for a
+    /// replay that is emitted. A failure is [`Creation::Refused`] (DEC-452);
+    /// a refused admission is a bug, as in [`Self::admit_own_head`].
     #[inline(never)]
     pub(super) fn emit_run_replay(&mut self, tip: u32, now: u64) -> Result<StoredBlock, Creation> {
         let refused = Creation::Refused;
@@ -136,21 +144,26 @@ impl<
             .ok_or(refused)?;
         let view = block.view();
         let hash = view.hash();
-        let idx = self.admit_created(&view, &hash, tip).map_err(|_| refused)?;
-        self.last_emit_ms = now;
+        let idx = self.admit_created(&view, &hash, tip).map_err(|err| {
+            debug_assert!(
+                !matches!(err, AdmitError::Rejected(_) | AdmitError::InvalidExtension),
+                "a created run replay was refused"
+            );
+            refused
+        })?;
         if direct {
-            return if idx == self.active_chain_head_idx {
-                Ok(StoredBlock { idx, hash })
-            } else {
-                Err(refused)
-            };
+            if idx != self.active_chain_head_idx {
+                return Err(refused);
+            }
+        } else {
+            if !self.reentry_due && idx != self.active_chain_head_idx {
+                self.compare_and_switch([Some(idx), None]);
+            }
+            if self.reentry_due {
+                return Err(refused);
+            }
         }
-        if !self.reentry_due && idx != self.active_chain_head_idx {
-            self.compare_and_switch([Some(idx), None]);
-        }
-        if self.reentry_due {
-            return Err(refused);
-        }
+        self.last_emit_ms = now;
         Ok(StoredBlock { idx, hash })
     }
 }

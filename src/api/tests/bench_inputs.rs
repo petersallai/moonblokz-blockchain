@@ -1466,7 +1466,7 @@ fn registry_sessions(b: &mut Builder, g: &SupportChain, blocks: &[Block; 6]) {
         replenishment: true,
         recovery: true,
         grace: true,
-        evidence: true,
+        run: true,
         ..Armed::default()
     };
     b.q_series("V", run_case, "");
@@ -1816,14 +1816,16 @@ fn verification_counts() -> [u32; 4] {
 /// armed after a root that passes `Creation::Open` (every root but a tick),
 /// each read through the function the registry calls: parent recovery
 /// (`next_parent_recovery_call`), creation (`creation_instant`), the FR9
-/// release (`release_call`), the approval evidence (`run_step`), grace
-/// (`grace_term`) and replenishment (`replenishment_at` while below).
+/// release (`release_call`), the run (`run_step`: the approval evidence, a
+/// run replay or its FR29 wait, Story 9.2; tagged `evi` as in Story 12.5's
+/// results), grace (`grace_term`) and replenishment (`replenishment_at`
+/// while below).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Armed {
     recovery: bool,
     creation: bool,
     release: bool,
-    evidence: bool,
+    run: bool,
     grace: bool,
     replenishment: bool,
 }
@@ -1836,7 +1838,7 @@ impl Armed {
                 .creation_instant(now, Creation::Open, &mut None)
                 .is_some(),
             release: bc.release_call(now).is_some(),
-            evidence: bc.run_step(now).map(|(tip, _)| tip).is_some(),
+            run: bc.run_step(now).is_some(),
             grace: bc.grace_term().is_some(),
             replenishment: bc.replenishment_at != u64::MAX && bc.replenishment_below(),
         }
@@ -1850,7 +1852,7 @@ impl Armed {
             (self.creation, "cre"),
             (self.grace, "gra"),
             (self.release, "rel"),
-            (self.evidence, "evi"),
+            (self.run, "evi"),
         ];
         let armed: Vec<&str> = names
             .iter()

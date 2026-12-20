@@ -503,9 +503,11 @@ impl<
     /// the connect walk and the FR3 pass): `tip`'s watermark less every
     /// registration in `p ..= S_tip` on `tip`'s chain. Inside a run only the
     /// opener can carry a registration (replays carry none; DEC-449 keeps
-    /// them out of a carry-forward's complex transaction), so a run's walk
-    /// reads at most `d`. Its own frame (one read buffer): call it outside
-    /// any projection closure (DEC-136).
+    /// them out of a carry-forward's complex transaction), but the walk reads
+    /// every transaction block in the range: today only `d` (the run's
+    /// replays are chain-config blocks); each FR51 carry-forward replay (a
+    /// type-1 block, Story 9.5) adds one read. Its own frame (one read
+    /// buffer): call it outside any projection closure (DEC-136).
     #[inline(never)]
     pub(super) fn watermark_below_from(&self, tip: u32, p: u32) -> Option<u32> {
         let s_tip = self.blocks.get(tip)?.sequence();

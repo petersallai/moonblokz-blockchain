@@ -121,12 +121,22 @@ fn an_overflowing_credit_refuses_the_replay() {
     bc.node_info.credit(0, u64::MAX - balance - credit + 1);
     let stored = bc.blocks.len();
     let now = bc.t_accept;
-    let (outcome, _) = bc.on_tick(now);
+    let (outcome, next) = bc.on_tick(now);
     assert!(
         !matches!(outcome, TickOutcome::SendCreatedBlock(_)),
         "{outcome:?}"
     );
     assert_eq!(bc.blocks.len(), stored, "nothing signed or stored");
+    assert_eq!(
+        bc.creation_instant(now, Creation::Open, &mut None),
+        Some(now),
+        "the replay is due now"
+    );
+    let next = instant(next);
+    assert!(
+        next.is_none_or(|t| t > now),
+        "but the call returns no creation call at {now}: {next:?}"
+    );
     bc.node_info.debit(0, 1);
     let (outcome, _) = bc.on_tick(now);
     assert!(matches!(outcome, TickOutcome::SendCreatedBlock(_)), "fits");
@@ -878,11 +888,15 @@ fn one_twin_scan_per_root() {
 
         let (_, mut l, blocks) = replay_world(4);
         let now = l.t_accept;
+        // Unarmed, as after a restart (`replay_world` leaves it Armed).
+        assert_eq!(l.next_obligation, Some(TailObligation::ChainConfig));
+        l.grace_state = GraceState::Unarmed;
         let scans = twin_scans(|| {
             let (outcome, _) = l.receive_block(blocks[23].view(), now);
             assert!(!matches!(outcome, ReceiveBlockOutcome::Rejected(_)));
         });
         assert_eq!(scans, 0, "a due replay needs no scan");
+        assert_eq!(l.grace_state, GraceState::Armed, "armed by the due replay");
     });
 }
 
@@ -927,6 +941,8 @@ fn a_ready_node_refuses_an_extension_that_does_not_replay_the_config() {
 /// at a run position that owes a chain-config replay is refused: node #2's
 /// run at #23 owes #8's replay at #24, and an evidence built straight on
 /// `d` there (bypassing the run step) is condemned by a fresh node's pass.
+/// FR48's kind binding is what keeps the order: an evidence is not the
+/// chain-config block the drop of #8 requires (`TailDropUnpreserved`).
 #[test]
 fn the_fr3_pass_refuses_an_evidence_over_an_owed_replay() {
     roomy(|| {
@@ -964,9 +980,12 @@ fn the_fr3_pass_refuses_an_evidence_over_an_owed_replay() {
         assert!(
             matches!(
                 fresh.run_processing_pass(tip),
-                Err(ProcessingError::Invalid { .. })
+                Err(ProcessingError::Invalid {
+                    reason: ValidationReason::TailDropUnpreserved,
+                    ..
+                })
             ),
-            "the pass condemns it"
+            "the pass condemns it by the kind binding"
         );
     });
 }
@@ -1056,8 +1075,14 @@ fn the_fr3_pass_refuses_padding_at_a_non_obligated_run_position() {
         };
         assert!(pass(&[]).is_ok(), "the control: the run's replays pass");
         assert!(
-            matches!(pass(&[&padding]), Err(ProcessingError::Invalid { .. })),
-            "the pass condemns the padding"
+            matches!(
+                pass(&[&padding]),
+                Err(ProcessingError::Invalid {
+                    reason: ValidationReason::RunContent,
+                    ..
+                })
+            ),
+            "the pass condemns the padding (DEC-484)"
         );
     });
 }
@@ -1070,6 +1095,7 @@ fn the_fr3_pass_refuses_padding_at_a_non_obligated_run_position() {
 fn a_slot_blocks_drop_owes_nothing_over_w_blocks() {
     roomy(|| {
         let (mut g, mut l, mut blocks) = config_run_chain(2);
+        let mut checked = [0u32; 2];
         for last in 23..23 + TEST_W {
             top_through(&mut g, &mut l, &mut blocks, last);
             let dropped = (last + 1 - TEST_W) as usize;
@@ -1081,12 +1107,14 @@ fn a_slot_blocks_drop_owes_nothing_over_w_blocks() {
             } else {
                 continue;
             };
+            checked[usize::from(expected == TailObligation::ChainConfig)] += 1;
             assert_eq!(
                 l.next_obligation,
                 Some(expected),
                 "head #{last} drops #{dropped}"
             );
         }
+        assert!(checked[0] > 0 && checked[1] > 0, "both kinds: {checked:?}");
     });
 }
 
@@ -1187,5 +1215,64 @@ fn a_replay_run_is_deterministic() {
                 .any(|(.., obligation)| *obligation == Some(TailObligation::ChainConfig)),
             "the detection point"
         );
+    });
+}
+
+/// Code review RD2 (DEC-451's guard in the direct run) and P2 — node #2's
+/// own replay at #24 is stored under the head unemitted when its head step
+/// fails locally (the new tail #9's read): nothing is sent, FR29's origin
+/// stays, and the run waits — `run_step` answers nothing while the head
+/// holds the own child, so no tick rebuilds the byte-equal replay, which
+/// `admit_created` (no FR11 lookup) would enter twice. The next admission's
+/// continuation promotes the Stored replay and the run goes on from it.
+#[test]
+fn a_stored_own_run_replay_is_not_rebuilt() {
+    roomy(|| {
+        let (g, mut l, blocks) = config_run_chain_on(2, failing_long_storage(2));
+        l.replenishment_at = PARKED;
+        let d = deviation_after(&g, &blocks[22], 2, 1);
+        assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
+        let d_idx = l.active_chain_head_idx;
+        accumulate(&mut l, &d, d_idx, 1);
+        let delay = insertion_delay(&l);
+        let due = l.t_accept + delay;
+        l.last_emit_ms = l.t_accept;
+        l.storage.failing_slot = slot(&l, &blocks[9]);
+        l.storage.reads_left.set(0);
+        let stored = l.blocks.len();
+        let (outcome, _) = l.on_tick(due);
+        assert!(
+            !matches!(outcome, TickOutcome::SendCreatedBlock(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(l.blocks.len(), stored + 1, "the replay is stored");
+        assert_eq!(head_of(&l), (CONFIG_RUN_P, d.view().hash()), "not the head");
+        assert!(l.holds_own_child(d_idx));
+        assert_eq!(l.last_emit_ms, l.t_accept, "P2: not emitted, no origin");
+        l.storage.failing_slot = NONE_REF;
+        assert_eq!(l.run_step(due + delay), None, "the run waits");
+        let (outcome, next) = l.on_tick(due + delay);
+        assert!(
+            !matches!(outcome, TickOutcome::SendCreatedBlock(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(l.blocks.len(), stored + 1, "no second entry");
+        assert_ne!(instant(next), Some(due + delay), "no run term");
+        l.drive_forward_extension();
+        let head = l.active_chain_head_idx;
+        assert_eq!(
+            head_of(&l).0,
+            CONFIG_RUN_P + 1,
+            "the continuation promotes it"
+        );
+        assert_eq!(l.header_at(head).map(|(creator, _)| creator), Some(2));
+        assert_eq!(
+            l.blocks.get(head).map(|e| e.payload_type()),
+            Some(PAYLOAD_TYPE_CHAIN_CONFIG)
+        );
+        assert!(matches!(
+            l.run_step(due + delay),
+            Some((_, ApprovalStep::Replay | ApprovalStep::WaitUntil(_)))
+        ));
     });
 }

@@ -55,8 +55,10 @@ impl<
     ///
     /// The other FR9 Tier 2 items join here and in the shared head step
     /// together: `mined_amount` (7.2, below), the FR56 fee policy and the
-    /// registration price (7.3, below), the approval threshold (6.7), the
-    /// structural `snake_chain` checks (9.2 / 9.3 / 9.5 / 6.6).
+    /// registration price (7.3, below), the approval threshold (6.7), and
+    /// of the structural `snake_chain` checks only the chain-config drop's
+    /// kind (9.2, DEC-515, below); the SeedSource and Utxo bindings stay
+    /// Tier 3 (9.3 / 9.5).
     /// Registration-key uniqueness is Tier 3 on a side branch (D6).
     pub(super) fn tier2_check(
         &self,
@@ -260,9 +262,13 @@ impl<
     /// full, a block below a window a chain-switch backward walk shortened
     /// otherwise (Story 6.14's horizon), and a block above `tail` when `head`
     /// is an off-chain run tip above the active head (DEC-513, Story 9.2: the
-    /// creator's sibling-run classification passes the active tail). On the
-    /// active head or a walk's virtual tail `S_head + 1 − S_tail` never
-    /// exceeds `W`, so the tail shortcut is taken only at equality.
+    /// creator's sibling-run classification passes the active tail). The
+    /// tail shortcut is taken only at `S_head + 1 − S_tail = W` (Story 9.2:
+    /// at `≥ W` it named the tail for such a tip, a defect DEC-513's test
+    /// exposed). The earlier callers never see more: `W` is locked for the
+    /// chain's lifetime (FR8), the active window holds at most `W` blocks, and
+    /// a switch walk's virtual window is cut from it, so on the active head or
+    /// a walk's virtual tail the difference never exceeds `W`.
     /// `Ok(None)` while `S_head + 1 < W` (the growth phase drops nothing);
     /// `Err` when either end or the dropped block is not retained, a local
     /// failure. RAM only. Shared by the extension's FR48 gate, the FR12

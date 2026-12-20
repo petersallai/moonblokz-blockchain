@@ -297,8 +297,12 @@ impl<
         }
         // DEC-514: the registered range at `p − 1`, walked from the
         // evidence's parent (where `node_info` stands) down to `p`, outside
-        // the projection (DEC-136). The run rules bound the evidence by `p +
-        // H`, so `None` is a failed read: local.
+        // the projection (DEC-136). `None` is a failed read: local. Its other
+        // causes cannot arise here (DEC-511): Ready holds `H`; the evidence's
+        // own entry is present; the run rules bound the evidence by `p + H`
+        // before this check — exactly, since in a window-anchored pass a `d`
+        // this check reaches lies at or above `anchor + W`, so the evidence
+        // lies above `run_unknown_below` (`anchor + H`, `H < W`).
         let Some(parent) = self.blocks.get(idx).map(|entry| entry.parent_ref()) else {
             return Err(ProcessingError::StorageRead);
         };

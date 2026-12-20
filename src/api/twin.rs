@@ -83,6 +83,9 @@ impl<
     /// local of its frame, nothing kept across roots), valid while the head
     /// it was taken on is the head. The tick's own scan seeds it when the
     /// tick created nothing; `settle_grace` and `creation_instant` share it.
+    /// A fact attempt (a due fact block the tick tried to build) leaves no
+    /// memo: its outcome may have changed what is due (a `Forged` twin is
+    /// deleted), so the settle scans the root's state once more.
     pub(super) fn fact_due_at_head(&self, scan: &mut Option<TwinScan>) -> bool {
         let head = self.head_mark();
         if let Some(memo) = *scan

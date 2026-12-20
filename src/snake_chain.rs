@@ -134,7 +134,8 @@ pub(crate) enum TailBinding {
 /// Only the *kind* is matched here: a chain-config block for FR49, a balance
 /// block for FR50, a block carrying a zero-input complex transaction for FR51.
 /// Content equivalence: the step checks a chain-config replay's content
-/// region against the held configuration (Story 9.2, `ChainConfigMismatch`);
+/// region against the held configuration (Story 5.9, `ChainConfigMismatch`;
+/// the creator copies it byte-equal since Story 9.2, DEC-512);
 /// FR50 / FR51 are Stories 9.3 / 9.5. Story 6.0 enforces
 /// `Invalid` as a Tier-3 failure; Story 8.3 consults it on the creator side.
 pub(crate) fn tail_drop_binding(obligation: TailObligation, extension: &BlockView) -> TailBinding {

@@ -3073,7 +3073,7 @@ pub(super) fn run_block_of_zero(template: &Block) -> Block {
 
 /// [`failing_storage`] at [`LongStorage`]'s size: room for a chain past `W`
 /// ([`config_run_chain_on`]), unarmed.
-pub(super) type FailingLongStorage = FailingReadStorage<{ 32 * MAX_BLOCK_SIZE + 8000 }>;
+pub(super) type FailingLongStorage = FailingReadStorage<{ super::fact::LONG_STORAGE_BYTES }>;
 
 pub(super) fn failing_long_storage(local: u32) -> FailingLongStorage {
     FailingReadStorage {

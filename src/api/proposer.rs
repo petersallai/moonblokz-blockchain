@@ -457,15 +457,24 @@ impl<
     /// gives `None` — building on a lower own block could twin the unread one.
     /// A Stored own tip above `d` gives `None` (RD-B, Story 9.2): it waits
     /// for that block's judgement, since building on a lower own block would
-    /// twin it.
+    /// twin it. The direct case likewise gives `None` while the head holds a
+    /// stored child of the local node's (DEC-451; Story 9.2 code review
+    /// RD2): an own replay a local fault left Stored under the head is
+    /// retried by the next admission's `drive_forward_extension`, and its
+    /// byte-equal rebuild would enter the table twice (`admit_created` does
+    /// no FR11 lookup).
     pub(super) fn evidence_run_tip(
         &self,
         d_idx: u32,
         p: u32,
     ) -> Option<(u32, Result<TailObligation, TailUnreadable>)> {
         if self.blocks.get(d_idx)?.is_on_active_chain() {
+            let head = self.active_chain_head_idx;
+            if self.holds_own_child(head) {
+                return None;
+            }
             let obligation = self.next_obligation.ok_or(TailUnreadable);
-            return Some((self.active_chain_head_idx, obligation));
+            return Some((head, obligation));
         }
         let mut tip = (p, d_idx);
         for idx in 0..MAX_BLOCKS as u32 {
