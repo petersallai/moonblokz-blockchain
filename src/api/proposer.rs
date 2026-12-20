@@ -420,12 +420,27 @@ impl<
     /// `last_emit_ms`: `Evidence` (never paced), or for a chain-config drop
     /// `Replay` / `WaitUntil` (FR29's ID 27 term). `None` for `Hold`, and for
     /// another kind's replay (Stories 9.3 / 9.5 build them).
+    ///
+    /// In the direct case (`d` on the active chain) an incomplete package
+    /// with no chain-config replay recorded as due answers `None` from RAM,
+    /// before the scans (`holds_own_evidence`, `holds_own_child`): with no
+    /// obligation `approval_step` holds until the package completes, and
+    /// another kind's replay answers `None` (Story 9.2 code review P18,
+    /// decided by the Project Lead). The sibling case has no such exit: its
+    /// obligation is known only once its tip is found.
     pub(super) fn run_step(&self, now: u64) -> Option<(u32, ApprovalStep)> {
         if !self.is_ready() {
             return None;
         }
         let d_idx = self.approval_live_ram()?;
-        let p = self.blocks.get(d_idx)?.sequence();
+        let d = self.blocks.get(d_idx)?;
+        if d.is_on_active_chain()
+            && !self.approval.is_complete()
+            && self.next_obligation != Some(TailObligation::ChainConfig)
+        {
+            return None;
+        }
+        let p = d.sequence();
         if !self.signs_with_registered_key() || self.holds_own_evidence(d_idx, p) {
             return None;
         }

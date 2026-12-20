@@ -1458,3 +1458,117 @@ fn a_stored_own_run_replay_is_not_rebuilt() {
         ));
     });
 }
+
+/// Code review P18 (decided by the Project Lead) — in the direct case an
+/// incomplete package with no chain-config replay due answers `None` from
+/// RAM, before the run's scans: node #2's direct run at #23 on
+/// [`config_run_chain`] has replayed #8..=#10 at #24..=#26, its next position
+/// drops the filler #11 (nothing owed) and the package lacks supports. Node
+/// #3's block at #27 waits under the head, Stored (a failed read of #12, the
+/// block that would become the tail, left its extension a local failure). The step reads nothing, not that
+/// block's header (`holds_own_child`), and holds; once the package completes
+/// it answers the evidence.
+#[test]
+fn an_incomplete_direct_run_owing_nothing_reads_nothing() {
+    roomy(|| {
+        let (mut g, mut l, blocks) = config_run_chain_on(2, failing_long_storage(2));
+        l.replenishment_at = PARKED;
+        let d = deviation_after(&g, &blocks[22], 2, 1);
+        assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
+        let d_idx = l.active_chain_head_idx;
+        accumulate(&mut l, &d, d_idx, 1);
+        let delay = insertion_delay(&l);
+        let mut emitted = l.t_accept;
+        l.last_emit_ms = emitted;
+        let mut replays: std::vec::Vec<Block> = std::vec::Vec::new();
+        for _ in 0..3 {
+            let due = emitted + delay;
+            let (outcome, _) = l.on_tick(due);
+            let replay = created(&l, outcome);
+            assert_eq!(
+                receive(&mut g, &replay),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+            replays.push(replay);
+            emitted = due;
+        }
+        let tip = replays.last().expect("#26");
+        assert_eq!(head_of(&l), (CONFIG_RUN_P + 3, tip.view().hash()));
+        assert_eq!(l.next_obligation, Some(TailObligation::None));
+        assert!(!l.approval.is_complete(), "precondition: incomplete");
+        let foreign = normal_after(&g, tip, 3, 77);
+        l.storage.failing_slot = slot(&l, &blocks[12]);
+        l.storage.reads_left.set(0);
+        let stored = l.blocks.len();
+        receive(&mut l, &foreign);
+        assert_eq!(l.blocks.len(), stored + 1, "precondition: stored");
+        assert_eq!(
+            head_of(&l).1,
+            tip.view().hash(),
+            "precondition: not the head"
+        );
+        l.storage.failing_slot = NONE_REF;
+        let head = l.active_chain_head_idx;
+        let before = l.storage.reads.get();
+        assert_eq!(l.run_step(emitted), None, "incomplete: hold");
+        assert_eq!(l.storage.reads.get(), before, "no read: answered from RAM");
+        assert!(!l.holds_own_child(head), "the stored child is node #3's");
+        let (_, r_eff, _) = l.approval.counts();
+        let members: std::vec::Vec<u32> = l.approval.members().to_vec();
+        for &member in &members[1..usize::from(r_eff)] {
+            assert_eq!(
+                intake(
+                    &mut l,
+                    &support_by(member, 2, CONFIG_RUN_P, d.view().hash())
+                ),
+                ReceiveSupportOutcome::Accepted
+            );
+        }
+        assert_eq!(l.run_step(emitted), Some((head, ApprovalStep::Evidence)));
+    });
+}
+
+/// Code review P18 — the direct-case exit reads the active head's recorded
+/// obligation, so it never applies off the active chain: node #2's run on
+/// `d` at #23 is held beside node #0's heavier `y`, whose run replays carry
+/// the active head to #26. The active head owes nothing (#27 drops the
+/// filler #11), while `d`'s next position still drops the chain-config #8:
+/// with the package incomplete the off-chain run's replay is due.
+#[test]
+fn an_off_chain_runs_replay_is_due_while_the_active_head_owes_nothing() {
+    let (g, mut l, blocks) = config_run_chain(2);
+    l.replenishment_at = PARKED;
+    let d = deviation_after(&g, &blocks[22], 2, 1);
+    let y = deviation_after(&g, &blocks[22], 0, 4);
+    for block in [&d, &y] {
+        assert_eq!(
+            receive(&mut l, block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    let d_idx = slot(&l, &d);
+    accumulate(&mut l, &d, d_idx, 1);
+    for replay in run_replays_by(0, &y) {
+        assert_eq!(
+            receive(&mut l, &replay),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    assert_eq!(
+        head_of(&l).0,
+        CONFIG_RUN_P + 3,
+        "precondition: y's run at #26"
+    );
+    assert!(!l.blocks.get(d_idx).expect("d").is_on_active_chain());
+    assert_eq!(l.next_obligation, Some(TailObligation::None));
+    assert!(!l.approval.is_complete(), "precondition: incomplete");
+    let emitted = l.t_accept;
+    l.last_emit_ms = emitted;
+    let due = emitted + insertion_delay(&l);
+    assert_eq!(l.run_step(due), Some((d_idx, ApprovalStep::Replay)));
+    assert_eq!(
+        l.run_step(due - 1),
+        Some((d_idx, ApprovalStep::WaitUntil(due)))
+    );
+}
