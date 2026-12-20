@@ -853,8 +853,8 @@ impl<
     /// Precedence is not re-implemented here: an evidence block can only extend
     /// where the drop is clean (Story 9.1's binding), so rules 2 / 3 only read it.
     /// Consumers: Story 8.4 (the deadline and the emission), Stories 9.2–9.5
-    /// (the replay content); the FR29 replay term that acts on `Replay` /
-    /// `WaitUntil` is Story 9.2's (DEC-459).
+    /// (the replay content); the FR29 replay term (DEC-459) acts on `Replay` /
+    /// `WaitUntil` in the registry's run term and the tick.
     pub(crate) fn approval_step(
         &self,
         tip_seq: u32,

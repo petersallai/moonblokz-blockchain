@@ -17,7 +17,8 @@
 //! of the FR48 tail drop: the classification of the dropping block and the
 //! preservation-binding decision on a head extension — and FR53's sequence
 //! ceiling, which every creation path takes its sequence from
-//! ([`next_sequence`]). The replay generators are Stories 9.2–9.5.
+//! ([`next_sequence`]). The chain-config replay is built (Story 9.2,
+//! `api/replay.rs`); the balance and carry-forward replays are Stories 9.3–9.5.
 
 use moonblokz_chain_types::{
     BlockView, PAYLOAD_TYPE_BALANCE, PAYLOAD_TYPE_CHAIN_CONFIG, PAYLOAD_TYPE_TRANSACTION,
@@ -132,7 +133,8 @@ pub(crate) enum TailBinding {
 ///
 /// Only the *kind* is matched here: a chain-config block for FR49, a balance
 /// block for FR50, a block carrying a zero-input complex transaction for FR51.
-/// Content equivalence is Stories 9.2 / 9.3 / 9.5. Story 6.0 enforces
+/// Content equivalence: FR49's byte-equal copy is checked in the step (Story
+/// 9.2, `ChainConfigMismatch`); FR50 / FR51 are Stories 9.3 / 9.5. Story 6.0 enforces
 /// `Invalid` as a Tier-3 failure; Story 8.3 consults it on the creator side.
 pub(crate) fn tail_drop_binding(obligation: TailObligation, extension: &BlockView) -> TailBinding {
     let preserved = match obligation {

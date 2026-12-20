@@ -54,7 +54,7 @@ pub(super) enum HeldVotes {
 
 /// An ordinary transaction (AC3): a node transfer, a registration, or a
 /// complex transaction with an input. A zero-input complex transaction is a
-/// carry-forward (FR48), which never paces a block.
+/// carry-forward (FR51), which never paces a block.
 fn is_ordinary(tx: &TransactionView<'_>) -> bool {
     tx.as_complex().is_none_or(|cx| cx.input_count() > 0)
 }

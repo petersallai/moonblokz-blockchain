@@ -745,7 +745,7 @@ impl ApprovalAccumulator {
 }
 
 /// FR29 / FR27 (Story 6.6 AC8) — what the proposer's branch does next: the
-/// run-step evaluation's answer (Story 9.2, DEC-459), read by the registry's
+/// run-step evaluation's answer (DEC-459), read by the registry's
 /// run term and the tick.
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
