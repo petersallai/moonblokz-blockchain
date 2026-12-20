@@ -192,21 +192,88 @@ fn no_replay_is_made_before_its_drop() {
 }
 
 /// AC2 (FR53, deferred-work 1058) — at the head `u32::MAX − 1` no block
-/// follows: an owed chain-config replay (the obligation set directly — the
-/// ceiling chain's last drop owes nothing) opens no gate, arms no creation
-/// term and makes nothing. The gate is the fact block's too, so neither is
-/// built.
+/// follows. Node #0's twin `y` of the head (a self-transfer of nothing,
+/// evaluable there) is held beside it, so a fact block is due at
+/// `u32::MAX` (`due_twin_fact`). With the chain's own
+/// obligation (its last drop owes nothing) and then with an owed
+/// chain-config replay (set directly), the gate stays closed, no creation
+/// term is armed and the tick makes nothing: neither the fact block nor the
+/// replay is built.
 #[test]
 fn no_replay_is_made_at_the_sequence_ceiling() {
-    let (mut bc, _) = super::window::w6_extended_to_as(0, u32::MAX - 1);
-    bc.next_obligation = Some(TailObligation::ChainConfig);
-    assert_eq!(bc.creation_gate_open(), None);
+    let (mut bc, x) = super::window::w6_extended_to_as(0, u32::MAX - 1);
+    let parent: [u8; 32] = x.view().previous_hash().try_into().expect("32 bytes");
+    let signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("test key");
+    let nt = NodeTransfer::new_signed(1, u32::MAX - 2, 0, 0, 0, TEST_TRANSFER_FEE, 0, &signer);
+    let y = tx_block(u32::MAX - 1, parent, 0, |b| {
+        b.add_node_transfer(&nt).ok().expect("add transfer");
+    });
+    assert_eq!(receive(&mut bc, &y), ReceiveBlockOutcome::AcceptedSilently);
+    let head = bc.active_chain_head_idx;
+    assert_eq!(
+        bc.blocks.get(head).map(|entry| entry.sequence()),
+        Some(u32::MAX - 1)
+    );
+    assert!(
+        bc.due_twin_fact(head, u32::MAX).is_some(),
+        "precondition: a fact due at u32::MAX"
+    );
+    assert_eq!(bc.next_obligation, Some(TailObligation::None));
+    for owed in [TailObligation::None, TailObligation::ChainConfig] {
+        bc.next_obligation = Some(owed);
+        assert_eq!(bc.creation_gate_open(), None, "{owed:?}");
+        let now = bc.t_accept;
+        assert_eq!(
+            bc.creation_instant(now, Creation::Open, &mut None),
+            None,
+            "{owed:?}"
+        );
+        let stored = bc.blocks.len();
+        let (outcome, _) = bc.on_tick(now);
+        assert!(
+            !matches!(outcome, TickOutcome::SendCreatedBlock(_)),
+            "{owed:?}: {outcome:?}"
+        );
+        assert_eq!(bc.blocks.len(), stored, "{owed:?}: nothing stored");
+    }
+}
+
+/// AC2 (DEC-448, deferred-work 1058) — a due fact block does not open the
+/// gate an owed SeedSource replay keeps closed (Story 9.3): at the head #5,
+/// #6 drops node #0's seed source #0, and with node #0's twin `y` of #5
+/// held beside it a fact block is due at #6; no creation term is armed and
+/// the tick makes nothing. The Utxo half is Story 9.5's.
+#[test]
+fn a_due_fact_block_waits_out_an_owed_seed_source_replay() {
+    let (mut bc, _, b1) = ready_genesis_w6();
+    let mut prev = b1.view().hash();
+    let mut parent = prev;
+    for seq in 2..=5 {
+        let block = transfer(seq, prev, 0, 5 + u64::from(seq));
+        assert_eq!(
+            receive(&mut bc, &block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        parent = prev;
+        prev = block.view().hash();
+    }
+    let y = transfer(5, parent, 0, 99);
+    assert_eq!(receive(&mut bc, &y), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(bc.next_obligation, Some(TailObligation::SeedSource));
+    let head = bc.active_chain_head_idx;
+    assert!(
+        bc.due_twin_fact(head, 6).is_some(),
+        "precondition: a fact due at #6"
+    );
     let now = bc.t_accept;
     assert_eq!(bc.creation_instant(now, Creation::Open, &mut None), None);
     let stored = bc.blocks.len();
     let (outcome, _) = bc.on_tick(now);
-    assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
-    assert_eq!(bc.blocks.len(), stored);
+    assert!(
+        !matches!(outcome, TickOutcome::SendCreatedBlock(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(bc.blocks.len(), stored, "nothing stored");
 }
 
 /// AC2 (FR45, deferred-work 1058, M2) — a due replay goes before a due twin
@@ -568,6 +635,60 @@ fn rank_one_replays() {
     assert_eq!(head_of(&peer), (24, replay.view().hash()));
 }
 
+/// AC3 (FR29, DEC-459, M3) — a direct run paced from the production stamp:
+/// on [`replay_world`] rank 1 (node #0) makes the silent top's replay of #8
+/// at #24 through `on_tick` at its rank instant, in deviation form; its
+/// admission at the head opens the accumulator and stamps the emission
+/// (`admit_own_head`). The run's #25 drops the chain-config #9, so its first
+/// replay is `WaitUntil(emission + ID 27)`: one ms before, the tick makes
+/// nothing and returns that instant; at it, the override-form replay of #9
+/// is made on `d`, the active head. No step of the test sets `last_emit_ms`.
+#[test]
+fn a_direct_runs_first_replay_is_paced_from_the_deviations_emission() {
+    roomy(direct_run_from_emission);
+}
+
+fn direct_run_from_emission() {
+    let (_, mut l, blocks) = replay_world(0);
+    let at = l.rank_instant(1).expect("rank 1's instant");
+    let (outcome, _) = l.on_tick(at);
+    let d = created(&l, outcome);
+    assert_eq!((d.view().sequence(), d.view().creator()), (24, 0));
+    assert_ne!(d.view().first_voted_node(), 0, "precondition: a deviation");
+    assert_eq!(l.active_open_run, 24, "the direct run at p = 24");
+    let d_idx = l.active_chain_head_idx;
+    let due = at + insertion_delay(&l);
+    assert!(due > at, "precondition: a pacing delay");
+    assert_eq!(
+        l.run_step(due - 1),
+        Some((d_idx, ApprovalStep::WaitUntil(due))),
+        "paced from d's emission"
+    );
+    let (outcome, next) = l.on_tick(due - 1);
+    assert!(
+        !matches!(outcome, TickOutcome::SendCreatedBlock(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(instant(next), Some(due), "the run term");
+    let (outcome, _) = l.on_tick(due);
+    let replay = created(&l, outcome);
+    let view = replay.view();
+    assert_eq!(view.sequence(), 25);
+    assert_eq!(view.previous_hash(), &d.view().hash()[..]);
+    assert_eq!(view.payload(), blocks[9].view().payload(), "byte-equal");
+    assert_eq!(
+        (
+            view.creator(),
+            view.first_voted_node(),
+            view.consumed_votes(),
+            view.consumed_votes_from_first_voted_node()
+        ),
+        (0, 0, 0, 0),
+        "the override form"
+    );
+    assert_eq!(head_of(&l), (25, view.hash()));
+}
+
 /// AC6 contrast (`silentTopStallsTest`) — at #22 nothing is owed at #23 and
 /// the mempool is empty: the schedule stays unarmed, rank 1 gets no
 /// instant, and the node has no call to make (its replenishment request is
@@ -847,6 +968,67 @@ fn a_side_block_at_a_seed_source_drop_is_not_judged_at_tier_2() {
         let x = run_block_of_zero(&tx_block(32, y.view().hash(), 0, votes_to(32, 2, 1, 4032)));
         assert_eq!(receive(&mut l, &x), ReceiveBlockOutcome::AcceptedSilently);
         assert!(status_of(&l, &x).is_some(), "stored: Tier 3 judges it");
+    });
+}
+
+/// AC8 (DEC-515's scope) — a Utxo drop is still not judged at Tier 2: the
+/// top mints two UTXO outputs above the custodian fee at #28 and carries the
+/// chain to #43 (node #0 its top there); node #1's deviation `y` at #43 opens
+/// a side run whose #44 drops the unspent mint, owing its carry-forward
+/// (FR51). Node #1's transaction block there carries none, yet Tier 2 passes
+/// it: a Connected side block, the binding left to Tier 3 (9.5).
+#[test]
+fn a_side_block_at_a_utxo_drop_is_not_judged_at_tier_2() {
+    roomy(|| {
+        let (mut g, mut l, mut blocks) = config_run_chain(2);
+        top_through(&mut g, &mut l, &mut blocks, 27);
+        let mint_tx = utxo_tx_vote(
+            1,
+            28,
+            &[],
+            Some((0, 100 + 3 * CX_FEE)),
+            &[Ok(60 + CX_FEE), Ok(40 + CX_FEE)],
+        );
+        let prev = blocks[27].view().hash();
+        let mint = by_top(&g, &complex_tx_block(28, prev, 0, 0, &[&mint_tx]));
+        for chain in [&mut g, &mut l] {
+            assert_eq!(
+                receive(chain, &mint),
+                ReceiveBlockOutcome::AcceptedSilently,
+                "the mint"
+            );
+        }
+        blocks.push(mint);
+        top_through(&mut g, &mut l, &mut blocks, 42);
+        let prev = blocks[42].view().hash();
+        let y = deviation_on(&g, &tx_block(43, prev, 0, votes_to(43, 3, 1, 3043)), 1);
+        top_through(&mut g, &mut l, &mut blocks, 43);
+        assert_eq!(receive(&mut l, &y), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(
+            l.tail_obligation(slot(&l, &blocks[28]), true),
+            Ok(TailObligation::Utxo),
+            "precondition: #44 owes the mint's carry-forward"
+        );
+        let x = reheader(
+            &tx_block(44, y.view().hash(), 0, votes_to(44, 2, 1, 4044)),
+            1,
+            0,
+            1,
+            0,
+            key_of(1),
+        );
+        assert_eq!(
+            tail_drop_binding(TailObligation::Utxo, &x.view()),
+            TailBinding::Invalid,
+            "precondition: x does not preserve the drop"
+        );
+        assert_eq!(receive(&mut l, &x), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(
+            status_of(&l, &x),
+            Some(BlockStatus::Connected),
+            "stored and passed: Tier 3 judges the binding"
+        );
+        assert_eq!(head_of(&l).1, blocks[43].view().hash(), "a side block");
     });
 }
 
