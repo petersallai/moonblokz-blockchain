@@ -1261,18 +1261,29 @@ pub(super) fn full_w6_genesis_with_node_one() -> (Chain16<W6Storage>, Block, Blo
     (bc, b3, b5)
 }
 
-/// [`full_w6_genesis_with_node_one`] whose `b4` is node #0's deviation from
-/// the top node #1 (I-10, Story 8.2), worth 0, and `b5` its run's next block
-/// (Story 6.7): a branch of node #1's from `b3` is an honest fork beside it
-/// that outranks it. Returns `b3` and `b5`.
+/// [`full_w6_genesis_with_node_one`]'s prefix whose `b4` is node #0's
+/// deviation from the top node #1 (I-10, Story 8.2), worth 0, the head: a
+/// branch of node #1's from `b3` is an honest fork beside it that outranks
+/// it. Returns `b3` and `b4`. (Story 9.2: `b4`'s run holds no block above
+/// it — its first position #5 is a clean slot owing nothing, where only its
+/// evidence may sit (DEC-484), and the two-node chain has no supporter for
+/// one — so the run block `b5` the DEC-484 seam admitted is gone.)
 pub(super) fn w6_node_one_deviation() -> (Chain16<W6Storage>, Block, Block) {
     let (mut bc, _, b3) = w6_node_one_prefix();
     let b4 = deviation_on(&bc, &transfer_vote(4, b3.view().hash(), 0, 9, 1), 0);
     assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
+    assert!(crate::api::evidence::is_clean_slot(
+        5,
+        bc.verification_horizon()
+    ));
     let b5 = transfer_vote(5, b4.view().hash(), 0, 10, 1);
-    assert_eq!(receive(&mut bc, &b5), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(bc.active_snake_chain_window(), Ok((0, 5)));
-    (bc, b3, b5)
+    assert_eq!(
+        receive(&mut bc, &b5),
+        ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence),
+        "a run block at a position owing nothing"
+    );
+    assert_eq!(bc.active_snake_chain_window(), Ok((0, 4)));
+    (bc, b3, b4)
 }
 
 /// The prefix of [`full_w6_genesis_with_node_one`]: `#0, #1, b2, b3`, the
@@ -1920,81 +1931,98 @@ fn fr23_local_failures_keep_the_candidate() {
     assert_eq!(bc.node_info.seed_source_of(0), Some(slot(&bc, &s4)));
 }
 
-/// AC11.6 / AC6, DEC-205 — a restore failure: `a3`'s re-read fails
+/// AC11.6 / AC6, DEC-205 — a restore failure: `a23`'s re-read fails
 /// while the original chain is re-applied, and the node re-enters
 /// collecting over the retained tree. A transient fault: the re-entry
-/// reaches `Ready` again in the same call, on `a3`, equal to a node that
+/// reaches `Ready` again in the same call, on `a23`, equal to a node that
 /// never saw the forgery. A persistent one: the re-entry's pass fails
 /// locally, the node stays collecting with nothing of the original chain
 /// deleted, and the next admission after the fault clears it brings the
-/// node back to `Ready`. The forgeries are node #1's, honest forks beside
-/// node #0's `a3` (Story 6.12, FR70).
+/// node back to `Ready`. The forgeries are the top node #3's, honest forks
+/// beside node #0's deviation `a23` (Story 6.12, FR70), claiming a snapshot
+/// above node #3's vote (FR6). (Story 9.2: re-homed on real chain-config
+/// drops — [`config_run_chain_on`] over [`failing_long_storage`], `a23` at
+/// the clean slot #23, and the admission `a24` node #0's run replay of the
+/// chain-config #8; the DEC-484 seam is retired.)
 #[test]
 fn fr23_restore_failure_reenters_collecting() {
-    // DEC-484: `a4` above `a3`'s run stands for Epic 9's replay.
-    crate::approval::test_seams::set_run_positions_obligated();
-    let (mut fresh, _, _) = ready_genesis(16);
-    for transient in [true, false] {
-        let (mut bc, b1) = failing_genesis(16);
-        let a2 = alt(2, b1.view().hash(), 0, 0, 1, 7, true);
-        let a3 = zero_tip(&a2);
-        for blk in [&a2, &a3] {
-            assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
+    roomy(|| {
+        let mut fresh = None;
+        for transient in [true, false] {
+            let (g, mut bc, blocks) = config_run_chain_on(2, failing_long_storage(2));
+            let fresh = fresh.get_or_insert_with(|| peer_of(2, &blocks));
+            let prev = blocks[22].view().hash();
+            let a23 = deviation_after(&g, &blocks[22], 0, 1);
+            assert_eq!(
+                receive(&mut bc, &a23),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
             if transient {
+                assert_eq!(receive(fresh, &a23), ReceiveBlockOutcome::AcceptedSilently);
+            }
+            let forgery = |snapshot: u32| {
+                let honest = by_top(&g, &tx_block(23, prev, 0, votes_to(23, 1, 1, 2023)));
+                assert!(
+                    snapshot > honest.view().consumed_votes(),
+                    "a forged snapshot"
+                );
+                resign(&honest, 3, snapshot, key_of(3))
+            };
+            let forged = forgery(2000);
+            assert_eq!(
+                receive(&mut bc, &forged),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+            assert_eq!(status_of(&bc, &forged), None, "attempted once, deleted");
+            // A second forgery, now with `a23` readable twice only: the FORK
+            // valuation and the undo; the restore's re-read fails.
+            let forged = forgery(2001);
+            bc.storage.failing_slot = slot(&bc, &a23);
+            bc.storage.reads_left.set(2);
+            bc.storage
+                .failures_left
+                .set(if transient { 1 } else { u32::MAX });
+            assert_eq!(
+                receive(&mut bc, &forged),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+            assert_eq!(
+                status_of(&bc, &forged),
+                None,
+                "the offender is still deleted"
+            );
+            if transient {
+                // `a23`'s third read (no fourth in the switch) failed.
+                assert_eq!(bc.storage.failures_left.get(), 0, "the fault fired");
+                assert!(bc.is_ready(), "re-entered ready in the same call");
+                assert_eq!(head_of(&bc), (CONFIG_RUN_P, a23.view().hash()));
+                assert_same_projection(&bc, fresh, "re-entered on a23");
+                continue;
+            }
+            assert!(!bc.is_ready(), "the re-entry's pass failed locally");
+            for blk in blocks[2..].iter().chain([&a23]) {
                 assert_eq!(
-                    receive(&mut fresh, blk),
-                    ReceiveBlockOutcome::AcceptedSilently
+                    status_of(&bc, blk),
+                    Some(BlockStatus::Stored),
+                    "#{}",
+                    blk.view().sequence()
                 );
             }
+            bc.storage.failing_slot = NONE_REF;
+            let a24 = run_replay_by(0, CONFIG_RUN_P + 1, a23.view().hash());
+            assert_eq!(
+                receive(&mut bc, &a24),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+            assert!(bc.is_ready());
+            assert_eq!(head_of(&bc), (CONFIG_RUN_P + 1, a24.view().hash()));
+            assert_eq!(receive(fresh, &a24), ReceiveBlockOutcome::AcceptedSilently);
+            assert_same_projection(&bc, fresh, "ready again on a24");
         }
-        let forged = resign(&heavier_sibling(&a2), 1, 2000, NODE_ONE_KEY);
-        assert_eq!(
-            receive(&mut bc, &forged),
-            ReceiveBlockOutcome::AcceptedSilently
-        );
-        assert_eq!(status_of(&bc, &forged), None, "attempted once, deleted");
-        // A second forgery, now with `a3` readable twice only: the FORK
-        // valuation and the undo (no FR70 hold reads it since Story 8.7);
-        // the restore's re-read fails.
-        let forged = resign(&heavier_sibling(&a2), 1, 2001, NODE_ONE_KEY);
-        bc.storage.failing_slot = slot(&bc, &a3);
-        bc.storage.reads_left.set(2);
-        bc.storage
-            .failures_left
-            .set(if transient { 1 } else { u32::MAX });
-        assert_eq!(
-            receive(&mut bc, &forged),
-            ReceiveBlockOutcome::AcceptedSilently
-        );
-        assert_eq!(
-            status_of(&bc, &forged),
-            None,
-            "the offender is still deleted"
-        );
-        if transient {
-            assert!(bc.is_ready(), "re-entered ready in the same call");
-            assert_eq!(head_of(&bc), (3, a3.view().hash()));
-            assert_same_projection(&bc, &fresh, "re-entered on a3");
-            continue;
-        }
-        assert!(!bc.is_ready(), "the re-entry's pass failed locally");
-        for blk in [&a2, &a3] {
-            assert_eq!(status_of(&bc, blk), Some(BlockStatus::Stored));
-        }
-        bc.storage.failing_slot = NONE_REF;
-        let a4 = alt(4, a3.view().hash(), 0, 0, 0, 9, false);
-        assert_eq!(receive(&mut bc, &a4), ReceiveBlockOutcome::AcceptedSilently);
-        assert!(bc.is_ready());
-        assert_eq!(head_of(&bc), (4, a4.view().hash()));
-        assert_eq!(
-            receive(&mut fresh, &a4),
-            ReceiveBlockOutcome::AcceptedSilently
-        );
-        assert_same_projection(&bc, &fresh, "ready again on a4");
-    }
+    });
 }
 
-/// AC11.7 / D3 — on W6 (`#0, #1, b2..=b5`, tail not advanced) the new
+/// AC11.7 / D3 — on W6 (`#0, #1, b2..=b4`, tail not advanced) the new
 /// branch from `b3` crosses `W`: its replay advances a virtual tail past
 /// #0, #1, `b2` and finally `b3`, the common ancestor. The failing case:
 /// #8's header breaks FR6 at Tier 3 (its snapshot is one above its
@@ -2010,15 +2038,17 @@ fn fr23_restore_failure_reenters_collecting() {
 /// Rebased by Story 6.12 (FR70): the branch is an honest fork — node #1's
 /// `n4` beside node #0's `b4` — so node #1 is registered in `b3` (#2 is a
 /// clean slot) and the fork moves up from `b2` to `b3`.
+///
+/// (Story 9.2: the active branch ends at `b4`, node #0's deviation — its
+/// run's block `b5` at the clean slot #5, which owes nothing, stood there
+/// only under the retired DEC-484 seam ([`w6_node_one_deviation`]).)
 #[test]
 fn fr23_tail_advances_wait_for_the_commit() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
     // `n4` is node #1's, every other block node #0's; all are worth 0
     // but `n5` (`n4`'s transfer credits node #0), so the branch outranks.
     // `n6` replays #0 (node #0's seed source) and re-seeds node #1, so
     // `b3` holds no obligation when `n9` drops it; `n8` drops `b2`, which
-    // holds none either, and `n9` is larger than `b5`. #5 and #8 are clean
+    // holds none either, and `n9` is larger than `b4`. #5 and #8 are clean
     // slots.
     let branch = |last_is_replay: bool| {
         let (mut fresh, _, b3) = w6_node_one_prefix();
@@ -2086,17 +2116,17 @@ fn fr23_tail_advances_wait_for_the_commit() {
         [n4, n5, n6, n7, s8, s9]
     };
     for last_is_replay in [false, true] {
-        let (mut bc, _, b5) = w6_node_one_deviation();
+        let (mut bc, _, b4) = w6_node_one_deviation();
         let (replica, _, _) = w6_node_one_deviation();
         let blocks = branch(last_is_replay);
-        assert!(blocks[5].view().len() > b5.view().len());
+        assert!(blocks[5].view().len() > b4.view().len());
         for blk in blocks.iter().rev() {
             assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
         }
         if last_is_replay {
             assert_eq!(head_of(&bc), (9, blocks[5].view().hash()));
             assert_eq!(bc.active_snake_chain_window(), Ok((4, 9)));
-            assert_eq!(status_of(&bc, &b5), None, "released with b3's forks");
+            assert_eq!(status_of(&bc, &b4), None, "released with b3's forks");
             let (mut fresh, _, _) = w6_node_one_prefix();
             for blk in &blocks {
                 assert_eq!(
@@ -2108,8 +2138,8 @@ fn fr23_tail_advances_wait_for_the_commit() {
             // Story 6.4 AC9 3c: the deferred advances' decrements.
             assert_active_set_matches(&bc, "committed with advances");
         } else {
-            assert_eq!(head_of(&bc), (5, b5.view().hash()), "restored");
-            assert_eq!(bc.active_snake_chain_window(), Ok((0, 5)));
+            assert_eq!(head_of(&bc), (4, b4.view().hash()), "restored");
+            assert_eq!(bc.active_snake_chain_window(), Ok((0, 4)));
             assert_eq!(
                 status_of(&bc, &blocks[4]),
                 None,

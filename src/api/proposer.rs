@@ -601,8 +601,8 @@ impl<
     }
 
     /// FR27 / I-11 — the header of the block the local node puts on top of its
-    /// own deviation branch at `tip_seq` (`tip_hash`): the evidence block now,
-    /// Epic 9's replay blocks later. The FR27 overrides (`consumed_votes = 0`,
+    /// own deviation branch at `tip_seq` (`tip_hash`): the evidence block and
+    /// the run's FR49 replays (Story 9.2). The FR27 overrides (`consumed_votes = 0`,
     /// `first_voted_node = creator = local`, `consumed_votes_from_first_voted_node
     /// = 0`); the rest per FR45. `mined_amount` is FR45's `mining_reward` (ID 5)
     /// at the block's pre-state — the active head's post-state, bound through
