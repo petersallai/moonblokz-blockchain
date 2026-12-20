@@ -2850,41 +2850,7 @@ pub(super) fn config_run_chain_on<S: StorageTrait>(
     local: u32,
     storage: S,
 ) -> (Chain16<LongStorage>, Chain16<S>, std::vec::Vec<Block>) {
-    let (mut g, mut l, prefix) = support_chain_built(
-        long_storage(0),
-        local,
-        storage,
-        window_config_builder(TEST_W),
-    );
-    let mut blocks: std::vec::Vec<Block> = prefix.into_iter().collect();
-    for seq in 6..CONFIG_RUN_P {
-        let prev = blocks.last().expect("a block").view().hash();
-        let template = match seq {
-            8..=10 | 17 => chain_config_anchor_block(seq, prev),
-            16 => balance_snapshot(&g, seq, prev, &[0]),
-            18 => balance_snapshot(&g, seq, prev, &[1, 2, 3, 4, 5]),
-            _ => tx_block(
-                seq,
-                prev,
-                0,
-                votes_to(seq, 1 + seq % 4, 1, 1000 + u64::from(seq)),
-            ),
-        };
-        let block = by_top(&g, &template);
-        assert_eq!(
-            receive(&mut g, &block),
-            ReceiveBlockOutcome::AcceptedSilently,
-            "#{seq}"
-        );
-        assert_eq!(
-            receive(&mut l, &block),
-            ReceiveBlockOutcome::AcceptedSilently,
-            "#{seq}"
-        );
-        blocks.push(block);
-    }
-    assert_eq!(head_of(&l).0, CONFIG_RUN_P - 1);
-    (g, l, blocks)
+    config_run_chain_crediting(local, storage, 1 + (CONFIG_RUN_P - 1) % 4)
 }
 
 // --- Story 9.2: worlds whose run positions drop chain-config blocks ---------
@@ -3055,15 +3021,8 @@ pub(super) fn top_through(
 ) {
     for seq in blocks.len() as u32..=last {
         let prev = blocks.last().expect("a block").view().hash();
-        let dropped = seq.checked_sub(TEST_W).map(|s| blocks[s as usize].view());
-        let template = match dropped {
-            Some(d) if d.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG => {
-                chain_config_anchor_block(seq, prev)
-            }
-            Some(d) if d.sequence() == 16 => balance_snapshot(g, seq, prev, &[0]),
-            Some(d) if d.sequence() == 18 => balance_snapshot(g, seq, prev, &[1, 2, 3, 4, 5]),
-            _ => tx_block(seq, prev, 0, votes_to(seq, 4, 1, 1000 + u64::from(seq))),
-        };
+        let template = owed_replay(g, blocks, seq, prev)
+            .unwrap_or_else(|| tx_block(seq, prev, 0, votes_to(seq, 4, 1, 1000 + u64::from(seq))));
         let block = by_top(g, &template);
         for chain in [&mut *g, &mut *l] {
             assert_eq!(
@@ -3181,4 +3140,79 @@ pub(super) fn config_run_evidence(
         .expect("evidence over the replays");
     assert_eq!(e.view().sequence(), CONFIG_RUN_P + 4);
     (g, blocks, d, replays, e)
+}
+
+/// [`config_run_chain_on`] whose filler #22 credits node `top` (the top at
+/// #22, so `u` of a deviation at [`CONFIG_RUN_P`]); [`config_run_chain`]'s
+/// is node #3. Story 7.7's late-node hold: `top` = 4, the creator of #16
+/// (`#24 − H`), gains #24's liveness credit inside its own run.
+pub(super) fn config_run_chain_crediting<S: StorageTrait>(
+    local: u32,
+    storage: S,
+    top: u32,
+) -> (Chain16<LongStorage>, Chain16<S>, std::vec::Vec<Block>) {
+    let (mut g, mut l, prefix) = support_chain_built(
+        long_storage(0),
+        local,
+        storage,
+        window_config_builder(TEST_W),
+    );
+    let mut blocks: std::vec::Vec<Block> = prefix.into_iter().collect();
+    for seq in 6..CONFIG_RUN_P {
+        let prev = blocks.last().expect("a block").view().hash();
+        let template = match seq {
+            8..=10 | 17 => chain_config_anchor_block(seq, prev),
+            16 => balance_snapshot(&g, seq, prev, &[0]),
+            18 => balance_snapshot(&g, seq, prev, &[1, 2, 3, 4, 5]),
+            _ => {
+                let target = if seq == CONFIG_RUN_P - 1 {
+                    top
+                } else {
+                    1 + seq % 4
+                };
+                tx_block(
+                    seq,
+                    prev,
+                    0,
+                    votes_to(seq, target, 1, 1000 + u64::from(seq)),
+                )
+            }
+        };
+        let block = by_top(&g, &template);
+        assert_eq!(
+            receive(&mut g, &block),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "#{seq}"
+        );
+        assert_eq!(
+            receive(&mut l, &block),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "#{seq}"
+        );
+        blocks.push(block);
+    }
+    assert_eq!(head_of(&l).0, CONFIG_RUN_P - 1);
+    (g, l, blocks)
+}
+
+/// The replay position `seq` (on `prev`) owes on a chain grown from
+/// [`config_run_chain`] (`chain` indexed by sequence), as [`top_through`]
+/// issues it: the chain-config block it drops re-issued, #16 → node #0's
+/// balance, #18 → the balances of nodes #1..=#5; `None` when it owes
+/// nothing.
+pub(super) fn owed_replay<S: StorageTrait>(
+    g: &Chain16<S>,
+    chain: &[Block],
+    seq: u32,
+    prev: [u8; 32],
+) -> Option<Block> {
+    let dropped = chain[seq.checked_sub(TEST_W)? as usize].view();
+    match dropped.sequence() {
+        _ if dropped.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG => {
+            Some(chain_config_anchor_block(seq, prev))
+        }
+        16 => Some(balance_snapshot(g, seq, prev, &[0])),
+        18 => Some(balance_snapshot(g, seq, prev, &[1, 2, 3, 4, 5])),
+        _ => None,
+    }
 }

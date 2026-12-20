@@ -500,37 +500,38 @@ fn a_chain_info_custodian_fee_binds_the_tail_classification() {
 
 /// Story 8.4 AC11 (deferred-work 872) — a replay-bearing block inside an open
 /// approval run credits `replay_block_reward` to its creator, the proposer
-/// (FR36 (c)): proposer 4's run on Story 6.4's chain, its deviation `d@6`,
-/// a plain run block `b@7` (#7 is a clean slot, `H = 8`) and a hand-built
-/// carry-forward block `r@8` by the proposer (no generator before Epic 9).
-/// Undone, the projection is the one at `b`.
+/// (FR36 (c)): proposer 4's run on [`config_run_chain`], its deviation
+/// `d@23`, its first run replay `b@24` (of the chain-config #8) and its
+/// replay `r@25` of the chain-config #9, each position owing it (FR49).
+/// Undone, the projection is the one at `b`. (Story 9.2: re-homed on real
+/// chain-config drops; the DEC-484 seam is retired.)
 #[test]
 fn a_replay_block_inside_a_run_credits_the_proposer() {
-    // DEC-484: the run blocks above `d` stand for Epic 9's replays.
-    crate::approval::test_seams::set_run_positions_obligated();
-    let (mut g, _, _, d, _) = proposer_chain(4);
-    let (mut at_b, _, _, _, _) = proposer_chain(4);
-    let plain = tx_block(7, d.view().hash(), 0, votes_to(7, 1, 1, 70));
-    let b = real_on(&g, &plain, 4, key_of(4));
-    for node in [&mut g, &mut at_b] {
-        assert_eq!(receive(node, &d), ReceiveBlockOutcome::AcceptedSilently);
-        assert_eq!(receive(node, &b), ReceiveBlockOutcome::AcceptedSilently);
-    }
-    assert_ne!(g.active_open_run, NONE_REF, "the run is open");
-    let before = g.node_info.balance_of(4);
-    let carry = utxo_tx(8, &[], None, &[Ok(5)]);
-    let template = complex_tx_block(8, b.view().hash(), 0, 0, &[&carry]);
-    let r = real_on(&g, &template, 4, key_of(4));
-    assert_eq!(step_reason(&mut g, &r), None, "a valid run block");
-    assert_eq!(receive(&mut g, &r), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(head_of(&g), (8, r.view().hash()));
-    assert_eq!(
-        g.node_info.balance_of(4),
-        before + 100,
-        "the proposer earns the replay reward"
-    );
-    assert_eq!(g.undo_active_head(), Ok(()));
-    same_projection(&g, &at_b, "the replay block undone");
+    roomy(|| {
+        let (mut g, _, blocks) = config_run_chain(4);
+        let (mut at_b, _, _) = config_run_chain(4);
+        let d = deviation_after(&g, &blocks[22], 4, 1);
+        let b = run_replay_by(4, CONFIG_RUN_P + 1, d.view().hash());
+        for node in [&mut g, &mut at_b] {
+            assert_eq!(receive(node, &d), ReceiveBlockOutcome::AcceptedSilently);
+            assert_eq!(receive(node, &b), ReceiveBlockOutcome::AcceptedSilently);
+        }
+        assert_eq!(g.active_open_run, CONFIG_RUN_P, "the run is open");
+        let before = g.node_info.balance_of(4);
+        let r = run_replay_by(4, CONFIG_RUN_P + 2, b.view().hash());
+        assert_eq!(r.view().mined_amount(), 0);
+        assert_eq!(step_reason(&mut g, &r), None, "a valid run block");
+        assert_eq!(receive(&mut g, &r), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(head_of(&g), (CONFIG_RUN_P + 2, r.view().hash()));
+        assert_eq!(g.active_open_run, CONFIG_RUN_P, "still inside the run");
+        assert_eq!(
+            g.node_info.balance_of(4),
+            before + 100,
+            "the proposer earns the replay reward"
+        );
+        assert_eq!(g.undo_active_head(), Ok(()));
+        same_projection(&g, &at_b, "the replay block undone");
+    });
 }
 
 /// Story 8.4 AC11 (deferred-work 888; Story 7.2 D7, DEC-342) — the
