@@ -142,14 +142,18 @@ impl<
     /// [`Self::creation_gate_open`] holds and the bound counts a candidate.
     /// For a local node below the top, never before its rank's grace expiry
     /// (FR47, Story 8.5 AC5), and nothing while the schedule is unarmed; its
-    /// due fact block is made in deviation form (DEC-501 (a)).
+    /// due fact block is made in deviation form (DEC-501 (a)). A due FR49
+    /// replay goes first (FR45, Story 9.2): `At(now)` with no fill and no
+    /// twin scan, the replay at `s` and a due fact block at `s + 1`.
     pub(super) fn creation_instant(&self, now: u64, creation: Creation) -> Option<u64> {
         let (head, s, rank) = self.creation_gate_open()?;
         let earliest = match rank {
             0 => 0,
             _ => self.rank_instant(rank)?,
         };
-        if self.due_twin_fact(head, s).is_some() {
+        if self.next_obligation == Some(TailObligation::ChainConfig)
+            || self.due_twin_fact(head, s).is_some()
+        {
             return Some(now.max(earliest));
         }
         let (count, bound) = self.fill_bound(s)?;
@@ -186,7 +190,9 @@ impl<
 
     /// The pull's gates, shared with [`Self::next_call`] (AC1, AC2): Ready;
     /// a next sequence below the FR53 ceiling (DEC-435); no essential-state
-    /// obligation due (DEC-448); the local node is the top of the active
+    /// obligation due but a chain-config replay (DEC-448, narrowed by Story
+    /// 9.2: its replay is built, [`Self::emit_replay`]; SeedSource and Utxo
+    /// wait for Stories 9.3 / 9.5); the local node is the top of the active
     /// head's creator order (DEC-440) and registered with the key it signs
     /// with (DEC-446: a comparison, no verification); the head holds no
     /// stored child the local node created (DEC-451); and no run is open at
@@ -201,7 +207,10 @@ impl<
     /// [`Self::creation_gate`]'s.
     pub(super) fn creation_gate_open(&self) -> Option<(u32, u32, u32)> {
         if !self.is_ready()
-            || self.next_obligation != Some(TailObligation::None)
+            || !matches!(
+                self.next_obligation,
+                Some(TailObligation::None | TailObligation::ChainConfig)
+            )
             || self.active_open_run != NO_OPEN_RUN
         {
             return None;
@@ -290,6 +299,23 @@ impl<
         let (head, s, rank) = self.creation_gate(now).ok_or(Creation::Open)?;
         let mut block = unbuilt_block();
         self.assemble(head, s, now, rank > 0, &mut block)?;
+        self.admit_own_head(&block, head, rank)
+    }
+
+    /// Admits the block the local node built on the active head `head`
+    /// through the shared core (DEC-446) and, from a rank below the top,
+    /// opens its accumulator (FR27; Story 8.5 AC5, DEC-501 (a)). `Ok` only
+    /// when it became the active head; an `Extension::Local` step stores it
+    /// under the head unemitted (DEC-451 then refuses a second child). Its
+    /// builder guarantees validity (the fill, I-43, FR49's byte-equal copy),
+    /// so a refusal is a bug. Shared by the ordinary block, the fact block
+    /// and the replay.
+    pub(super) fn admit_own_head(
+        &mut self,
+        block: &Block,
+        head: u32,
+        rank: u32,
+    ) -> Result<StoredBlock, Creation> {
         let view = block.view();
         let hash = view.hash();
         match self.admit_created(&view, &hash, head) {
@@ -299,11 +325,8 @@ impl<
                 }
                 Ok(StoredBlock { idx, hash })
             }
-            // `Extension::Local`: stored under the head, not emitted (DEC-451
-            // then refuses a second child).
             Ok(_) => Err(Creation::Refused),
             Err(err) => {
-                // The fill guarantees validity: a refusal is a bug.
                 debug_assert!(
                     !matches!(err, AdmitError::Rejected(_) | AdmitError::InvalidExtension),
                     "a created block was refused"
@@ -311,6 +334,51 @@ impl<
                 Err(Creation::Refused)
             }
         }
+    }
+
+    /// The header of the local node's block at `s` on the active head `head`
+    /// (DEC-156): the post-interest, pre-credit vote `grown(av(local))` and
+    /// FR45's mining reward (ID 5) at the head; the normal form, or with
+    /// `deviation` the head's top and its snapshot (I-09; FR47's fallback
+    /// creator, Story 8.5 AC5). The payload setter writes the type. Shared
+    /// by the ordinary fill and the FR49 replay (Story 9.2).
+    pub(super) fn creation_header(
+        &self,
+        head: u32,
+        s: u32,
+        deviation: bool,
+    ) -> Result<BlockHeader, Creation> {
+        let (Some(previous_hash), Some((_, _, mined_amount))) = (
+            self.blocks.get(head).map(|entry| *entry.hash()),
+            self.creation_parameters(),
+        ) else {
+            return Err(Creation::Open);
+        };
+        let local = self.local_node_id;
+        let grown = |node: u32| {
+            self.vote_engine
+                .grown(self.vote_engine.accumulated_vote_of(node))
+                .map_err(|_| Creation::Refused)
+        };
+        let consumed_votes = grown(local)?;
+        let (first_voted_node, consumed_votes_from_first_voted_node) = if deviation {
+            let top = self.vote_engine.top_creator().ok_or(Creation::Refused)?;
+            (top, grown(top)?)
+        } else {
+            (local, 0)
+        };
+        Ok(BlockHeader {
+            version: SUPPORTED_VERSION,
+            sequence: s,
+            creator: local,
+            mined_amount,
+            payload_type: 0,
+            consumed_votes,
+            first_voted_node,
+            consumed_votes_from_first_voted_node,
+            previous_hash,
+            signature: [0; SIGNATURE_SIZE],
+        })
     }
 
     /// FR45's greedy fill (DEC-405, DEC-449) on the head's post-state, then
@@ -338,40 +406,12 @@ impl<
         deviation: bool,
         out: &mut Block,
     ) -> Result<(), Creation> {
-        let local = self.local_node_id;
-        let (Some(head_hash), Some(w), Some((percent, interval, reward))) = (
-            self.blocks.get(head).map(|entry| *entry.hash()),
-            self.active_chain_length(),
-            self.creation_parameters(),
-        ) else {
+        let (Some(w), Some((percent, interval, _))) =
+            (self.active_chain_length(), self.creation_parameters())
+        else {
             return Err(Creation::Open);
         };
-        // DEC-156: the post-interest, pre-credit vote; the normal form, or
-        // the deviation form's top and its snapshot (I-09).
-        let grown = |node: u32| {
-            self.vote_engine
-                .grown(self.vote_engine.accumulated_vote_of(node))
-                .map_err(|_| Creation::Refused)
-        };
-        let consumed_votes = grown(local)?;
-        let (first_voted_node, consumed_votes_from_first_voted_node) = if deviation {
-            let top = self.vote_engine.top_creator().ok_or(Creation::Refused)?;
-            (top, grown(top)?)
-        } else {
-            (local, 0)
-        };
-        let mut builder = BlockBuilder::new().header(BlockHeader {
-            version: SUPPORTED_VERSION,
-            sequence: s,
-            creator: local,
-            mined_amount: reward,
-            payload_type: 0,
-            consumed_votes,
-            first_voted_node,
-            consumed_votes_from_first_voted_node,
-            previous_hash: head_hash,
-            signature: [0; SIGNATURE_SIZE],
-        });
+        let mut builder = BlockBuilder::new().header(self.creation_header(head, s, deviation)?);
         let limit = self.enforceable_block_size_limit() as usize;
         let max_outputs = usize::from(self.enforceable_max_utxo_outputs());
         let clean_slot = is_clean_slot(s, self.verification_horizon());

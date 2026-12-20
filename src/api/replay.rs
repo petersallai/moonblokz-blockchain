@@ -1,0 +1,97 @@
+//! FR49 chain-config replay (Story 9.2; DEC-512, DEC-448 narrowed).
+//!
+//! When the next block on a tip drops a chain-config block (`s − W`,
+//! [`Blockchain::dropped_by_extension`]), that block must be a chain-config
+//! block carrying the dropping block's content (Story 9.1's binding). The
+//! creator copies the dropping block's whole payload byte-equal from
+//! storage — node #0's content signature included — so Tier 1
+//! (`tier1_chain_config_block`) and `derive_block`'s content identity
+//! (`ChainConfigMismatch`) pass by construction. A replay is always its own
+//! block: it carries no transaction (FR45).
+
+use super::creation::{Creation, unbuilt_block};
+use super::*;
+
+impl<
+    Crypto: CryptoTrait,
+    Storage: StorageTrait,
+    Config: ChainConfigTrait,
+    const MAX_NODES: usize,
+    const SNAKE_CHAIN_LENGTH_MAX: u32,
+    const MAX_BLOCKS: usize,
+    const MAX_BRANCH_COUNT: usize,
+    const AVAILABLE_UTXO_BYTES: usize,
+    const MEMPOOL_COMPACT_BYTES: usize,
+    const MEMPOOL_MAX_ENTRIES: usize,
+>
+    Blockchain<
+        Crypto,
+        Storage,
+        Config,
+        MAX_NODES,
+        SNAKE_CHAIN_LENGTH_MAX,
+        MAX_BLOCKS,
+        MAX_BRANCH_COUNT,
+        AVAILABLE_UTXO_BYTES,
+        MEMPOOL_COMPACT_BYTES,
+        MEMPOOL_MAX_ENTRIES,
+    >
+{
+    /// FR49 (DEC-512) — the replay of the chain-config block at `dropped`
+    /// under `header` (its form is the caller's: the top's normal form, a
+    /// fallback's deviation form, or the run's override form), signed into
+    /// `out`. Reads `dropped` into its own buffer, checks that it is a
+    /// chain-config block, checks FR36's credit before signing (DEC-493,
+    /// [`Self::own_credit_fits`]: `mined_amount` plus `replay_block_reward`,
+    /// a chain-config block carries no fee) and copies the whole payload.
+    /// `None` on a failed read (DEC-320's release and re-fetch is Story
+    /// 9.9's, DEC-525), another payload type, an overflow or a failed build:
+    /// the caller's [`Creation::Refused`]. Its own frame: the read buffer
+    /// and the builder.
+    #[inline(never)]
+    pub(super) fn build_chain_config_replay_into(
+        &self,
+        dropped: u32,
+        header: BlockHeader,
+        out: &mut Block,
+    ) -> Option<()> {
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        let view = self.view_retained(dropped, &mut buf)?;
+        if view.payload_type() != PAYLOAD_TYPE_CHAIN_CONFIG {
+            return None;
+        }
+        let reward = self
+            .chain_config
+            .active_configuration()?
+            .replay_block_reward();
+        self.own_credit_fits(header.mined_amount, 0, reward)?;
+        let mut builder = BlockBuilder::new().header(header);
+        builder.set_chain_config_payload(view.payload()).ok()?;
+        builder.build_signed_into(&self.crypto, out).ok()
+    }
+
+    /// The FR49 replay at `s` on the active head `head` outside any run
+    /// (the creation gate's): the top's normal form, an admitted lower
+    /// rank's deviation form (FR47), whose accumulator it opens. The dropping
+    /// block is the slot [`Self::dropped_by_extension`] gives for `head`.
+    /// A failure is [`Creation::Refused`] (DEC-452): a failed read, an
+    /// overflow, or a refused admission.
+    #[inline(never)]
+    pub(super) fn emit_replay(
+        &mut self,
+        head: u32,
+        s: u32,
+        rank: u32,
+    ) -> Result<StoredBlock, Creation> {
+        let w = self.active_chain_length().ok_or(Creation::Refused)?;
+        let Ok(Some(dropped)) = self.dropped_by_extension(head, self.snake_chain_tail_idx, w)
+        else {
+            return Err(Creation::Refused);
+        };
+        let header = self.creation_header(head, s, rank > 0)?;
+        let mut block = unbuilt_block();
+        self.build_chain_config_replay_into(dropped, header, &mut block)
+            .ok_or(Creation::Refused)?;
+        self.admit_own_head(&block, head, rank)
+    }
+}

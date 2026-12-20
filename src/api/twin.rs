@@ -155,28 +155,9 @@ impl<
         let mut block = unbuilt_block();
         self.build_twin_fact_into(head, f, due.c, (&header, &payload_hash), form, &mut block)
             .ok_or(Creation::Refused)?;
-        let view = block.view();
-        let hash = view.hash();
-        match self.admit_created(&view, &hash, head) {
-            Ok(idx) if idx == self.active_chain_head_idx => {
-                if rank > 0 {
-                    // DEC-501 (a): a lower rank's fact block is an ordinary
-                    // deviation (Story 6.13 P1), its accumulator the
-                    // deviation's.
-                    self.open_approval(idx);
-                }
-                Ok(StoredBlock { idx, hash })
-            }
-            Ok(_) => Err(Creation::Refused),
-            Err(err) => {
-                // The builder follows I-43: a refusal is a bug.
-                debug_assert!(
-                    !matches!(err, AdmitError::Rejected(_) | AdmitError::InvalidExtension),
-                    "a created fact block was refused"
-                );
-                Err(Creation::Refused)
-            }
-        }
+        // DEC-501 (a): a lower rank's fact block is an ordinary deviation
+        // (Story 6.13 P1), its accumulator the deviation's.
+        self.admit_own_head(&block, head, rank)
     }
 
     /// The proof of the twin at `y`: its header (signature included) and its

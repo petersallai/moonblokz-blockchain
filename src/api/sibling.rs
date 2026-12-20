@@ -148,12 +148,11 @@ impl<
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let view = self.view_retained(d1, &mut buf)?;
         let local = self.local_node_id;
-        let credit = u64::from(view.mined_amount())
-            .checked_add(fees_and_utxo_outputs(&view).0)?
-            .checked_add(replay_reward(&self.chain_config, &view))?;
-        if self.node_info.is_seeded(local) {
-            self.node_info.balance_of(local).checked_add(credit)?;
-        }
+        self.own_credit_fits(
+            view.mined_amount(),
+            fees_and_utxo_outputs(&view).0,
+            replay_reward(&self.chain_config, &view),
+        )?;
         let mut builder = BlockBuilder::new().header(BlockHeader {
             version: view.version(),
             sequence: view.sequence(),
@@ -196,5 +195,23 @@ impl<
             _ => return None,
         }
         builder.build_signed_into(&self.crypto, out).ok()
+    }
+
+    /// DEC-493 — FR36's pre-sign overflow check of a block the local node
+    /// creates on the active head: the local balance there (the block's
+    /// exact pre-credit state) plus its credit, `mined_amount + fees +
+    /// replay_reward`, stays within `u64`. Unchecked for an unseeded local
+    /// node (the pre-seed zone). The sibling ([`Self::build_sibling_into`])
+    /// and the FR49 replay ([`Self::build_chain_config_replay_into`]) share
+    /// it; `None` on an overflow.
+    pub(super) fn own_credit_fits(&self, mined_amount: u32, fees: u64, replay: u64) -> Option<()> {
+        let credit = u64::from(mined_amount)
+            .checked_add(fees)?
+            .checked_add(replay)?;
+        let local = self.local_node_id;
+        if self.node_info.is_seeded(local) {
+            self.node_info.balance_of(local).checked_add(credit)?;
+        }
+        Some(())
     }
 }

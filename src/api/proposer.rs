@@ -478,8 +478,9 @@ impl<
 
     /// The tick's created-block arm (precedence (2), DEC-458): the approval
     /// evidence when [`Self::evidence_tip`] says so; else DEC-200's sibling
-    /// when due; else a due twin fact block (DEC-477), the next block instead
-    /// of ordinary content; else the FR45 ordinary block
+    /// when due; else a due FR49 replay (Story 9.2), then a due twin fact
+    /// block (DEC-477), each the next block instead of ordinary content;
+    /// else the FR45 ordinary block
     /// ([`Self::create_block`]). The evidence and the sibling lie only inside
     /// a run, the fact block and the ordinary block only outside any run (the
     /// creation gate), so they never compete. A fact build that fails locally
@@ -501,12 +502,15 @@ impl<
         if self.reentry_due {
             return Err(Creation::Refused);
         }
-        // DEC-501 (a): an admitted lower rank makes the due fact block too,
-        // in deviation form.
-        if let Some((head, f, rank)) = self.creation_gate(now)
-            && let Some(due) = self.due_twin_fact(head, f)
-        {
-            return self.emit_twin_fact(head, f, due, rank);
+        // FR45: a due FR49 replay first, then a due fact block (DEC-501 (a):
+        // an admitted lower rank makes either in deviation form).
+        if let Some((head, s, rank)) = self.creation_gate(now) {
+            if self.next_obligation == Some(TailObligation::ChainConfig) {
+                return self.emit_replay(head, s, rank);
+            }
+            if let Some(due) = self.due_twin_fact(head, s) {
+                return self.emit_twin_fact(head, s, due, rank);
+            }
         }
         self.create_block(now)
     }

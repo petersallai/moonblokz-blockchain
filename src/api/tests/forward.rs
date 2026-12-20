@@ -422,8 +422,6 @@ fn window_extension_past_w_advances_and_binds() {
         receive(&mut bc, &replay),
         ReceiveBlockOutcome::AcceptedSilently
     );
-    // Story 8.4 D3 (DEC-456): small stored children wait for the tick.
-    release_held(&mut bc);
     assert_eq!(head_of(&bc), (6, replay.view().hash()));
     assert_eq!(
         bc.active_snake_chain_window(),
@@ -433,10 +431,6 @@ fn window_extension_past_w_advances_and_binds() {
     let genesis_idx = bc.blocks.find(0, &bc_genesis_hash());
     assert!(genesis_idx.is_some(), "#0 entered the horizon (Story 6.14)");
     assert_eq!(genesis_idx, Some(bc.horizon_root()));
-    assert!(
-        bc.blocks.find(7, &child.view().hash()).is_none(),
-        "child deleted"
-    );
     let replay_idx = bc.active_chain_head_idx;
     assert!(
         bc.node_info.is_seed_source(replay_idx),
@@ -444,6 +438,23 @@ fn window_extension_past_w_advances_and_binds() {
     );
     // Story 6.4 AC9 3c: a head extension that advanced the tail.
     assert_active_set_matches(&bc, "after the tail advance");
+    // Story 8.4 D3 (DEC-456): the held child waits for the tick, whose
+    // release judges and deletes it. The head unchanged, the tick's creation
+    // arm then runs: the local node is the top, and #7 drops the chain-config
+    // #1, so it makes #1's FR49 replay on #6 (Story 9.2).
+    let at = bc.release_call(0).expect("the child is held");
+    let (outcome, _) = bc.on_tick(at.max(bc.t_accept));
+    assert!(
+        bc.blocks.find(7, &child.view().hash()).is_none(),
+        "child deleted"
+    );
+    let TickOutcome::SendCreatedBlock(created) = outcome else {
+        panic!("the replay: {outcome:?}");
+    };
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    let view = bc.stored_block(&created, &mut buf).expect("readable");
+    assert_eq!(view.payload_type(), PAYLOAD_TYPE_CHAIN_CONFIG);
+    assert_eq!(view.previous_hash(), &replay.view().hash()[..]);
 }
 
 /// Block #0 of every genesis node in this section (it is deterministic).
