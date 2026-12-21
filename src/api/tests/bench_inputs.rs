@@ -349,7 +349,7 @@ fn owed<S: StorageTrait>(g: &Chain16<S>) -> TailObligation {
     if head - tail + 1 < w {
         return TailObligation::None;
     }
-    g.tail_obligation(g.snake_chain_tail_idx, true)
+    g.tail_obligation(g.snake_chain_tail_idx)
         .expect("the tail classifies")
 }
 
@@ -786,7 +786,7 @@ fn approval_chain(
                 .ok()
                 .flatten()
                 .expect("the block the evidence drops");
-            if g.tail_obligation(after, true) == Ok(TailObligation::None) {
+            if g.tail_obligation(after) == Ok(TailObligation::None) {
                 break s;
             }
         }

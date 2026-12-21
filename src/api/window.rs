@@ -39,20 +39,23 @@ impl<
     /// obligation gate (Story 8.3, DEC-448; Story 9.5 builds the replays it
     /// names).
     ///
-    /// The fee is resolved at the carrying head's pre-state under the per-block
-    /// chain-info source (DEC-305), `served` as for the step (DEC-340): where
-    /// a computed fee's chain-info read declined, the binding is not judged —
-    /// the tail drops as the chain carries it, trusted like the pre-seed zone,
-    /// never classified against the fall-through fee (DEC-330). A
+    /// The fee is resolved at the carrying head's pre-state under the served
+    /// per-block chain-info source (DEC-305, DEC-340) — every caller of this
+    /// function judges a complete projection (the creator's head, a branch
+    /// projection, support, a run replay); the incomplete FR3 pass calls
+    /// [`Self::tail_judgement`]. A served read does not decline: the source
+    /// serves every registered chain-info identifier, and the host declines
+    /// an unregistered one or a wrong argument count before the source, so
+    /// the program falls through to its fallback and the drop is judged.
+    /// Should it decline, the drop is not judged, which here is the node's
+    /// own failure, as at the Ready extension — never "no obligation", on
+    /// which the creator would make a block every Ready peer holds Stored. A
     /// configuration not held, an empty slot or a failed read is the node's
-    /// own failure ([`TailUnreadable`]), never "no obligation".
-    pub(super) fn tail_obligation(
-        &self,
-        dropped: u32,
-        served: bool,
-    ) -> Result<TailObligation, TailUnreadable> {
-        self.tail_judgement(dropped, served, false)
-            .map(|(obligation, _)| obligation.unwrap_or(TailObligation::None))
+    /// own failure too ([`TailUnreadable`]).
+    pub(super) fn tail_obligation(&self, dropped: u32) -> Result<TailObligation, TailUnreadable> {
+        self.tail_judgement(dropped, true, false)?
+            .0
+            .ok_or(TailUnreadable)
     }
 
     /// [`Self::tail_obligation`] together with Story 7.6's part of the drop

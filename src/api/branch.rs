@@ -212,7 +212,7 @@ impl<
         let w = self.active_chain_length()?;
         match self.dropped_by_extension(tip, self.snake_chain_tail_idx, w) {
             Ok(None) => Some(TailObligation::None),
-            Ok(Some(dropped)) => self.tail_obligation(dropped, true).ok(),
+            Ok(Some(dropped)) => self.tail_obligation(dropped).ok(),
             Err(()) => None,
         }
     }

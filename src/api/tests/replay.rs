@@ -582,10 +582,7 @@ fn a_sibling_owes_the_chain_config_replay_its_active_twin_carried() {
     }
     assert_eq!(head_of(&l), (24, y.view().hash()), "y carries the replay");
     let dropped = slot(&g, &blocks[8]);
-    assert_eq!(
-        g.tail_obligation(dropped, true),
-        Ok(TailObligation::ChainConfig)
-    );
+    assert_eq!(g.tail_obligation(dropped), Ok(TailObligation::ChainConfig));
     assert!(
         g.extension_preserves(slot(&g, &d), dropped),
         "a peer: d preserves its drop"
@@ -1039,7 +1036,7 @@ fn a_side_block_at_a_utxo_drop_is_not_judged_at_tier_2() {
         top_through(&mut g, &mut l, &mut blocks, 43);
         assert_eq!(receive(&mut l, &y), ReceiveBlockOutcome::AcceptedSilently);
         assert_eq!(
-            l.tail_obligation(slot(&l, &blocks[28]), true),
+            l.tail_obligation(slot(&l, &blocks[28])),
             Ok(TailObligation::Utxo),
             "precondition: #44 owes the mint's carry-forward"
         );

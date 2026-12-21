@@ -195,7 +195,7 @@ impl<
         let dropped = self
             .dropped_by_extension(tip, self.snake_chain_tail_idx, w)
             .ok()??;
-        let obligation = self.tail_obligation(dropped, true).ok()?;
+        let obligation = self.tail_obligation(dropped).ok()?;
         let header = self.post_deviation_header(tip_seq, tip_hash)?;
         self.build_replay_into(obligation, dropped, header, out)
     }

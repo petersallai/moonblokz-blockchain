@@ -1256,10 +1256,7 @@ fn run_balance_replay(blocks: &[Block], deviation: &Block) -> Block {
         .ok()
         .flatten()
         .expect("a drop");
-    assert_eq!(
-        c.tail_obligation(dropped, true),
-        Ok(TailObligation::Balance)
-    );
+    assert_eq!(c.tail_obligation(dropped), Ok(TailObligation::Balance));
     let view = deviation.view();
     let header = c
         .post_deviation_header(view.sequence(), view.hash())
