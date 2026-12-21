@@ -329,10 +329,10 @@ fn a_replay_with_an_unkeyed_node_is_refused() {
 /// every listing.
 /// The listings: a short count (the last entry left out), an omitted
 /// eligible node with the node past the cut in its place (count and order
-/// hold; the third condition fails), a middle node left out (order and the
-/// third condition hold; only the count fails) and a middle node replaced
-/// by a second copy of node #0 (count and the third condition hold; only
-/// the strict ascent fails). One entry more than `K_max` does not
+/// hold; the third condition fails), node #0 left out (order and the third
+/// condition hold; only the count fails) and node #0 replaced by a second
+/// copy of node #1 (count and the third condition hold; only the strict
+/// ascent fails) — both from `K_max = 2`, the `bls-min-sig` cut. One entry more than `K_max` does not
 /// fit the limit (Tier 1 refuses it first). The order conditions:
 /// [`a_reordered_or_duplicated_listing_is_refused`].
 #[test]
@@ -349,11 +349,10 @@ fn non_canonical_listing_is_refused() {
     short.pop();
     let mut swapped = canonical.clone();
     *swapped.last_mut().expect("an entry") = k;
-    assert!(k >= 3, "a middle entry");
-    let mut gap = canonical.clone();
-    gap.remove(1);
+    assert!(k >= 2, "two entries at least (every scheme)");
+    let gap: std::vec::Vec<u32> = (1..k).collect();
     let mut doubled = canonical.clone();
-    doubled[1] = 0;
+    doubled[0] = 1;
     let cases: [(&str, &[u32], Option<ValidationReason>); 5] = [
         ("canonical", &canonical, None),
         ("short", &short, Some(ValidationReason::BalanceNotCanonical)),
