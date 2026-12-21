@@ -460,9 +460,10 @@ impl<
 
     /// The tip of the run on `d` at `d_idx` (sequence `p`) and the obligation
     /// of its next extension: the active head and the recorded obligation in
-    /// the direct case; in DEC-200's sibling case the highest of the local
-    /// node's own blocks on `d`'s branch, its obligation computed (a RAM walk,
-    /// one header read per block above `d`, one read for a `Utxo` drop).
+    /// the direct case; off the active chain (DEC-200's sibling, an own
+    /// deviation beside a heavier block) the highest of the local node's own
+    /// blocks on `d`'s branch (a RAM walk, one header read per block above
+    /// `d`) and the obligation recorded at its emission (DEC-538, RAM).
     /// Only own blocks count (code review, 2026-12-12): the run rules admit
     /// above `d` only its creator's blocks, and a side block's Tier 2 judges
     /// them (Story 6.7 D4), but a walk fault at intake keeps another node's
@@ -508,13 +509,15 @@ impl<
         if tip != d_idx && self.blocks.get(tip)?.status() == BlockStatus::Stored {
             return None;
         }
-        let w = self.active_chain_length()?;
-        let obligation = match self.dropped_by_extension(tip, self.snake_chain_tail_idx, w) {
-            Ok(None) => Ok(TailObligation::None),
-            Ok(Some(dropped)) => self.tail_obligation(dropped, true),
-            Err(()) => Err(TailUnreadable),
-        };
-        Some((tip, obligation))
+        // DEC-538 (D2): the classification recorded at the emission of `tip`,
+        // on its branch's own state (DEC-537), only while `tip` is the block
+        // it classifies — a runtime guard (DEC-511): a top own block removed
+        // under a surviving lower one, or a tip the node never emitted (no
+        // run survives a restart), waits as RD-B does.
+        if tip != self.run_obligation_tip {
+            return None;
+        }
+        Some((tip, self.run_obligation.ok_or(TailUnreadable)))
     }
 
     /// The tick's created-block arm (precedence (2), DEC-458): the approval

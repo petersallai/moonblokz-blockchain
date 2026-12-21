@@ -101,8 +101,8 @@ impl<
     /// largest listed owner, lower whenever `k < N_active`). `K_max` from the
     /// held configuration's `block_size_limit` (C3). FR36's credit is checked
     /// before signing ([`Self::own_credit_fits`]: `mined_amount` plus
-    /// `replay_block_reward`, no fee; `extra` the own branch's credit where
-    /// the caller needs it). A replay is always its own block (FR45).
+    /// `replay_block_reward`, no fee). A replay is always its own block
+    /// (FR45).
     ///
     /// `None` — the caller's [`Creation::Refused`] — on an overflow, a failed
     /// build, no configuration, and (DEC-511, a runtime guard) when a
@@ -118,11 +118,10 @@ impl<
     pub(super) fn build_balance_replay_into(
         &self,
         header: BlockHeader,
-        extra: u64,
         out: &mut Block,
     ) -> Option<()> {
         let config = self.chain_config.active_configuration()?;
-        self.own_credit_fits(extra, header.mined_amount, 0, config.replay_block_reward())?;
+        self.own_credit_fits(header.mined_amount, 0, config.replay_block_reward())?;
         let watermark = self.node_info.max_known_node_id();
         let count = (watermark as usize + 1).min(balance_k_max(config.block_size_limit()));
         let mut builder = BlockBuilder::new().header(header);

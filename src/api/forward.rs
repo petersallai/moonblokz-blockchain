@@ -175,7 +175,21 @@ impl<
         tail: u32,
         own_aggregate: bool,
     ) -> Extension {
-        let head = self.active_chain_head_idx;
+        self.judge_extension(view, idx, self.active_chain_head_idx, tail, own_aggregate)
+    }
+
+    /// [`Self::judge_head_extension`] on the block `head`, which the derived
+    /// state stands at: the active head, or a block of the branch DEC-537's
+    /// projection has applied ([`Self::branch_projection`]). Reads `head`
+    /// only as the extended block, never as the active head.
+    pub(super) fn judge_extension(
+        &mut self,
+        view: &BlockView<'_>,
+        idx: u32,
+        head: u32,
+        tail: u32,
+        own_aggregate: bool,
+    ) -> Extension {
         let Some(head_hash) = self.blocks.get(head).map(|entry| *entry.hash()) else {
             return Extension::Local;
         };

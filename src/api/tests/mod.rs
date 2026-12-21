@@ -31,6 +31,7 @@ mod acquisition;
 mod admission;
 mod balance;
 mod bench_inputs;
+mod branch;
 mod chain_config;
 mod creation;
 mod creator;

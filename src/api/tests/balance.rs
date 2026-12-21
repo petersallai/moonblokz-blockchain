@@ -54,6 +54,20 @@ fn cut_world() -> (
     std::vec::Vec<Block>,
     std::vec::Vec<u32>,
 ) {
+    cut_world_with(false)
+}
+
+/// [`cut_world`]; `free_second_drop` moves node `K_max`'s registration past
+/// any position `r` whose second drop's parent `r + W − 1` is a clean slot,
+/// so a deviation can stand at the position before the drop that owes its
+/// re-seeding (AC6).
+fn cut_world_with(
+    free_second_drop: bool,
+) -> (
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+    std::vec::Vec<u32>,
+) {
     let k = cut_k_max();
     assert!(k >= 1, "a balance block holds one entry at least");
     let mut g = local_node(0, long_storage(0));
@@ -66,13 +80,14 @@ fn cut_world() -> (
     for seq in 2..TEST_W {
         let prev = blocks.last().expect("a block").view().hash();
         let next = seeds.len() as u32;
-        let template =
-            if !crate::api::evidence::is_clean_slot(seq, Some(TEST_H)) && seeds.len() <= k {
-                seeds.push(seq);
-                register(seq, prev, next, key_of(next))
-            } else {
-                transfer_vote(seq, prev, 0, u64::from(seq), 1)
-            };
+        let clean = |s: u32| crate::api::evidence::is_clean_slot(s, Some(TEST_H));
+        let held_back = free_second_drop && seeds.len() == k && clean(seq + TEST_W - 1);
+        let template = if !clean(seq) && seeds.len() <= k && !held_back {
+            seeds.push(seq);
+            register(seq, prev, next, key_of(next))
+        } else {
+            transfer_vote(seq, prev, 0, u64::from(seq), 1)
+        };
         let block = by_top(&g, &template);
         assert_eq!(
             receive(&mut g, &block),
@@ -109,9 +124,9 @@ fn made_by_the_top(g: &Chain16<LongStorage>, blocks: &[Block]) -> (Chain16<LongS
         .ok()
         .flatten()
         .expect("a drop");
-    let header = l.creation_header(head, s, false).ok().expect("a header");
+    let header = l.creation_header(head, s, false).expect("a header");
     let mut out = crate::api::creation::unbuilt_block();
-    l.build_replay_into(TailObligation::SeedSource, dropped, header, 0, &mut out)
+    l.build_replay_into(TailObligation::SeedSource, dropped, header, &mut out)
         .expect("the replay builds");
     (l, out)
 }
@@ -210,12 +225,11 @@ fn replay_is_the_canonical_prefix() {
     }
 
     // A peer admits it and credits the creator.
-    let reward = u64::from(
-        g.chain_config
-            .active_configuration()
-            .expect("configured")
-            .replay_block_reward(),
-    );
+    let reward = g
+        .chain_config
+        .active_configuration()
+        .expect("configured")
+        .replay_block_reward();
     let before = g.node_info.balance_of(top);
     assert_eq!(
         receive(&mut g, &replay),
@@ -257,9 +271,9 @@ fn replay_is_the_canonical_prefix() {
 fn a_replay_whose_reward_overflows_is_refused() {
     let (mut bc, b5) = genesis_owing_balance(u64::MAX - 50);
     let head = bc.active_chain_head_idx;
-    let header = bc.creation_header(head, 6, false).ok().expect("a header");
+    let header = bc.creation_header(head, 6, false).expect("a header");
     let mut out = crate::api::creation::unbuilt_block();
-    assert_eq!(bc.build_balance_replay_into(header, 0, &mut out), None);
+    assert_eq!(bc.build_balance_replay_into(header, &mut out), None);
     assert!(matches!(
         bc.emit_replay(head, 6, 0, 0),
         Err(crate::api::creation::Creation::Refused)
@@ -275,16 +289,16 @@ fn a_replay_whose_reward_overflows_is_refused() {
 fn a_replay_with_an_unkeyed_node_is_refused() {
     let (mut bc, _, _) = super::switch::full_w6_genesis_with_node_one();
     let head = bc.active_chain_head_idx;
-    let header = bc.creation_header(head, 6, false).ok().expect("a header");
+    let header = bc.creation_header(head, 6, false).expect("a header");
     let mut out = crate::api::creation::unbuilt_block();
     assert!(
-        bc.build_balance_replay_into(header, 0, &mut out).is_some(),
+        bc.build_balance_replay_into(header, &mut out).is_some(),
         "precondition: built while every node is keyed"
     );
     let source = bc.node_info.seed_source_of(1).expect("node #1 seeded");
     bc.node_info.release_seed_source(source);
-    let header = bc.creation_header(head, 6, false).ok().expect("a header");
-    assert_eq!(bc.build_balance_replay_into(header, 0, &mut out), None);
+    let header = bc.creation_header(head, 6, false).expect("a header");
+    assert_eq!(bc.build_balance_replay_into(header, &mut out), None);
 }
 
 // --- AC3: the canonical-set check ---------------------------------------------
@@ -960,4 +974,174 @@ fn unarmed_node_in_a_quiet_balance_run_makes_the_sibling() {
         ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
     ));
     blocks.push(d1);
+}
+
+// --- AC6 (D1): the off-chain run's balance replay ----------------------------
+
+/// The balance replay `deviation`'s creator owes on it, built as that
+/// creator's run replay (the override form) by the production builder on a
+/// peer that holds `blocks` and `deviation` as its head.
+fn run_balance_replay(blocks: &[Block], deviation: &Block) -> Block {
+    let creator = deviation.view().creator();
+    let mut c = peer_on(creator, long_storage(creator), blocks);
+    assert_eq!(
+        receive(&mut c, deviation),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    let head = c.active_chain_head_idx;
+    let w = c.active_chain_length().expect("a window");
+    let dropped = c
+        .dropped_by_extension(head, c.snake_chain_tail_idx, w)
+        .ok()
+        .flatten()
+        .expect("a drop");
+    assert_eq!(
+        c.tail_obligation(dropped, true),
+        Ok(TailObligation::SeedSource)
+    );
+    let view = deviation.view();
+    let header = c
+        .post_deviation_header(view.sequence(), view.hash())
+        .expect("a header");
+    let mut out = crate::api::creation::unbuilt_block();
+    c.build_replay_into(TailObligation::SeedSource, dropped, header, &mut out)
+        .expect("the replay builds");
+    out
+}
+
+/// AC6 (DEC-537; DEC-513's open half) — on [`cut_world_with`] carried by its
+/// tops to `p − 1`, position `p + 1` drops node `K_max`'s registration, its
+/// seed source still (the `K_max` cut left it out of #16's replay): a balance
+/// replay is owed there on every branch. The local node's deviation `d` at
+/// `p` is held beside a heavier deviation `y` on the same `u`, whose creator
+/// carries its run's balance replay at `p + 1` (the active head). The local
+/// run's next position is classified SeedSource on `d`'s branch (DEC-538),
+/// paced by FR29 (ID 27), and its replay lists `d`'s branch's own canonical
+/// set — what `d`'s creator builds with `d` as its head — not the active
+/// side's (the two differ in the creators' credits). A peer admits it; the
+/// run's evidence then switches the node and the peer to `d`'s branch, whose
+/// replay the switch walk judges at Tier 3.
+#[test]
+fn an_off_chain_runs_balance_replay_lists_its_own_branch() {
+    roomy(off_chain_runs_balance_replay_lists_its_own_branch);
+}
+
+fn off_chain_runs_balance_replay_lists_its_own_branch() {
+    let (mut g, mut blocks, seeds) = cut_world_with(true);
+    let last = *seeds.last().expect("a registration");
+    let p = last + TEST_W - 1;
+    assert!(!crate::api::evidence::is_clean_slot(p, Some(TEST_H)));
+    while head_of(&g).0 + 1 < p {
+        let top = g.vote_engine.top_creator().expect("a top");
+        let target = 1 + (head_of(&g).0 % (seeds.len() as u32 - 1));
+        let target = if target == top { 0 } else { target };
+        let block = top_extension(&g, target, u64::from(head_of(&g).0));
+        assert_eq!(
+            receive(&mut g, &block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        blocks.push(block);
+    }
+    let parent = blocks.last().expect("p − 1");
+    let top = g.vote_engine.top_creator().expect("a top");
+    let mut by_value: std::vec::Vec<u32> = (0..seeds.len() as u32).filter(|&c| c != top).collect();
+    by_value.sort_by_key(|&c| core::cmp::Reverse((v(&deviation_after(&g, parent, c, 1)), c)));
+    let (heavier, local) = (by_value[0], by_value[1]);
+    let d = deviation_after(&g, parent, local, 1);
+    let y = deviation_after(&g, parent, heavier, 4);
+    assert!(v(&y) > v(&d), "precondition: y outweighs d by value");
+    let mut l = peer_on(local, long_storage(local), &blocks);
+    l.replenishment_at = PARKED;
+    let r_y = run_balance_replay(&blocks, &y);
+    for chain in [&mut g, &mut l] {
+        for block in [&d, &y, &r_y] {
+            assert_eq!(receive(chain, block), ReceiveBlockOutcome::AcceptedSilently);
+        }
+    }
+    assert_eq!(
+        head_of(&l),
+        (p + 1, r_y.view().hash()),
+        "the active side's replay"
+    );
+    let d_idx = slot(&l, &d);
+    accumulate(&mut l, &d, d_idx, 1);
+    assert_eq!(
+        (l.run_obligation, l.run_obligation_tip),
+        (Some(TailObligation::SeedSource), d_idx),
+        "owed on d's branch too"
+    );
+    let due = l.t_accept + insertion_delay(&l);
+    l.last_emit_ms = l.t_accept;
+    assert_eq!(
+        l.run_step(due - 1),
+        Some((d_idx, ApprovalStep::WaitUntil(due)))
+    );
+    assert_eq!(l.run_step(due), Some((d_idx, ApprovalStep::Replay)));
+    let (outcome, _) = l.on_tick(due);
+    let replay = created(&l, outcome);
+    let view = replay.view();
+    assert_eq!(view.previous_hash(), &d.view().hash()[..], "on d");
+    assert_eq!((view.creator(), view.first_voted_node()), (local, local));
+    let own_branch = run_balance_replay(&blocks, &d);
+    assert_eq!(
+        view.payload(),
+        own_branch.view().payload(),
+        "d's branch's set"
+    );
+    assert_ne!(
+        view.payload(),
+        r_y.view().payload(),
+        "not the active side's"
+    );
+    let balance = |block: &Block, node: u32| {
+        block
+            .balances()
+            .expect("a balance payload")
+            .iter()
+            .find(|info| info.owner() == node)
+            .map(|info| info.balance())
+    };
+    let mut compared = 0;
+    for node in [local, heavier] {
+        if let (Some(on_d), Some(on_y)) = (balance(&replay, node), balance(&r_y, node)) {
+            assert_ne!(on_d, on_y, "node {node}: the creators' credits differ");
+            compared += 1;
+        }
+    }
+    assert!(compared > 0, "a creator is listed on both");
+    assert_eq!(status_of(&l, &replay), Some(BlockStatus::Connected));
+    assert_eq!(
+        receive(&mut g, &replay),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    let r_idx = slot(&l, &replay);
+    assert_eq!(
+        (l.run_obligation, l.run_obligation_tip),
+        (Some(TailObligation::None), r_idx)
+    );
+    let (_, r_eff, _) = l.approval.counts();
+    let members: std::vec::Vec<u32> = l.approval.members().to_vec();
+    for &member in &members[1..usize::from(r_eff)] {
+        assert_eq!(
+            intake(&mut l, &support_by(member, local, p, d.view().hash())),
+            ReceiveSupportOutcome::Accepted
+        );
+    }
+    assert_eq!(l.run_step(due), Some((r_idx, ApprovalStep::Evidence)));
+    let (outcome, _) = l.on_tick(due);
+    let evidence = created(&l, outcome);
+    assert_eq!(
+        head_of(&l),
+        (p + 2, evidence.view().hash()),
+        "switched to d's branch"
+    );
+    assert_eq!(
+        receive(&mut g, &evidence),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    assert_eq!(
+        head_of(&g),
+        head_of(&l),
+        "the peer's switch walk judged the replay"
+    );
 }

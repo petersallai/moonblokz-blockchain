@@ -423,6 +423,8 @@ fn the_sibling_run_tip_is_the_own_block_at_a_tied_height() {
         "RD-B: a Stored own tip waits for its judgement"
     );
     assert!(l.blocks.set_status(own_idx, BlockStatus::Connected));
+    // What the own emission of `own` records (DEC-538).
+    (l.run_obligation, l.run_obligation_tip) = (Some(TailObligation::None), own_idx);
     let (tip, _) = l.evidence_run_tip(d_idx, 6).expect("a tip");
     assert_eq!(tip, own_idx);
 }
@@ -446,6 +448,8 @@ fn a_stored_own_tip_arms_no_evidence_until_it_is_judged() {
     assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
     assert_eq!(l.blocks.len(), stored, "nothing built on d");
     assert!(l.blocks.set_status(own_idx, BlockStatus::Connected));
+    // What the own emission of `own` records (DEC-538).
+    (l.run_obligation, l.run_obligation_tip) = (Some(TailObligation::None), own_idx);
     assert_eq!(l.run_step(now), Some((own_idx, ApprovalStep::Evidence)));
 }
 

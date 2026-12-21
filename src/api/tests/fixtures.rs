@@ -2769,9 +2769,9 @@ pub(super) fn top_extension<S: StorageTrait>(g: &Chain16<S>, vote: u32, amount: 
                 .ok()
                 .flatten()
                 .expect("a dropped block");
-            let header = g.creation_header(head, seq, false).ok().expect("a header");
+            let header = g.creation_header(head, seq, false).expect("a header");
             let mut out = crate::api::creation::unbuilt_block();
-            g.build_replay_into(obligation, dropped, header, 0, &mut out)
+            g.build_replay_into(obligation, dropped, header, &mut out)
                 .expect("the replay builds");
             out
         }
@@ -2920,6 +2920,8 @@ pub(super) fn sibling_proposer() -> (SupportChain, SupportChain, [Block; 6], Blo
 /// Opens the accumulator and feeds the first `n` members' supports.
 pub(super) fn accumulate<S: StorageTrait>(bc: &mut Chain16<S>, d: &Block, d_idx: u32, n: usize) {
     assert!(bc.open_approval(d_idx), "open");
+    // DEC-538: what the own emission records beside the opening.
+    bc.record_run_obligation(d_idx);
     let (p, proposer, h) = (d.view().sequence(), d.view().creator(), d.view().hash());
     let members: std::vec::Vec<u32> = bc.approval.members().to_vec();
     for &member in &members[..n] {

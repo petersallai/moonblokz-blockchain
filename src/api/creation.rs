@@ -186,12 +186,7 @@ impl<
         if !self.is_ready() {
             return None;
         }
-        let w = self.active_chain_length()?;
-        match self.dropped_by_extension(self.active_chain_head_idx, self.snake_chain_tail_idx, w) {
-            Ok(None) => Some(TailObligation::None),
-            Ok(Some(dropped)) => self.tail_obligation(dropped, true).ok(),
-            Err(()) => None,
-        }
+        self.obligation_after(self.active_chain_head_idx)
     }
 
     /// The pull's gates, shared with [`Self::next_call`] (AC1, AC2): Ready;
@@ -344,6 +339,7 @@ impl<
                 if rank > 0 {
                     self.open_approval(idx);
                     self.last_emit_ms = now;
+                    self.record_run_obligation(idx);
                 }
                 Ok(StoredBlock { idx, hash })
             }

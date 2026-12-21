@@ -583,6 +583,19 @@ impl<
         idx: u32,
         derivation: BlockDerivation,
     ) -> Result<(), ProcessingError> {
+        self.commit_derived(view, idx, derivation, true)
+    }
+
+    /// [`Self::commit_block`]; `mempool` false skips its FR32 tail
+    /// (`confirm_in_mempool`), which `undo_committed_block`'s re-add does
+    /// not invert exactly — DEC-537's projection mode, which skips both.
+    pub(super) fn commit_derived(
+        &mut self,
+        view: &BlockView<'_>,
+        idx: u32,
+        derivation: BlockDerivation,
+        mempool: bool,
+    ) -> Result<(), ProcessingError> {
         // Story 7.6 (DEC-384, DEC-387): the new circulating currency, before
         // any fallible effect. It cannot overflow a `u128`, and a complete
         // projection never removes more than it holds, so a failure is an
@@ -650,7 +663,9 @@ impl<
         self.active_open_run = run_after(self.active_open_run, view);
         // FR32 step (2) (Story 7.4, DEC-365): after the last fallible
         // operation, and after `derive_block`'s verified-entry lookups.
-        self.confirm_in_mempool(view);
+        if mempool {
+            self.confirm_in_mempool(view);
+        }
         Ok(())
     }
 

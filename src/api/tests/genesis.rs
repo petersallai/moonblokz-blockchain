@@ -75,6 +75,8 @@ fn init_sets_expected_defaults() {
         grace_state,
         grace_marker,
         last_emit_ms,
+        run_obligation,
+        run_obligation_tip,
         next_obligation,
         active_chain_head_idx,
         tentative_config_block_idx,
@@ -120,6 +122,8 @@ fn init_sets_expected_defaults() {
     );
     assert_eq!(*grace_marker, 0);
     assert_eq!(*last_emit_ms, 0, "Story 9.2: no own emission yet");
+    assert!(run_obligation.is_none(), "Story 9.3: no own run yet");
+    assert_eq!(*run_obligation_tip, NONE_REF);
     assert!(next_obligation.is_none());
     assert_eq!(*active_chain_head_idx, NONE_REF);
     assert_eq!(*tentative_config_block_idx, NONE_REF);
@@ -246,6 +250,8 @@ fn init_is_equivalent_to_new() {
         grace_state,
         grace_marker,
         last_emit_ms,
+        run_obligation,
+        run_obligation_tip,
         next_obligation,
         active_chain_head_idx,
         tentative_config_block_idx,
@@ -282,6 +288,8 @@ fn init_is_equivalent_to_new() {
         grace_state: spec_grace_state,
         grace_marker: spec_grace_marker,
         last_emit_ms: spec_last_emit_ms,
+        run_obligation: spec_run_obligation,
+        run_obligation_tip: spec_run_obligation_tip,
         next_obligation: spec_next_obligation,
         active_chain_head_idx: spec_active_chain_head_idx,
         tentative_config_block_idx: spec_tentative_config_block_idx,
@@ -330,6 +338,8 @@ fn init_is_equivalent_to_new() {
     assert_eq!(grace_state, spec_grace_state);
     assert_eq!(grace_marker, spec_grace_marker);
     assert_eq!(last_emit_ms, spec_last_emit_ms);
+    assert_eq!(run_obligation, spec_run_obligation);
+    assert_eq!(run_obligation_tip, spec_run_obligation_tip);
     assert_eq!(next_obligation, spec_next_obligation);
     assert!(redissemination == spec_redissemination);
     assert_eq!(replenishment_at, spec_replenishment_at);

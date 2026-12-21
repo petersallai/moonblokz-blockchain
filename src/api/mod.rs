@@ -70,6 +70,7 @@ pub use crate::lifecycle::LifecyclePhase;
 mod acquisition;
 mod admission;
 mod balance;
+mod branch;
 mod calls;
 mod chain_config;
 mod creation;
@@ -591,9 +592,10 @@ fn is_evidence(err: &ProcessingError) -> bool {
     }
 }
 
-/// The result of [`Blockchain::vote_projection`] (Story 6.7 AC8): the engine
-/// was read and restored, nothing was read (restored, byte-identical), or the
-/// restore failed (the caller escalates it at its root, DEC-205).
+/// The result of [`Blockchain::vote_projection`] (Story 6.7 AC8) and of
+/// [`Blockchain::branch_projection`] (DEC-537): the state was read and
+/// restored, nothing was read (restored, byte-identical), or the restore
+/// failed (the caller escalates it at its root, DEC-205).
 enum Projected {
     Done,
     Refused,
@@ -759,6 +761,16 @@ pub struct Blockchain<
     // own accumulator opens and at each own run replay; 0 after a restart,
     // where no accumulator survives. 8 B.
     last_emit_ms: u64,
+    // DEC-538 (Story 9.3 D2): the obligation of the next position on the
+    // local node's own run — set at each own run emission (the deviation, the
+    // sibling, each run replay) beside `last_emit_ms`, from the head's state
+    // when the emitted block is the head, else from the branch's projection
+    // (DEC-537) — and the index of the own block it classifies. `run_step`
+    // reads the byte off the active chain only while `evidence_run_tip`'s tip
+    // is that block (a runtime guard, DEC-511); `None` reads as
+    // `TailUnreadable`. RAM only: no run survives a restart. 1 B + 4 B.
+    run_obligation: Option<TailObligation>,
+    run_obligation_tip: u32,
     // DEC-448 (Story 8.3): the essential-state obligation the next block on
     // the active head owes, exact (one read only for a `Utxo`-class drop).
     // It depends on the head alone, so it is computed where `t_accept` is

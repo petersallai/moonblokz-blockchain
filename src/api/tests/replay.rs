@@ -1202,18 +1202,23 @@ fn the_fr3_pass_refuses_an_evidence_over_an_owed_replay() {
     });
 }
 
-/// AC1 (FR36, DEC-493) — an off-chain run's replay checks the credit
-/// against the active head's balance plus the own branch's credit: node #2's
-/// run on its deviation `d` at #23 is held beside the heavier `y`, so `d`'s
-/// own credit is not in the head's balances. With the head balance plus the
-/// replay's credit fitting but `d`'s credit on top overflowing, the replay at
-/// #24 is refused (nothing stored); one unit less, it is made.
+/// AC6 (FR36, DEC-537; closes deferred-work 1131, Story 9.2 code review
+/// RD1) — an off-chain run's replay checks the credit on its own branch's
+/// exact state: node #2's run on its deviation `d` at #23, which carries
+/// node #0's payment to node #2, is held beside the heavier `y`, so the
+/// active head's balance of node #2 lacks both the payment and `d`'s
+/// credit. The branch's balance is read off a peer that holds `d` alone.
+/// With it plus the replay's credit overflowing by one the replay at #24 is
+/// refused (nothing stored) — where RD1's approximation (the active balance
+/// plus `d`'s credit, without the payment) would have made it; one unit
+/// less, it is made.
 #[test]
-fn an_off_chain_runs_replay_counts_its_own_branch_credit() {
+fn an_off_chain_runs_replay_checks_the_credit_on_its_own_branch() {
     roomy(|| {
         let (g, mut l, blocks) = config_run_chain(2);
         l.replenishment_at = PARKED;
-        let d = deviation_after(&g, &blocks[22], 2, 1);
+        let pays_two = transfer_vote(CONFIG_RUN_P, blocks[22].view().hash(), 2, 1000, 1);
+        let d = deviation_on(&g, &pays_two, 2);
         let y = deviation_after(&g, &blocks[22], 0, 4);
         for block in [&d, &y] {
             assert_eq!(
@@ -1226,10 +1231,19 @@ fn an_off_chain_runs_replay_counts_its_own_branch_credit() {
             (CONFIG_RUN_P, y.view().hash()),
             "y the heavier"
         );
+        let mut branch = peer_on(3, long_storage(3), &blocks);
+        assert_eq!(
+            receive(&mut branch, &d),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        let on_branch = branch.node_info.balance_of(2);
+        let active = l.node_info.balance_of(2);
+        assert!(
+            on_branch > active + 1000,
+            "precondition: d's payment and credit"
+        );
         let d_idx = slot(&l, &d);
         accumulate(&mut l, &d, d_idx, 1);
-        let extra = l.own_branch_credit(d_idx, CONFIG_RUN_P).expect("readable");
-        assert!(extra > 0, "d credits its creator");
         let (_, _, mined) = l.creation_parameters().expect("parameters");
         let reward = l
             .chain_config
@@ -1237,9 +1251,9 @@ fn an_off_chain_runs_replay_counts_its_own_branch_credit() {
             .expect("configured")
             .replay_block_reward();
         let credit = u64::from(mined) + reward;
-        let balance = l.node_info.balance_of(2);
-        l.node_info
-            .credit(2, u64::MAX - balance - credit - extra + 1);
+        // The branch's balance plus the replay's credit is `u64::MAX + 1`.
+        let raise = u64::MAX - on_branch - credit + 1;
+        l.node_info.credit(2, raise);
         let due = l.t_accept + insertion_delay(&l);
         l.last_emit_ms = l.t_accept;
         let stored = l.blocks.len();
@@ -1249,6 +1263,7 @@ fn an_off_chain_runs_replay_counts_its_own_branch_credit() {
             "{outcome:?}"
         );
         assert_eq!(l.blocks.len(), stored, "nothing signed or stored");
+        assert_eq!(l.node_info.balance_of(2), active + raise, "restored");
         l.node_info.debit(2, 1);
         let (outcome, _) = l.on_tick(due);
         let replay = created(&l, outcome);

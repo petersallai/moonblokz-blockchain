@@ -2104,9 +2104,9 @@ fn a_read_fault_in_the_vote_trusted_zone_is_local() {
 /// genesis as `support.rs`'s `long_support_chain` is, each block by the
 /// top of its parent (I-10, Story 8.2) — `a6` (node 1), `a7` (node 5), `r8`
 /// (node #0's canonical balance replay, every node), `r9` (node 3's
-/// chain-config replay), `a10` (node 1), `a11` (node 2) — then `b12` (node
-/// 1) and node 5's deviation `d@13`, a transaction block (#13 drops `a5`,
-/// which owes nothing: a balance block there is invalid, DEC-519).
+/// chain-config replay), `a10` (node 1), `a11` (node 2) — then `b12` by
+/// node 1 and node 5's deviation `d@13`, a transaction block (#13 drops
+/// `a5`, which owes nothing: a balance block there is invalid, DEC-519).
 /// Every node's entries are its first seed (#0, #2) and `r8`. A segment from
 /// `a = 5` puts `p − W = a`, and below `a + H = 9` no node has a vote seed
 /// until the canonical replay #16. Returns `g` at `d`, node 5's evidence

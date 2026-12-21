@@ -436,7 +436,7 @@ impl<
 
     /// The common ancestor of the active chain and `head`'s branch: the first
     /// block on the active chain below `head` (the connection point). RAM only.
-    fn common_ancestor(&self, head: u32) -> Option<u32> {
+    pub(super) fn common_ancestor(&self, head: u32) -> Option<u32> {
         let mut cur = head;
         for _ in 0..MAX_BLOCKS {
             let entry = self.blocks.get(cur)?;
@@ -450,7 +450,7 @@ impl<
 
     /// Whether a switch with common ancestor `ancestor` may run in place
     /// (Story 6.3 AC1; [`crate::reconciliation::switch_admitted`]).
-    fn in_place_switch_allowed(&self, ancestor: u32) -> bool {
+    pub(super) fn in_place_switch_allowed(&self, ancestor: u32) -> bool {
         let (Some(ancestor), Some(tail), Some(root), Some(top), Some(w), Some(h)) = (
             self.blocks.get(ancestor),
             self.blocks.get(self.snake_chain_tail_idx),
@@ -533,6 +533,21 @@ impl<
     /// vote-engine refusal — never evidence (AC2 step 2).
     pub(super) fn undo_active_head(&mut self) -> Result<(), ()> {
         let idx = self.active_chain_head_idx;
+        let parent = self.blocks.get(idx).ok_or(())?.parent_ref();
+        let creator = self.undo_block_at(idx, true)?;
+        self.active_set.remove(creator);
+        self.blocks.set_status(idx, BlockStatus::Connected);
+        self.blocks.set_on_active_chain(idx, false);
+        self.active_chain_head_idx = parent;
+        Ok(())
+    }
+
+    /// The undo beneath [`Self::undo_active_head`], on the top applied block
+    /// `idx` of whichever branch the derived state stands at (the active
+    /// head, or DEC-537's projected branch): the preparation it reads, then
+    /// [`Self::undo_committed_block`] (`mempool` as there). Moves neither the
+    /// head nor a status, a flag or the active set. Returns the creator.
+    pub(super) fn undo_block_at(&mut self, idx: u32, mempool: bool) -> Result<u32, ()> {
         let entry = self.blocks.get(idx).ok_or(())?;
         let (parent, payload_type) = (entry.parent_ref(), entry.payload_type());
         let mut owners = [NONE_REF; MAX_BALANCE_ENTRIES];
@@ -559,19 +574,14 @@ impl<
         // block `s − W` — its bits frozen since the apply — read before the
         // undo's own read buffer exists.
         let dropped_unspent = self.dropped_unspent_of(idx, entry.sequence())?;
-        let creator = self.undo_committed_block(
+        self.undo_committed_block(
             idx,
             &owners[..count],
             &sources[..count],
-            liveness,
-            hold_exit,
+            (liveness, hold_exit),
             dropped_unspent,
-        )?;
-        self.active_set.remove(creator);
-        self.blocks.set_status(idx, BlockStatus::Connected);
-        self.blocks.set_on_active_chain(idx, false);
-        self.active_chain_head_idx = parent;
-        Ok(())
+            mempool,
+        )
     }
 
     /// The owner ids of the balance block at `idx`, copied out so the
@@ -659,15 +669,16 @@ impl<
     /// value. A balance block seeds nothing in Ready (D9), so its seeding
     /// inverse is the identity (O-009, DEC-025). Its own read buffer. Returns
     /// the block's creator, which leaves the active set (Story 6.4 D2).
+    /// `mempool` false skips the FR32 re-add (DEC-537's projection mode).
     #[inline(never)]
     fn undo_committed_block(
         &mut self,
         idx: u32,
         owners: &[u32],
         sources: &[u32],
-        liveness: Option<u32>,
-        hold_exit: Option<u32>,
+        (liveness, hold_exit): (Option<u32>, Option<u32>),
         dropped_unspent: u128,
+        mempool: bool,
     ) -> Result<u32, ()> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let view = self.view_retained(idx, &mut buf).ok_or(())?;
@@ -723,7 +734,9 @@ impl<
         self.active_open_run = run_before(self.active_open_run, &view);
         // FR32 step (1) (Story 7.4, DEC-365): the infallible tail, with the
         // view in scope.
-        self.readd_to_mempool(&view);
+        if mempool {
+            self.readd_to_mempool(&view);
+        }
         Ok(view.creator())
     }
 

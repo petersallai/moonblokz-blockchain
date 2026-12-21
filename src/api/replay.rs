@@ -43,8 +43,7 @@ impl<
     /// `out`. Reads `dropped` into its own buffer, checks that it is a
     /// chain-config block, checks FR36's credit before signing (DEC-493,
     /// [`Self::own_credit_fits`]: `mined_amount` plus `replay_block_reward`,
-    /// a chain-config block carries no fee; `extra` the own branch's credit
-    /// on an off-chain run) and copies the whole payload.
+    /// a chain-config block carries no fee) and copies the whole payload.
     /// `None` on a failed read (DEC-320's release and re-fetch is Story
     /// 9.9's, DEC-525), another payload type, an overflow or a failed build:
     /// the caller's [`Creation::Refused`]. Its own frame: the read buffer
@@ -54,7 +53,6 @@ impl<
         &self,
         dropped: u32,
         header: BlockHeader,
-        extra: u64,
         out: &mut Block,
     ) -> Option<()> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
@@ -69,7 +67,7 @@ impl<
             .chain_config
             .active_configuration()?
             .replay_block_reward();
-        self.own_credit_fits(extra, header.mined_amount, 0, reward)?;
+        self.own_credit_fits(header.mined_amount, 0, reward)?;
         let mut builder = BlockBuilder::new().header(header);
         builder.set_chain_config_payload(view.payload()).ok()?;
         builder.build_signed_into(&self.crypto, out).ok()
@@ -86,14 +84,13 @@ impl<
         obligation: TailObligation,
         dropped: u32,
         header: BlockHeader,
-        extra: u64,
         out: &mut Block,
     ) -> Option<()> {
         match obligation {
             TailObligation::ChainConfig => {
-                self.build_chain_config_replay_into(dropped, header, extra, out)
+                self.build_chain_config_replay_into(dropped, header, out)
             }
-            TailObligation::SeedSource => self.build_balance_replay_into(header, extra, out),
+            TailObligation::SeedSource => self.build_balance_replay_into(header, out),
             TailObligation::Utxo | TailObligation::None => None,
         }
     }
@@ -124,7 +121,7 @@ impl<
             .map_err(|_| Creation::Refused)?;
         let obligation = self.next_obligation.ok_or(Creation::Refused)?;
         let mut block = unbuilt_block();
-        self.build_replay_into(obligation, dropped, header, 0, &mut block)
+        self.build_replay_into(obligation, dropped, header, &mut block)
             .ok_or(Creation::Refused)?;
         self.admit_own_head(&block, head, rank, now)
     }
@@ -133,53 +130,30 @@ impl<
     /// its tip `tip` (the run step's `Replay`): the override form
     /// ([`Self::post_deviation_header`]), `now` recorded as the emission
     /// origin. On the active chain (the tip is the head) it must become the
-    /// head; on DEC-200's off-chain sibling run it is a side block, run
-    /// through the FR22 comparison and handed out as the sibling is
-    /// (DEC-494), its credit checked over the own branch
-    /// ([`Self::own_branch_credit`]). `now` becomes the origin only for a
-    /// replay that is emitted. A failure is [`Creation::Refused`] (DEC-452);
-    /// a refused admission is a bug, as in [`Self::admit_own_head`].
+    /// head; off it (DEC-200's sibling run, an own deviation beside a heavier
+    /// block) it is a side block, run through the FR22 comparison and handed
+    /// out as the sibling is (DEC-494). It is built on the state at `tip`:
+    /// the head's, or off the active chain the branch's own, projected in
+    /// place (DEC-537, [`Self::branch_projection`]) — so the content, the
+    /// header's `mined_amount` and FR36's credit check are the ones a peer's
+    /// Tier 3 judges against (FR63). `now` becomes the origin only for a
+    /// replay that is emitted, and the next position is classified there
+    /// (DEC-538). A failure is [`Creation::Refused`] (DEC-452); a refused
+    /// admission is a bug, as in [`Self::admit_own_head`].
     #[inline(never)]
     pub(super) fn emit_run_replay(&mut self, tip: u32, now: u64) -> Result<StoredBlock, Creation> {
         let refused = Creation::Refused;
-        let (Some(w), Some(entry), Some(d_idx)) = (
-            self.active_chain_length(),
-            self.blocks.get(tip),
-            self.approval_live_ram(),
-        ) else {
-            return Err(refused);
-        };
-        let (tip_seq, tip_hash) = (entry.sequence(), *entry.hash());
         let direct = tip == self.active_chain_head_idx;
-        let Ok(Some(dropped)) = self.dropped_by_extension(tip, self.snake_chain_tail_idx, w) else {
-            return Err(refused);
-        };
-        let extra = if direct {
-            0
-        } else {
-            let p = self.blocks.get(d_idx).ok_or(refused)?.sequence();
-            self.own_branch_credit(tip, p).ok_or(refused)?
-        };
-        // The direct run's obligation is the recorded one of the head; off
-        // the active chain only a chain-config drop is classified exactly
-        // here (its payload flag is branch-independent, DEC-513).
-        let obligation = if direct {
-            self.next_obligation.ok_or(refused)?
-        } else if self
-            .blocks
-            .get(dropped)
-            .is_some_and(|entry| entry.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG)
-        {
-            TailObligation::ChainConfig
-        } else {
-            return Err(refused);
-        };
-        let header = self
-            .post_deviation_header(tip_seq, tip_hash)
-            .ok_or(refused)?;
         let mut block = unbuilt_block();
-        self.build_replay_into(obligation, dropped, header, extra, &mut block)
-            .ok_or(refused)?;
+        let mut built = None;
+        let mut build = |bc: &Self| built = bc.build_run_replay_into(tip, &mut block);
+        if direct {
+            build(self);
+        } else if let Projected::RestoreFailed = self.branch_projection(tip, build) {
+            self.reentry_due = true;
+            return Err(refused);
+        }
+        built.ok_or(refused)?;
         let view = block.view();
         let hash = view.hash();
         let idx = self.admit_created(&view, &hash, tip).map_err(|err| {
@@ -202,6 +176,27 @@ impl<
             }
         }
         self.last_emit_ms = now;
+        self.record_run_obligation(idx);
+        if self.reentry_due {
+            return Err(refused);
+        }
         Ok(StoredBlock { idx, hash })
+    }
+
+    /// The run replay on `tip` into `out`, on the derived state as it stands
+    /// (the head's, or [`Self::emit_run_replay`]'s projected branch): the
+    /// block `tip`'s extension drops, its obligation (the first match), the
+    /// override-form header, then [`Self::build_replay_into`]. `None` on a
+    /// failed read, no obligation it builds, or a failed build.
+    fn build_run_replay_into(&self, tip: u32, out: &mut Block) -> Option<()> {
+        let entry = self.blocks.get(tip)?;
+        let (tip_seq, tip_hash) = (entry.sequence(), *entry.hash());
+        let w = self.active_chain_length()?;
+        let dropped = self
+            .dropped_by_extension(tip, self.snake_chain_tail_idx, w)
+            .ok()??;
+        let obligation = self.tail_obligation(dropped, true).ok()?;
+        let header = self.post_deviation_header(tip_seq, tip_hash)?;
+        self.build_replay_into(obligation, dropped, header, out)
     }
 }
