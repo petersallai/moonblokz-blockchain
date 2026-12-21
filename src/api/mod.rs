@@ -211,6 +211,12 @@ pub(crate) enum ProcessingError {
     MarkOverflow,
     /// A marked block index was absent from the in-memory block-tree.
     MissingBlock,
+    /// A registered node the DEC-517 canonical-set check needs has no seed
+    /// key: no seed source, or its slot is empty in the block-tree. The
+    /// node's own projections disagree — on a covered projection every
+    /// registered node is seeded (DEC-518) — so it is never evidence, and no
+    /// index repair applies (the block-tree's links are not at fault).
+    MissingSeedKey,
     /// A candidate block's payload could not be read from durable storage.
     StorageRead,
     /// The vote engine rejected a block (FR37 checked-arithmetic over/underflow).
@@ -575,8 +581,8 @@ enum PrePass {
 const NO_OPEN_RUN: u32 = u32::MAX;
 
 /// Whether a per-block step error is evidence against the block (Story 6.0
-/// AC3/AC6, DEC-037). A failed read, an inconsistent in-memory ancestry, an
-/// unparameterized vote engine and a late-node hold count out of range (an
+/// AC3/AC6, DEC-037). A failed read, an inconsistent in-memory ancestry, a
+/// registered node without a seed key (DEC-517's check), an unparameterized vote engine and a late-node hold count out of range (an
 /// exit releasing a hold this node never opened, Story 7.7 — no block's
 /// bytes can cause it) are the node's own faults.
 fn is_evidence(err: &ProcessingError) -> bool {
@@ -588,6 +594,7 @@ fn is_evidence(err: &ProcessingError) -> bool {
         ),
         ProcessingError::StorageRead
         | ProcessingError::MissingBlock
+        | ProcessingError::MissingSeedKey
         | ProcessingError::MarkOverflow => false,
     }
 }

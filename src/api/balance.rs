@@ -154,9 +154,10 @@ impl<
     /// pass the held configuration is the candidate's own (the preload), the
     /// one a successful pass locks, as DEC-174 judges the anchor bound. With
     /// none held `Ok(true)`: no derivation runs then (a guard, DEC-511). `Err`
-    /// when a node the check needs has no key: the node's own
-    /// inconsistency (on a covered projection every registered node is
-    /// seeded, DEC-518), never evidence. O(`MAX_NODES` + count).
+    /// when a node the check needs has no key, which the caller reports as
+    /// `ProcessingError::MissingSeedKey`: the node's own inconsistency (on a
+    /// covered projection every registered node is seeded, DEC-518), never
+    /// evidence. O(`MAX_NODES` + count).
     pub(super) fn balance_is_canonical(
         &self,
         payload: &BalanceBlockPayloadView<'_>,

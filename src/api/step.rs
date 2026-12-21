@@ -420,7 +420,8 @@ impl<
                 // `a + W`, where DEC-518's coverage check has seeded every
                 // node (`anchor` is `a` there). Before the commit moves any
                 // seed: the keys are the pre-state's. A node without a key
-                // is the node's own inconsistency, never evidence.
+                // is the node's own inconsistency, never evidence
+                // (`MissingSeedKey`).
                 let covered = projection.complete
                     || self
                         .active_chain_length()
@@ -428,7 +429,7 @@ impl<
                 if covered
                     && !self
                         .balance_is_canonical(&payload)
-                        .map_err(|()| ProcessingError::MissingBlock)?
+                        .map_err(|()| ProcessingError::MissingSeedKey)?
                 {
                     return Err(invalid(ValidationReason::BalanceNotCanonical));
                 }

@@ -568,12 +568,12 @@ impl<
     /// pins a block, and the forward walk guarantees `block_idx` is the
     /// **earliest** offender. A local failure (`StorageRead`,
     /// `Vote(NotParameterized)`, DEC-037; `MarkOverflow`, `MissingBlock`,
-    /// DEC-134) is no evidence at all and deletes nothing; after a
-    /// `MissingBlock` the index repairs itself (step 5b). An arithmetic
-    /// `Vote(_)` pins no specific block, so the target is the candidate head —
-    /// FR5's explicit "delete exactly one block, the candidate chain's head"
-    /// fallback. `ValidationReason` is
-    /// diagnostic only (the FR64 log, Epic 11) and is never a selection input.
+    /// DEC-134; `MissingSeedKey`, DEC-517) is no evidence at all and deletes
+    /// nothing; after a `MissingBlock` the index repairs itself (step 5b). An
+    /// arithmetic `Vote(_)` pins no specific block, so the target is the
+    /// candidate head — FR5's explicit "delete exactly one block, the
+    /// candidate chain's head" fallback. `ValidationReason` is diagnostic
+    /// only (the FR64 log, Epic 11) and is never a selection input.
     ///
     /// **Step 3 — transitive deletion** (FR5): the target and every transitive
     /// descendant are freed via `BlockTable::delete`; sibling subtrees whose
@@ -678,13 +678,15 @@ impl<
         // failure is no evidence and deletes nothing; the node retries on a
         // later admission: a read error or an absent vote parameter (amended
         // FR5, DEC-037), and an inconsistency of the node's own index — a mark
-        // overflow or a `parent_ref` into a freed slot (DEC-134). Both lie
-        // deeper than the tip, so deleting the head could never cure them.
+        // overflow or a `parent_ref` into a freed slot (DEC-134), or a
+        // registered node without a seed key (DEC-517). None lies at the tip,
+        // so deleting the head could never cure them.
         let target = match err {
             ProcessingError::Invalid { block_idx, .. } => block_idx,
             ProcessingError::StorageRead
             | ProcessingError::MarkOverflow
             | ProcessingError::MissingBlock
+            | ProcessingError::MissingSeedKey
             | ProcessingError::Vote(VoteEngineError::NotParameterized) => NONE_REF,
             ProcessingError::Vote(_) => candidate_tip_idx,
         };

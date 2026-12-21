@@ -333,6 +333,47 @@ fn a_replay_with_an_unkeyed_node_is_refused() {
     assert_eq!(bc.build_balance_replay_into(header, &mut out), None);
 }
 
+/// AC3 (the canonical check's local failure) — a registered node without a
+/// seed key is the checking node's own inconsistency, named for itself: on
+/// a Ready replica of the cut world whose node 1 lost its seed source by
+/// force, the canonical #16 fails the per-block step with
+/// `ProcessingError::MissingSeedKey` — not `MissingBlock`, whose FR3-pass
+/// recovery would repair the block-tree's links — and is no evidence.
+#[test]
+fn a_missing_seed_key_is_its_own_local_failure() {
+    roomy(|| {
+        let (g, blocks, _) = cut_world();
+        let k = cut_k_max() as u32;
+        let canonical: std::vec::Vec<u32> = (0..k).collect();
+        let block = by_top(
+            &g,
+            &listed_balance_block(&g, 16, blocks[15].view().hash(), &canonical, k),
+        );
+        let mut ready = peer_on(0, long_storage(0), &blocks);
+        assert_eq!(
+            step_reason(&mut ready, &block),
+            None,
+            "precondition: valid while every node is keyed"
+        );
+        let source = ready.node_info.seed_source_of(1).expect("node 1 seeded");
+        ready.node_info.release_seed_source(source);
+        let view = block.view();
+        let idx = ready.blocks.next_free_index().expect("a free slot");
+        let head = ready.active_chain_head_idx;
+        let head_hash = *ready.blocks.get(head).expect("head").hash();
+        ready
+            .blocks
+            .insert_at(idx, BlockEntry::new(view.hash(), head, view.sequence()));
+        let mut projection = Projection::COMPLETE;
+        let err = ready
+            .derive_block(&view, idx, Some(head_hash), &mut projection)
+            .err()
+            .expect("refused");
+        assert_eq!(err, ProcessingError::MissingSeedKey);
+        assert!(!super::super::is_evidence(&err));
+    });
+}
+
 /// AC2 (FR9's pacing exemption, DEC-521; Story 9.3 review P13) — a peer
 /// does not pace-hold a made balance replay: the replay the top makes at
 /// the cut world's #16 is not held at the instant an ordinary transfer at
