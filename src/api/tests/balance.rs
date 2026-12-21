@@ -1026,7 +1026,21 @@ fn an_off_chain_runs_balance_replay_lists_its_own_branch() {
     roomy(off_chain_runs_balance_replay_lists_its_own_branch);
 }
 
-fn off_chain_runs_balance_replay_lists_its_own_branch() {
+/// [`an_off_chain_runs_balance_replay_lists_its_own_branch`]'s world:
+/// `(g, l, blocks #0..=#p − 1, d, r_y, p, local, heavier)` — the peer and
+/// the local node both holding `d`, the heavier `y` and `y`'s run replay
+/// `r_y` at `p + 1` (the active head), the local accumulator not yet open.
+#[allow(clippy::type_complexity)]
+fn off_chain_balance_world() -> (
+    Chain16<LongStorage>,
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+    Block,
+    Block,
+    u32,
+    u32,
+    u32,
+) {
     let (mut g, mut blocks, seeds) = cut_world_with(true);
     let last = *seeds.last().expect("a registration");
     let p = last + TEST_W - 1;
@@ -1063,6 +1077,11 @@ fn off_chain_runs_balance_replay_lists_its_own_branch() {
         (p + 1, r_y.view().hash()),
         "the active side's replay"
     );
+    (g, l, blocks, d, r_y, p, local, heavier)
+}
+
+fn off_chain_runs_balance_replay_lists_its_own_branch() {
+    let (mut g, mut l, blocks, d, r_y, p, local, heavier) = off_chain_balance_world();
     let d_idx = slot(&l, &d);
     accumulate(&mut l, &d, d_idx, 1);
     assert_eq!(
@@ -1144,4 +1163,89 @@ fn off_chain_runs_balance_replay_lists_its_own_branch() {
         head_of(&l),
         "the peer's switch walk judged the replay"
     );
+}
+
+// --- AC13: FR63 determinism -----------------------------------------------------
+
+/// One event of [`off_chain_balance_events`]: the created block's bytes,
+/// the `NextCall` instant, the head and the recorded classification of the
+/// own run's next position with the block it names (by sequence).
+type BalanceEvent = (
+    Option<std::vec::Vec<u8>>,
+    Option<u64>,
+    (u32, [u8; 32]),
+    Option<TailObligation>,
+    Option<u32>,
+);
+
+/// [`off_chain_balance_world`]'s run as a fixed event sequence: the
+/// opening with one support, ticks every ID 27 / 2 from it (the balance
+/// replay at the due one), the remaining supports, and the evidence tick.
+fn off_chain_balance_events() -> std::vec::Vec<BalanceEvent> {
+    let (_, mut l, _, d, _, p, local, _) = off_chain_balance_world();
+    let record = |l: &Chain16<LongStorage>, bytes: Option<std::vec::Vec<u8>>, next: NextCall| {
+        let instant = match next {
+            NextCall::At(at) => Some(at),
+            NextCall::Idle => None,
+        };
+        let tip = l.blocks.get(l.run_obligation_tip).map(BlockEntry::sequence);
+        (bytes, instant, head_of(l), l.run_obligation, tip)
+    };
+    let mut events = std::vec::Vec::new();
+    let d_idx = slot(&l, &d);
+    accumulate(&mut l, &d, d_idx, 1);
+    let start = l.t_accept;
+    l.last_emit_ms = start;
+    let step = insertion_delay(&l) / 2;
+    let tick = |l: &mut Chain16<LongStorage>, now: u64| {
+        let (outcome, next) = l.on_tick(now);
+        let bytes = match outcome {
+            TickOutcome::SendCreatedBlock(_) => {
+                Some(created(l, outcome).view().serialized_bytes().to_vec())
+            }
+            _ => None,
+        };
+        record(l, bytes, next)
+    };
+    for k in 1..=3u64 {
+        events.push(tick(&mut l, start + k * step));
+    }
+    let (_, r_eff, _) = l.approval.counts();
+    let members: std::vec::Vec<u32> = l.approval.members().to_vec();
+    for &member in &members[1..usize::from(r_eff)] {
+        assert_eq!(
+            intake(&mut l, &support_by(member, local, p, d.view().hash())),
+            ReceiveSupportOutcome::Accepted
+        );
+    }
+    events.push(tick(&mut l, start + 4 * step));
+    events
+}
+
+/// AC13 (FR63) — the fixed event sequence of an off-chain run whose next
+/// position drops a seed-source block, run twice from identical
+/// construction inputs, gives the same detection point (the recorded
+/// SeedSource, DEC-538), the same balance replay bytes (the branch's
+/// canonical set, DEC-537), `NextCall` sequence and heads; the sequence
+/// holds the replay at `p + 1` and the evidence at `p + 2`.
+#[test]
+fn an_off_chain_balance_run_is_deterministic() {
+    roomy(|| {
+        let first = off_chain_balance_events();
+        let second = off_chain_balance_events();
+        assert!(first == second, "FR63: identical inputs, identical outputs");
+        let created: std::vec::Vec<(u32, u8)> = first
+            .iter()
+            .filter_map(|(bytes, ..)| bytes.as_ref())
+            .map(|bytes| {
+                let block = Block::from_bytes(bytes).ok().expect("a block");
+                let view = block.view();
+                (view.sequence(), view.payload_type())
+            })
+            .collect();
+        assert_eq!(created.len(), 2, "{created:?}");
+        assert_eq!(created[0].1, PAYLOAD_TYPE_BALANCE, "the replay first");
+        assert_eq!(created[1].1, PAYLOAD_TYPE_APPROVAL, "then the evidence");
+        assert_eq!(created[1].0, created[0].0 + 1);
+    });
 }
