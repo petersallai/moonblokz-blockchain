@@ -190,26 +190,47 @@ impl<
         }
     }
 
-    /// DEC-535 — whether `P_g` owes a chain-config replay (FR49): in the
-    /// direct case the recorded obligation of `S_head + 1`; in the run case
+    /// DEC-535 — whether `P_g` owes a replay: a chain-config replay (FR49)
+    /// or a balance replay (FR50 trigger 1; Story 9.3 D4, DEC-540). In the
+    /// direct case the recorded obligation of `S_head + 1`. In the run case:
     /// block `p − W` on the anchor's chain is a chain-config block (the
-    /// opener's position owed it, so the run's proposer had content to make).
-    /// RAM only: the slot's payload flag. Each later Epic 9 kind adds its own
-    /// condition here (9.3 / 9.4 / 9.5, DEC-519 / DEC-521). Configuration
-    /// check 21 keeps a chain-config drop off a clean slot, so DEC-492's
-    /// filter needs no case for it.
+    /// opener's position owed it, so the run's proposer had content to make;
+    /// a chain-config block can stand where nothing was owed, so its own
+    /// kind would not do), or the opener at `p` is a balance block — for
+    /// this kind the opener's type is exact: a balance block stands only
+    /// where a balance replay was owed (DEC-519; 9.4's trigger 2 is itself an
+    /// arming obligation). The opener is on the active chain, judged at Tier
+    /// 3 or, on a window-anchored node, in the pass's exact zone (Ready needs
+    /// `S_head ≥ a + W + H − 1`, a run lies within `H` of the head, so
+    /// `p ≥ a + W`); pending side heads and Stored-unjudged blocks are not on
+    /// it, and re-entry to Collecting discards the run (DEC-511). RAM only:
+    /// the slots' payload flags. 9.5's UTXO kind adds its own condition here
+    /// (DEC-521). Configuration check 21 keeps a chain-config drop off a
+    /// clean slot, so DEC-492's filter needs no case for it.
     fn replay_due_at_awaited(&self) -> bool {
         if self.active_open_run == NO_OPEN_RUN {
-            return self.next_obligation == Some(TailObligation::ChainConfig);
+            return matches!(
+                self.next_obligation,
+                Some(TailObligation::ChainConfig | TailObligation::SeedSource)
+            );
         }
         let Some((p, anchor)) = self.grace_position() else {
             return false;
         };
-        self.active_chain_length()
-            .and_then(|w| p.checked_sub(w))
-            .and_then(|s| self.ancestor_at(anchor, s).ok().flatten())
+        let kind_at = |s: Option<u32>| {
+            s.and_then(|s| self.ancestor_at(anchor, s).ok().flatten())
+                .and_then(|idx| self.blocks.get(idx))
+                .map(|entry| entry.payload_type())
+        };
+        let opener = self
+            .ancestor_at(self.active_chain_head_idx, p)
+            .ok()
+            .flatten()
             .and_then(|idx| self.blocks.get(idx))
-            .is_some_and(|entry| entry.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG)
+            .map(|entry| entry.payload_type());
+        opener == Some(PAYLOAD_TYPE_BALANCE)
+            || kind_at(self.active_chain_length().and_then(|w| p.checked_sub(w)))
+                == Some(PAYLOAD_TYPE_CHAIN_CONFIG)
     }
 
     /// DEC-501 (a) — whether a fact block is due at `S_head + 1` on the

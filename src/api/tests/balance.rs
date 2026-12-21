@@ -2,6 +2,7 @@
 //! canonical-set check (AC3), the presence rule (AC4) and coverage at
 //! `a + W` (AC5).
 
+use super::creation::PARKED;
 use super::fact::LongStorage;
 use super::*;
 use crate::api::balance::balance_k_max;
@@ -712,4 +713,251 @@ fn window_anchored_pass_checks_the_set_from_a_plus_w() {
             Err(other) => panic!("{what}: a local failure {other:?}"),
         }
     }
+}
+
+// --- AC8 (D3): the supporter's balance classification -------------------------
+
+/// The heaviest deviation-capable creator on `g`'s head other than node #0
+/// and the top: `d`'s, so node #0's siblings are held beside it.
+fn heaviest_deviator(g: &Chain16<LongStorage>, parent: &Block) -> u32 {
+    let top = g.vote_engine.top_creator().expect("a top");
+    (1..=5)
+        .filter(|&c| c != top)
+        .max_by_key(|&c| (v(&deviation_after(g, parent, c, 1)), c))
+        .expect("a creator")
+}
+
+/// Runs `check` on every node but node #0 and `d`'s creator fed `blocks`
+/// that endorses `d` (in the subgroup at `p`); at least one must.
+fn on_each_supporter_of(
+    blocks: &[Block],
+    d: &Block,
+    check: impl Fn(&mut Chain16<LongStorage>, u32),
+) {
+    let mut supporters = 0;
+    for local in (1..=5).filter(|&n| n != d.view().creator()) {
+        let mut l = peer_on(local, long_storage(local), blocks);
+        if support_for(&mut l, d).is_none() {
+            continue;
+        }
+        supporters += 1;
+        check(&mut l, local);
+    }
+    assert!(supporters > 0, "precondition: a supporter in the subgroup");
+}
+
+/// AC8 (D3, DEC-539; pins deferred-work 646 and 650's D6 converse) — on
+/// [`seed_drop_world`] a lower rank's balance deviation `d` carries the
+/// replay #16 owes and is the active `y`. Node #0's transaction sibling `x`
+/// (verified: node #0's key is the trust anchor; lighter than `d`, so held
+/// beside it) does not carry the replay: refused support — the active
+/// state, past `d`'s seed moves, would have endorsed it. Node #0's balance
+/// sibling is supported (the control).
+#[test]
+fn a_sibling_without_the_owed_balance_replay_gets_no_support() {
+    roomy(sibling_without_the_owed_replay_gets_no_support);
+}
+
+fn sibling_without_the_owed_replay_gets_no_support() {
+    set_grace_admits(true);
+    let (g, _, blocks) = seed_drop_world(0);
+    let parent = &blocks[15];
+    let d = balance_deviation(&g, parent, heaviest_deviator(&g, parent));
+    let x = deviation_after(&g, parent, 0, 9);
+    let control = balance_deviation(&g, parent, 0);
+    assert!(
+        v(&x) < v(&d) && v(&control) < v(&d),
+        "precondition: held beside d"
+    );
+    on_each_supporter_of(&blocks, &d, |l, local| {
+        assert_eq!(
+            support_for(l, &x),
+            None,
+            "node {local}: no replay, no support"
+        );
+        assert_eq!(verified(l, &x), Some(true), "node {local}: verified");
+        assert_eq!(head_of(l), (16, d.view().hash()));
+        assert!(
+            support_for(l, &control).is_some(),
+            "node {local}: the replay"
+        );
+    });
+    set_grace_admits(false);
+}
+
+/// AC8 (D3, the presence converse) — at #18, whose drop owes nothing (the
+/// canonical #16 moved every seed), a lower rank's transaction deviation
+/// `d` is the active `y`. A lighter node's balance sibling `x` is refused
+/// support (an unowed balance block: the reward-farming variant), its
+/// transaction sibling is supported (the control). Every key is verified
+/// here: the seeds moved at #16, below the parent.
+#[test]
+fn an_unowed_balance_sibling_gets_no_support() {
+    roomy(unowed_balance_sibling_gets_no_support);
+}
+
+fn unowed_balance_sibling_gets_no_support() {
+    set_grace_admits(true);
+    let (mut g, _, mut blocks) = seed_drop_world(0);
+    for _ in 16..=17 {
+        let block = top_extension(&g, 1, 0);
+        assert_eq!(
+            receive(&mut g, &block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        blocks.push(block);
+    }
+    assert_eq!(g.next_obligation, Some(TailObligation::None));
+    let parent = &blocks[17];
+    let top = g.vote_engine.top_creator().expect("a top");
+    let deviator = heaviest_deviator(&g, parent);
+    let d = deviation_after(&g, parent, deviator, 1);
+    let lighter = (0..=5)
+        .filter(|&c| c != top && c != deviator)
+        .min_by_key(|&c| (v(&deviation_after(&g, parent, c, 2)), c))
+        .expect("a creator");
+    let x = balance_deviation(&g, parent, lighter);
+    let control = deviation_after(&g, parent, lighter, 2);
+    assert!(
+        v(&x) < v(&d) && v(&control) < v(&d),
+        "precondition: held beside d"
+    );
+    on_each_supporter_of(&blocks, &d, |l, local| {
+        if local == lighter {
+            return;
+        }
+        assert_eq!(support_for(l, &x), None, "node {local}: unowed");
+        assert_eq!(verified(l, &x), Some(true), "node {local}: verified");
+        assert!(
+            support_for(l, &control).is_some(),
+            "node {local}: the control"
+        );
+    });
+    set_grace_admits(false);
+}
+
+// --- AC9 (D4): grace arming by a due balance replay ---------------------------
+
+/// The node of `rank` in [`seed_drop_world`]'s order at #15.
+fn seed_drop_rank(rank: u32) -> u32 {
+    let (g, _, _) = seed_drop_world(0);
+    (0..=5)
+        .find(|&n| crate::creator::rank_of(&g.vote_engine, n) == rank)
+        .expect("a node of that rank")
+}
+
+/// AC9 (D4 direct case, DEC-540; mirrors 9.2's
+/// `a_silent_tops_replay_is_made_by_rank_one_in_deviation_form`) — on
+/// [`seed_drop_world`] the top is silent and every mempool is empty. The
+/// owed balance replay arms the schedule, so rank 1 makes it at its first
+/// rank instant in deviation form — the canonical set — and opens its
+/// accumulator; peers with an empty mempool admit it and one supports it.
+#[test]
+fn a_silent_tops_balance_replay_is_made_by_rank_one() {
+    roomy(silent_tops_balance_replay_by_rank_one);
+}
+
+fn silent_tops_balance_replay_by_rank_one() {
+    let r1 = seed_drop_rank(1);
+    let (g, mut l, blocks) = seed_drop_world(r1);
+    l.replenishment_at = PARKED;
+    assert_eq!(l.grace_state, GraceState::Armed, "armed by the owed replay");
+    assert_eq!(l.mempool.entry_count(), 0);
+    let top = g.vote_engine.top_creator().expect("a top");
+    let at = l.rank_instant(1).expect("rank 1's instant");
+    let (outcome, _) = l.on_tick(at - 1);
+    assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
+    let (outcome, _) = l.on_tick(at);
+    let replay = created(&l, outcome);
+    let view = replay.view();
+    assert_eq!(
+        (view.sequence(), view.creator(), view.first_voted_node()),
+        (16, r1, top),
+        "rank 1's deviation form"
+    );
+    let canonical = balance_snapshot(&g, 16, blocks[15].view().hash());
+    assert_eq!(
+        view.payload(),
+        canonical.view().payload(),
+        "the canonical set"
+    );
+    assert_eq!(l.approval.deviation(), Some((16, &view.hash())));
+    let mut supporters = 0;
+    for peer_id in (0..=5).filter(|&n| n != r1) {
+        let mut peer = peer_of(peer_id, &blocks);
+        assert_eq!(peer.mempool.entry_count(), 0);
+        let t = peer.rank_instant(1).expect("the peer's schedule is armed");
+        let (outcome, _) = peer.receive_block(replay.view(), t);
+        match outcome {
+            ReceiveBlockOutcome::AcceptedAndSendSupport(_) => supporters += 1,
+            ReceiveBlockOutcome::AcceptedSilently => {}
+            other => panic!("node {peer_id}: {other:?}"),
+        }
+        assert_eq!(
+            head_of(&peer),
+            (16, view.hash()),
+            "node {peer_id} admits it"
+        );
+    }
+    assert!(supporters > 0, "a peer supports the fallback");
+}
+
+/// AC9 (D4 run case, DEC-540; mirrors 9.2's
+/// `a_silent_proposer_past_its_opener_gets_a_sibling_that_converges`, its
+/// first half) — rank 1's balance deviation `d1` at #16 opens a run, its
+/// override-form chain-config replay at #17 (dropping #1) is the run's
+/// head, and the proposer falls silent. A node with an unarmed schedule is
+/// armed by the run case alone — the opener is a balance block (block
+/// `p − W` = #0 is no chain-config block) — and at its rank instant makes
+/// the sibling of `d1`, `d1`'s payload on #15, which a peer admits. The
+/// contrast: nothing owed with an empty mempool arms nothing
+/// (`replay.rs` `nothing_owed_and_an_empty_mempool_arm_no_fallback`).
+#[test]
+fn an_unarmed_node_in_a_quiet_balance_run_makes_the_sibling() {
+    roomy(unarmed_node_in_a_quiet_balance_run_makes_the_sibling);
+}
+
+fn unarmed_node_in_a_quiet_balance_run_makes_the_sibling() {
+    let (r1, r2) = (seed_drop_rank(1), seed_drop_rank(2));
+    let (mut g, mut l, mut blocks) = seed_drop_world(r2);
+    let d1 = balance_deviation(&g, &blocks[15], r1);
+    let r17 = reheader(
+        &chain_config_anchor_block(17, d1.view().hash()),
+        r1,
+        0,
+        r1,
+        0,
+        key_of(r1),
+    );
+    for chain in [&mut g, &mut l] {
+        for block in [&d1, &r17] {
+            assert!(matches!(
+                receive(chain, block),
+                ReceiveBlockOutcome::AcceptedSilently
+                    | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+            ));
+        }
+    }
+    assert_eq!(head_of(&l), (17, r17.view().hash()), "the run's head");
+    assert_eq!(l.active_open_run, 16);
+    l.replenishment_at = PARKED;
+    l.grace_state = GraceState::Unarmed;
+    let (outcome, _) = l.on_tick(l.t_accept);
+    assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
+    assert_eq!(l.grace_state, GraceState::Armed, "the run case arms it");
+    let at = l.rank_instant(2).expect("an instant");
+    let (outcome, _) = l.on_tick(at);
+    let sibling = created(&l, outcome);
+    let view = sibling.view();
+    assert_eq!(
+        (view.sequence(), view.creator(), view.first_voted_node()),
+        (16, r2, d1.view().first_voted_node())
+    );
+    assert_eq!(view.previous_hash(), &blocks[15].view().hash()[..]);
+    assert_eq!(view.payload(), d1.view().payload(), "d1's content");
+    assert!(matches!(
+        receive(&mut g, &sibling),
+        ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+    ));
+    blocks.push(d1);
 }
