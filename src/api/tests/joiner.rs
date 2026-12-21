@@ -77,13 +77,11 @@ fn a_window_anchored_joiner_holds_the_genesis_anchored_state() {
 /// judges node #0's evidence `e` (#27, `p` = 23) by Story 6.7's D5 zones:
 /// - anchored at #7 its window `p − W = 7` lies in the segment: the
 ///   evidence is judged in full — the aggregate is verified once, so every
-///   signer's key was seeded at `p − 1`. N20e: the trusted fallback for a
-///   signer without a seeded key (`judge_evidence`) is unreachable on a
-///   segment AC5's coverage admits — the window condition puts `p` at or
-///   above `a + W`, where coverage has found every registered node seeded,
-///   and a later registration seeds its node — so on a valid segment no
-///   fixture reaches it (DEC-393); its removal is a DEC-511 decision item,
-///   not made here;
+///   signer's key was seeded at `p − 1`. N20e: the window condition puts
+///   `p` at or above `a + W`, where coverage has found every registered node
+///   seeded, and no seed carries the all-zero "no key" mark (DEC-541), so
+///   every signer has a key; the trusted fallback for a keyless signer is
+///   removed;
 /// - anchored at #12 the window lies below the anchor: trusted, never
 ///   verified;
 /// - anchored at #24, inside the run (`d` below the anchor): the run state

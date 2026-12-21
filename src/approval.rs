@@ -808,7 +808,9 @@ pub(crate) mod test_seams {
         /// DEC-532: one per root).
         pub(crate) static TWIN_SCANS: Cell<u32> = const { Cell::new(0) };
         /// DEC-537 branch projections on this test thread (Story 9.3 AC7,
-        /// DEC-538: one per own off-chain emission, none per root).
+        /// DEC-538: one per own off-chain emission for the classification,
+        /// and for an off-chain run replay one more before its admission,
+        /// for its content and credit; none per root).
         pub(crate) static BRANCH_PROJECTIONS: Cell<u32> = const { Cell::new(0) };
     }
 

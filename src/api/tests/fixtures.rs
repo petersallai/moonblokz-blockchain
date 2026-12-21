@@ -2453,6 +2453,20 @@ pub(super) fn support_chain_built<GS: StorageTrait, S: StorageTrait>(
     storage: S,
     config: ChainConfigPayloadBuilder,
 ) -> (Chain16<GS>, Chain16<S>, [Block; 6]) {
+    support_chain_paid(g_storage, local, storage, config, false)
+}
+
+/// [`support_chain_built`]; `paid`: every block carries the `mining_reward`
+/// resolved at its parent ([`reward_at_head`]) — for a `config` whose reward
+/// is a chain-info program (Story 9.3 review RD1). Unpaid, the blocks are
+/// byte-equal to [`support_chain_built`]'s (`mined_amount` 0).
+pub(super) fn support_chain_paid<GS: StorageTrait, S: StorageTrait>(
+    g_storage: GS,
+    local: u32,
+    storage: S,
+    config: ChainConfigPayloadBuilder,
+    paid: bool,
+) -> (Chain16<GS>, Chain16<S>, [Block; 6]) {
     let mut g = local_node(0, g_storage);
     let genesis = g
         .process_genesis(CURRENCY, config.content())
@@ -2473,7 +2487,7 @@ pub(super) fn support_chain_built<GS: StorageTrait, S: StorageTrait>(
     // registrations of #2..=#5 already vote for node #1, so the funding adds
     // no credit (one per block, DEC-176).
     let funding = transfer_tx(2, 1, NODE_ONE_FUNDS);
-    let regs = tx_block(2, b1.view().hash(), 0, |b| {
+    let regs = tx_block(2, b1.view().hash(), reward_at_head(&g, paid), |b| {
         for n in 1..=5 {
             b.add_registration(&registration_tx(1, 0, n, key_of(n)))
                 .ok()
@@ -2493,7 +2507,7 @@ pub(super) fn support_chain_built<GS: StorageTrait, S: StorageTrait>(
         assert_eq!(receive(l, prev), ReceiveBlockOutcome::AcceptedSilently);
         assert_eq!(g.vote_engine.top_creator(), Some(creator), "entitled");
         let seq = prev.view().sequence() + 1;
-        let template = tx_block(seq, prev.view().hash(), 0, |b| {
+        let template = tx_block(seq, prev.view().hash(), reward_at_head(g, paid), |b| {
             for (i, &(by, target, n)) in votes.iter().enumerate() {
                 votes_by(seq, by, target, n, 100 * u64::from(seq) + 10 * i as u64)(b);
             }
@@ -2756,7 +2770,8 @@ pub(super) fn seed_drop_world(
 /// its drop owes, made by the production builders on `g`'s own projection
 /// (FR49's byte-equal copy, FR50's canonical set — real AC1 output), else
 /// node #0's transfer of `amount` to itself voting for `vote` (clean, so it
-/// fits any slot). Re-signed by the top ([`by_top`]).
+/// fits any slot), paying the reward resolved at the head. Re-signed by the
+/// top ([`by_top`]).
 pub(super) fn top_extension<S: StorageTrait>(g: &Chain16<S>, vote: u32, amount: u64) -> Block {
     let head = g.active_chain_head_idx;
     let entry = g.blocks.get(head).expect("the head");
@@ -2775,7 +2790,16 @@ pub(super) fn top_extension<S: StorageTrait>(g: &Chain16<S>, vote: u32, amount: 
                 .expect("the replay builds");
             out
         }
-        _ => transfer_vote(seq, prev, 0, amount, vote),
+        _ => {
+            let mined = g
+                .creation_header(head, seq, false)
+                .expect("a header")
+                .mined_amount;
+            let nt = transfer_tx_vote(seq, 0, amount, vote);
+            tx_block(seq, prev, mined, |b| {
+                b.add_node_transfer(&nt).ok().expect("add transfer");
+            })
+        }
     };
     by_top(g, &template)
 }
@@ -3415,16 +3439,47 @@ pub(super) fn config_run_evidence(
     std::vec::Vec<Block>,
     Block,
 ) {
-    let (g, mut l, blocks) = config_run_chain(proposer);
-    let d = deviation_after(&g, &blocks[22], proposer, 1);
+    config_run_evidence_paid(proposer, false)
+}
+
+/// [`config_run_evidence`] on [`config_run_chain_paid`]: `d`, the replays
+/// and the evidence carry the reward resolved at their parents.
+pub(super) fn config_run_evidence_paid(
+    proposer: u32,
+    paid: bool,
+) -> (
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+    Block,
+    std::vec::Vec<Block>,
+    Block,
+) {
+    let top = 1 + (CONFIG_RUN_P - 1) % 4;
+    let (g, mut l, blocks) =
+        config_run_chain_paid(proposer, long_storage(proposer), top, TEST_H, paid);
+    let parent = &blocks[22];
+    let template = tx_block(
+        CONFIG_RUN_P,
+        parent.view().hash(),
+        reward_at_head(&g, paid),
+        votes_to(CONFIG_RUN_P, proposer, 1, 1),
+    );
+    let d = deviation_on(&g, &template, proposer);
     assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
     let d_idx = l.active_chain_head_idx;
-    let replays = run_replays_by(proposer, &d);
-    for replay in &replays {
+    // `run_replays_by`'s replays, each made on its parent.
+    let mut replays: std::vec::Vec<Block> = std::vec::Vec::new();
+    let mut prev = d.view().hash();
+    for seq in CONFIG_RUN_P + 1..=CONFIG_RUN_P + 3 {
+        let mined = reward_at_head(&l, paid);
+        let content = chain_config_block_mined(seq, prev, &mut run_config(TEST_H, paid), mined);
+        let replay = reheader(&content, proposer, 0, proposer, 0, key_of(proposer));
         assert_eq!(
-            receive(&mut l, replay),
+            receive(&mut l, &replay),
             ReceiveBlockOutcome::AcceptedSilently
         );
+        prev = replay.view().hash();
+        replays.push(replay);
     }
     accumulate_package(&mut l, &d, d_idx);
     let tip = l.active_chain_head_idx;
@@ -3486,6 +3541,36 @@ pub(super) fn horizon_anchor_block(seq: u32, prev: [u8; 32], h: u32) -> Block {
     chain_config_block_from(seq, prev, &mut window_horizon_config_builder(TEST_W, h))
 }
 
+/// The `mining_reward` resolved at `state`'s head for the next block when
+/// `paid`, else 0 (the unpaid worlds' literal default).
+pub(super) fn reward_at_head<S: StorageTrait>(state: &Chain16<S>, paid: bool) -> u32 {
+    if !paid {
+        return 0;
+    }
+    let head = state.active_chain_head_idx;
+    let seq = state.blocks.get(head).expect("a head").sequence() + 1;
+    state
+        .creation_header(head, seq, false)
+        .expect("a header")
+        .mined_amount
+}
+
+/// The configuration of [`config_run_chain_paid`]: the window and the
+/// horizon `h`, and when `paid` the chain-info reward program.
+pub(super) fn run_config(h: u32, paid: bool) -> ChainConfigPayloadBuilder {
+    let mut builder = window_horizon_config_builder(TEST_W, h);
+    if paid {
+        builder
+            .add_bytecode(
+                parameter::MINING_REWARD,
+                &super::crediting::REWARD_PER_NODE_PROGRAM[..7],
+            )
+            .ok()
+            .expect("the program frames");
+    }
+    builder
+}
+
 /// [`config_run_chain_crediting`] on the horizon `h`: the genesis and the
 /// chain-config blocks #8..=#10 and #17 declare `h` ([`horizon_anchor_block`]).
 pub(super) fn config_run_chain_horizon<S: StorageTrait>(
@@ -3494,18 +3579,30 @@ pub(super) fn config_run_chain_horizon<S: StorageTrait>(
     top: u32,
     h: u32,
 ) -> (Chain16<LongStorage>, Chain16<S>, std::vec::Vec<Block>) {
-    let (mut g, mut l, prefix) = support_chain_built(
-        long_storage(0),
-        local,
-        storage,
-        window_horizon_config_builder(TEST_W, h),
-    );
+    config_run_chain_paid(local, storage, top, h, false)
+}
+
+/// [`config_run_chain_horizon`]; `paid`: the configuration's
+/// `mining_reward` is the chain-info program `10 · GETCHAININFO 1` (10 per
+/// registered node: 10 at #2, 60 from #3) and every block carries the
+/// reward resolved at its parent (Story 9.3 review RD1). Unpaid, the blocks
+/// are byte-equal to [`config_run_chain_horizon`]'s.
+pub(super) fn config_run_chain_paid<S: StorageTrait>(
+    local: u32,
+    storage: S,
+    top: u32,
+    h: u32,
+    paid: bool,
+) -> (Chain16<LongStorage>, Chain16<S>, std::vec::Vec<Block>) {
+    let (mut g, mut l, prefix) =
+        support_chain_paid(long_storage(0), local, storage, run_config(h, paid), paid);
     let mut blocks: std::vec::Vec<Block> = prefix.into_iter().collect();
     for seq in 6..CONFIG_RUN_P {
         let prev = blocks.last().expect("a block").view().hash();
+        let mined = reward_at_head(&g, paid);
         let template = match seq {
-            8..=10 | 17 => horizon_anchor_block(seq, prev, h),
-            16 => balance_snapshot(&g, seq, prev),
+            8..=10 | 17 => chain_config_block_mined(seq, prev, &mut run_config(h, paid), mined),
+            16 => canonical_balance_mined(&g, seq, prev, mined),
             _ => {
                 let target = if seq == CONFIG_RUN_P - 1 {
                     top
@@ -3515,7 +3612,7 @@ pub(super) fn config_run_chain_horizon<S: StorageTrait>(
                 tx_block(
                     seq,
                     prev,
-                    0,
+                    mined,
                     votes_to(seq, target, 1, 1000 + u64::from(seq)),
                 )
             }
@@ -3580,10 +3677,14 @@ pub(super) const JOINER_TOP: u32 = CONFIG_RUN_P + TEST_W + TEST_H;
 /// canonical balance block: its canonical replay; #33 drops #17, the
 /// chain-config replay of block #1's drop). Its history holds node #0's
 /// genesis, the registrations at #2, transfers, the chain-config blocks
-/// #8..=#10 and their replays. Returns the founder at the top (a
-/// genesis-anchored node), the blocks #0..=[`JOINER_TOP`], `d` and `e`.
+/// #8..=#10 and their replays. Paid ([`config_run_chain_paid`], Story 9.3
+/// review RD1): `mining_reward` is a chain-info program, so every block
+/// from #2 carries the reward resolved at its parent (10 at #2, 60 after) —
+/// one world for the joiner tests and deferred-work 870. Returns the
+/// founder at the top (a genesis-anchored node), the blocks
+/// #0..=[`JOINER_TOP`], `d` and `e`.
 pub(super) fn joiner_world() -> (Chain16<LongStorage>, std::vec::Vec<Block>, Block, Block) {
-    let (_, mut blocks, d, replays, e) = config_run_evidence(0);
+    let (_, mut blocks, d, replays, e) = config_run_evidence_paid(0, true);
     let mut founder = peer_on(3, long_storage(3), &blocks);
     for block in core::iter::once(&d).chain(&replays).chain([&e]) {
         assert_eq!(

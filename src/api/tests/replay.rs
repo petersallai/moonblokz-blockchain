@@ -208,7 +208,7 @@ fn no_replay_is_made_before_its_drop() {
 /// evaluable there) is held beside it, so a fact block is due at
 /// `u32::MAX` (`due_twin_fact`). With the chain's own
 /// obligation (its last drop owes nothing) and then with an owed
-/// chain-config replay (set directly), the gate stays closed, no creation
+/// chain-config or balance replay (set directly), the gate stays closed, no creation
 /// term is armed and the tick makes nothing: neither the fact block nor the
 /// replay is built.
 #[test]
@@ -231,7 +231,11 @@ fn no_replay_is_made_at_the_sequence_ceiling() {
         "precondition: a fact due at u32::MAX"
     );
     assert_eq!(bc.next_obligation, Some(TailObligation::None));
-    for owed in [TailObligation::None, TailObligation::ChainConfig] {
+    for owed in [
+        TailObligation::None,
+        TailObligation::ChainConfig,
+        TailObligation::SeedSource,
+    ] {
         bc.next_obligation = Some(owed);
         assert_eq!(bc.creation_gate_open(), None, "{owed:?}");
         let now = bc.t_accept;

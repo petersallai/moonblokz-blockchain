@@ -64,6 +64,17 @@ impl<
     /// the undo's subtraction finds it) are restored by the undo / apply
     /// symmetry the switch walk and its restore rely on.
     ///
+    /// The apply is the switch walk's step, [`Self::judge_extension`]
+    /// (Story 9.3 review P10): the FR48 binding and the run rules are RAM
+    /// checks, deterministic on the same state, and the signature and
+    /// evidence checks are skipped for every block it applies — each carries
+    /// the signatures-accepted mark (bit 6), which `commit_derived` sets on
+    /// every committed block, an own side block gets at its admission, and
+    /// no undo clears. So no own block is re-verified, as DEC-537 states,
+    /// and the evidence judgement never reads the creator counter this
+    /// projection leaves on the active window. A projected block without
+    /// the mark would be judged against that counter.
+    ///
     /// A failure before the consumer restores what this call did:
     /// `Refused`, the consumer not run. A failure while restoring is 6.3's
     /// `RestoreFailed`, which the caller escalates (DEC-205), as with

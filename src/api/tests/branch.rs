@@ -260,6 +260,35 @@ fn a_tip_the_classification_does_not_name_holds() {
     });
 }
 
+/// Story 9.3 review P1 (DEC-538) — the recorded tip names a slot: once
+/// the own replay at #25 is deleted and a block is admitted into its freed
+/// slot (here the same replay received back; the table cannot tell it from
+/// another own block), the recorded classification no longer names it —
+/// the admission clears the pair, and the run holds as for any tip the
+/// node did not record.
+#[test]
+fn a_refilled_slot_does_not_keep_the_classification() {
+    roomy(|| {
+        let (_, mut l, _, d, _) = off_chain_run_on(long_storage(2));
+        let d_idx = slot(&l, &d);
+        accumulate_package(&mut l, &d, d_idx);
+        let due = l.t_accept + insertion_delay(&l);
+        l.last_emit_ms = l.t_accept;
+        let (outcome, _) = l.on_tick(due);
+        let replay = created(&l, outcome);
+        let r_idx = slot(&l, &replay);
+        assert_eq!(
+            (l.run_obligation, l.run_obligation_tip),
+            (Some(TailObligation::ChainConfig), r_idx)
+        );
+        l.delete_offender(r_idx, None);
+        receive(&mut l, &replay);
+        assert_eq!(slot(&l, &replay), r_idx, "the freed slot refilled");
+        assert_eq!((l.run_obligation, l.run_obligation_tip), (None, NONE_REF));
+        assert_eq!(l.run_step(due + insertion_delay(&l)), None, "holds");
+    });
+}
+
 /// AC7 (DEC-538) — a run that moves from the active chain to off it and
 /// back keeps the right classification: `d` opened as the head records the
 /// head's (ChainConfig, #24 drops #8); the heavier `y` moves the run off the

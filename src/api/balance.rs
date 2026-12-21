@@ -112,7 +112,9 @@ impl<
     /// DEC-518); it could be met after a local fault left the projection
     /// inconsistent — a failed restore re-enters Collecting, and the
     /// creation gate holds only in Ready, where pending side heads and
-    /// Stored-unjudged blocks are never applied to it. Its own frame: the
+    /// Stored-unjudged blocks are never applied to it, and a same-call FR22
+    /// pass commits or restores its switch whole before the creation reads
+    /// the head. Its own frame: the
     /// builder.
     #[inline(never)]
     pub(super) fn build_balance_replay_into(

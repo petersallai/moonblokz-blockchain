@@ -31,9 +31,10 @@ use crate::blocks::NONE_REF;
 /// `NONE_REF` (unseeded), so `is_seeded` / `key_is_registered` still count the
 /// node; never a table slot (`MAX_BLOCKS` is far below it), so it never
 /// matches a reused slot. Story 9.3 keeps the index form (DEC-516): on a
-/// valid chain a node's source is re-seeded before it drops (DEC-518), so
-/// the sentinel marks only a node whose replay is outstanding (9.4's
-/// trigger 2) or a local inconsistency, which the FR50 generator refuses.
+/// valid chain a node's source is re-seeded before it drops (FR50 trigger
+/// 1 lists every node a dropping source names, DEC-517), so a horizon
+/// release of a node's current source is a local inconsistency only, which
+/// the FR50 generator refuses.
 pub(crate) const SEED_SOURCE_RELEASED: u32 = NONE_REF - 1;
 use moonblokz_crypto::PUBLIC_KEY_SIZE;
 

@@ -769,7 +769,9 @@ pub struct Blockchain<
     // (DEC-537) — and the index of the own block it classifies. `run_step`
     // reads the byte off the active chain only while `evidence_run_tip`'s tip
     // is that block (a runtime guard, DEC-511); `None` reads as
-    // `TailUnreadable`. RAM only: no run survives a restart. 1 B + 4 B.
+    // `TailUnreadable`. Replaced at the run's next own emission; cleared when
+    // the admission refills the tip's slot (a freed slot's next block is
+    // another block). RAM only: no run survives a restart. 1 B + 4 B.
     run_obligation: Option<TailObligation>,
     run_obligation_tip: u32,
     // DEC-448 (Story 8.3): the essential-state obligation the next block on
