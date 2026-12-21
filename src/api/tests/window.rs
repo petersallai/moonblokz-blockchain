@@ -43,29 +43,35 @@ pub(super) fn w6_founder() -> (W6Chain, Block, Block) {
     (founder, genesis.block_zero, genesis.block_one)
 }
 
-/// The W6 segment's balance block at `seq`, repeating the entries of nodes
-/// #0 and #1 (where seeded) as `bc` holds them (the first, #102, seeds node
-/// #0 with nothing and node #1 with [`NODE_ONE_FUNDS`], so node #1 can
-/// initiate the [`w6_clean_block`]s that keep node #0 the top, DEC-190).
+/// The W6 segment's balance block at `seq`: with `bc`, the canonical set on
+/// its head (DEC-517, [`canonical_balance_mined`]); without, the first
+/// balance block of a window-anchored segment (#102), below `a + W` (no
+/// canonical check yet), seeding every node the segment names (`0..=9`:
+/// [`linked_transfer_block`] moves value from node #7 to node #9) so the
+/// coverage check at `a + W` holds (DEC-518): node #1 with
+/// [`NODE_ONE_FUNDS`], so it can initiate the [`w6_clean_block`]s that keep
+/// node #0 the top (DEC-190), node #7 with the same for its transfers.
 pub(super) fn w6_balance_block(bc: Option<&W6Chain>, seq: u32, prev: [u8; 32]) -> Block {
-    let entry = |node: u32, seeded: u64, key: u8| {
-        bc.map_or((node, seeded, 0, key), |bc| {
-            (
-                node,
-                bc.node_info.balance_of(node),
-                bc.vote_engine.accumulated_vote_of(node),
-                key,
-            )
-        })
-    };
-    let max = bc.map_or(9, |bc| bc.node_info.max_known_node_id());
-    let both = [entry(0, 0, 1), entry(1, NODE_ONE_FUNDS, 0x31)];
-    let seeded = if bc.is_none_or(|bc| bc.node_info.is_seeded(1)) {
-        2
+    if let Some(bc) = bc {
+        return canonical_balance_mined(bc, seq, prev, 0);
+    }
+    let entries: [(u32, u64, u32, u8); 10] = core::array::from_fn(|n| {
+        let funds = if n == 1 || n == 7 { NODE_ONE_FUNDS } else { 0 };
+        (n as u32, funds, 0, 0)
+    });
+    balance_block(seq, prev, &entries, 9)
+}
+
+/// A plain W6 window-anchored segment's block at `seq` on `prev`: the
+/// segment's balance block at #102 ([`w6_balance_block`] without a node,
+/// seeding every node the segment names, so the coverage check at `a + W`
+/// holds, DEC-518), a [`linked_transfer_block`] elsewhere.
+pub(super) fn w6_segment_block(seq: u32, prev: [u8; 32]) -> Block {
+    if seq == 102 {
+        w6_balance_block(None, seq, prev)
     } else {
-        1
-    };
-    balance_block(seq, prev, &both[..seeded], max)
+        linked_transfer_block(seq, prev)
+    }
 }
 
 /// The FR38 top of `bc`'s vote state: the only node whose normal-form block
@@ -314,14 +320,17 @@ fn snake_ready_entry_on_exactly_w_plus_h_releases_nothing() {
 /// Review patch; Story 6.14 AC3 — a seed source that the window drops stays
 /// named while it is in the horizon, and stops naming its slot only when it
 /// leaves the horizon: the node stays seeded, and the unrelated block that
-/// reuses the slot does not classify as a seed source.
+/// reuses the slot does not classify as a seed source. The node is #10,
+/// above the watermark 9: the canonical replay at #108 (DEC-517) does not
+/// list it, so its pointer stays on #100 — a node beyond `K_max`'s shape
+/// (Story 9.4's trigger 2).
 #[test]
 fn snake_released_seed_source_does_not_follow_the_slot() {
     let (mut bc, h) = w6_ready_on_segment(105);
     let slot_99 = slot_of(&bc, 99, &w6_horizon_block().view().hash()).expect("#99");
     let slot_100 = slot_of(&bc, 100, &h[0]).expect("#100");
     let key = *bc.crypto.public_key().serialize();
-    bc.node_info.seed_node(2, &key, 0, slot_100);
+    bc.node_info.seed_node(10, &key, 0, slot_100);
     let mut prev = h[5];
     let mut head = [0u8; 32];
     for seq in 106..=109 {
@@ -338,7 +347,7 @@ fn snake_released_seed_source_does_not_follow_the_slot() {
         }
     }
     assert!(slot_of(&bc, 100, &h[0]).is_none(), "#100 left the horizon");
-    assert!(bc.node_info.is_seeded(2), "the node stays seeded");
+    assert!(bc.node_info.is_seeded(10), "the node stays seeded");
     assert!(bc.node_info.key_is_registered(&key));
     assert!(!bc.node_info.is_seed_source(slot_100));
     // #109 took #99's freed slot; the next admission reuses #100's.
@@ -579,7 +588,12 @@ fn snake_ready_entry_reclaims_a_genesis_island() {
     bc.receive_block(anchor.view(), 0);
     let mut prev = anchor.view().hash();
     for seq in 101..=105 {
-        let blk = linked_transfer_block(seq, prev);
+        // #102 seeds every node the segment names (DEC-518 coverage).
+        let blk = if seq == 102 {
+            w6_balance_block(None, seq, prev)
+        } else {
+            linked_transfer_block(seq, prev)
+        };
         prev = blk.view().hash();
         bc.receive_block(blk.view(), 0);
     }
@@ -858,7 +872,8 @@ fn fr3_pass_evaluates_the_binding_inside_the_segment() {
     let [b97, b98, below] = w6_below();
     let c100 = w6_config_anchor_block(100, below.view().hash());
     let b101 = linked_transfer_block(101, c100.view().hash());
-    let b102 = linked_transfer_block(102, b101.view().hash());
+    // #102 seeds every node the segment names (DEC-518 coverage).
+    let b102 = w6_balance_block(None, 102, b101.view().hash());
     let b103 = linked_transfer_block(103, b102.view().hash());
     let b104 = linked_transfer_block(104, b103.view().hash());
     let b105 = linked_transfer_block(105, b104.view().hash());
@@ -941,14 +956,28 @@ fn fr3_pass_seeds_a_window_anchored_vote_at_a_plus_h() {
 /// holds what the network holds. The segment starts at `a = 99` (`W = 6`,
 /// `H = L = 3`); the evidence block `e@101` lies inside it, while its
 /// deviation (`p = 97`) lies below it (`d < a ≤ e`), so the joiner learns
-/// the held node #3 from the list alone. #3 is seeded at #102 (`a + H`) and
+/// the held node #3 from the list alone. The floor #99 seeds every node
+/// (DEC-518) and #102 repeats them all, so #105's drop of #99 owes nothing.
+/// #3's vote is seeded at #102 (`a + H`) and
 /// stays held through `e + L = 104`: the votes for it at #103 and #104
 /// credit nothing, the one at #105 credits `vote_scale` — 1 000, where a
 /// pass without the hold would end at 3 310. #104's exit releases it.
 #[test]
 fn a_window_anchored_pass_holds_a_listed_node_past_a_plus_h() {
     let mut bc = new_w6_chain();
-    let floor = balance_block(99, [0xAB; 32], &[(3, 0, 0, 0x33)], 3);
+    // The floor seeds every node (#0..=#3) so the coverage check at
+    // `a + W = 105` holds (DEC-518); #3's vote is seeded at #102.
+    let floor = balance_block(
+        99,
+        [0xAB; 32],
+        &[
+            (0, 0, 0, 1),
+            (1, 0, 0, 0x31),
+            (2, 0, 0, 0x32),
+            (3, 0, 0, 0x33),
+        ],
+        3,
+    );
     let cfg = w6_config_anchor_block(100, floor.view().hash());
     let mut aggregate = std::vec![
         0u8;
@@ -966,7 +995,15 @@ fn a_window_anchored_pass_holds_a_listed_node_past_a_plus_h() {
     };
     // By node #0: every fixture key is node #0's (`balance_block`).
     let e = super::evidence::evidence_block(101, cfg.view().hash(), 0, &evidence);
-    let seed = balance_block(102, e.view().hash(), &[(3, 0, 0, 0x33)], 3);
+    // #102 lists every node at its pre-state (a probe's pass over the
+    // prefix), so the floor #99 is no node's seed source when #105 drops it.
+    let seed = {
+        let mut probe = new_w6_chain();
+        admit_all(&mut probe, &[&floor, &cfg, &e]);
+        let at = probe.blocks.find(101, &e.view().hash()).expect("stored");
+        assert!(probe.run_processing_pass(at).is_ok(), "the prefix derives");
+        canonical_balance_mined(&probe, 102, e.view().hash(), 0)
+    };
     let b103 = tx_block(103, seed.view().hash(), 0, votes_for(103, 3, 1, 41));
     let b104 = tx_block(104, b103.view().hash(), 0, votes_for(104, 3, 1, 42));
     let b105 = tx_block(105, b104.view().hash(), 0, votes_for(105, 3, 1, 43));
@@ -1090,10 +1127,8 @@ fn the_horizon_holds_only_the_active_path() {
 /// restart that re-admits it from its intact slot and derives over it,
 /// still give a fresh node's projection — node 3's latest seed source
 /// (#102) lies in the window, as FR50 keeps every registered node's, so
-/// both seed it there and nothing below it reaches the head. (The shared
-/// W6 segment seeds only node #0; there an unseeded node's inexact vote
-/// depends on the anchor, which is why its blocks below the window move
-/// no vote.)
+/// both seed it there and nothing below it reaches the head. (#102 is the
+/// shared W6 segment's balance block, seeding every node, DEC-518.)
 #[test]
 fn a_restart_equals_a_fresh_node_once_every_vote_is_seeded() {
     let b97 = salted_linked_block(97, [0xAB; 32], 0);
@@ -1109,8 +1144,7 @@ fn a_restart_equals_a_fresh_node_once_every_vote_is_seeded() {
         .expect("anchor");
     for seq in 101..=105 {
         let blk = if seq == 102 {
-            let seeded = [(0, 0, 0, 1), (1, NODE_ONE_FUNDS, 0, 0x31), (3, 0, 0, 1)];
-            balance_block(seq, prev.view().hash(), &seeded, 9)
+            w6_balance_block(None, seq, prev.view().hash())
         } else {
             linked_transfer_block(seq, prev.view().hash())
         };
@@ -1204,8 +1238,10 @@ fn assert_same_nodes(a: &W6Chain, b: &W6Chain) {
 
 /// AC4 / AC12.4 / AC5 (DEC-211, DEC-208) — a switch on a window-anchored
 /// node may undo the balance block that seeded nodes in its FR3 pass: the
-/// head #102 floor-seeds node #4 and vote-seeds node #3 (`a = 94`, `H = 3`,
-/// #3 floor-seeded at #96; [`vote_seed_prefix`]). The undo is identity on
+/// head #102 vote-seeds every node and moves every seed source (`a = 94`,
+/// `H = 3`, every node floor-seeded at #96; [`vote_seed_prefix`]). (Story
+/// 9.3: a floor seed at the head is no longer reachable — DEC-518 seeds
+/// every node by `a + W`, below the switch bound.) The undo is identity on
 /// the values, so the switched node ends where a node that joined the new
 /// chain directly ends — the ground truth, since a fresh pass on honest
 /// blocks is (Story 6.0's FR3 equivalence). A forged sibling of the winner is
@@ -1215,15 +1251,7 @@ fn assert_same_nodes(a: &W6Chain, b: &W6Chain) {
 #[test]
 fn a_switch_undoes_seed_points_as_identity() {
     let prefix = vote_seed_prefix(4);
-    let b101 = &prefix[7];
-    // FR50 covers node #0 too (it signs every prefix block): the seed
-    // replays it beside nodes #3 and #4, so the segment is FR50-complete.
-    let entries = [
-        (0, CURRENCY, 0, 1),
-        (3, TEST_TRANSFER_FEE as u64, 1000, 0x33),
-        (4, 1_000, 500, 0x34),
-    ];
-    let seed = balance_block(102, b101.view().hash(), &entries, 4);
+    let seed = vote_seed(&prefix);
     let joiner = || {
         let mut bc = new_w6_chain();
         for blk in prefix.iter().chain([&seed]) {
@@ -1239,12 +1267,11 @@ fn a_switch_undoes_seed_points_as_identity() {
     let (mut j, replica) = (joiner(), joiner());
 
     // The winner: the same replay by #3, worth its real vote at #101.
-    let replay = balance_block(102, b101.view().hash(), &entries, 4);
-    let f102 = resign(&replay, 3, vote_snapshot(1000), 1);
+    let f102 = resign(&seed, 3, vote_snapshot(1000), 1);
     assert!(v(&f102) > v(&seed), "the replay by #3 outranks the head");
 
     // A forged sibling: attempted, refused by the replay (I-09), restored.
-    let forged = resign(&replay, 3, vote_snapshot(1000) + 1, 1);
+    let forged = resign(&seed, 3, vote_snapshot(1000) + 1, 1);
     assert_eq!(
         j.receive_block(forged.view(), 0).0,
         ReceiveBlockOutcome::AcceptedSilently
@@ -1268,7 +1295,7 @@ fn a_switch_undoes_seed_points_as_identity() {
     }
     assert!(direct.is_ready());
     // #103 replays the chain-config block #97 it drops; #104 is a clean
-    // slot (Story 6.7 D8): node #4, seeded by #102 with 1 000, transfers
+    // slot (Story 6.7 D8): node #4, seeded by #96 with 1 000, transfers
     // nothing to itself; #105 is any block.
     // Each block is by the FR38 top of its parent (I-10); every seeded node
     // here signs with the universal key (`balance_block`).
@@ -1389,7 +1416,8 @@ fn ready_entry_reclaims_a_deep_fork() {
     let [b97, b98, below] = w6_below();
     let anchor = w6_config_anchor_block(100, below.view().hash());
     let b101 = linked_transfer_block(101, anchor.view().hash());
-    let b102 = linked_transfer_block(102, b101.view().hash());
+    // #102 seeds every node the segment names (DEC-518 coverage).
+    let b102 = w6_balance_block(None, 102, b101.view().hash());
     let b103 = linked_transfer_block(103, b102.view().hash());
     let b104 = linked_transfer_block(104, b103.view().hash());
     let b105 = linked_transfer_block(105, b104.view().hash());
@@ -1441,8 +1469,10 @@ fn a_young_chain_reclaims_a_fragment_below_its_tail() {
 /// (clean, so #95 and #98 may be slots, Story 6.7 D8; node #0 may not vote
 /// for itself, DEC-190, and the seed #102 re-seeds node #3's vote, so the
 /// unseeded nodes keep 0 and none of them is the top, I-10), the floor #96 (a
-/// balance block floor-seeding node #3, `max_node_id` given, whose drop
-/// the #102 balance block replays), the chain-config block #97 (the window
+/// balance block floor-seeding every node up to `max_node_id` — node #0
+/// with [`CURRENCY`], node #4 with 1 000 — so the coverage check at `a + W
+/// = 100` holds, DEC-518; its drop the #102 balance block replays,
+/// [`vote_seed`]), the chain-config block #97 (the window
 /// tail at #102), node #3's forged-vote header `early` at #100, and #101
 /// (votes for #3, a slot). A join on #94..=#102 is `W + H = 9` blocks,
 /// `a = 94`, so node #3's vote is seeded at its first entry at or after
@@ -1452,7 +1482,19 @@ fn vote_seed_prefix(max_node_id: u32) -> [Block; 8] {
     // node #0 may not vote for itself (DEC-190).
     let p94 = tx_block(94, [0xAB; 32], 0, votes_for(94, 3, 1, 50));
     let p95 = tx_block(95, p94.view().hash(), 0, votes_for(95, 3, 1, 51));
-    let floor = balance_block(96, p95.view().hash(), &[(3, 0, 0, 0x33)], max_node_id);
+    let floor_entries = [
+        (0, CURRENCY, 0, 1),
+        (1, 0, 0, 0x31),
+        (2, 0, 0, 0x32),
+        (3, 0, 0, 0x33),
+        (4, 1_000, 0, 0x34),
+    ];
+    let floor = balance_block(
+        96,
+        p95.view().hash(),
+        &floor_entries[..=max_node_id as usize],
+        max_node_id,
+    );
     let cfg = w6_config_anchor_block(97, floor.view().hash());
     let p98 = tx_block(98, cfg.view().hash(), 0, votes_for(98, 3, 1, 52));
     let p99 = tx_block(99, p98.view().hash(), 0, votes_for(99, 3, 1, 53));
@@ -1470,20 +1512,29 @@ fn vote_seed_prefix(max_node_id: u32) -> [Block; 8] {
     [p94, p95, floor, cfg, p98, p99, early, b101]
 }
 
+/// The canonical balance block #102 on `prefix` ([`vote_seed_prefix`]): it
+/// drops the floor #96, every node's seed source, so it lists every node
+/// at its pre-state (DEC-517) — read off a probe node's FR3 pass over the
+/// prefix, not written by hand. Its entries seed the votes (DEC-177: the
+/// first entry at or after `a + H`).
+fn vote_seed(prefix: &[Block; 8]) -> Block {
+    let mut probe = new_w6_chain();
+    admit_all(&mut probe, &prefix.iter().collect::<std::vec::Vec<_>>());
+    let tip = probe
+        .blocks
+        .find(101, &prefix[7].view().hash())
+        .expect("stored");
+    assert!(probe.run_processing_pass(tip).is_ok(), "the prefix derives");
+    canonical_balance_mined(&probe, 102, prefix[7].view().hash(), 0)
+}
+
 /// The D6 scenario's admissions at wall clock `now`, then one extension
 /// past the switch (a horizon release): the joiner's head, window, root,
 /// tree size, values and the two nodes' derived state.
 fn switch_across_a_vote_seed(now: u64) -> (W6Chain, [u8; 32]) {
     let prefix = vote_seed_prefix(3);
-    let b101 = &prefix[7];
-    // FR50 covers node #0 too: the seed replays it beside node #3.
-    let entries = [
-        (0, CURRENCY, 0, 1),
-        (3, TEST_TRANSFER_FEE as u64, 1000, 0x33),
-    ];
-    let seed = balance_block(102, b101.view().hash(), &entries, 3);
-    let replay = balance_block(102, b101.view().hash(), &entries, 3);
-    let f102 = resign(&replay, 3, vote_snapshot(1000), 1);
+    let seed = vote_seed(&prefix);
+    let f102 = resign(&seed, 3, vote_snapshot(1000), 1);
     let mut bc = new_w6_chain();
     for blk in prefix.iter().chain([&seed, &f102]) {
         assert_eq!(

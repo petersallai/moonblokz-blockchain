@@ -260,8 +260,10 @@ fn fr22_ready_entry_and_restart_compare_side_heads() {
 /// once the head has moved on, a branch at the old head sequence waits for
 /// its own extension. Side blocks are transfers, clean on the slot #104
 /// (Story 6.7 D8). Each side branch is an honest fork (Story 6.12, FR70):
-/// its first block is node #7's beside node #0's active block, and node #7
-/// has no key on the segment, so the replay refuses it (`UnseededActor`).
+/// its first block is node #7's beside node #0's active block, signed with
+/// node #7's fixture key, which is not the key the segment seeded for it
+/// (#99 lists every node with the universal key, Story 9.3), so the replay
+/// refuses it.
 #[test]
 fn fr22_admissibility_follows_the_w6_window() {
     let (mut bc, [_, _, b102, _, _, b105]) = valued_w6();
@@ -297,7 +299,7 @@ fn fr22_admissibility_follows_the_w6_window() {
             .blocks
             .find(blk.view().sequence(), &blk.view().hash())
             .is_none()),
-        "attempted, refused by the replay (UnseededActor) and deleted"
+        "attempted, refused by the replay and deleted"
     );
     assert_eq!(
         bc.blocks.get(bc.active_chain_head_idx).map(|e| *e.hash()),
@@ -1308,47 +1310,14 @@ pub(super) fn w6_node_one_prefix() -> (Chain16<W6Storage>, Block, Block) {
     (bc, b2, b3)
 }
 
-/// Story 6.12: a balance block by node #0 (worth 0) at `seq` on `prev`
-/// seeding nodes #0 and #1 from `state` with their real keys.
+/// Story 6.12: the canonical balance block by node #0 (worth 0) at `seq`
+/// on `prev` from `state` ([`balance_snapshot`]).
 pub(super) fn seeding_balance_block<S: StorageTrait>(
     state: &Chain16<S>,
     seq: u32,
     prev: [u8; 32],
 ) -> Block {
-    use moonblokz_chain_types::NodeInfo;
-    let header = BlockHeader {
-        version: 1,
-        sequence: seq,
-        creator: 0,
-        mined_amount: 0,
-        payload_type: PAYLOAD_TYPE_BALANCE,
-        consumed_votes: 0,
-        first_voted_node: 0,
-        consumed_votes_from_first_voted_node: 0,
-        previous_hash: prev,
-        signature: [0u8; SIGNATURE_SIZE],
-    };
-    let mut builder = BlockBuilder::new().header(header);
-    for (owner, byte) in [(0, 1), (1, NODE_ONE_KEY)] {
-        let key = *Crypto::new([byte; PRIVATE_KEY_SIZE])
-            .ok()
-            .expect("key")
-            .public_key()
-            .serialize();
-        let info = NodeInfo::new(
-            owner,
-            state.node_info.balance_of(owner),
-            state.vote_engine.accumulated_vote_of(owner),
-            &key,
-        );
-        builder.add_node_info(&info).ok().expect("add node info");
-    }
-    builder
-        .set_max_node_id(state.node_info.max_known_node_id())
-        .ok()
-        .expect("max node id");
-    let signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("key");
-    builder.build_signed(&signer).ok().expect("build signed")
+    balance_snapshot(state, seq, prev)
 }
 
 /// The prefix `a2`, `c3` below a fork at #4, for the tests whose fork

@@ -354,7 +354,7 @@ fn owed<S: StorageTrait>(g: &Chain16<S>) -> TailObligation {
 }
 
 /// The replay `g`'s next extension owes (FR49: the configuration; FR50:
-/// every node's balance, so one later replay preserves them all), by the
+/// the canonical set, DEC-517), by the
 /// top, or `None`.
 fn owed_replay<S: StorageTrait>(g: &mut Chain16<S>) -> Option<Block> {
     let (s, prev) = next_slot(g);
@@ -364,10 +364,7 @@ fn owed_replay<S: StorageTrait>(g: &mut Chain16<S>) -> Option<Block> {
             let w = g.active_chain_length().expect("configured");
             chain_config_block_from(s, prev, &mut window_config_builder(w))
         }
-        TailObligation::SeedSource => {
-            let nodes: Vec<u32> = (0..=g.node_info.max_known_node_id()).collect();
-            balance_snapshot(g, s, prev, &nodes)
-        }
+        TailObligation::SeedSource => balance_snapshot(g, s, prev),
         TailObligation::Utxo => panic!("no fixture block carries a UTXO output"),
     };
     Some(accept(g, &template))

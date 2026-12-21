@@ -140,7 +140,10 @@ pub(crate) enum TailBinding {
 /// `Invalid` as a Tier-3 failure; Story 8.3 consults it on the creator side.
 pub(crate) fn tail_drop_binding(obligation: TailObligation, extension: &BlockView) -> TailBinding {
     let preserved = match obligation {
-        TailObligation::None => true,
+        // FR50's presence rule (DEC-519, trigger-1 half; Story 9.4 adds
+        // trigger 2): a balance block stands only where a seed-source replay
+        // is owed.
+        TailObligation::None => extension.payload_type() != PAYLOAD_TYPE_BALANCE,
         TailObligation::ChainConfig => extension.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG,
         TailObligation::SeedSource => extension.payload_type() == PAYLOAD_TYPE_BALANCE,
         TailObligation::Utxo => carries_carry_forward(extension),

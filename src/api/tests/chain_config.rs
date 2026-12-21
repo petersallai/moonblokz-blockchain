@@ -297,7 +297,7 @@ fn fr2_segment_naming_no_configuration_is_not_a_candidate() {
     let base = node_transfer_block(98, 3, 97, 7);
     let mut prev = base.view().hash();
     let above: [Block; 7] = core::array::from_fn(|i| {
-        let blk = linked_transfer_block(99 + i as u32, prev);
+        let blk = super::window::w6_segment_block(99 + i as u32, prev);
         prev = blk.view().hash();
         blk
     });

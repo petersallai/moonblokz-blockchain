@@ -212,7 +212,15 @@ impl<
                         return Extension::Invalid;
                     }
                 }
-                Ok(None) => {}
+                // DEC-519: nothing drops below `W`, so nothing is owed — a
+                // balance block there is invalid by the same binding.
+                Ok(None) => {
+                    if tail_drop_binding(TailObligation::None, view) == TailBinding::Invalid {
+                        #[cfg(test)]
+                        std::eprintln!("DBGR presence-ready");
+                        return Extension::Invalid;
+                    }
+                }
                 Err(()) => return Extension::Local,
             }
             if full {

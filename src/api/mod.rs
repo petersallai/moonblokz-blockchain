@@ -344,8 +344,19 @@ pub(crate) enum ValidationReason {
     BalanceSnapshotMismatch,
     /// FR48: the block drops a block whose essential state it does not
     /// replay — evaluated in the FR3 pass wherever the dropped block lies in
-    /// the segment (Story 6.14 AC9, DEC-204).
+    /// the segment (Story 6.14 AC9, DEC-204). Also FR50's presence rule
+    /// (DEC-519, Story 9.3): a balance block where no balance replay is owed,
+    /// including below `W` on a complete projection.
     TailDropUnpreserved,
+    /// FR50 (DEC-517, Story 9.3): a balance block whose entries are not the
+    /// canonical set — the first `min(N_active, K_max)` registered nodes
+    /// strictly ascending by (seed sequence, `node_id`).
+    BalanceNotCanonical,
+    /// FR50 coverage (DEC-518, Story 9.3): a window-anchored segment leaves a
+    /// registered node unseeded at `a + W`. No single block is the offender
+    /// (it lies in `[a, a + W − 1]`), so FR5's fallback deletes the
+    /// candidate head, as for [`Self::MissingChainConfigBlock`].
+    SegmentUncovered,
     /// FR16 / FR27 (Story 6.7 AC4 rule 1): a block above an open deviation run
     /// whose creator is not the deviation's creator.
     RunCreator,

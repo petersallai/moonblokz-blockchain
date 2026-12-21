@@ -470,7 +470,7 @@ pub(super) fn alt_config_builder() -> ChainConfigPayloadBuilder {
 /// (its 32-byte content: the four-byte `W`, `H`, block-size and node-cap
 /// entries and the one-byte scheme and support entries), the one-entry
 /// balance block and the one-transfer block (a clean slot's, Story 6.7 D8),
-/// so all fit; below the six-entry balance block and the six-output
+/// so all fit; below the ten-entry balance block and the six-output
 /// transaction block the fixtures exceed it with ([`big_balance_entries`],
 /// [`BIG_TX_OUTPUTS`]). Derived from the scheme's sizes (Story 6.17, Story
 /// 8.7): 280 / 248 / 344 B under `schnorr` / `bls-min-sig` / `bls-min-pk`,
@@ -511,15 +511,22 @@ const _: () = assert!(SMALL_BLOCK_SIZE_LIMIT == 248);
 #[cfg(feature = "bls-min-pk")]
 const _: () = assert!(SMALL_BLOCK_SIZE_LIMIT == 344);
 
-/// The entries of the balance block that exceeds [`SMALL_BLOCK_SIZE_LIMIT`].
-pub(super) fn big_balance_entries() -> [(u32, u64, u32, u8); 6] {
+/// The entries of the balance block that exceeds [`SMALL_BLOCK_SIZE_LIMIT`]:
+/// every node up to the watermark 9 (the linked transfers' actors are nodes
+/// 7 and 9), so a window-anchored segment it floors is covered at `a + W`
+/// (DEC-518, Story 9.3); node 7 is funded for those transfers.
+pub(super) fn big_balance_entries() -> [(u32, u64, u32, u8); 10] {
     [
+        (0, 0, 0, 1),
         (1, 500, 0, 0x31),
         (2, 300, 0, 0x32),
         (3, 100, 0, 0x33),
         (4, 1, 0, 0x34),
         (5, 1, 0, 0x35),
         (6, 1, 0, 0x36),
+        (7, NODE_ONE_FUNDS, 0, 0x37),
+        (8, 0, 0, 0x38),
+        (9, 0, 0, 0x39),
     ]
 }
 
@@ -1626,13 +1633,10 @@ pub(super) fn full_w6_genesis() -> (Chain16<W6Storage>, Block) {
     (bc, prev)
 }
 
+/// The canonical balance block on `bc`'s head (an alias of
+/// [`balance_snapshot`], node #0's, worth 0).
 pub(super) fn snapshot_block<S: StorageTrait>(bc: &Chain16<S>, seq: u32, prev: [u8; 32]) -> Block {
-    balance_block(
-        seq,
-        prev,
-        &[node_zero_snapshot(bc)],
-        bc.node_info.max_known_node_id(),
-    )
+    balance_snapshot(bc, seq, prev)
 }
 
 /// `block` rebuilt with header `consumed_votes` — its FR21 value — and
@@ -1947,35 +1951,66 @@ pub(super) fn status_of<S: StorageTrait>(bc: &Chain16<S>, block: &Block) -> Opti
 
 /// The window-anchored W6 segment `100..=105` with the values 2 (the
 /// chain-config anchor), 3, 5, 7, 11, 13, Ready through FR3, above the
-/// `H = 3` plain blocks of [`w6_below`] (the horizon). Returns the node
-/// and the six window blocks.
+/// `H = 3` blocks [`valued_w6_below`] (the horizon). Its FR50 shape (Story
+/// 9.3): #99 is a balance block seeding every node the segment names
+/// (`0..=9`), so the coverage check at `a + W = 103` holds (DEC-518), and
+/// below `a + H = 100` it seeds no vote, so the transfers' values stay
+/// trusted; #105, which drops it, is its canonical replay (every node at
+/// its pre-state, read off a probe's pass), and at `a + H` or above its
+/// entries seed the votes (DEC-177), so its header is judged: node #0's
+/// entry states the vote 12, which its value 13 consumes (`I(12) = 13`).
+/// Returns the node and the six window blocks.
 pub(super) fn valued_w6() -> (W6Chain, [Block; 6]) {
+    let below = valued_w6_below();
     let mut bc = new_w6_chain();
-    for below in w6_below() {
-        bc.tier1_admit(&below.view(), &below.view().hash())
+    for block in &below {
+        bc.tier1_admit(&block.view(), &block.view().hash())
             .expect("a block below the window admitted");
     }
-    let anchor = revalue(
-        &w6_config_anchor_block(100, w6_horizon_block().view().hash()),
-        2,
-    );
+    let anchor = revalue(&w6_config_anchor_block(100, below[2].view().hash()), 2);
     let mut prev = anchor.view().hash();
-    let rest: [Block; 5] = core::array::from_fn(|i| {
+    let plain: [Block; 4] = core::array::from_fn(|i| {
         let blk = revalue(
             &linked_transfer_block(101 + i as u32, prev),
-            [3, 5, 7, 11, 13][i],
+            [3, 5, 7, 11][i],
         );
         prev = blk.view().hash();
         blk
     });
-    let [b101, b102, b103, b104, b105] = rest;
-    for blk in [&anchor, &b101, &b102, &b103, &b104, &b105] {
+    let [b101, b102, b103, b104] = plain;
+    for blk in [&anchor, &b101, &b102, &b103, &b104] {
         bc.tier1_admit(&blk.view(), &blk.view().hash())
             .expect("admitted");
     }
+    let b105 = {
+        let mut probe = new_w6_chain();
+        for blk in below.iter().chain([&anchor, &b101, &b102, &b103, &b104]) {
+            probe
+                .tier1_admit(&blk.view(), &blk.view().hash())
+                .expect("admitted");
+        }
+        let at = slot(&probe, &b104);
+        assert!(probe.run_processing_pass(at).is_ok(), "the prefix derives");
+        let entries: [(u32, u64, u32, u8); 10] = core::array::from_fn(|n| {
+            let vote = if n == 0 { 12 } else { 0 };
+            (n as u32, probe.node_info.balance_of(n as u32), vote, 0)
+        });
+        revalue(&balance_block(105, b104.view().hash(), &entries, 9), 13)
+    };
+    bc.tier1_admit(&b105.view(), &b105.view().hash())
+        .expect("admitted");
     bc.drive_dominant_chain_acquisition();
     assert!(bc.is_ready(), "precondition: the segment validated");
     (bc, [anchor, b101, b102, b103, b104, b105])
+}
+
+/// [`valued_w6`]'s horizon `#97..=#99`: [`w6_below`]'s #97 and #98, and the
+/// balance block #99 seeding nodes `0..=9`
+/// ([`super::window::w6_balance_block`]).
+pub(super) fn valued_w6_below() -> [Block; 3] {
+    let [b97, b98, _] = w6_below();
+    let b99 = super::window::w6_balance_block(None, 99, b98.view().hash());
+    [b97, b98, b99]
 }
 
 /// A genesis node on a [`FaultyStorage`] whose faults are disarmed, on
@@ -2143,14 +2178,66 @@ pub(super) fn reheader(
     builder.build_signed(&signer).ok().expect("build signed")
 }
 
-/// A balance block on `prev` repeating `nodes`' state on `state` (the
-/// active head is the block's parent) with their own keys, its header to be
-/// set by [`real_on`] or [`reheader`].
+/// The canonical FR50 balance block (DEC-517) on `prev` at `seq`, its
+/// entries `state`'s (the active head is the block's parent): the
+/// generator's own selection ([`Blockchain::next_canonical`]) under the
+/// held configuration's `K_max`, each entry the node's held balance,
+/// accumulated vote and key, `max_node_id` the watermark — so a fixture
+/// cannot encode another order (C2). By node #0 in the normal form, worth
+/// 0; set the header with [`real_on`] / [`reheader`].
 pub(super) fn balance_snapshot<S: StorageTrait>(
     state: &Chain16<S>,
     seq: u32,
     prev: [u8; 32],
-    nodes: &[u32],
+) -> Block {
+    canonical_balance_mined(state, seq, prev, 0)
+}
+
+/// The canonical balance block on `blocks`' last block, at the state a
+/// window-anchored FR3 pass over `blocks` (a `TEST_W`-family chain of
+/// window `w`) derives there — for a replay whose parent no Ready node
+/// holds (an invalid block, a joiner short of `W + H`). Read off a probe
+/// node configured durably with the window `w`.
+pub(super) fn pass_snapshot(blocks: &[&Block], w: u32) -> Block {
+    let mut probe = local_node(5, local_storage(5));
+    let (crypto, _, _) = test_backends();
+    probe
+        .chain_config
+        .load_durable(window_config_builder(w).build_signed(&crypto))
+        .ok()
+        .expect("the configuration is accepted content");
+    let mut last = NONE_REF;
+    for block in blocks {
+        last = probe
+            .tier1_admit(&block.view(), &block.view().hash())
+            .expect("admitted");
+    }
+    assert!(
+        probe.run_processing_pass(last).is_ok(),
+        "the prefix derives"
+    );
+    let top = blocks.last().expect("a block").view();
+    canonical_balance_mined(&probe, top.sequence() + 1, top.hash(), 0)
+}
+
+/// [`balance_snapshot`] with a `mined_amount` (Story 7.2's chains).
+#[allow(clippy::type_complexity)]
+pub(super) fn canonical_balance_mined<S: StorageTrait, const SNAKE: u32, const BLOCKS: usize>(
+    state: &Blockchain<
+        Crypto,
+        S,
+        TestConfig,
+        16,
+        SNAKE,
+        BLOCKS,
+        4,
+        TEST_UTXO_BYTES,
+        TEST_MEMPOOL_BYTES,
+        TEST_MEMPOOL_ENTRIES,
+    >,
+    seq: u32,
+    prev: [u8; 32],
+    mined: u32,
 ) -> Block {
     use moonblokz_chain_types::NodeInfo;
     let signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("test key");
@@ -2158,7 +2245,7 @@ pub(super) fn balance_snapshot<S: StorageTrait>(
         version: 1,
         sequence: seq,
         creator: 0,
-        mined_amount: 0,
+        mined_amount: mined,
         payload_type: PAYLOAD_TYPE_BALANCE,
         consumed_votes: 0,
         first_voted_node: 0,
@@ -2166,23 +2253,32 @@ pub(super) fn balance_snapshot<S: StorageTrait>(
         previous_hash: prev,
         signature: [0u8; SIGNATURE_SIZE],
     };
+    let limit = state
+        .chain_config
+        .active_configuration()
+        .expect("a configuration")
+        .block_size_limit();
+    let watermark = state.node_info.max_known_node_id();
+    let count = (watermark as usize + 1).min(super::super::balance::balance_k_max(limit));
     let mut builder = BlockBuilder::new().header(header);
-    for &n in nodes {
-        let key = *Crypto::new([key_of(n); PRIVATE_KEY_SIZE])
-            .ok()
-            .expect("node key")
-            .public_key()
-            .serialize();
+    let mut last = None;
+    for _ in 0..count {
+        let key = state
+            .next_canonical(last)
+            .expect("every registered node seeded")
+            .expect("a next node");
+        let n = key.1;
         let ni = NodeInfo::new(
             n,
             state.node_info.balance_of(n),
             state.vote_engine.accumulated_vote_of(n),
-            &key,
+            state.node_info.public_key_of(n).expect("a seeded key"),
         );
         builder.add_node_info(&ni).ok().expect("add node info");
+        last = Some(key);
     }
     builder
-        .set_max_node_id(state.node_info.max_known_node_id())
+        .set_max_node_id(watermark)
         .ok()
         .expect("set max node id");
     builder.build_signed(&signer).ok().expect("build signed")
@@ -2839,9 +2935,11 @@ pub(super) const CONFIG_RUN_P: u32 = 23;
 /// [`LongStorage`]: chain-config blocks by the top at #8..=#10 (three is
 /// the most between two slots: a chain-config block is never clean, and
 /// configuration check 21 keeps its drop off a slot), filler by the top, and
-/// the replays the chain owes past `W` — #16 node #0's balance (it drops
-/// #0), #17 the chain-config replay (it drops #1), #18 the balances of nodes
-/// #1..=#5 (it drops `a2`, their seed source) — up to the head #22. A
+/// the replays the chain owes past `W` — #16 the canonical balance block (it
+/// drops #0, node #0's seed source; it lists every node, DEC-517, so it
+/// moves the seeds of nodes #1..=#5 off `a2` too and #18's drop of `a2`
+/// owes nothing, Story 9.3), #17 the chain-config replay (it drops #1) — up
+/// to the head #22. A
 /// deviation at [`CONFIG_RUN_P`] drops the filler #7 (nothing owed); its run
 /// positions #24..=#26 drop the chain-config #8..=#10, so each owes a
 /// chain-config replay, and #27 drops the filler #11. Every block is the
@@ -3025,8 +3123,8 @@ pub(super) fn watermark_world() -> (
 }
 
 /// The top extends `g` and `l` from their head to `last`: each position's
-/// owed replay (the chain-config blocks re-issued, #16 → node #0's balance,
-/// #18 → the balances of nodes #1..=#5), filler crediting node #4 otherwise.
+/// owed replay ([`owed_replay`]: the chain-config blocks re-issued, #16 →
+/// the canonical balance block), filler crediting node #4 otherwise.
 pub(super) fn top_through(
     g: &mut Chain16<LongStorage>,
     l: &mut Chain16<LongStorage>,
@@ -3163,9 +3261,10 @@ pub(super) fn config_run_chain_crediting<S: StorageTrait>(
 
 /// The replay position `seq` (on `prev`) owes on a chain grown from
 /// [`config_run_chain`] (`chain` indexed by sequence), as [`top_through`]
-/// issues it: the chain-config block it drops re-issued, #16 → node #0's
-/// balance, #18 → the balances of nodes #1..=#5; `None` when it owes
-/// nothing.
+/// issues it: the chain-config block it drops re-issued, #16 → the
+/// canonical balance block (every node: #0's genesis seed and the
+/// registrations at #2, DEC-517), which moves every seed, so no later drop
+/// in the world owes one; `None` when it owes nothing.
 pub(super) fn owed_replay<S: StorageTrait>(
     g: &Chain16<S>,
     chain: &[Block],
@@ -3177,8 +3276,7 @@ pub(super) fn owed_replay<S: StorageTrait>(
         _ if dropped.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG => {
             Some(chain_config_anchor_block(seq, prev))
         }
-        16 => Some(balance_snapshot(g, seq, prev, &[0])),
-        18 => Some(balance_snapshot(g, seq, prev, &[1, 2, 3, 4, 5])),
+        16 => Some(balance_snapshot(g, seq, prev)),
         _ => None,
     }
 }
@@ -3219,8 +3317,7 @@ pub(super) fn config_run_chain_horizon<S: StorageTrait>(
         let prev = blocks.last().expect("a block").view().hash();
         let template = match seq {
             8..=10 | 17 => horizon_anchor_block(seq, prev, h),
-            16 => balance_snapshot(&g, seq, prev, &[0]),
-            18 => balance_snapshot(&g, seq, prev, &[1, 2, 3, 4, 5]),
+            16 => balance_snapshot(&g, seq, prev),
             _ => {
                 let target = if seq == CONFIG_RUN_P - 1 {
                     top

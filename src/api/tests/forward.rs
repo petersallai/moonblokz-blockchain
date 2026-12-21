@@ -1194,7 +1194,7 @@ fn tail_advance_subtracts_the_new_tail_everywhere() {
 
     // A fresh node, orphans first, reaches the same values through FR3 on
     // `98..=106` — `W + H` long, so #97 is not needed.
-    let [_, b98, b99] = w6_below();
+    let [_, b98, b99] = valued_w6_below();
     let mut b = new_w6_chain();
     for blk in [
         &side, &b106, &b105, &b104, &b103, &b102, &b101, &anchor, &b99, &b98,

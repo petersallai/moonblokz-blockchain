@@ -813,31 +813,29 @@ fn utxo_derivation_drives_the_tail_obligation() {
 #[test]
 fn fr9_lock_time_size_rollback_leaves_no_available_utxo_bit() {
     let mut bc = new_unconfigured_w6_chain();
-    // The three blocks below the window (`W + H`, DEC-177) are
-    // [`w6_below`]'s; #100 is a one-entry balance block seeding node #3,
-    // within the small limit. The UTXO blocks sit off the clean slots #101
-    // and #104 (Story 6.7 D8), which hold node #3's transfers of nothing.
-    let below = w6_below();
+    // A segment of node #0 alone (Story 9.3): its one-entry balance block
+    // #100 — within the small limit — seeds every registered node (the
+    // watermark 0), so the coverage check at `a + W = 103` holds (DEC-518).
+    // #97..=#99 are node #0's transfers; the UTXO blocks sit off the clean
+    // slots #101 and #104 (Story 6.7 D8), which hold node #0's transfers of
+    // nothing. Node #0 is funded for their fees (FR56).
+    let mut prev = [0xAB; 32];
+    let below: [Block; 3] = core::array::from_fn(|i| {
+        let blk = transfer(97 + i as u32, prev, 0, 1);
+        prev = blk.view().hash();
+        blk
+    });
     for block in &below {
         let (outcome, _) = bc.receive_block(block.view(), 0);
         assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
     }
-    let clean = |seq: u32, prev: [u8; 32]| {
-        let signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("test key");
-        let nt = NodeTransfer::new_signed(0, seq - 1, 3, 3, 0, TEST_TRANSFER_FEE, 0, &signer);
-        headed(seq, prev, 3, 1, 0, 3, 0, |b| {
-            b.add_node_transfer(&nt).ok().expect("add transfer");
-        })
-    };
-    // `max_node_id = 9`: the pre-window actors of #97..=#99 (nodes 7 and
-    // 9) lie inside the derived node-id range.
-    // Node #3 is funded for its clean slots' fees (FR56).
-    let base = balance_block(100, below[2].view().hash(), &[(3, 1_000, 0, 0x33)], 9);
+    let clean = |seq: u32, prev: [u8; 32]| transfer(seq, prev, 0, 0);
+    let base = balance_block(100, below[2].view().hash(), &[(0, 1_000, 0, 1)], 0);
     let s101 = clean(101, base.view().hash());
     let one = utxo_tx(102, &[], None, &[Ok(5)]);
-    let b102 = complex_tx_block(102, s101.view().hash(), 3, 0, &[&one]);
+    let b102 = complex_tx_block(102, s101.view().hash(), 0, 0, &[&one]);
     let big = utxo_tx(103, &[], None, &BIG_TX_OUTPUTS);
-    let b103 = complex_tx_block(103, b102.view().hash(), 3, 0, &[&big]);
+    let b103 = complex_tx_block(103, b102.view().hash(), 0, 0, &[&big]);
     let s104 = clean(104, b103.view().hash());
     let cfg = chain_config_block_from(105, s104.view().hash(), &mut small_limit_config_builder(W6));
     for small in below.iter().chain([&base, &s101, &b102, &s104, &cfg]) {

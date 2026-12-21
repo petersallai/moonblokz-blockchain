@@ -462,7 +462,7 @@ fn an_unverified_u_block_does_not_stop_the_accumulator() {
     let (g, mut l, blocks) = support_chain(5);
     let top = g.vote_engine.top_creator().expect("a top");
     let snapshot = |n| vote_snapshot(g.vote_engine.accumulated_vote_of(n));
-    let template = balance_snapshot(&g, 6, blocks[5].view().hash(), &[1]);
+    let template = balance_snapshot(&g, 6, blocks[5].view().hash());
     let d = reheader(&template, 5, snapshot(5), top, snapshot(top), key_of(5));
     assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
     let d_idx = l.blocks.find(6, &d.view().hash()).expect("held");
@@ -534,7 +534,7 @@ fn an_obligated_own_drop_needs_its_replay() {
     let x = deviation_after(&g, &blocks[5], 4, 1);
     let top = g.vote_engine.top_creator().expect("a top");
     let snapshot = |n| vote_snapshot(g.vote_engine.accumulated_vote_of(n));
-    let template = balance_snapshot(&g, 6, blocks[5].view().hash(), &[1]);
+    let template = balance_snapshot(&g, 6, blocks[5].view().hash());
     let balance = reheader(&template, 5, snapshot(5), top, snapshot(top), key_of(5));
     assert_eq!(receive(&mut l, &x), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(

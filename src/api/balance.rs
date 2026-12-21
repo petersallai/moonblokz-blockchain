@@ -57,6 +57,13 @@ impl<
         Some((self.blocks.get(idx)?.sequence(), node))
     }
 
+    /// DEC-518's coverage: every registered node (`0..=max_known_node_id`)
+    /// is seeded. O(`MAX_NODES`).
+    pub(super) fn every_node_seeded(&self) -> bool {
+        self.registered_nodes()
+            .all(|node| self.node_info.is_seeded(node))
+    }
+
     /// The registered range `0..=max_known_node_id` (bounded by `MAX_NODES`).
     fn registered_nodes(&self) -> core::ops::RangeInclusive<u32> {
         0..=self.node_info.max_known_node_id().min(MAX_NODES as u32 - 1)

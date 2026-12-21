@@ -469,10 +469,17 @@ impl<
                     // block commits. Since Story 5.13 FR2 never selects a
                     // segment naming no configuration, so this exclusion is a
                     // defensive guard, not a path the loop takes.
+                    // DEC-518's coverage failure likewise names no block: the
+                    // shortened segment keeps the gap, so a retry could only
+                    // eat a further good block.
                     let retryable = matches!(
                         &err,
                         ProcessingError::Invalid { reason, .. }
-                            if !matches!(reason, ValidationReason::MissingChainConfigBlock)
+                            if !matches!(
+                                reason,
+                                ValidationReason::MissingChainConfigBlock
+                                    | ValidationReason::SegmentUncovered
+                            )
                     );
                     self.recover_from_failed_pass(err, candidate_tip_idx);
                     // The FR2 gate above is evaluated once, on entry — but the
@@ -1125,6 +1132,26 @@ impl<
             // obligation (none below `W`); a window-anchored one only where
             // the dropped block lies in the segment.
             projection.run_obligated = (w.is_some() && projection.complete).then_some(false);
+            // DEC-518: at `a + W` — this block drops the anchor `a` — every
+            // registered node must be seeded by the segment's own replays and
+            // registrations; else the segment is invalid, and the offender in
+            // `[a, a + W − 1]` cannot be named: the candidate head goes (FR5's
+            // fallback). Window-anchored only (a genesis-anchored segment is
+            // covered inductively, C7); once per pass, O(`MAX_NODES`). With no
+            // balance block in the segment the watermark is 0 and node #0 is
+            // never seeded, so such a segment fails here too.
+            if !projection.complete
+                && w.is_some_and(|w| i + w == count - 1)
+                && !self.every_node_seeded()
+            {
+                #[cfg(test)]
+                std::eprintln!("DBGR coverage");
+                result = Err(ProcessingError::Invalid {
+                    block_idx: candidate_tip_idx,
+                    reason: ValidationReason::SegmentUncovered,
+                });
+                break;
+            }
             // Before the step: it clears the bits this block spends from the
             // dropped block, and its commit moves seed pointers — the
             // classification must see the pre-state a head extension sees.
@@ -1152,6 +1179,20 @@ impl<
                         }
                     }
                 }
+            } else if projection.complete
+                && w.is_some()
+                && tail_drop_binding(TailObligation::None, &view) == TailBinding::Invalid
+            {
+                // DEC-519: a complete segment below `W` drops nothing, so a
+                // balance block there is owed nothing. A window-anchored
+                // segment cannot see the drop below `a + W`: trusted.
+                #[cfg(test)]
+                std::eprintln!("DBGR presence-pass");
+                result = Err(ProcessingError::Invalid {
+                    block_idx: idx,
+                    reason: ValidationReason::TailDropUnpreserved,
+                });
+                break;
             }
             let this_hash = view.hash();
             let step = self

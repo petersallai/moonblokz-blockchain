@@ -415,6 +415,25 @@ impl<
                         floor_seeded = true;
                     }
                 }
+                // DEC-517: the entry set is the canonical prefix — on every
+                // complete projection and, in a window-anchored pass, from
+                // `a + W`, where DEC-518's coverage check has seeded every
+                // node (`anchor` is `a` there). Before the commit moves any
+                // seed: the keys are the pre-state's. A node without a key
+                // is the node's own inconsistency, never evidence.
+                let covered = projection.complete
+                    || self
+                        .active_chain_length()
+                        .is_some_and(|w| seq >= projection.anchor.saturating_add(w));
+                if covered
+                    && !self
+                        .balance_is_canonical(&payload)
+                        .map_err(|()| ProcessingError::MissingBlock)?
+                {
+                    #[cfg(test)]
+                    std::eprintln!("DBGR canonical seq={seq}");
+                    return Err(invalid(ValidationReason::BalanceNotCanonical));
+                }
                 // The vote half of the floor seeding, and the DEC-177 vote seed.
                 // A vote-seeded entry's `vote_count` was just shown equal, so
                 // re-seeding it is a no-op.
