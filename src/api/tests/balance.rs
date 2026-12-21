@@ -1,0 +1,653 @@
+//! Story 9.3: the FR50 balance replay — the canonical generator (AC1), the
+//! canonical-set check (AC3), the presence rule (AC4) and coverage at
+//! `a + W` (AC5).
+
+use super::fact::LongStorage;
+use super::*;
+use crate::api::balance::balance_k_max;
+
+// --- The `K_max` cut world ---------------------------------------------------
+
+/// The cut world's `block_size_limit`: the small limit
+/// ([`SMALL_BLOCK_SIZE_LIMIT`], the least the configuration accepts with
+/// `required_support = 1`), raised to fit block #0 (its registration and
+/// self-transfer) and a one-registration block.
+fn cut_limit() -> u32 {
+    let registration = register(2, [0u8; 32], 1, key_of(1));
+    let (_, b0, _) = ready_genesis(TEST_W);
+    SMALL_BLOCK_SIZE_LIMIT
+        .max(registration.len() as u32)
+        .max(b0.len() as u32)
+}
+
+/// `K_max` under [`cut_limit`]: 1 to 3 entries, by scheme.
+fn cut_k_max() -> usize {
+    balance_k_max(cut_limit())
+}
+
+/// The cut world's configuration: `TEST_W` (`H` = 8, the clean slots
+/// `≡ 3 (mod 4)`), [`cut_limit`], `required_support = 1`.
+fn cut_config() -> ChainConfigPayloadBuilder {
+    let mut builder = window_config_builder(TEST_W);
+    builder
+        .add_literal(parameter::BLOCK_SIZE_LIMIT, &cut_limit().to_le_bytes())
+        .ok()
+        .expect("a four-byte literal is well-formed");
+    builder
+        .add_literal(parameter::REQUIRED_SUPPORT, &[1])
+        .ok()
+        .expect("a one-byte literal is well-formed");
+    builder
+}
+
+/// The `K_max` cut world (AC1): node #0 `g` founds a `TEST_W` chain under
+/// [`cut_limit`] and registers `K_max` nodes, one per unclean position from
+/// #2 (node `n` at the `n`-th), so `N_active = K_max + 1`; every other block
+/// up to #15 is a transfer, each block by its parent's top (I-10). #16
+/// drops #0, node #0's seed source: it owes the canonical balance replay,
+/// whose `K_max` entries leave out the newest seed — node `K_max`'s.
+/// Returns `g` at #15, the blocks #0..=#15 and each registered node's seed
+/// sequence (index = node; node #0's is 0).
+fn cut_world() -> (
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+    std::vec::Vec<u32>,
+) {
+    let k = cut_k_max();
+    assert!(k >= 1, "a balance block holds one entry at least");
+    let mut g = local_node(0, long_storage(0));
+    let genesis = g
+        .process_genesis(CURRENCY, cut_config().content())
+        .ok()
+        .expect("genesis");
+    let mut blocks = std::vec::Vec::from([genesis.block_zero, genesis.block_one]);
+    let mut seeds = std::vec::Vec::from([0u32]);
+    for seq in 2..TEST_W {
+        let prev = blocks.last().expect("a block").view().hash();
+        let next = seeds.len() as u32;
+        let template =
+            if !crate::api::evidence::is_clean_slot(seq, Some(TEST_H)) && seeds.len() <= k {
+                seeds.push(seq);
+                register(seq, prev, next, key_of(next))
+            } else {
+                transfer_vote(seq, prev, 0, u64::from(seq), 1)
+            };
+        let block = by_top(&g, &template);
+        assert_eq!(
+            receive(&mut g, &block),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "#{seq}"
+        );
+        blocks.push(block);
+    }
+    assert_eq!(seeds.len(), k + 1, "N_active = K_max + 1");
+    assert_eq!(g.next_obligation, Some(TailObligation::SeedSource));
+    (g, blocks, seeds)
+}
+
+/// The owners of a balance block, in order, and its watermark.
+fn owners_of(block: &Block) -> (std::vec::Vec<u32>, u32) {
+    let payload = block.balances().expect("a balance payload");
+    (
+        payload.iter().map(|info| info.owner()).collect(),
+        payload.max_node_id(),
+    )
+}
+
+/// The canonical replay `g`'s top makes on its head, by the production
+/// builder on the top's own node (a peer fed `blocks`): the top's normal
+/// form, signed with its key.
+fn made_by_the_top(g: &Chain16<LongStorage>, blocks: &[Block]) -> (Chain16<LongStorage>, Block) {
+    let top = g.vote_engine.top_creator().expect("a top");
+    let l = peer_on(top, long_storage(top), blocks);
+    let head = l.active_chain_head_idx;
+    let s = l.blocks.get(head).expect("head").sequence() + 1;
+    let w = l.active_chain_length().expect("a window");
+    let dropped = l
+        .dropped_by_extension(head, l.snake_chain_tail_idx, w)
+        .ok()
+        .flatten()
+        .expect("a drop");
+    let header = l.creation_header(head, s, false).ok().expect("a header");
+    let mut out = crate::api::creation::unbuilt_block();
+    l.build_replay_into(TailObligation::SeedSource, dropped, header, 0, &mut out)
+        .expect("the replay builds");
+    (l, out)
+}
+
+/// A genesis-anchored FR3 pass over `blocks` (#0 first) on a probe node
+/// holding `config` **durably** (a restarted node's state; C5: a joiner's
+/// tentative limit skips the canonical check). The pass's verdict: `None`
+/// when it derives, else the reason of the block it condemns, with that
+/// block's sequence.
+fn locked_pass(
+    mut config: ChainConfigPayloadBuilder,
+    blocks: &[&Block],
+) -> Option<(u32, ValidationReason)> {
+    let mut probe = local_node(5, long_storage(5));
+    let (crypto, _, _) = test_backends();
+    probe
+        .chain_config
+        .load_durable(config.build_signed(&crypto))
+        .ok()
+        .expect("the configuration is accepted content");
+    let mut last = NONE_REF;
+    for block in blocks {
+        last = probe
+            .tier1_admit(&block.view(), &block.view().hash())
+            .expect("admitted");
+    }
+    match probe.run_processing_pass(last) {
+        Ok(_) => None,
+        Err(ProcessingError::Invalid { block_idx, reason }) => Some((
+            probe.blocks.get(block_idx).expect("held").sequence(),
+            reason,
+        )),
+        Err(other) => panic!("a local failure: {other:?}"),
+    }
+}
+
+// --- AC1: the canonical generator ---------------------------------------------
+
+/// AC1 — the top's replay at #16 is the canonical prefix: `K_max` entries
+/// (`min(N_active, K_max)`), node #0 — whose seed is the dropping block's
+/// drop — first, keys strictly ascending, the newest seed (node `K_max`'s)
+/// cut, and the watermark the registered range, above the largest listed
+/// owner. Each entry is the node's pre-state (FR50 snapshot (i)–(ii): the
+/// creator's own entry carries its pre-credit balance and pre-reset vote).
+/// A peer admits it and credits the creator `mined_amount +
+/// replay_block_reward`. Driven on (every later block by the top, the
+/// replays real builder output), node `K_max`'s seed drops at
+/// `seed + W`: that replay lists it first — the oldest seed before every
+/// lower id (the key is `(seed sequence, node_id)`).
+#[test]
+fn the_replay_is_the_canonical_prefix_cut_at_k_max() {
+    roomy(replay_is_the_canonical_prefix);
+}
+
+fn replay_is_the_canonical_prefix() {
+    let (mut g, blocks, seeds) = cut_world();
+    let k = cut_k_max();
+    let (l, replay) = made_by_the_top(&g, &blocks);
+    let top = l.local_node_id;
+    let (owners, watermark) = owners_of(&replay);
+    let expected: std::vec::Vec<u32> = (0..k as u32).collect();
+    assert_eq!(owners, expected, "the K_max oldest seeds, node #0 first");
+    assert_eq!(
+        watermark, k as u32,
+        "the registered range, not the largest listed"
+    );
+    let keys: std::vec::Vec<(u32, u32)> = owners.iter().map(|&n| (seeds[n as usize], n)).collect();
+    assert!(
+        keys.windows(2).all(|pair| pair[0] < pair[1]),
+        "strictly ascending"
+    );
+    let payload = replay.balances().expect("a balance payload");
+    for info in payload.iter() {
+        let n = info.owner();
+        assert_eq!(
+            info.balance(),
+            g.node_info.balance_of(n),
+            "node {n}'s balance"
+        );
+        assert_eq!(
+            info.vote_count(),
+            g.vote_engine.accumulated_vote_of(n),
+            "node {n}'s vote"
+        );
+        assert_eq!(
+            info.public_key(),
+            &g.node_info.public_key_of(n).expect("a key")[..],
+            "node {n}'s key"
+        );
+    }
+    if owners.contains(&top) {
+        assert!(
+            g.vote_engine.accumulated_vote_of(top) > 0,
+            "the creator's own entry is its pre-reset vote"
+        );
+    }
+
+    // A peer admits it and credits the creator.
+    let reward = u64::from(
+        g.chain_config
+            .active_configuration()
+            .expect("configured")
+            .replay_block_reward(),
+    );
+    let before = g.node_info.balance_of(top);
+    assert_eq!(
+        receive(&mut g, &replay),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    assert_eq!(head_of(&g), (16, replay.view().hash()), "admitted");
+    assert_eq!(
+        g.node_info.balance_of(top),
+        before + u64::from(replay.view().mined_amount()) + reward,
+        "FR36: mined amount plus the replay reward"
+    );
+
+    // Node `K_max`'s seed drops at its seed + W: listed first.
+    let cut = k as u32;
+    let drop_at = seeds[k] + TEST_W;
+    while head_of(&g).0 + 1 < drop_at {
+        let block = top_extension(&g, 1, u64::from(head_of(&g).0));
+        assert_eq!(
+            receive(&mut g, &block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    assert_eq!(g.next_obligation, Some(TailObligation::SeedSource));
+    let replay = top_extension(&g, 1, 0);
+    let (owners, _) = owners_of(&replay);
+    assert_eq!(owners.len(), k, "cut at K_max again");
+    assert_eq!(owners[0], cut, "the oldest seed first, whatever its id");
+    assert_eq!(
+        receive(&mut g, &replay),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    assert_eq!(head_of(&g), (drop_at, replay.view().hash()), "admitted");
+}
+
+/// AC1 — FR36's pre-sign check: a replay whose reward would overflow the
+/// creator's balance is not built (`Creation::Refused`); the node's state
+/// is untouched.
+#[test]
+fn a_replay_whose_reward_overflows_is_refused() {
+    let (mut bc, b5) = genesis_owing_balance(u64::MAX - 50);
+    let head = bc.active_chain_head_idx;
+    let header = bc.creation_header(head, 6, false).ok().expect("a header");
+    let mut out = crate::api::creation::unbuilt_block();
+    assert_eq!(bc.build_balance_replay_into(header, 0, &mut out), None);
+    assert!(matches!(
+        bc.emit_replay(head, 6, 0, 0),
+        Err(crate::api::creation::Creation::Refused)
+    ));
+    assert_eq!(head_of(&bc), (5, b5.view().hash()), "nothing made");
+}
+
+/// AC1 — the DEC-511 guard: a registered node without a key (here released
+/// by force; on a valid chain coverage excludes it in a complete
+/// projection) leaves the canonical order undefined, so no replay is
+/// built.
+#[test]
+fn a_replay_with_an_unkeyed_node_is_refused() {
+    let (mut bc, _, _) = super::switch::full_w6_genesis_with_node_one();
+    let head = bc.active_chain_head_idx;
+    let header = bc.creation_header(head, 6, false).ok().expect("a header");
+    let mut out = crate::api::creation::unbuilt_block();
+    assert!(
+        bc.build_balance_replay_into(header, 0, &mut out).is_some(),
+        "precondition: built while every node is keyed"
+    );
+    let source = bc.node_info.seed_source_of(1).expect("node #1 seeded");
+    bc.node_info.release_seed_source(source);
+    let header = bc.creation_header(head, 6, false).ok().expect("a header");
+    assert_eq!(bc.build_balance_replay_into(header, 0, &mut out), None);
+}
+
+// --- AC3: the canonical-set check ---------------------------------------------
+
+/// AC3 — each non-canonical listing at the owed #16 of the cut world is
+/// refused with `BalanceNotCanonical` in Ready (the per-block step) and in
+/// a genesis-anchored FR3 pass under a durable lock; the canonical block
+/// passes both. A joiner's pass, under the tentative configuration, skips
+/// the check (C5, DEC-517: `K_max` is undefined until the lock): it keeps
+/// every listing.
+/// The listings: a short count (the last entry left out) and an omitted
+/// eligible node with the node past the cut in its place (count and order
+/// hold; the third condition fails). One entry more than `K_max` does not
+/// fit the limit (Tier 1 refuses it first). The order conditions:
+/// [`a_reordered_or_duplicated_listing_is_refused`].
+#[test]
+fn a_non_canonical_listing_is_refused_in_ready_and_in_the_pass() {
+    roomy(non_canonical_listing_is_refused);
+}
+
+fn non_canonical_listing_is_refused() {
+    let (g, blocks, _) = cut_world();
+    let k = cut_k_max() as u32;
+    let prev = blocks[15].view().hash();
+    let canonical: std::vec::Vec<u32> = (0..k).collect();
+    let mut short = canonical.clone();
+    short.pop();
+    let mut swapped = canonical.clone();
+    *swapped.last_mut().expect("an entry") = k;
+    let cases: [(&str, &[u32], Option<ValidationReason>); 3] = [
+        ("canonical", &canonical, None),
+        ("short", &short, Some(ValidationReason::BalanceNotCanonical)),
+        (
+            "past the cut",
+            &swapped,
+            Some(ValidationReason::BalanceNotCanonical),
+        ),
+    ];
+    for (what, owners, reason) in cases {
+        let block = by_top(&g, &listed_balance_block(&g, 16, prev, owners, k));
+        // Ready: the per-block step on a replica.
+        let mut ready = peer_on(0, long_storage(0), &blocks);
+        assert_eq!(step_reason(&mut ready, &block), reason, "{what}: Ready");
+        // The FR3 pass under a durable lock.
+        let chain: std::vec::Vec<&Block> = blocks.iter().chain([&block]).collect();
+        assert_eq!(
+            locked_pass(cut_config(), &chain),
+            reason.map(|reason| (16, reason)),
+            "{what}: the locked pass"
+        );
+        // A joiner's pass (tentative): not judged.
+        let mut fresh = local_node(0, long_storage(0));
+        receive(&mut fresh, &block);
+        for b in blocks.iter().rev() {
+            receive(&mut fresh, b);
+        }
+        assert_eq!(
+            head_of(&fresh),
+            (16, block.view().hash()),
+            "{what}: tentative"
+        );
+    }
+}
+
+/// AC3 — the order conditions on the W6 two-node world at #6 (node #0
+/// seeded at #0, node #1 at #3): the reversed listing and a duplicated
+/// owner (the count right, the keys not strictly ascending) are refused,
+/// in Ready and in a locked FR3 pass; the canonical `[0, 1]` passes.
+#[test]
+fn a_reordered_or_duplicated_listing_is_refused() {
+    roomy(reordered_or_duplicated_listing_is_refused);
+}
+
+fn reordered_or_duplicated_listing_is_refused() {
+    let (src, _, b5) = super::switch::full_w6_genesis_with_node_one();
+    let prev = b5.view().hash();
+    let prefix: std::vec::Vec<Block> = (0..=5).map(|s| active_block_at(&src, s)).collect();
+    let cases: [(&str, [u32; 2], Option<ValidationReason>); 3] = [
+        ("canonical", [0, 1], None),
+        (
+            "reversed",
+            [1, 0],
+            Some(ValidationReason::BalanceNotCanonical),
+        ),
+        (
+            "duplicated",
+            [0, 0],
+            Some(ValidationReason::BalanceNotCanonical),
+        ),
+    ];
+    for (what, owners, reason) in cases {
+        let block = by_top(&src, &listed_balance_block(&src, 6, prev, &owners, 1));
+        let (mut ready, _, _) = super::switch::full_w6_genesis_with_node_one();
+        assert_eq!(step_reason(&mut ready, &block), reason, "{what}: Ready");
+        let chain: std::vec::Vec<&Block> = prefix.iter().chain([&block]).collect();
+        assert_eq!(
+            locked_pass(window_config_builder(W6), &chain),
+            reason.map(|reason| (6, reason)),
+            "{what}: the locked pass"
+        );
+    }
+}
+
+// --- AC4: the presence rule ---------------------------------------------------
+
+/// The cut world carried by its top past the owed #16 (the canonical
+/// replay) and #17 (the chain-config replay) to the first position whose
+/// drop owes nothing, which is no clean slot (a balance block there would
+/// fail the slot rule first) and whose parent is a transfer — each voting for a
+/// node other than the top, so the next top holds a vote: a normal-form
+/// block there is worth more than a deviation by an unvoted node. Returns `g` at that position's
+/// parent and the blocks up to it.
+fn cut_world_to_a_free_position() -> (Chain16<LongStorage>, std::vec::Vec<Block>) {
+    let (mut g, mut blocks, _) = cut_world();
+    loop {
+        let parent_votes =
+            blocks.last().expect("a block").view().payload_type() == PAYLOAD_TYPE_TRANSACTION;
+        let p = head_of(&g).0 + 1;
+        if p > TEST_W
+            && parent_votes
+            && !crate::api::evidence::is_clean_slot(p, Some(TEST_H))
+            && g.next_obligation == Some(TailObligation::None)
+        {
+            return (g, blocks);
+        }
+        let top = g.vote_engine.top_creator().expect("a top");
+        let target = if top == 1 { 2 } else { 1 };
+        let block = top_extension(&g, target, u64::from(head_of(&g).0));
+        assert_eq!(
+            receive(&mut g, &block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        blocks.push(block);
+    }
+}
+
+/// AC4 (DEC-519) — the reward-farming case: a canonical balance block at a
+/// position past `W` whose drop owes nothing is refused — in Ready (the
+/// head extension deletes it; the head stays) and in a locked FR3 pass
+/// (`TailDropUnpreserved`, C6) — while the transfer the position allows is
+/// accepted.
+#[test]
+fn a_balance_block_where_nothing_is_owed_is_refused() {
+    roomy(balance_block_where_nothing_is_owed_is_refused);
+}
+
+fn balance_block_where_nothing_is_owed_is_refused() {
+    let (g, blocks) = cut_world_to_a_free_position();
+    let parent = blocks.last().expect("a block");
+    let p = parent.view().sequence() + 1;
+    let farm = by_top(&g, &canonical_balance_mined(&g, p, parent.view().hash(), 0));
+    let mut ready = peer_on(0, long_storage(0), &blocks);
+    receive(&mut ready, &farm);
+    assert_eq!(
+        head_of(&ready),
+        (p - 1, parent.view().hash()),
+        "the head stays"
+    );
+    assert!(
+        ready.blocks.find(p, &farm.view().hash()).is_none(),
+        "deleted"
+    );
+    let chain: std::vec::Vec<&Block> = blocks.iter().chain([&farm]).collect();
+    assert_eq!(
+        locked_pass(cut_config(), &chain),
+        Some((p, ValidationReason::TailDropUnpreserved)),
+        "the locked pass"
+    );
+    let transfer = top_extension(&g, 1, 7);
+    assert_eq!(
+        receive(&mut ready, &transfer),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    assert_eq!(head_of(&ready), (p, transfer.view().hash()), "the control");
+}
+
+/// AC4 / F10 — below `W` nothing drops on a genesis-anchored chain, so a
+/// balance block there is owed nothing: the canonical one at #3 is refused
+/// in Ready, in a locked FR3 pass, and in a joiner's pass (the presence
+/// rule needs only `W`, which the tentative configuration states).
+#[test]
+fn a_balance_block_below_w_is_refused() {
+    let (mut bc, b0, b1) = ready_genesis(W6);
+    // #2 is a clean slot (Story 6.7 D8): the balance block goes to #3.
+    let b2 = transfer(2, b1.view().hash(), 0, 5);
+    assert_eq!(receive(&mut bc, &b2), ReceiveBlockOutcome::AcceptedSilently);
+    let balance = by_top(&bc, &canonical_balance_mined(&bc, 3, b2.view().hash(), 0));
+    let transfer = by_top(&bc, &transfer(3, b2.view().hash(), 0, 7));
+    assert_eq!(
+        step_reason(&mut bc, &balance),
+        None,
+        "precondition: the per-block step accepts it; only the binding refuses"
+    );
+    receive(&mut bc, &balance);
+    assert_eq!(head_of(&bc), (2, b2.view().hash()), "Ready: the head stays");
+    assert!(
+        bc.blocks.find(3, &balance.view().hash()).is_none(),
+        "deleted"
+    );
+    assert_eq!(
+        locked_pass(window_config_builder(W6), &[&b0, &b1, &b2, &balance]),
+        Some((3, ValidationReason::TailDropUnpreserved)),
+        "the locked pass"
+    );
+    let mut joiner = new_unconfigured_test_chain();
+    for block in [&balance, &b2, &b1, &b0] {
+        receive(&mut joiner, block);
+    }
+    assert!(joiner.is_ready());
+    assert_eq!(head_of(&joiner), (2, b2.view().hash()), "the joiner's pass");
+    assert_eq!(
+        receive(&mut bc, &transfer),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    assert_eq!(head_of(&bc), (3, transfer.view().hash()), "the control");
+}
+
+/// AC4 — the switch replay: at the free position of the cut world a lower
+/// rank's transfer deviation is the active head; the top's canonical
+/// balance block in normal form, heavier, is refused on the switch replay
+/// (it is owed nothing) — the head stays — while the top's transfer, as
+/// heavy, wins the switch (the control).
+#[test]
+fn an_unowed_balance_block_is_refused_on_the_switch_replay() {
+    roomy(unowed_balance_block_is_refused_on_the_switch_replay);
+}
+
+fn unowed_balance_block_is_refused_on_the_switch_replay() {
+    let (g, blocks) = cut_world_to_a_free_position();
+    let parent = blocks.last().expect("a block");
+    let p = parent.view().sequence() + 1;
+    let top = g.vote_engine.top_creator().expect("a top");
+    let farm = by_top(&g, &canonical_balance_mined(&g, p, parent.view().hash(), 0));
+    let control = top_extension(&g, if top == 1 { 2 } else { 1 }, 7);
+    assert_eq!(v(&farm), v(&control), "precondition: as heavy");
+    let active = (0..=cut_k_max() as u32)
+        .filter(|&c| c != top)
+        .map(|c| deviation_after(&g, parent, c, 3))
+        .find(|d| v(d) < v(&farm))
+        .expect("a lower rank whose deviation is lighter than the top's block");
+    for (what, sibling, switched) in [("balance", &farm, false), ("control", &control, true)] {
+        let mut node = peer_on(0, long_storage(0), &blocks);
+        assert_eq!(
+            receive(&mut node, &active),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        assert_eq!(
+            head_of(&node),
+            (p, active.view().hash()),
+            "{what}: d active"
+        );
+        receive(&mut node, sibling);
+        let head = if switched { sibling } else { &active };
+        assert_eq!(head_of(&node), (p, head.view().hash()), "{what}");
+        assert_eq!(
+            node.blocks.find(p, &sibling.view().hash()).is_some(),
+            switched,
+            "{what}: held"
+        );
+    }
+}
+
+// --- AC5: coverage at `a + W` -------------------------------------------------
+
+/// A W6 node joining the window-anchored segment #97..=#107 of
+/// `w6_ready_on_segment` (`a` = 97, `a + W` = 103), with `floor` at #102
+/// — its only balance block, below `a + W` (trusted, not judged canonical)
+/// — and its acquisition driven. Returns the node and the hashes indexed by
+/// `seq − 97`.
+fn w6_join_with_floor(floor: Block) -> (W6Chain, [[u8; 32]; 11]) {
+    let mut bc = new_w6_chain_as(5);
+    let mut hashes = [[0u8; 32]; 11];
+    let below = w6_below_under(100);
+    for (i, block) in below.iter().enumerate() {
+        hashes[i] = block.view().hash();
+        bc.tier1_admit(&block.view(), &hashes[i]).expect("admitted");
+    }
+    for seq in 100..=107u32 {
+        let prev = hashes[(seq - 98) as usize];
+        let block = match seq {
+            100 | 106 => w6_config_anchor_block(seq, prev),
+            102 => {
+                assert_eq!(
+                    floor.view().previous_hash(),
+                    &prev[..],
+                    "the floor's parent"
+                );
+                Block::from_bytes(floor.view().serialized_bytes())
+                    .ok()
+                    .expect("a block")
+            }
+            107 => w6_clean_block(seq, prev, 1),
+            _ => linked_transfer_block(seq, prev),
+        };
+        hashes[(seq - 97) as usize] = block.view().hash();
+        bc.tier1_admit(&block.view(), &block.view().hash())
+            .expect("admitted");
+    }
+    bc.drive_dominant_chain_acquisition();
+    (bc, hashes)
+}
+
+/// The floor at #102 on `prev` listing `owners` (balances: nodes #1 and
+/// #7 funded, as [`w6_balance_block`]'s), the watermark 9.
+fn w6_floor(prev: [u8; 32], owners: &[u32]) -> Block {
+    let entries: std::vec::Vec<(u32, u64, u32, u8)> = owners
+        .iter()
+        .map(|&n| {
+            let funds = if n == 1 || n == 7 { NODE_ONE_FUNDS } else { 0 };
+            (n, funds, 0, 0)
+        })
+        .collect();
+    balance_block(102, prev, &entries, 9)
+}
+
+/// The hash of #101 in [`w6_join_with_floor`]'s segment (the floor's
+/// parent), independent of the floor.
+fn w6_floor_parent() -> [u8; 32] {
+    let below = w6_below_under(100);
+    let anchor = w6_config_anchor_block(100, below[2].view().hash());
+    linked_transfer_block(101, anchor.view().hash())
+        .view()
+        .hash()
+}
+
+/// AC5 (DEC-518; closes 948, 958, 971 and 383 / D38) — coverage at `a + W`
+/// on a window-anchored join. The covered floor (every node `0..=9`) joins
+/// Ready, every registered node seeded. A floor omitting node #5, and a
+/// segment with no balance block at all (the watermark 0: node #0 is never
+/// seeded), are refused at `a + W`: the pass condemns the candidate head
+/// #107 — not the omitting #102 (the offender in `[a, a + W − 1]` cannot be
+/// named) — and is not retried within the drive (`SegmentUncovered` is no
+/// local fault), so the node stays Collecting with #102..=#106 held.
+#[test]
+fn coverage_at_a_plus_w_refuses_an_uncovered_segment() {
+    roomy(coverage_refuses_an_uncovered_segment);
+}
+
+fn coverage_refuses_an_uncovered_segment() {
+    let prev = w6_floor_parent();
+    let every: std::vec::Vec<u32> = (0..=9).collect();
+    let (covered, _) = w6_join_with_floor(w6_floor(prev, &every));
+    assert!(covered.is_ready(), "the covered segment joins");
+    assert!(
+        (0..=9).all(|n| covered.node_info.is_seeded(n)),
+        "every node seeded"
+    );
+
+    let omitting: std::vec::Vec<u32> = (0..=9).filter(|&n| n != 5).collect();
+    for (what, floor) in [
+        ("node #5 omitted", w6_floor(prev, &omitting)),
+        ("no balance block", linked_transfer_block(102, prev)),
+    ] {
+        let (bc, hashes) = w6_join_with_floor(floor);
+        assert!(!bc.is_ready(), "{what}: refused");
+        assert!(
+            bc.blocks.find(107, &hashes[10]).is_none(),
+            "{what}: the head goes"
+        );
+        for seq in 102..=106u32 {
+            assert!(
+                bc.blocks.find(seq, &hashes[(seq - 97) as usize]).is_some(),
+                "{what}: #{seq} kept"
+            );
+        }
+    }
+}

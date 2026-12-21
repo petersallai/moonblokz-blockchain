@@ -2752,6 +2752,77 @@ pub(super) fn seed_drop_world(
     (g, l, blocks)
 }
 
+/// Story 9.3 — the next block on `g`'s head by its top (I-10): the replay
+/// its drop owes, made by the production builders on `g`'s own projection
+/// (FR49's byte-equal copy, FR50's canonical set — real AC1 output), else
+/// node #0's transfer of `amount` to itself voting for `vote` (clean, so it
+/// fits any slot). Re-signed by the top ([`by_top`]).
+pub(super) fn top_extension<S: StorageTrait>(g: &Chain16<S>, vote: u32, amount: u64) -> Block {
+    let head = g.active_chain_head_idx;
+    let entry = g.blocks.get(head).expect("the head");
+    let (seq, prev) = (entry.sequence() + 1, *entry.hash());
+    let template = match g.next_obligation {
+        Some(obligation @ (TailObligation::ChainConfig | TailObligation::SeedSource)) => {
+            let w = g.active_chain_length().expect("a window");
+            let dropped = g
+                .dropped_by_extension(head, g.snake_chain_tail_idx, w)
+                .ok()
+                .flatten()
+                .expect("a dropped block");
+            let header = g.creation_header(head, seq, false).ok().expect("a header");
+            let mut out = crate::api::creation::unbuilt_block();
+            g.build_replay_into(obligation, dropped, header, 0, &mut out)
+                .expect("the replay builds");
+            out
+        }
+        _ => transfer_vote(seq, prev, 0, amount, vote),
+    };
+    by_top(g, &template)
+}
+
+/// A balance block at `seq` on `prev` listing `owners` in that order, each
+/// entry `state`'s value of the node (balance, accumulated vote, key), the
+/// watermark `max_node_id` — a canonical or a deliberately non-canonical
+/// listing (Story 9.3 AC3). Node #0's placeholder header, as
+/// [`canonical_balance_mined`]'s.
+pub(super) fn listed_balance_block<S: StorageTrait>(
+    state: &Chain16<S>,
+    seq: u32,
+    prev: [u8; 32],
+    owners: &[u32],
+    max_node_id: u32,
+) -> Block {
+    use moonblokz_chain_types::NodeInfo;
+    let signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("test key");
+    let header = BlockHeader {
+        version: 1,
+        sequence: seq,
+        creator: 0,
+        mined_amount: 0,
+        payload_type: PAYLOAD_TYPE_BALANCE,
+        consumed_votes: 0,
+        first_voted_node: 0,
+        consumed_votes_from_first_voted_node: 0,
+        previous_hash: prev,
+        signature: [0u8; SIGNATURE_SIZE],
+    };
+    let mut builder = BlockBuilder::new().header(header);
+    for &n in owners {
+        let ni = NodeInfo::new(
+            n,
+            state.node_info.balance_of(n),
+            state.vote_engine.accumulated_vote_of(n),
+            state.node_info.public_key_of(n).expect("a seeded key"),
+        );
+        builder.add_node_info(&ni).ok().expect("add node info");
+    }
+    builder
+        .set_max_node_id(max_node_id)
+        .ok()
+        .expect("set max node id");
+    builder.build_signed(&signer).ok().expect("build signed")
+}
+
 /// The canonical balance replay at `prev + 1` on [`seed_drop_world`]'s `g`
 /// in deviation form by `creator` (not the top): its vote headers record
 /// the creator's and the top's snapshots.

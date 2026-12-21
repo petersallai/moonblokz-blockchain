@@ -557,7 +557,10 @@ fn obligated_own_drop_needs_its_replay() {
         .blocks
         .find(16, &balance.view().hash())
         .expect("balance held");
-    assert_eq!(l.active_chain_head_idx, b_idx, "the balance block is active");
+    assert_eq!(
+        l.active_chain_head_idx, b_idx,
+        "the balance block is active"
+    );
     assert_eq!(l.undo_active_head(), Ok(()));
     assert_eq!(
         classify_tail_drop(&l.blocks, &l.node_info, zero),

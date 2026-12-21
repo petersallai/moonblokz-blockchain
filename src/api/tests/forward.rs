@@ -778,7 +778,10 @@ fn repeats_the_pre_state_in_ready() {
     let mut bad_child_chain = {
         let (mut chain, _, _) = super::switch::w6_node_one_prefix();
         let b4 = active_block_at(&bc, 4);
-        assert_eq!(receive(&mut chain, &b4), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(
+            receive(&mut chain, &b4),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
         chain
     };
     let bad = by_top(
@@ -824,10 +827,7 @@ fn repeats_the_pre_state_in_ready() {
         "only interest and credits apply to the others"
     );
     let gi = bc.active_chain_head_idx;
-    assert!(
-        bc.node_info.is_seed_source(gi),
-        "the seed sources moved"
-    );
+    assert!(bc.node_info.is_seed_source(gi), "the seed sources moved");
 }
 
 #[test]

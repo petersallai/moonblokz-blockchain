@@ -1671,7 +1671,10 @@ fn fr23_seed_sources_are_restored_by_the_backward_scan() {
     );
     assert_eq!(out, [b0i, b3i], "below n6: #0 and b3");
     let (mut fresh, _, _) = full_w6_genesis_with_node_one();
-    assert_eq!(receive(&mut fresh, &n6), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(
+        receive(&mut fresh, &n6),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
     assert_same_projection(&bc, &fresh, "seed sources");
     // No block below names node 9: released.
     let mut out = [NONE_REF];

@@ -570,7 +570,10 @@ fn unverified_sibling_gets_no_support() {
     // Node #4: in the subgroup at #16, so `d` itself is endorsed.
     let (g, mut l, blocks) = seed_drop_world(4);
     let d = balance_deviation(&g, &blocks[15], 5);
-    assert!(support_for(&mut l, &d).is_some(), "precondition: in the subgroup");
+    assert!(
+        support_for(&mut l, &d).is_some(),
+        "precondition: in the subgroup"
+    );
     assert_eq!(head_of(&l), (16, d.view().hash()), "d is active");
     let x = balance_deviation(&g, &blocks[15], 2);
     assert_eq!(support_for(&mut l, &x), None);
@@ -1193,7 +1196,11 @@ fn unverified_u_block_stops_neither_emission_nor_relay() {
     assert!(support_for(&mut l, &d).is_some());
     let u = u_block_on(&blocks[15], &[&d]);
     assert_eq!(receive(&mut l, &u), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(verified(&l, &u), Some(false), "node 1's key moved above #15");
+    assert_eq!(
+        verified(&l, &u),
+        Some(false),
+        "node 1's key moved above #15"
+    );
     assert_eq!(head_of(&l), (16, d.view().hash()));
     assert_eq!(
         intake(&mut l, &support_by(0, 5, 16, d.view().hash())),
