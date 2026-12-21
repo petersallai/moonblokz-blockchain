@@ -806,9 +806,11 @@ fn the_run_walk_ends_at_genesis() {
 }
 
 /// Review (header-walk faults) — at intake an unreadable ancestry still
-/// judges the slot rule, which reads the block alone: a balance block at a
-/// slot above a Stored deviation whose header cannot be read is refused
-/// before its write, while a clean block there gets no verdict (held).
+/// judges the slot rule, which reads the block alone: a registration block
+/// at a slot above a Stored deviation whose header cannot be read is
+/// refused before its write, while a clean block there gets no verdict
+/// (held). (Story 9.3: a registration, not a balance block — one at #7,
+/// below `W`, would be invalid on presence too, DEC-519.)
 #[test]
 fn an_unreadable_ancestry_still_judges_the_slot_at_intake() {
     let (mut g, mut l, blocks) = support_chain_on(3, failing_storage(3), 16, |_| {});
@@ -821,7 +823,7 @@ fn an_unreadable_ancestry_still_judges_the_slot_at_intake() {
     assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
     plant(&mut l, &d, false, true);
     l.storage.failing_slot = l.blocks.find(6, &d.view().hash()).expect("d");
-    let template = balance_snapshot(&g, 7, d.view().hash());
+    let template = register(7, d.view().hash(), 6, key_of(6));
     let unclean = reheader(&template, 4, 0, 4, 0, key_of(4));
     assert_eq!(
         receive(&mut l, &unclean),

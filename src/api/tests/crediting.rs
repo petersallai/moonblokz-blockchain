@@ -320,11 +320,11 @@ fn same_projection<S: StorageTrait, T: StorageTrait>(a: &Chain16<S>, b: &Chain16
 
 #[test]
 fn a_replay_bearing_block_pays_the_reward_once_and_undoes_it() {
-    // A balance block (FR50).
-    let (mut bc, _, b1) = ready_genesis(TEST_W);
-    let (replica, _, _) = ready_genesis(TEST_W);
+    // A balance block (FR50): node #0's replay at #6, owed by #0's drop.
+    let (mut bc, b5) = genesis_owing_balance(CURRENCY);
+    let (replica, _) = genesis_owing_balance(CURRENCY);
     let before = bc.node_info.balance_of(0);
-    let balance = snapshot_block(&bc, 2, b1.view().hash());
+    let balance = snapshot_block(&bc, 6, b5.view().hash());
     assert_eq!(
         receive(&mut bc, &balance),
         ReceiveBlockOutcome::AcceptedSilently
@@ -374,13 +374,10 @@ fn a_replay_bearing_block_pays_the_reward_once_and_undoes_it() {
 
 #[test]
 fn a_replay_reward_that_overflows_the_creator_is_invalid() {
-    let (crypto, storage, chain_config) = test_backends();
-    let mut bc = new_chain(crypto, storage, chain_config, 0, 0);
-    let genesis = bc
-        .process_genesis(u64::MAX - 50, window_config_builder(TEST_W).content())
-        .ok()
-        .expect("genesis succeeds");
-    let balance = snapshot_block(&bc, 2, genesis.block_one.view().hash());
+    // Node #0's owed replay at #6 (Story 9.3: a balance block below `W` is
+    // invalid, DEC-519).
+    let (mut bc, b5) = genesis_owing_balance(u64::MAX - 50);
+    let balance = snapshot_block(&bc, 6, b5.view().hash());
     assert_eq!(
         step_reason(&mut bc, &balance),
         Some(ValidationReason::BalanceOverflow)

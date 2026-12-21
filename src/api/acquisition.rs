@@ -1144,8 +1144,6 @@ impl<
                 && w.is_some_and(|w| i + w == count - 1)
                 && !self.every_node_seeded()
             {
-                #[cfg(test)]
-                std::eprintln!("DBGR coverage");
                 result = Err(ProcessingError::Invalid {
                     block_idx: candidate_tip_idx,
                     reason: ValidationReason::SegmentUncovered,
@@ -1186,8 +1184,6 @@ impl<
                 // DEC-519: a complete segment below `W` drops nothing, so a
                 // balance block there is owed nothing. A window-anchored
                 // segment cannot see the drop below `a + W`: trusted.
-                #[cfg(test)]
-                std::eprintln!("DBGR presence-pass");
                 result = Err(ProcessingError::Invalid {
                     block_idx: idx,
                     reason: ValidationReason::TailDropUnpreserved,

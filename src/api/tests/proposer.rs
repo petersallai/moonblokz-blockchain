@@ -455,19 +455,22 @@ fn evidence_stop_case(on_chain: bool, verified: bool, stored: bool, live: bool, 
 }
 
 /// AC9 test 3 — an unverified `u`-block (the 6.5 fixture: node 5's
-/// balance deviation lists node 1, moving its key above `p − 1`) does not
-/// stop the accumulator.
+/// balance deviation lists node 1, moving its key above `p − 1`; Story 9.3:
+/// at #16, [`seed_drop_world`]) does not stop the accumulator.
 #[test]
 fn an_unverified_u_block_does_not_stop_the_accumulator() {
-    let (g, mut l, blocks) = support_chain(5);
-    let top = g.vote_engine.top_creator().expect("a top");
-    let snapshot = |n| vote_snapshot(g.vote_engine.accumulated_vote_of(n));
-    let template = balance_snapshot(&g, 6, blocks[5].view().hash());
-    let d = reheader(&template, 5, snapshot(5), top, snapshot(top), key_of(5));
+    roomy(unverified_u_block_does_not_stop_the_accumulator);
+}
+
+fn unverified_u_block_does_not_stop_the_accumulator() {
+    // Story 9.3: the balance deviation `d` stands at #16, where it is owed
+    // (DEC-519) ([`seed_drop_world`]); it lists every node.
+    let (g, mut l, blocks) = seed_drop_world(5);
+    let d = balance_deviation(&g, &blocks[15], 5);
     assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
-    let d_idx = l.blocks.find(6, &d.view().hash()).expect("held");
+    let d_idx = l.blocks.find(16, &d.view().hash()).expect("held");
     assert!(l.open_approval(d_idx));
-    let u = u_block(&blocks, &[&d]);
+    let u = u_block_on(&blocks[15], &[&d]);
     assert_eq!(receive(&mut l, &u), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(verified(&l, &u), Some(false));
     assert!(l.approval_live());
@@ -522,30 +525,45 @@ fn the_evidence_half_stops_emission() {
 /// AC9 test 4 / D6 converse — a candidate whose own drop is obligated
 /// gets no support unless it is the matching replay: block #0 is node
 /// #0's seed source; a transaction block does not preserve it, a balance
-/// block does.
+/// block does. (Story 9.3: at #16 on [`seed_drop_world`], where the balance
+/// block is owed, DEC-519. The balance block, valid, goes active and moves
+/// node #0's seed onto itself; the lighter transaction block `x` is held
+/// beside it unjudged (Tier 2 judges no side block's drop). Undoing the head
+/// restores the pre-state of #16, where #0 is classified.)
 #[test]
 fn an_obligated_own_drop_needs_its_replay() {
-    let (g, mut l, blocks) = support_chain(5);
+    roomy(obligated_own_drop_needs_its_replay);
+}
+
+fn obligated_own_drop_needs_its_replay() {
+    let (g, mut l, blocks) = seed_drop_world(5);
     let zero = l.blocks.find(0, &blocks[0].view().hash()).expect("#0");
     assert_eq!(
         classify_tail_drop(&l.blocks, &l.node_info, zero),
         Ok(TailObligation::SeedSource)
     );
-    let x = deviation_after(&g, &blocks[5], 4, 1);
-    let top = g.vote_engine.top_creator().expect("a top");
-    let snapshot = |n| vote_snapshot(g.vote_engine.accumulated_vote_of(n));
-    let template = balance_snapshot(&g, 6, blocks[5].view().hash());
-    let balance = reheader(&template, 5, snapshot(5), top, snapshot(top), key_of(5));
-    assert_eq!(receive(&mut l, &x), ReceiveBlockOutcome::AcceptedSilently);
+    let balance = balance_deviation(&g, &blocks[15], 5);
+    // Node #2's `x` is lighter than the balance block (a heavier one would
+    // be judged on the switch replay and deleted).
+    let x = deviation_after(&g, &blocks[15], 2, 1);
+    assert!(v(&x) < v(&balance), "precondition: x is lighter");
     assert_eq!(
         receive(&mut l, &balance),
         ReceiveBlockOutcome::AcceptedSilently
     );
-    let x_idx = l.blocks.find(6, &x.view().hash()).expect("x held");
+    assert_eq!(receive(&mut l, &x), ReceiveBlockOutcome::AcceptedSilently);
+    let x_idx = l.blocks.find(16, &x.view().hash()).expect("x held");
     let b_idx = l
         .blocks
-        .find(6, &balance.view().hash())
+        .find(16, &balance.view().hash())
         .expect("balance held");
+    assert_eq!(l.active_chain_head_idx, b_idx, "the balance block is active");
+    assert_eq!(l.undo_active_head(), Ok(()));
+    assert_eq!(
+        classify_tail_drop(&l.blocks, &l.node_info, zero),
+        Ok(TailObligation::SeedSource),
+        "the pre-state of #16"
+    );
     assert!(
         !l.extension_preserves(x_idx, zero),
         "a transaction block drops it"
@@ -554,7 +572,7 @@ fn an_obligated_own_drop_needs_its_replay() {
         l.extension_preserves(b_idx, zero),
         "a balance block replays it"
     );
-    let clean = l.blocks.find(5, &blocks[5].view().hash()).expect("#5");
+    let clean = l.blocks.find(15, &blocks[15].view().hash()).expect("#15");
     assert_eq!(
         classify_tail_drop(&l.blocks, &l.node_info, clean),
         Ok(TailObligation::None)

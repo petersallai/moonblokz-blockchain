@@ -1120,6 +1120,46 @@ pub(super) fn ready_genesis(w: u32) -> (TestChain, Block, Block) {
     (bc, genesis.block_zero, genesis.block_one)
 }
 
+/// The block `bc`'s active chain holds at `seq`, read back from storage.
+pub(super) fn active_block_at<S: StorageTrait>(bc: &Chain16<S>, seq: u32) -> Block {
+    let idx = bc
+        .ancestor_at(bc.active_chain_head_idx, seq)
+        .ok()
+        .flatten()
+        .expect("held on the active chain");
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    let view = bc.view_retained(idx, &mut buf).expect("readable");
+    Block::from_bytes(view.serialized_bytes())
+        .ok()
+        .expect("a block")
+}
+
+/// A genesis node on `W = 6` of [`CURRENCY`] `currency` (`TestChain`,
+/// eight slots) driven by node #0's transfers (clean on the slots #2 and #5,
+/// Story 6.7 D8) to the head #5: the next block drops #0, node #0's seed
+/// source, so it owes node #0's canonical balance replay (FR50, Story 9.3)
+/// — the first position a balance block is valid at (DEC-519). Returns the
+/// node and the head.
+pub(super) fn genesis_owing_balance(currency: u64) -> (TestChain, Block) {
+    let (crypto, storage, chain_config) = test_backends();
+    let mut bc = new_chain(crypto, storage, chain_config, 0, 0);
+    let genesis = bc
+        .process_genesis(currency, window_config_builder(W6).content())
+        .ok()
+        .expect("genesis succeeds");
+    let mut prev = genesis.block_one;
+    for seq in 2..=5 {
+        let block = transfer(seq, prev.view().hash(), 0, 5 + u64::from(seq));
+        assert_eq!(
+            receive(&mut bc, &block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        prev = block;
+    }
+    assert_eq!(bc.next_obligation, Some(TailObligation::SeedSource));
+    (bc, prev)
+}
+
 /// [`ready_genesis`] on `W = 6` over the W6 harness's fourteen-slot
 /// storage ([`W6Storage`]): a full window and a branch as long as it fit.
 pub(super) fn ready_genesis_w6() -> (Chain16<W6Storage>, Block, Block) {
@@ -2649,13 +2689,88 @@ pub(super) fn intake<S: StorageTrait>(
 /// keys, which differ per signature scheme, so the vote's amount is
 /// searched rather than fixed.
 pub(super) fn u_block(blocks: &[Block; 6], beside: &[&Block]) -> Block {
+    u_block_on(&blocks[5], beside)
+}
+
+/// [`u_block`] on `prev`: node 1's normal-form block at `prev + 1`.
+pub(super) fn u_block_on(prev: &Block, beside: &[&Block]) -> Block {
+    let seq = prev.view().sequence() + 1;
     (0..100_000)
         .map(|salt| {
-            let template = tx_block(6, blocks[5].view().hash(), 0, votes_for(6, 0, 1, salt));
+            let template = tx_block(seq, prev.view().hash(), 0, votes_for(seq, 0, 1, salt));
             reheader(&template, 1, 0, 1, 0, key_of(1))
         })
         .find(|u| beside.iter().all(|b| u.view().hash() > b.view().hash()))
         .expect("a u-block above its siblings")
+}
+
+/// Story 9.3 — the Story 6.4 support chain ([`support_chain_built`], `W` =
+/// 16, `H` = 8) carried to #15 by the top on [`LongStorage`] (filler
+/// crediting nodes #1..=#4 in turn; clean, so the slots `≡ 3 (mod 4)` hold).
+/// #16 drops #0, node #0's seed source, so a block there owes node #0's
+/// canonical balance replay (FR50, DEC-517) — the first position a balance
+/// block is valid at (DEC-519). The replay lists every node (#0..=#5), so it
+/// moves every seed above #15: a sibling at #16 by any node but #0 is
+/// admitted unverified (Story 6.2 D6). Returns `g`, `l` (Ready on the same
+/// blocks) and the blocks #0..=#15.
+pub(super) fn seed_drop_world(
+    local: u32,
+) -> (
+    Chain16<LongStorage>,
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+) {
+    let (mut g, mut l, prefix) = support_chain_built(
+        long_storage(0),
+        local,
+        long_storage(local),
+        window_config_builder(TEST_W),
+    );
+    let mut blocks: std::vec::Vec<Block> = prefix.into_iter().collect();
+    for seq in 6..TEST_W {
+        let prev = blocks.last().expect("a block").view().hash();
+        let template = tx_block(
+            seq,
+            prev,
+            0,
+            votes_to(seq, 1 + seq % 4, 1, 1000 + u64::from(seq)),
+        );
+        let block = by_top(&g, &template);
+        assert_eq!(
+            receive(&mut g, &block),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "#{seq}"
+        );
+        assert_eq!(
+            receive(&mut l, &block),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "#{seq}"
+        );
+        blocks.push(block);
+    }
+    assert_eq!(l.next_obligation, Some(TailObligation::SeedSource));
+    (g, l, blocks)
+}
+
+/// The canonical balance replay at `prev + 1` on [`seed_drop_world`]'s `g`
+/// in deviation form by `creator` (not the top): its vote headers record
+/// the creator's and the top's snapshots.
+pub(super) fn balance_deviation<S: StorageTrait>(
+    g: &Chain16<S>,
+    prev: &Block,
+    creator: u32,
+) -> Block {
+    let top = g.vote_engine.top_creator().expect("a top");
+    let snapshot = |n| vote_snapshot(g.vote_engine.accumulated_vote_of(n));
+    let template = balance_snapshot(g, prev.view().sequence() + 1, prev.view().hash());
+    reheader(
+        &template,
+        creator,
+        snapshot(creator),
+        top,
+        snapshot(top),
+        key_of(creator),
+    )
 }
 
 /// The proposer `local` on Story 6.4's chain with its own deviation `d` at

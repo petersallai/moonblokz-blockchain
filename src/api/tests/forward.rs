@@ -541,14 +541,23 @@ fn genesis_node_and_mesh_node_derive_the_same_state() {
 
 // --- AC10.9: FR3 / restart / double-run equivalence (AC9) ---------------
 
-/// The AC9 sequence on a genesis node: a registration, a transfer, a mined
-/// UTXO mint, a spend, and a matching balance block. Returns the node and
-/// the blocks in chain order, #0 first.
+/// The AC9 sequence on a genesis node on `W = 6` (`H = 3`, the clean slots
+/// #2 and #5, Story 6.7 D8): a self-transfer, a registration with a
+/// transfer to the new node, a mined UTXO mint, a spend (into a node
+/// output: clean), and the matching balance block at #6 — node #0's seed
+/// source #0 drops there, so the balance block is owed (Story 9.3: one below
+/// `W` is invalid, DEC-519). Returns the node and the blocks in chain order,
+/// #0 first.
 fn extended_genesis() -> (TestChain, [Block; 7]) {
-    let (mut bc, b0, b1) = ready_genesis(16);
-    let reg = register(2, b1.view().hash(), 1, 0x31);
-    receive(&mut bc, &reg);
-    let t3 = transfer(3, reg.view().hash(), 1, 100);
+    let (mut bc, b0, b1) = ready_genesis(W6);
+    let b2 = transfer(2, b1.view().hash(), 0, 7);
+    receive(&mut bc, &b2);
+    let reg_tx = registration_tx(2, 0, 1, 0x31);
+    let pay = transfer_tx(3, 1, 100);
+    let t3 = tx_block(3, b2.view().hash(), 0, |b| {
+        b.add_registration(&reg_tx).ok().expect("add registration");
+        b.add_node_transfer(&pay).ok().expect("add transfer");
+    });
     receive(&mut bc, &t3);
     let mint_tx = utxo_tx_vote(
         1,
@@ -577,7 +586,7 @@ fn extended_genesis() -> (TestChain, [Block; 7]) {
         (6, snap.view().hash()),
         "every block extended"
     );
-    (bc, [b0, b1, reg, t3, mint, spend, snap])
+    (bc, [b0, b1, b2, t3, mint, spend, snap])
 }
 
 #[test]
@@ -715,51 +724,26 @@ fn mined_balance_block(
     builder.build_signed(&signer).ok().expect("build signed")
 }
 
+/// FR50 (D9) in Ready; Story 9.3 — the balance block at #6 on `W = 6`, owed
+/// by #0's drop (node #0's seed source; a balance block below `W` is
+/// invalid, DEC-519), on [`super::switch::full_w6_genesis_with_node_one`]:
+/// node #1, registered at #3 and credited at #5, tops the order with a
+/// non-trivial vote, so it creates the block (I-10, Story 8.2), which lists
+/// node #0 as well. Each mismatching field of a seeded entry is Invalid,
+/// and so is an entry for a node that does not exist — checked per entry,
+/// before the canonical set (DEC-517). A mismatching block as a stored
+/// child is deleted, derived state untouched. The canonical snapshot is
+/// accepted: its entries leave balances and votes as they were; only the
+/// block-level effects apply.
 #[test]
 fn balance_block_repeats_the_pre_state_in_ready() {
-    // Two nodes: #0 and #1, registered at #2. A transfer at #3 gives #1 a
-    // vote so the snapshot has a non-trivial vote count; it makes node #1
-    // the top, so node #1 creates the balance blocks at #4 (I-10, Story
-    // 8.2) — listing node #0, a node other than the creator. The
-    // chain declares `mining_reward = 3`, so every block carries it (FR6,
-    // Story 7.2) and the creator credit is observable.
-    let build = || {
-        let (crypto, storage, chain_config) = test_backends();
-        let mut bc = new_chain(crypto, storage, chain_config, 0, 0);
-        let mut config = window_config_builder(16);
-        config
-            .add_literal(parameter::MINING_REWARD, &3u32.to_le_bytes())
-            .ok()
-            .expect("a four-byte literal is well-formed");
-        let b1 = bc
-            .process_genesis(CURRENCY, config.content())
-            .ok()
-            .expect("genesis succeeds")
-            .block_one;
-        let reg = tx_block(2, b1.view().hash(), 3, |b| {
-            b.add_registration(&registration_tx(1, 0, 1, 0x31))
-                .ok()
-                .expect("add registration");
-        });
-        receive(&mut bc, &reg);
-        let nt = NodeTransfer::new_signed(
-            1,
-            2,
-            0,
-            1,
-            10,
-            TEST_TRANSFER_FEE,
-            0,
-            &Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("key"),
-        );
-        let t3 = tx_block(3, reg.view().hash(), 3, |b| {
-            b.add_node_transfer(&nt).ok().expect("transfer");
-        });
-        receive(&mut bc, &t3);
-        (bc, t3)
-    };
-    let (mut bc, t3) = build();
-    let prev = t3.view().hash();
+    // Three W6 nodes in one frame: a roomy stack.
+    roomy(repeats_the_pre_state_in_ready);
+}
+
+fn repeats_the_pre_state_in_ready() {
+    let (mut bc, _, b5) = super::switch::full_w6_genesis_with_node_one();
+    let prev = b5.view().hash();
     let (owner, balance, votes, _) = node_zero_snapshot(&bc);
     assert!(bc.vote_engine.accumulated_vote_of(1) > 0, "precondition");
 
@@ -775,49 +759,44 @@ fn balance_block_repeats_the_pre_state_in_ready() {
             0,
         ),
     ] {
-        let bad = by_top(&bc, &mined_balance_block(4, prev, &[entry], 1, 3));
+        let bad = by_top(&bc, &mined_balance_block(6, prev, &[entry], 1, 0));
         assert_eq!(
             step_reason(&mut bc, &bad),
             Some(ValidationReason::BalanceSnapshotMismatch)
         );
     }
     // An entry for a node that does not exist is Invalid in Ready.
-    let ghost = by_top(&bc, &mined_balance_block(4, prev, &[(2, 0, 0, 0)], 1, 3));
+    let ghost = by_top(&bc, &mined_balance_block(6, prev, &[(2, 0, 0, 0)], 1, 0));
     assert_eq!(
         step_reason(&mut bc, &ghost),
         Some(ValidationReason::NodeIdOutOfRange)
     );
 
-    // A mismatch as a stored child is deleted, derived state untouched.
-    let (mut replica, _) = build();
-    let mut bad_child_chain = build().0;
-    let filler_tx = transfer_tx_vote(4, 0, 7, 1);
-    let filler = by_top(
-        &bc,
-        &tx_block(4, prev, 3, |b| {
-            b.add_node_transfer(&filler_tx).ok().expect("transfer");
-        }),
-    );
-    receive(&mut replica, &filler);
+    // A mismatch as a stored child is deleted, derived state untouched: it
+    // arrives before its parent #5.
+    let (replica, _, _) = super::switch::full_w6_genesis_with_node_one();
+    let mut bad_child_chain = {
+        let (mut chain, _, _) = super::switch::w6_node_one_prefix();
+        let b4 = active_block_at(&bc, 4);
+        assert_eq!(receive(&mut chain, &b4), ReceiveBlockOutcome::AcceptedSilently);
+        chain
+    };
     let bad = by_top(
-        &replica,
-        &mined_balance_block(5, filler.view().hash(), &[(owner, 0, votes, 0)], 1, 3),
+        &bc,
+        &mined_balance_block(6, prev, &[(owner, 0, votes, 0)], 1, 0),
     );
     receive(&mut bad_child_chain, &bad);
-    receive(&mut bad_child_chain, &filler);
+    receive(&mut bad_child_chain, &b5);
     assert!(
-        bad_child_chain.blocks.find(5, &bad.view().hash()).is_none(),
+        bad_child_chain.blocks.find(6, &bad.view().hash()).is_none(),
         "deleted"
     );
     assert!(bad_child_chain.node_info == replica.node_info);
     assert!(bad_child_chain.vote_engine == replica.vote_engine);
 
-    // The matching snapshot is accepted: the entries leave balances and
+    // The canonical snapshot is accepted: the entries leave balances and
     // votes as they were; only the block-level effects apply.
-    let good = by_top(
-        &bc,
-        &mined_balance_block(4, prev, &[(owner, balance, votes, 0)], 1, 3),
-    );
+    let good = by_top(&bc, &snapshot_block(&bc, 6, prev));
     let (balance_one, vote_zero) = (
         bc.node_info.balance_of(1),
         bc.vote_engine.accumulated_vote_of(0),
@@ -826,12 +805,12 @@ fn balance_block_repeats_the_pre_state_in_ready() {
         receive(&mut bc, &good),
         ReceiveBlockOutcome::AcceptedSilently
     );
-    assert_eq!(head_of(&bc), (4, good.view().hash()));
-    // FR36: the mined amount 3 (a), and, a balance block being replay-bearing,
-    // the `replay_block_reward` (default 100, DEC-306) (c).
+    assert_eq!(head_of(&bc), (6, good.view().hash()));
+    // FR36 (c): a balance block is replay-bearing, so the creator earns the
+    // `replay_block_reward` (default 100, DEC-306); no mining reward here.
     assert_eq!(
         bc.node_info.balance_of(1),
-        balance_one + 3 + 100,
+        balance_one + 100,
         "the creator credit"
     );
     assert_eq!(bc.node_info.balance_of(0), balance, "the listed entry");
@@ -847,25 +826,28 @@ fn balance_block_repeats_the_pre_state_in_ready() {
     let gi = bc.active_chain_head_idx;
     assert!(
         bc.node_info.is_seed_source(gi),
-        "node #0's seed source moved"
+        "the seed sources moved"
     );
 }
 
 #[test]
 fn balance_block_snapshot_is_checked_in_fr3() {
     // A genesis-anchored FR3 pass over a balance block whose snapshot
-    // disagrees deletes it (FR5); the matching one is adopted.
-    let (g, b0, b1) = ready_genesis(16);
+    // disagrees deletes it (FR5); the matching one is adopted. The block is
+    // node #0's replay at #6 on `W = 6`, owed by #0's drop (Story 9.3: one
+    // below `W` is invalid, DEC-519).
+    let (g, b5) = genesis_owing_balance(CURRENCY);
     let (owner, balance, votes, _) = node_zero_snapshot(&g);
+    let prefix: std::vec::Vec<Block> = (0..=5).map(|s| active_block_at(&g, s)).collect();
     for (entry_balance, adopted) in [(balance + 1, false), (balance, true)] {
-        let snap = balance_block(2, b1.view().hash(), &[(owner, entry_balance, votes, 0)], 0);
+        let snap = balance_block(6, b5.view().hash(), &[(owner, entry_balance, votes, 0)], 0);
         let mut m = new_unconfigured_test_chain();
-        for block in [&snap, &b1, &b0] {
+        for block in core::iter::once(&snap).chain(prefix.iter().rev()) {
             receive(&mut m, block);
         }
         assert!(m.is_ready());
-        assert_eq!(m.blocks.find(2, &snap.view().hash()).is_some(), adopted);
-        assert_eq!(head_of(&m).0, if adopted { 2 } else { 1 });
+        assert_eq!(m.blocks.find(6, &snap.view().hash()).is_some(), adopted);
+        assert_eq!(head_of(&m).0, if adopted { 6 } else { 5 });
     }
     // A window-anchored pass seeds an unseeded entry (floor seeding).
     let (mut bc, _) = utxo_test_chain();

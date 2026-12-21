@@ -136,8 +136,9 @@ fn the_evidence_resets_u_with_its_run_credit_and_the_undo_restores_it() {
 /// `e + L + 1` (#36); the unlisted nodes 3 and 5 are credited by every
 /// block that votes — each block's creator is the top of its parent (I-10,
 /// Story 8.2), so an unlisted node that did not create it is a control. The
-/// replays #32–#34 the top owes (for the dropped #16–#18: node #0's
-/// balance, the chain-config block, the balances of nodes #1..=#5) carry no
+/// replays #32 and #33 the top owes (for the dropped #16 and #17: the
+/// canonical balance block, DEC-517 — it moves every seed, so #34's drop of
+/// #18 owes nothing, Story 9.3 — and the chain-config block) carry no
 /// votes, so there only the holds are checked. A second node that took the
 /// same blocks agrees on every vote and hold. (Story 9.2: re-homed on real chain-config drops; the
 /// DEC-484 seam is retired.)
@@ -173,7 +174,7 @@ fn the_listed_nodes_are_held_for_l_blocks_after_the_evidence() {
             }
             chain.push(block);
         }
-        assert_eq!(voted, 6, "#28–#31, #35 and #36 vote");
+        assert_eq!(voted, 7, "#28–#31 and #34–#36 vote");
         assert!(g.vote_engine == l.vote_engine);
     });
 }
@@ -247,7 +248,9 @@ fn a_rewind_across_the_exit_block_reproduces_the_live_engine() {
         // of its own run blocks #24 and #25, so it tops again and creates
         // #34 (I-10, Story 8.2): reset there, every node is at 0, so the
         // held nodes 0 (`u`, the lowest id) and 1 rank above it and its next
-        // late list names them.
+        // late list names them. (Story 9.3: #34's drop of #18 owes nothing —
+        // the canonical #32 moved every seed — so #34 votes, for the held
+        // node 1, which gains no credit.)
         for (seq, targets) in [
             (28u32, &[3, 5][..]),
             (29, &[3, 5]),
@@ -261,7 +264,7 @@ fn a_rewind_across_the_exit_block_reproduces_the_live_engine() {
             chain.push(block);
         }
         for seq in 32..=34u32 {
-            let block = top_next(&g, &chain, &[], u64::from(seq));
+            let block = top_next(&g, &chain, &[1], u64::from(seq));
             for node in [&mut g, &mut l] {
                 assert_eq!(receive(node, &block), ReceiveBlockOutcome::AcceptedSilently);
             }

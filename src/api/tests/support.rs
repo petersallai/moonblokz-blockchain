@@ -557,18 +557,22 @@ fn an_evaluation_in_production_reads_nothing() {
 /// balance block that lists node 2, so node 2's seed source moves above
 /// `p − 1`: node 2's sibling `x` is admitted unverified and gets no
 /// support. Test 2 is the same with a transaction `d`, where `x` is
-/// verified and endorsed.
+/// verified and endorsed. (Story 9.3: at #16, where the balance block is
+/// owed, DEC-519 ([`seed_drop_world`]); `x` is node 2's balance replay, the
+/// kind the position owes.)
 #[test]
 fn an_unverified_sibling_gets_no_support() {
+    roomy(unverified_sibling_gets_no_support);
+}
+
+fn unverified_sibling_gets_no_support() {
     set_grace_admits(true);
-    let (g, mut l, blocks) = support_chain(3);
-    let top = g.vote_engine.top_creator().expect("a top");
-    let snapshot = |n| vote_snapshot(g.vote_engine.accumulated_vote_of(n));
-    let template = balance_snapshot(&g, 6, blocks[5].view().hash());
-    let d = reheader(&template, 5, snapshot(5), top, snapshot(top), key_of(5));
-    let _ = support_for(&mut l, &d);
-    assert_eq!(head_of(&l), (6, d.view().hash()), "d is active");
-    let x = deviation_after(&g, &blocks[5], 2, 2);
+    // Node #4: in the subgroup at #16, so `d` itself is endorsed.
+    let (g, mut l, blocks) = seed_drop_world(4);
+    let d = balance_deviation(&g, &blocks[15], 5);
+    assert!(support_for(&mut l, &d).is_some(), "precondition: in the subgroup");
+    assert_eq!(head_of(&l), (16, d.view().hash()), "d is active");
+    let x = balance_deviation(&g, &blocks[15], 2);
     assert_eq!(support_for(&mut l, &x), None);
     assert_eq!(verified(&l, &x), Some(false));
     set_grace_admits(false);
@@ -1172,26 +1176,31 @@ fn a_verified_u_block_beside_an_on_chain_deviation_stops_the_relay() {
 /// AC7 test 3b / N13 / N15, flipped by Story 6.6 D5 — an unverified
 /// `u`-block (node 5's balance deviation `d` lists node 1, moving its seed
 /// source above `p − 1`) stops neither the relay nor, now, 6.4's emission
-/// for a sibling: only a validated block silences a deviation.
+/// for a sibling: only a validated block silences a deviation. (Story 9.3:
+/// at #16, where the balance block is owed, DEC-519 ([`seed_drop_world`]);
+/// `d` lists every node, so the verified sibling `x` is node #0's balance
+/// replay — node #0's key is the trust anchor.)
 #[test]
 fn an_unverified_u_block_stops_neither_emission_nor_relay() {
+    roomy(unverified_u_block_stops_neither_emission_nor_relay);
+}
+
+fn unverified_u_block_stops_neither_emission_nor_relay() {
     set_grace_admits(true);
-    let (g, mut l, blocks) = support_chain(3);
-    let top = g.vote_engine.top_creator().expect("a top");
-    let snapshot = |n| vote_snapshot(g.vote_engine.accumulated_vote_of(n));
-    let template = balance_snapshot(&g, 6, blocks[5].view().hash());
-    let d = reheader(&template, 5, snapshot(5), top, snapshot(top), key_of(5));
+    // Node #4: in the subgroup at #16 (node #3, the local node at #6, is not).
+    let (g, mut l, blocks) = seed_drop_world(4);
+    let d = balance_deviation(&g, &blocks[15], 5);
     assert!(support_for(&mut l, &d).is_some());
-    let u = u_block(&blocks, &[&d]);
+    let u = u_block_on(&blocks[15], &[&d]);
     assert_eq!(receive(&mut l, &u), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(verified(&l, &u), Some(false), "node 1's key moved above #5");
-    assert_eq!(head_of(&l), (6, d.view().hash()));
+    assert_eq!(verified(&l, &u), Some(false), "node 1's key moved above #15");
+    assert_eq!(head_of(&l), (16, d.view().hash()));
     assert_eq!(
-        intake(&mut l, &support_by(0, 5, 6, d.view().hash())),
+        intake(&mut l, &support_by(0, 5, 16, d.view().hash())),
         ReceiveSupportOutcome::Accepted,
         "relay: an unverified u-block does not count"
     );
-    let x = deviation_after(&g, &blocks[5], 2, 2);
+    let x = balance_deviation(&g, &blocks[15], 0);
     assert!(
         support_for(&mut l, &x).is_some(),
         "emission: only a validated u-block counts (D5)"

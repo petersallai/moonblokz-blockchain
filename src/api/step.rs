@@ -430,8 +430,6 @@ impl<
                         .balance_is_canonical(&payload)
                         .map_err(|()| ProcessingError::MissingBlock)?
                 {
-                    #[cfg(test)]
-                    std::eprintln!("DBGR canonical seq={seq}");
                     return Err(invalid(ValidationReason::BalanceNotCanonical));
                 }
                 // The vote half of the floor seeding, and the DEC-177 vote seed.

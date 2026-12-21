@@ -493,8 +493,9 @@ fn an_undo_re_adds_no_carry_forward() {
 /// clears every verified bit.
 #[test]
 fn an_undone_balance_block_re_adds_nothing_and_clears_the_bits() {
-    let (mut bc, _, b1) = ready_genesis(16);
-    let balance = snapshot_block(&bc, 2, b1.view().hash());
+    // Node #0's replay at #6, owed by #0's drop (Story 9.3, DEC-519).
+    let (mut bc, b5) = genesis_owing_balance(CURRENCY);
+    let balance = snapshot_block(&bc, 6, b5.view().hash());
     assert_eq!(
         receive(&mut bc, &balance),
         ReceiveBlockOutcome::AcceptedSilently

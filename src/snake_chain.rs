@@ -396,10 +396,11 @@ mod tests {
             spend.view(),
         ];
         // Rows: obligation × [transfer, config, balance, zero-input complex,
-        // complex with an input].
+        // complex with an input]. A balance block where the drop owes none
+        // is Invalid (FR50 presence, Story 9.3, DEC-519).
         use TailBinding::{Advance as A, Invalid as I};
         let table = [
-            (TailObligation::None, [A, A, A, A, A]),
+            (TailObligation::None, [A, A, I, A, A]),
             (TailObligation::ChainConfig, [I, A, I, I, I]),
             (TailObligation::SeedSource, [I, I, A, I, I]),
             (TailObligation::Utxo, [I, I, I, A, I]),

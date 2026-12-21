@@ -216,8 +216,6 @@ impl<
                 // balance block there is invalid by the same binding.
                 Ok(None) => {
                     if tail_drop_binding(TailObligation::None, view) == TailBinding::Invalid {
-                        #[cfg(test)]
-                        std::eprintln!("DBGR presence-ready");
                         return Extension::Invalid;
                     }
                 }
