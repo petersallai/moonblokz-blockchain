@@ -780,7 +780,7 @@ fn trigger_2_sibling_support() {
                 supporters += 1;
                 assert_eq!(head_of(&l), (s, d.view().hash()), "node {local}: y = d");
                 assert_eq!(support_for(&mut l, &x), None, "node {local}: no support");
-                assert_eq!(verified(&mut l, &x), Some(true), "node {local}: verified");
+                assert_eq!(verified(&l, &x), Some(true), "node {local}: verified");
                 assert!(
                     support_for(&mut l, &control).is_some(),
                     "node {local}: the balance sibling"
