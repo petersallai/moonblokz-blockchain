@@ -1413,9 +1413,6 @@ type BalanceEvent = (
     Option<u32>,
 );
 
-/// [`off_chain_balance_world`]'s run as a fixed event sequence: the
-/// opening with one support, ticks every ID 27 / 2 from it (the balance
-
 /// AC6 / AC7 (DEC-537, DEC-538; Story 9.3 review P11) — the DEC-200
 /// sibling whose run position owes a balance replay. On [`seed_run_world`]
 /// the rank-1 node's deviation `y` at `p` and its run's balance replay at
@@ -1533,6 +1530,8 @@ fn siblings_run_owes_its_own_branchs_balance_replay() {
     );
 }
 
+/// [`off_chain_balance_world`]'s run as a fixed event sequence: the
+/// opening with one support, ticks every ID 27 / 2 from it (the balance
 /// replay at the due one), the remaining supports, and the evidence tick.
 fn off_chain_balance_events() -> std::vec::Vec<BalanceEvent> {
     let (_, mut l, _, d, _, p, local, _) = off_chain_balance_world();
