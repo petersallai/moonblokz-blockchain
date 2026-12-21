@@ -45,6 +45,7 @@ mod forward;
 mod genesis;
 mod grace;
 mod intake;
+mod joiner;
 mod late_hold;
 mod mempool_drive;
 mod pacing;

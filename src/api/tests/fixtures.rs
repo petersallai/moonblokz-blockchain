@@ -3564,3 +3564,62 @@ pub(super) fn run_replays_on(c: u32, d: &Block, h: u32) -> std::vec::Vec<Block> 
     }
     replays
 }
+
+// --- Story 9.3 AC11: the `W + H` window-anchored joiner world -------------
+
+/// The last block of [`joiner_world`]: the top of a `W + H` segment
+/// anchored at `CONFIG_RUN_P + 1`, inside node #0's run (its replays and
+/// evidence above the anchor, `d` below it).
+pub(super) const JOINER_TOP: u32 = CONFIG_RUN_P + TEST_W + TEST_H;
+
+/// Story 9.3 AC11 — the window-anchored joiner world past genesis, built
+/// once: node #0's complete run on [`config_run_chain`] (its deviation `d`
+/// at #23, the chain-config replays #24..=#26, the evidence `e` at #27, via
+/// [`config_run_evidence`]), then every block by the top up to
+/// [`JOINER_TOP`], each owed replay real output (#32 drops #16, the
+/// canonical balance block: its canonical replay; #33 drops #17, the
+/// chain-config replay of block #1's drop). Its history holds node #0's
+/// genesis, the registrations at #2, transfers, the chain-config blocks
+/// #8..=#10 and their replays. Returns the founder at the top (a
+/// genesis-anchored node), the blocks #0..=[`JOINER_TOP`], `d` and `e`.
+pub(super) fn joiner_world() -> (Chain16<LongStorage>, std::vec::Vec<Block>, Block, Block) {
+    let (_, mut blocks, d, replays, e) = config_run_evidence(0);
+    let mut founder = peer_on(3, long_storage(3), &blocks);
+    for block in core::iter::once(&d).chain(&replays).chain([&e]) {
+        assert_eq!(
+            receive(&mut founder, block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        blocks.push(
+            Block::from_bytes(block.view().serialized_bytes())
+                .ok()
+                .expect("a block"),
+        );
+    }
+    while (blocks.len() as u32) <= JOINER_TOP {
+        let seq = blocks.len() as u32;
+        let block = top_extension(&founder, 1 + seq % 4, u64::from(seq));
+        assert_eq!(
+            receive(&mut founder, &block),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "#{seq}"
+        );
+        blocks.push(block);
+    }
+    assert_eq!(head_of(&founder).0, JOINER_TOP);
+    (founder, blocks, d, e)
+}
+
+/// A fresh node `node` that acquires `segment` (its lowest block first) as
+/// a window-anchored candidate: Tier 1 admission, then the dominant chain's
+/// acquisition (the FR3 pass, Ready on success).
+pub(super) fn join_over(node: u32, segment: &[Block]) -> Chain16<LongStorage> {
+    let mut joiner = local_node(node, long_storage(node));
+    for block in segment {
+        joiner
+            .tier1_admit(&block.view(), &block.view().hash())
+            .expect("admitted at Tier 1");
+    }
+    joiner.drive_dominant_chain_acquisition();
+    joiner
+}

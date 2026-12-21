@@ -607,3 +607,167 @@ fn a_deviation_whose_u_created_s_minus_h_leaves_u_at_zero() {
     assert!(bc.node_info == at_four.node_info);
     assert!(bc.vote_engine == at_four.vote_engine);
 }
+
+// --- Story 9.3 AC11 (deferred-work 870): the chain-info reward past `W + H` --
+
+/// The last block of [`paid_world`]: a `W + H` segment's top above #8.
+const PAID_TOP: u32 = 8 + TEST_W + TEST_H - 1;
+
+/// The next block on `g`'s head by its top, paying the reward resolved at
+/// the head (`mining_reward = 10 · node count`, [`node_count_reward_builder`]):
+/// the owed replay by the production builder where one is due, else
+/// `body` with that `mined_amount`.
+fn paid_extension(
+    g: &Chain16<super::fact::LongStorage>,
+    body: impl FnOnce(u32, [u8; 32], u32) -> Block,
+) -> Block {
+    let head = g.active_chain_head_idx;
+    let entry = g.blocks.get(head).expect("the head");
+    let (seq, prev) = (entry.sequence() + 1, *entry.hash());
+    let header = g.creation_header(head, seq, false).expect("a header");
+    let template = match g.next_obligation {
+        Some(obligation @ (TailObligation::ChainConfig | TailObligation::SeedSource)) => {
+            let w = g.active_chain_length().expect("a window");
+            let dropped = g
+                .dropped_by_extension(head, g.snake_chain_tail_idx, w)
+                .ok()
+                .flatten()
+                .expect("a dropped block");
+            let mut out = crate::api::creation::unbuilt_block();
+            g.build_replay_into(obligation, dropped, header, &mut out)
+                .expect("the replay builds");
+            out
+        }
+        _ => body(seq, prev, header.mined_amount),
+    };
+    by_top(g, &template)
+}
+
+/// A transfer block at `seq` on `prev` paying `mined`, voting for node #1.
+fn paid_transfer(seq: u32, prev: [u8; 32], mined: u32) -> Block {
+    tx_block(seq, prev, mined, |b| {
+        b.add_node_transfer(&transfer_tx_vote(seq, 0, u64::from(seq), 1))
+            .ok()
+            .expect("add transfer");
+    })
+}
+
+/// Story 9.3 AC11 for deferred-work 870 — a `TEST_W` chain whose
+/// `mining_reward` is a chain-info program (`10 · GETCHAININFO 1`), driven
+/// by its tops past `W + H` to [`PAID_TOP`]: registrations of nodes #1 and
+/// #2 at #2 and #4 move the reward from 10 to 30, #16 is the canonical
+/// balance replay and #17 the chain-config replay of block #1's drop, every
+/// other block a transfer. Returns the founder at the top and the blocks.
+fn paid_world() -> (Chain16<super::fact::LongStorage>, std::vec::Vec<Block>) {
+    let mut g = local_node(0, long_storage(0));
+    let genesis = g
+        .process_genesis(CURRENCY, node_count_reward_builder().content())
+        .ok()
+        .expect("genesis");
+    let mut blocks = std::vec::Vec::from([genesis.block_zero, genesis.block_one]);
+    while (blocks.len() as u32) <= PAID_TOP {
+        let block = paid_extension(&g, |seq, prev, mined| match seq {
+            2 | 4 => registration_with_reward(seq, prev, seq / 2, mined),
+            _ => paid_transfer(seq, prev, mined),
+        });
+        assert_eq!(
+            receive(&mut g, &block),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "#{}",
+            blocks.len()
+        );
+        blocks.push(block);
+    }
+    (g, blocks)
+}
+
+/// Deferred-work 870 (Story 7.2 AC4 / AC6) end to end — a window-anchored
+/// joiner over the `W + H` segment #8..=[`PAID_TOP`] of [`paid_world`],
+/// whose every `mined_amount` a chain-info program resolves, reaches Ready
+/// with the founder's head and balances (its pass declines the chain-info
+/// reads, so the reward check is skipped there, DEC-340; the rewards are
+/// right anyway). Ready, it serves the reads: a heavier two-block side
+/// branch on #(top − 1) — a transfer at the top's position, then the
+/// canonical balance replay #(top + 1) owes (it drops #16) — whose replay
+/// claims one unit more than the resolved reward is admitted as a side
+/// block (side-block Tier 2 declines too) and refused on the switch replay
+/// (`MinedAmountMismatch`, FR9: the replay deleted, the head kept); with the
+/// resolved reward it switches the joiner (the control).
+#[test]
+fn a_window_anchored_joiner_serves_the_chain_info_reward_from_ready() {
+    roomy(|| {
+        let (founder, blocks) = paid_world();
+        let rewards = |s: usize| blocks[s].view().mined_amount();
+        assert_eq!(
+            (rewards(3), rewards(PAID_TOP as usize)),
+            (20, 30),
+            "chain-info"
+        );
+        let segment = &blocks[8..=PAID_TOP as usize];
+        let joiner = join_over(5, segment);
+        assert!(joiner.is_ready());
+        assert_eq!(head_of(&joiner), head_of(&founder));
+        for node in 0..3 {
+            assert_eq!(
+                joiner.node_info.balance_of(node),
+                founder.node_info.balance_of(node)
+            );
+        }
+        // The side branch on the block below the top, built by its tops.
+        let below = &blocks[..PAID_TOP as usize];
+        let mut side = peer_on(3, long_storage(3), below);
+        let first = paid_extension(&side, |seq, prev, mined| {
+            tx_block(seq, prev, mined, |b| {
+                b.add_node_transfer(&transfer_tx_vote(seq, 1, 7, 2))
+                    .ok()
+                    .expect("add transfer");
+            })
+        });
+        assert_eq!(
+            receive(&mut side, &first),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        assert_eq!(side.next_obligation, Some(TailObligation::SeedSource));
+        let replay = |extra: u32| {
+            let head = side.active_chain_head_idx;
+            let mut header = side
+                .creation_header(head, PAID_TOP + 1, false)
+                .expect("a header");
+            header.mined_amount += extra;
+            let w = side.active_chain_length().expect("a window");
+            let dropped = side
+                .dropped_by_extension(head, side.snake_chain_tail_idx, w)
+                .ok()
+                .flatten()
+                .expect("#16");
+            let mut out = crate::api::creation::unbuilt_block();
+            side.build_replay_into(TailObligation::SeedSource, dropped, header, &mut out)
+                .expect("the replay builds");
+            by_top(&side, &out)
+        };
+        for (second, refused) in [(replay(1), true), (replay(0), false)] {
+            let mut j = join_over(5, segment);
+            assert_eq!(
+                receive(&mut j, &first),
+                ReceiveBlockOutcome::AcceptedSilently,
+                "a side block"
+            );
+            assert_eq!(status_of(&j, &first), Some(BlockStatus::Connected));
+            assert_eq!(
+                receive(&mut j, &second),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+            if refused {
+                assert_eq!(head_of(&j), head_of(&founder), "the head kept");
+                assert_eq!(status_of(&j, &second), None, "deleted (FR9)");
+                assert_eq!(status_of(&j, &first), Some(BlockStatus::Connected));
+            } else {
+                assert_eq!(
+                    head_of(&j),
+                    (PAID_TOP + 1, second.view().hash()),
+                    "switched"
+                );
+            }
+        }
+    });
+}
