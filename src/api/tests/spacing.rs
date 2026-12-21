@@ -219,7 +219,7 @@ fn trigger_2_boundaries_body() {
             let walks = s >= TEST_W
                 && !crate::api::evidence::is_clean_slot(s, Some(TEST_H))
                 && expected < TEST_W;
-            let want = walks && since >= expected + 1;
+            let want = walks && since > expected;
             if walks && t as u32 - since.min(expected) < low {
                 continue; // the walk would leave the held blocks
             }
