@@ -284,9 +284,27 @@ fn a_replay_whose_reward_overflows_is_refused() {
 /// AC1 — the DEC-511 guard: a registered node without a key (here released
 /// by force; on a valid chain coverage excludes it in a complete
 /// projection) leaves the canonical order undefined, so no replay is
-/// built.
+/// built — on the W6 two-node world and on the cut world, where
+/// `N_active = K_max + 1`: there, skipping the unkeyed node would still
+/// fill `K_max` entries, so only the guard refuses.
 #[test]
 fn a_replay_with_an_unkeyed_node_is_refused() {
+    roomy(|| {
+        let (mut g, _, seeds) = cut_world();
+        let head = g.active_chain_head_idx;
+        let header = g.creation_header(head, 16, false).expect("a header");
+        let mut out = crate::api::creation::unbuilt_block();
+        assert!(
+            g.build_balance_replay_into(header, &mut out).is_some(),
+            "precondition: built while every node is keyed"
+        );
+        let unkeyed = seeds.len() as u32 - 2;
+        let source = g.node_info.seed_source_of(unkeyed).expect("seeded");
+        g.node_info.release_seed_source(source);
+        assert!(g.node_info.is_seeded(unkeyed) && g.seed_key(unkeyed).is_none());
+        let header = g.creation_header(head, 16, false).expect("a header");
+        assert_eq!(g.build_balance_replay_into(header, &mut out), None);
+    });
     let (mut bc, _, _) = super::switch::full_w6_genesis_with_node_one();
     let head = bc.active_chain_head_idx;
     let header = bc.creation_header(head, 6, false).expect("a header");
@@ -309,9 +327,12 @@ fn a_replay_with_an_unkeyed_node_is_refused() {
 /// passes both. A joiner's pass, under the tentative configuration, skips
 /// the check (C5, DEC-517: `K_max` is undefined until the lock): it keeps
 /// every listing.
-/// The listings: a short count (the last entry left out) and an omitted
+/// The listings: a short count (the last entry left out), an omitted
 /// eligible node with the node past the cut in its place (count and order
-/// hold; the third condition fails). One entry more than `K_max` does not
+/// hold; the third condition fails), a middle node left out (order and the
+/// third condition hold; only the count fails) and a middle node replaced
+/// by a second copy of node #0 (count and the third condition hold; only
+/// the strict ascent fails). One entry more than `K_max` does not
 /// fit the limit (Tier 1 refuses it first). The order conditions:
 /// [`a_reordered_or_duplicated_listing_is_refused`].
 #[test]
@@ -328,12 +349,23 @@ fn non_canonical_listing_is_refused() {
     short.pop();
     let mut swapped = canonical.clone();
     *swapped.last_mut().expect("an entry") = k;
-    let cases: [(&str, &[u32], Option<ValidationReason>); 3] = [
+    assert!(k >= 3, "a middle entry");
+    let mut gap = canonical.clone();
+    gap.remove(1);
+    let mut doubled = canonical.clone();
+    doubled[1] = 0;
+    let cases: [(&str, &[u32], Option<ValidationReason>); 5] = [
         ("canonical", &canonical, None),
         ("short", &short, Some(ValidationReason::BalanceNotCanonical)),
         (
             "past the cut",
             &swapped,
+            Some(ValidationReason::BalanceNotCanonical),
+        ),
+        ("gap", &gap, Some(ValidationReason::BalanceNotCanonical)),
+        (
+            "doubled",
+            &doubled,
             Some(ValidationReason::BalanceNotCanonical),
         ),
     ];
@@ -896,6 +928,11 @@ fn silent_tops_balance_replay_by_rank_one() {
         "the canonical set"
     );
     assert_eq!(l.approval.deviation(), Some((16, &view.hash())));
+    assert_eq!(
+        (l.run_obligation, l.run_obligation_tip),
+        (l.next_obligation, slot(&l, &replay)),
+        "the own deviation records its run's classification (DEC-538)"
+    );
     let mut supporters = 0;
     for peer_id in (0..=5).filter(|&n| n != r1) {
         let mut peer = peer_of(peer_id, &blocks);
