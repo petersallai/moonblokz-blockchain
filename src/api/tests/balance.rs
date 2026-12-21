@@ -555,14 +555,21 @@ fn unowed_balance_block_is_refused_on_the_switch_replay() {
 /// `seq − 97`.
 fn w6_join_with_floor(floor: Block) -> (W6Chain, [[u8; 32]; 11]) {
     let mut bc = new_w6_chain_as(5);
+    let blocks = w6_segment_with_floor(floor);
     let mut hashes = [[0u8; 32]; 11];
-    let below = w6_below_under(100);
-    for (i, block) in below.iter().enumerate() {
+    for (i, block) in blocks.iter().enumerate() {
         hashes[i] = block.view().hash();
         bc.tier1_admit(&block.view(), &hashes[i]).expect("admitted");
     }
+    bc.drive_dominant_chain_acquisition();
+    (bc, hashes)
+}
+
+/// [`w6_join_with_floor`]'s segment #97..=#107, #97 first.
+fn w6_segment_with_floor(floor: Block) -> std::vec::Vec<Block> {
+    let mut blocks: std::vec::Vec<Block> = w6_below_under(100).into_iter().collect();
     for seq in 100..=107u32 {
-        let prev = hashes[(seq - 98) as usize];
+        let prev = blocks.last().expect("a block").view().hash();
         let block = match seq {
             100 | 106 => w6_config_anchor_block(seq, prev),
             102 => {
@@ -578,12 +585,9 @@ fn w6_join_with_floor(floor: Block) -> (W6Chain, [[u8; 32]; 11]) {
             107 => w6_clean_block(seq, prev, 1),
             _ => linked_transfer_block(seq, prev),
         };
-        hashes[(seq - 97) as usize] = block.view().hash();
-        bc.tier1_admit(&block.view(), &block.view().hash())
-            .expect("admitted");
+        blocks.push(block);
     }
-    bc.drive_dominant_chain_acquisition();
-    (bc, hashes)
+    blocks
 }
 
 /// The floor at #102 on `prev` listing `owners` (balances: nodes #1 and
@@ -648,6 +652,64 @@ fn coverage_refuses_an_uncovered_segment() {
                 bc.blocks.find(seq, &hashes[(seq - 97) as usize]).is_some(),
                 "{what}: #{seq} kept"
             );
+        }
+    }
+}
+
+/// AC3 — in a window-anchored FR3 pass (here under a durable lock, a
+/// restarted node's: C5) the canonical check applies from `a + W` and not
+/// below: the floor #102 (`a + W − 1`), its listing reordered, is trusted —
+/// no key is known below it — while at #108, whose drop of #102 owes every
+/// node's replay, the reversed listing is refused and the canonical one
+/// (every node seeded at #102, so ids ascending) passes.
+#[test]
+fn the_window_anchored_pass_checks_the_set_from_a_plus_w() {
+    roomy(window_anchored_pass_checks_the_set_from_a_plus_w);
+}
+
+fn window_anchored_pass_checks_the_set_from_a_plus_w() {
+    let mut reordered: std::vec::Vec<u32> = (0..=9).collect();
+    reordered.swap(0, 1);
+    let blocks = w6_segment_with_floor(w6_floor(w6_floor_parent(), &reordered));
+    let probe = |extra: Option<&Block>| {
+        let mut probe = local_node(5, long_storage(5));
+        let (crypto, _, _) = test_backends();
+        probe
+            .chain_config
+            .load_durable(window_config_builder(W6).build_signed(&crypto))
+            .ok()
+            .expect("the configuration is accepted content");
+        let mut last = NONE_REF;
+        for block in blocks.iter().chain(extra) {
+            last = probe
+                .tier1_admit(&block.view(), &block.view().hash())
+                .expect("admitted");
+        }
+        let verdict = probe.run_processing_pass(last);
+        (probe, verdict)
+    };
+    let (state, verdict) = probe(None);
+    assert!(
+        verdict.is_ok(),
+        "the reordered floor below a + W is trusted"
+    );
+    let prev = blocks.last().expect("#107").view().hash();
+    let canonical: std::vec::Vec<u32> = (0..=9).collect();
+    let reversed: std::vec::Vec<u32> = (0..=9).rev().collect();
+    for (what, owners, refused) in [
+        ("canonical", &canonical, false),
+        ("reversed", &reversed, true),
+    ] {
+        let block = listed_balance_block(&state, 108, prev, owners, 9);
+        let (probe, verdict) = probe(Some(&block));
+        match verdict {
+            Ok(_) => assert!(!refused, "{what}: passes"),
+            Err(ProcessingError::Invalid { block_idx, reason }) => {
+                assert!(refused, "{what}: refused with {reason:?}");
+                assert_eq!(reason, ValidationReason::BalanceNotCanonical, "{what}");
+                assert_eq!(probe.blocks.get(block_idx).expect("held").sequence(), 108);
+            }
+            Err(other) => panic!("{what}: a local failure {other:?}"),
         }
     }
 }
