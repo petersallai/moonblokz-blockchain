@@ -362,8 +362,9 @@ impl<
     /// Story 7.6 (DEC-385): the same walk recounts the circulating currency —
     /// every balance plus the window's available UTXO amounts — so every Ready
     /// entry starts from an exact total at no extra read. The balance half
-    /// relies on FR50 coverage, which every Ready projection assumes (content-
-    /// bound by Story 9.3). A failed walk escalates to the DEC-205 re-entry
+    /// relies on FR50 coverage, which every Ready projection assumes (checked
+    /// at `a + W` since Story 9.3, DEC-518). A failed walk escalates to the
+    /// DEC-205 re-entry
     /// (DEC-390, `reentry_due`, consumed at the root): the node never stays
     /// Ready on a stale total.
     fn build_active_set(&mut self) {

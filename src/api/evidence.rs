@@ -248,10 +248,11 @@ impl<
     /// run's list opening with `u`) and each late entry the pass can judge
     /// (DEC-397): an id above the watermark names no node, and the value of a
     /// node whose vote the pass knows at the tip, where the engine stands, must
-    /// match, as `check_header` judges a known node's snapshot. These need no
-    /// key, so they run before the key fallback: a signer without a seeded key
-    /// (only on a segment that breaks FR50) leaves the aggregate, and the vote
-    /// projection, unchecked. The votes cannot be checked later instead: a
+    /// match, as `check_header` judges a known node's snapshot. Every signer
+    /// has a key here: the members are registered nodes, the pass has seeded
+    /// every one by `a + W` (DEC-518) and `p ≥ a + W` past the window
+    /// condition, and no seed carries the all-zero "no key" mark (DEC-541) —
+    /// so the aggregate is always judged. The votes cannot be checked later instead: a
     /// rewind through this block would restore its listed nodes from its own
     /// list (the engine undoes an FR37 reset from the block's snapshot).
     ///
@@ -410,14 +411,6 @@ impl<
                 }
             }
         }
-        if trusted_zone
-            && signers[..count]
-                .iter()
-                .any(|&s| self.registered_key(s).is_none())
-        {
-            return Ok(());
-        }
-
         // 3. The vote projection, once every vote is known at `p − 1`.
         if votes_known {
             let claimed = evidence.supporter_vote_sum();

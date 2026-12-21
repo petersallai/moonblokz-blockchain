@@ -469,10 +469,17 @@ impl<
                     // block commits. Since Story 5.13 FR2 never selects a
                     // segment naming no configuration, so this exclusion is a
                     // defensive guard, not a path the loop takes.
+                    // DEC-518's coverage failure likewise names no block: the
+                    // shortened segment keeps the gap, so a retry could only
+                    // eat a further good block.
                     let retryable = matches!(
                         &err,
                         ProcessingError::Invalid { reason, .. }
-                            if !matches!(reason, ValidationReason::MissingChainConfigBlock)
+                            if !matches!(
+                                reason,
+                                ValidationReason::MissingChainConfigBlock
+                                    | ValidationReason::SegmentUncovered
+                            )
                     );
                     self.recover_from_failed_pass(err, candidate_tip_idx);
                     // The FR2 gate above is evaluated once, on entry — but the
@@ -561,12 +568,12 @@ impl<
     /// pins a block, and the forward walk guarantees `block_idx` is the
     /// **earliest** offender. A local failure (`StorageRead`,
     /// `Vote(NotParameterized)`, DEC-037; `MarkOverflow`, `MissingBlock`,
-    /// DEC-134) is no evidence at all and deletes nothing; after a
-    /// `MissingBlock` the index repairs itself (step 5b). An arithmetic
-    /// `Vote(_)` pins no specific block, so the target is the candidate head —
-    /// FR5's explicit "delete exactly one block, the candidate chain's head"
-    /// fallback. `ValidationReason` is
-    /// diagnostic only (the FR64 log, Epic 11) and is never a selection input.
+    /// DEC-134; `MissingSeedKey`, DEC-517) is no evidence at all and deletes
+    /// nothing; after a `MissingBlock` the index repairs itself (step 5b). An
+    /// arithmetic `Vote(_)` pins no specific block, so the target is the
+    /// candidate head — FR5's explicit "delete exactly one block, the
+    /// candidate chain's head" fallback. `ValidationReason` is diagnostic
+    /// only (the FR64 log, Epic 11) and is never a selection input.
     ///
     /// **Step 3 — transitive deletion** (FR5): the target and every transitive
     /// descendant are freed via `BlockTable::delete`; sibling subtrees whose
@@ -671,13 +678,15 @@ impl<
         // failure is no evidence and deletes nothing; the node retries on a
         // later admission: a read error or an absent vote parameter (amended
         // FR5, DEC-037), and an inconsistency of the node's own index — a mark
-        // overflow or a `parent_ref` into a freed slot (DEC-134). Both lie
-        // deeper than the tip, so deleting the head could never cure them.
+        // overflow or a `parent_ref` into a freed slot (DEC-134), or a
+        // registered node without a seed key (DEC-517). None lies at the tip,
+        // so deleting the head could never cure them.
         let target = match err {
             ProcessingError::Invalid { block_idx, .. } => block_idx,
             ProcessingError::StorageRead
             | ProcessingError::MarkOverflow
             | ProcessingError::MissingBlock
+            | ProcessingError::MissingSeedKey
             | ProcessingError::Vote(VoteEngineError::NotParameterized) => NONE_REF,
             ProcessingError::Vote(_) => candidate_tip_idx,
         };
@@ -1125,6 +1134,24 @@ impl<
             // obligation (none below `W`); a window-anchored one only where
             // the dropped block lies in the segment.
             projection.run_obligated = (w.is_some() && projection.complete).then_some(false);
+            // DEC-518: at `a + W` — this block drops the anchor `a` — every
+            // registered node must be seeded by the segment's own replays and
+            // registrations; else the segment is invalid, and the offender in
+            // `[a, a + W − 1]` cannot be named: the candidate head goes (FR5's
+            // fallback). Window-anchored only (a genesis-anchored segment is
+            // covered inductively, C7); once per pass, O(`MAX_NODES`). With no
+            // balance block in the segment the watermark is 0 and node #0 is
+            // never seeded, so such a segment fails here too.
+            if !projection.complete
+                && w.is_some_and(|w| i + w == count - 1)
+                && !self.every_node_seeded()
+            {
+                result = Err(ProcessingError::Invalid {
+                    block_idx: candidate_tip_idx,
+                    reason: ValidationReason::SegmentUncovered,
+                });
+                break;
+            }
             // Before the step: it clears the bits this block spends from the
             // dropped block, and its commit moves seed pointers — the
             // classification must see the pre-state a head extension sees.
@@ -1152,6 +1179,18 @@ impl<
                         }
                     }
                 }
+            } else if projection.complete
+                && w.is_some()
+                && tail_drop_binding(TailObligation::None, &view) == TailBinding::Invalid
+            {
+                // DEC-519: a complete segment below `W` drops nothing, so a
+                // balance block there is owed nothing. A window-anchored
+                // segment cannot see the drop below `a + W`: trusted.
+                result = Err(ProcessingError::Invalid {
+                    block_idx: idx,
+                    reason: ValidationReason::TailDropUnpreserved,
+                });
+                break;
             }
             let this_hash = view.hash();
             let step = self
@@ -1229,8 +1268,10 @@ impl<
     ///
     /// An unknown vote is at most its true value, so it could hide the true
     /// top. A node the segment never seeded shows that its FR50 premise failed
-    /// (a segment whose replays omit it, content-checked by Story 9.3): it
-    /// stays not known, so the check is trusted rather than judged on an
+    /// (a segment whose replays omit it, which the pass refuses at `a + W`
+    /// since Story 9.3, DEC-518 — before `a + W` such a node is still
+    /// unseeded): it stays not known, so the check is trusted rather than
+    /// judged on an
     /// unknown vote. A seeded node past the FR50 bound on such a segment is
     /// judged on its pass vote (DEC-442 amends DEC-438); the pass has no
     /// branch for an invalid chain (DEC-393). Pass-local, no stored state.

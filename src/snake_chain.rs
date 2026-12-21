@@ -18,7 +18,8 @@
 //! preservation-binding decision on a head extension — and FR53's sequence
 //! ceiling, which every creation path takes its sequence from
 //! ([`next_sequence`]). The chain-config replay is built (Story 9.2,
-//! `api/replay.rs`); the balance and carry-forward replays are Stories 9.3–9.5.
+//! `api/replay.rs`) and the balance replay's trigger 1 (Story 9.3,
+//! `api/balance.rs`); trigger 2 and the carry-forward are Stories 9.4 / 9.5.
 
 use moonblokz_chain_types::{
     BlockView, PAYLOAD_TYPE_BALANCE, PAYLOAD_TYPE_CHAIN_CONFIG, PAYLOAD_TYPE_TRANSACTION,
@@ -136,11 +137,15 @@ pub(crate) enum TailBinding {
 /// Content equivalence: the step checks a chain-config replay's content
 /// region against the held configuration (Story 5.9, `ChainConfigMismatch`;
 /// the creator copies it byte-equal since Story 9.2, DEC-512);
-/// FR50 / FR51 are Stories 9.3 / 9.5. Story 6.0 enforces
+/// FR50's canonical set is the step's (Story 9.3, DEC-517), FR51 Story 9.5's.
+/// Story 6.0 enforces
 /// `Invalid` as a Tier-3 failure; Story 8.3 consults it on the creator side.
 pub(crate) fn tail_drop_binding(obligation: TailObligation, extension: &BlockView) -> TailBinding {
     let preserved = match obligation {
-        TailObligation::None => true,
+        // FR50's presence rule (DEC-519, trigger-1 half; Story 9.4 adds
+        // trigger 2): a balance block stands only where a seed-source replay
+        // is owed.
+        TailObligation::None => extension.payload_type() != PAYLOAD_TYPE_BALANCE,
         TailObligation::ChainConfig => extension.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG,
         TailObligation::SeedSource => extension.payload_type() == PAYLOAD_TYPE_BALANCE,
         TailObligation::Utxo => carries_carry_forward(extension),
@@ -393,10 +398,11 @@ mod tests {
             spend.view(),
         ];
         // Rows: obligation × [transfer, config, balance, zero-input complex,
-        // complex with an input].
+        // complex with an input]. A balance block where the drop owes none
+        // is Invalid (FR50 presence, Story 9.3, DEC-519).
         use TailBinding::{Advance as A, Invalid as I};
         let table = [
-            (TailObligation::None, [A, A, A, A, A]),
+            (TailObligation::None, [A, A, I, A, A]),
             (TailObligation::ChainConfig, [I, A, I, I, I]),
             (TailObligation::SeedSource, [I, I, A, I, I]),
             (TailObligation::Utxo, [I, I, I, A, I]),

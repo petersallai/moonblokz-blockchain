@@ -417,9 +417,9 @@ impl<
     /// its registered key (DEC-446), no own evidence held above `d` yet, and
     /// the tip's next sequence below the FR53 ceiling (DEC-435), what
     /// [`Self::approval_step`] answers at the run's tip, paced from
-    /// `last_emit_ms`: `Evidence` (never paced), or for a chain-config drop
-    /// `Replay` / `WaitUntil` (FR29's ID 27 term). `None` for `Hold`, and for
-    /// another kind's replay (Stories 9.3 / 9.5 build them).
+    /// `last_emit_ms`: `Evidence` (never paced), or for a chain-config or a
+    /// seed-source drop `Replay` / `WaitUntil` (FR29's ID 27 term). `None`
+    /// for `Hold`, and for a Utxo drop (Story 9.5 builds its replay).
     ///
     /// In the direct case (`d` on the active chain) an incomplete package
     /// with no chain-config replay recorded as due answers `None` from RAM,
@@ -434,10 +434,7 @@ impl<
         }
         let d_idx = self.approval_live_ram()?;
         let d = self.blocks.get(d_idx)?;
-        if d.is_on_active_chain()
-            && !self.approval.is_complete()
-            && self.next_obligation != Some(TailObligation::ChainConfig)
-        {
+        if d.is_on_active_chain() && !self.approval.is_complete() && !self.replay_due() {
             return None;
         }
         let p = d.sequence();
@@ -450,16 +447,23 @@ impl<
         match self.approval_step(tip_seq, obligation, self.last_emit_ms, now) {
             ApprovalStep::Hold => None,
             ApprovalStep::Evidence => Some((tip, ApprovalStep::Evidence)),
-            step if obligation == Ok(TailObligation::ChainConfig) => Some((tip, step)),
+            step if matches!(
+                obligation,
+                Ok(TailObligation::ChainConfig | TailObligation::SeedSource)
+            ) =>
+            {
+                Some((tip, step))
+            }
             _ => None,
         }
     }
 
     /// The tip of the run on `d` at `d_idx` (sequence `p`) and the obligation
     /// of its next extension: the active head and the recorded obligation in
-    /// the direct case; in DEC-200's sibling case the highest of the local
-    /// node's own blocks on `d`'s branch, its obligation computed (a RAM walk,
-    /// one header read per block above `d`, one read for a `Utxo` drop).
+    /// the direct case; off the active chain (DEC-200's sibling, an own
+    /// deviation beside a heavier block) the highest of the local node's own
+    /// blocks on `d`'s branch (a RAM walk, one header read per block above
+    /// `d`) and the obligation recorded at its emission (DEC-538, RAM).
     /// Only own blocks count (code review, 2026-12-12): the run rules admit
     /// above `d` only its creator's blocks, and a side block's Tier 2 judges
     /// them (Story 6.7 D4), but a walk fault at intake keeps another node's
@@ -505,13 +509,15 @@ impl<
         if tip != d_idx && self.blocks.get(tip)?.status() == BlockStatus::Stored {
             return None;
         }
-        let w = self.active_chain_length()?;
-        let obligation = match self.dropped_by_extension(tip, self.snake_chain_tail_idx, w) {
-            Ok(None) => Ok(TailObligation::None),
-            Ok(Some(dropped)) => self.tail_obligation(dropped, true),
-            Err(()) => Err(TailUnreadable),
-        };
-        Some((tip, obligation))
+        // DEC-538 (D2): the classification recorded at the emission of `tip`,
+        // on its branch's own state (DEC-537), only while `tip` is the block
+        // it classifies — a runtime guard (DEC-511): a top own block removed
+        // under a surviving lower one, or a tip the node never emitted (no
+        // run survives a restart), waits as RD-B does.
+        if tip != self.run_obligation_tip {
+            return None;
+        }
+        Some((tip, self.run_obligation.ok_or(TailUnreadable)))
     }
 
     /// The tick's created-block arm (precedence (2), DEC-458): the approval
@@ -549,7 +555,7 @@ impl<
         // FR45: a due FR49 replay first, then a due fact block (DEC-501 (a):
         // an admitted lower rank makes either in deviation form).
         if let Some((head, s, rank)) = self.creation_gate(now) {
-            if self.next_obligation == Some(TailObligation::ChainConfig) {
+            if self.replay_due() {
                 return self.emit_replay(head, s, rank, now);
             }
             if let Some(due) = self.due_twin_fact(head, s) {

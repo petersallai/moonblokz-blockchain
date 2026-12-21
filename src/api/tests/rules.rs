@@ -426,9 +426,9 @@ fn a_key_is_included_once_within_the_window() {
 
 /// DEC-349: the scan reads each transaction block between the lowest
 /// inclusion floor and the parent once; a block that carries no transaction
-/// (the balance block #4, the chain-config block #1) costs no read. #3 is a
-/// clean slot (DEC-502), so a transfer sits there and the balance block
-/// above it.
+/// (the chain-config block #1 here; a balance block in
+/// [`the_duplicate_scan_stops_at_the_window`] — Story 9.3: one below `W`
+/// is invalid, DEC-519) costs no read. #3 is a clean slot (DEC-502).
 #[test]
 fn the_duplicate_scan_reads_only_transaction_blocks_above_the_floor() {
     let (mut bc, _, b1) = ready_genesis(16);
@@ -440,14 +440,14 @@ fn the_duplicate_scan_reads_only_transaction_blocks_above_the_floor() {
             ReceiveBlockOutcome::AcceptedSilently
         );
     }
-    let b4 = snapshot_block(&bc, 4, b3.view().hash());
+    let b4 = self_transfer(4, b3.view().hash(), 9, TEST_TRANSFER_FEE, 0);
     assert_eq!(receive(&mut bc, &b4), ReceiveBlockOutcome::AcceptedSilently);
     let prev = b4.view().hash();
-    // Anchor 3: floor 4, only #4 (no read). Anchor 2: floor 3, #4 and #3
-    // (one read). Anchor 1: floor 2, #4, #3 and #2 (two reads). Anchor 0:
+    // Anchor 3: floor 4, only #4 (one read). Anchor 2: floor 3, #4 and #3
+    // (two reads). Anchor 1: floor 2, #4, #3 and #2 (three reads). Anchor 0:
     // floor 0 — block #0 carries its self-transfer at anchor 0 (FR54) — #4,
-    // #3, #2, #1 and #0 (three reads).
-    for (anchor, reads) in [(3, 0), (2, 1), (1, 2), (0, 3)] {
+    // #3, #2, #1 (no read) and #0 (four reads).
+    for (anchor, reads) in [(3, 1), (2, 2), (1, 3), (0, 4)] {
         let nt = transfer_with(anchor, 6, TEST_TRANSFER_FEE, 0, 9);
         let block = tx_block(5, prev, 0, |b| {
             b.add_node_transfer(&nt).ok().expect("transfer");

@@ -69,6 +69,8 @@ pub use crate::lifecycle::LifecyclePhase;
 
 mod acquisition;
 mod admission;
+mod balance;
+mod branch;
 mod calls;
 mod chain_config;
 mod creation;
@@ -209,6 +211,12 @@ pub(crate) enum ProcessingError {
     MarkOverflow,
     /// A marked block index was absent from the in-memory block-tree.
     MissingBlock,
+    /// A registered node the DEC-517 canonical-set check needs has no seed
+    /// key: no seed source, or its slot is empty in the block-tree. The
+    /// node's own projections disagree — on a covered projection every
+    /// registered node is seeded (DEC-518) — so it is never evidence, and no
+    /// index repair applies (the block-tree's links are not at fault).
+    MissingSeedKey,
     /// A candidate block's payload could not be read from durable storage.
     StorageRead,
     /// The vote engine rejected a block (FR37 checked-arithmetic over/underflow).
@@ -343,8 +351,19 @@ pub(crate) enum ValidationReason {
     BalanceSnapshotMismatch,
     /// FR48: the block drops a block whose essential state it does not
     /// replay — evaluated in the FR3 pass wherever the dropped block lies in
-    /// the segment (Story 6.14 AC9, DEC-204).
+    /// the segment (Story 6.14 AC9, DEC-204). Also FR50's presence rule
+    /// (DEC-519, Story 9.3): a balance block where no balance replay is owed,
+    /// including below `W` on a complete projection.
     TailDropUnpreserved,
+    /// FR50 (DEC-517, Story 9.3): a balance block whose entries are not the
+    /// canonical set — the first `min(N_active, K_max)` registered nodes
+    /// strictly ascending by (seed sequence, `node_id`).
+    BalanceNotCanonical,
+    /// FR50 coverage (DEC-518, Story 9.3): a window-anchored segment leaves a
+    /// registered node unseeded at `a + W`. No single block is the offender
+    /// (it lies in `[a, a + W − 1]`), so FR5's fallback deletes the
+    /// candidate head, as for [`Self::MissingChainConfigBlock`].
+    SegmentUncovered,
     /// FR16 / FR27 (Story 6.7 AC4 rule 1): a block above an open deviation run
     /// whose creator is not the deviation's creator.
     RunCreator,
@@ -562,8 +581,8 @@ enum PrePass {
 const NO_OPEN_RUN: u32 = u32::MAX;
 
 /// Whether a per-block step error is evidence against the block (Story 6.0
-/// AC3/AC6, DEC-037). A failed read, an inconsistent in-memory ancestry, an
-/// unparameterized vote engine and a late-node hold count out of range (an
+/// AC3/AC6, DEC-037). A failed read, an inconsistent in-memory ancestry, a
+/// registered node without a seed key (DEC-517's check), an unparameterized vote engine and a late-node hold count out of range (an
 /// exit releasing a hold this node never opened, Story 7.7 — no block's
 /// bytes can cause it) are the node's own faults.
 fn is_evidence(err: &ProcessingError) -> bool {
@@ -575,13 +594,15 @@ fn is_evidence(err: &ProcessingError) -> bool {
         ),
         ProcessingError::StorageRead
         | ProcessingError::MissingBlock
+        | ProcessingError::MissingSeedKey
         | ProcessingError::MarkOverflow => false,
     }
 }
 
-/// The result of [`Blockchain::vote_projection`] (Story 6.7 AC8): the engine
-/// was read and restored, nothing was read (restored, byte-identical), or the
-/// restore failed (the caller escalates it at its root, DEC-205).
+/// The result of [`Blockchain::vote_projection`] (Story 6.7 AC8) and of
+/// [`Blockchain::branch_projection`] (DEC-537): the state was read and
+/// restored, nothing was read (restored, byte-identical), or the restore
+/// failed (the caller escalates it at its root, DEC-205).
 enum Projected {
     Done,
     Refused,
@@ -710,8 +731,9 @@ pub struct Blockchain<
 
     // FR6/FR34/FR50 per-node derived projection (SoA), introduced by Story 5.3
     // (FR3 reconstruction substrate). Story 7.1 adds the FR34 queryable surface
-    // + block-navigation/UTXO cache on top; FR50 `seed_source_sequence`
-    // two-trigger machinery lands in Story 9.3. Accumulated vote is owned by
+    // + block-navigation/UTXO cache on top; Story 9.3 builds FR50's trigger 1
+    // on its seed-source index (DEC-516), Story 9.4 trigger 2. Accumulated
+    // vote is owned by
     // `vote_engine` below, not duplicated here.
     node_info: NodeInfoState<MAX_NODES>,
 
@@ -747,6 +769,18 @@ pub struct Blockchain<
     // own accumulator opens and at each own run replay; 0 after a restart,
     // where no accumulator survives. 8 B.
     last_emit_ms: u64,
+    // DEC-538 (Story 9.3 D2): the obligation of the next position on the
+    // local node's own run — set at each own run emission (the deviation, the
+    // sibling, each run replay) beside `last_emit_ms`, from the head's state
+    // when the emitted block is the head, else from the branch's projection
+    // (DEC-537) — and the index of the own block it classifies. `run_step`
+    // reads the byte off the active chain only while `evidence_run_tip`'s tip
+    // is that block (a runtime guard, DEC-511); `None` reads as
+    // `TailUnreadable`. Replaced at the run's next own emission; cleared when
+    // the admission refills the tip's slot (a freed slot's next block is
+    // another block). RAM only: no run survives a restart. 1 B + 4 B.
+    run_obligation: Option<TailObligation>,
+    run_obligation_tip: u32,
     // DEC-448 (Story 8.3): the essential-state obligation the next block on
     // the active head owes, exact (one read only for a `Utxo`-class drop).
     // It depends on the head alone, so it is computed where `t_accept` is
@@ -811,7 +845,8 @@ pub struct Blockchain<
     // the undo subtracts (DEC-384); meaningless inside a
     // window-anchored pass, whose exact seed checks recount it (DEC-385).
     // Every Ready entry recounts it in the active set's window walk, relying
-    // on FR50 coverage (content-bound by Story 9.3), so no other reset site
+    // on FR50 coverage (checked at `a + W` since Story 9.3, DEC-518), so no
+    // other reset site
     // touches it; a failed walk escalates to the DEC-205 re-entry (DEC-390).
     circulating_currency: u128,
     // FR12 active set `A` (Story 6.4 D2, DEC-213): per node, its blocks in the

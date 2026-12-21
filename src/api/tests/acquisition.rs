@@ -101,7 +101,7 @@ fn fr2_active_length_is_the_configured_w_not_the_capacity() {
     bc.receive_block(tail.view(), 0);
     let mut prev = tail.view().hash();
     for seq in 101..=104 {
-        let blk = linked_transfer_block(seq, prev);
+        let blk = super::window::w6_segment_block(seq, prev);
         prev = blk.view().hash();
         bc.receive_block(blk.view(), 0);
     }
@@ -295,7 +295,7 @@ fn fr2_active_length_triggers_at_w() {
     bc.receive_block(tail.view(), 0);
     let mut prev = tail.view().hash();
     for seq in 101..=104 {
-        let blk = linked_transfer_block(seq, prev);
+        let blk = super::window::w6_segment_block(seq, prev);
         prev = blk.view().hash();
         bc.receive_block(blk.view(), 0);
     }
@@ -306,9 +306,11 @@ fn fr2_active_length_triggers_at_w() {
     );
     assert!(bc.current_phase() == LifecyclePhase::Collecting);
     // The 9th block brings the continuous segment to length W + H = 9 → FR2
-    // qualifies, and the window-anchored candidate (unseeded initializers, so
-    // the per-node FR6 checks are pre-seed-skipped, and every block is
-    // node-#0-signed against the trust anchor) validates → Ready (Story 5.4).
+    // qualifies, and the window-anchored candidate (its initializers
+    // unseeded below the balance block #102, so the per-node FR6 checks are
+    // pre-seed-skipped there; every node seeded by #102, so the coverage
+    // check at `a + W` holds, DEC-518; every block node-#0-signed against the
+    // trust anchor) validates → Ready (Story 5.4).
     let last = linked_transfer_block(105, prev);
     bc.receive_block(last.view(), 0);
     assert!(

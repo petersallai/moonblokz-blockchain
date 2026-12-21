@@ -628,6 +628,13 @@ fn tier1_balance_block(
         if info.owner() == NODE_ZERO_ID && info.public_key() != &node_zero_public_key[..] {
             return Err(Tier1Failure::NodeZeroBalanceKeyMismatch);
         }
+        // DEC-541: an all-zero key is no key under any scheme (no proof of
+        // possession exists for it) and is `NodeInfoState`'s "no key" mark: a
+        // floor entry carrying it would seed a node without a key, which every
+        // key reader takes for an unseeded one.
+        if info.public_key().iter().all(|&byte| byte == 0) {
+            return Err(Tier1Failure::MalformedPayload);
+        }
     }
     if seen != declared {
         return Err(Tier1Failure::MalformedPayload);
@@ -2004,6 +2011,26 @@ mod tests {
                 &a
             ),
             Err(Tier1Failure::NodeZeroBalanceKeyMismatch)
+        );
+    }
+
+    /// DEC-541 — a balance entry whose public key is all zero is malformed:
+    /// it is `NodeInfoState`'s "no key" mark, so a floor entry carrying it
+    /// would seed a node without a key.
+    #[test]
+    fn tier1_rejects_a_balance_entry_with_an_all_zero_key() {
+        let a = crypto(1);
+        let block = balance_block(5, 3, &[0u8; PUBLIC_KEY_SIZE], &a);
+        assert_eq!(
+            tier1_gate(
+                &block.view(),
+                &pubkey_bytes(&a),
+                NORMAL_LIMIT,
+                UTXO_LIMIT,
+                None,
+                &a
+            ),
+            Err(Tier1Failure::MalformedPayload)
         );
     }
 }

@@ -57,8 +57,8 @@ impl<
     /// together: `mined_amount` (7.2, below), the FR56 fee policy and the
     /// registration price (7.3, below), the approval threshold (6.7), and
     /// of the structural `snake_chain` checks only the chain-config drop's
-    /// kind (9.2, DEC-515, below); the SeedSource and Utxo bindings stay
-    /// Tier 3 (9.3 / 9.5).
+    /// kind (9.2, DEC-515, below); the SeedSource binding stays Tier 3 (9.3,
+    /// DEC-515: it needs the branch's projection), the Utxo binding is 9.5's.
     /// Registration-key uniqueness is Tier 3 on a side branch (D6).
     pub(super) fn tier2_check(
         &self,
@@ -99,7 +99,7 @@ impl<
         // a side head still pending its parent's judgement, a Stored block
         // left unjudged by a read fault, a re-entry to Collecting that cleared
         // the tree's marks, and an FR22 pass in the same call that moved the
-        // root. SeedSource and Utxo drops stay Tier 3 (9.3 / 9.5).
+        // root. SeedSource drops stay Tier 3 (9.3, DEC-515), Utxo drops 9.5's.
         if let Some(dropped) = self
             .active_chain_length()
             .and_then(|w| view.sequence().checked_sub(w))
@@ -175,7 +175,21 @@ impl<
         tail: u32,
         own_aggregate: bool,
     ) -> Extension {
-        let head = self.active_chain_head_idx;
+        self.judge_extension(view, idx, self.active_chain_head_idx, tail, own_aggregate)
+    }
+
+    /// [`Self::judge_head_extension`] on the block `head`, which the derived
+    /// state stands at: the active head, or a block of the branch DEC-537's
+    /// projection has applied ([`Self::branch_projection`]). Reads `head`
+    /// only as the extended block, never as the active head.
+    pub(super) fn judge_extension(
+        &mut self,
+        view: &BlockView<'_>,
+        idx: u32,
+        head: u32,
+        tail: u32,
+        own_aggregate: bool,
+    ) -> Extension {
         let Some(head_hash) = self.blocks.get(head).map(|entry| *entry.hash()) else {
             return Extension::Local;
         };
@@ -212,7 +226,13 @@ impl<
                         return Extension::Invalid;
                     }
                 }
-                Ok(None) => {}
+                // DEC-519: nothing drops below `W`, so nothing is owed — a
+                // balance block there is invalid by the same binding.
+                Ok(None) => {
+                    if tail_drop_binding(TailObligation::None, view) == TailBinding::Invalid {
+                        return Extension::Invalid;
+                    }
+                }
                 Err(()) => return Extension::Local,
             }
             if full {

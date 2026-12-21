@@ -470,7 +470,7 @@ pub(super) fn alt_config_builder() -> ChainConfigPayloadBuilder {
 /// (its 32-byte content: the four-byte `W`, `H`, block-size and node-cap
 /// entries and the one-byte scheme and support entries), the one-entry
 /// balance block and the one-transfer block (a clean slot's, Story 6.7 D8),
-/// so all fit; below the six-entry balance block and the six-output
+/// so all fit; below the ten-entry balance block and the six-output
 /// transaction block the fixtures exceed it with ([`big_balance_entries`],
 /// [`BIG_TX_OUTPUTS`]). Derived from the scheme's sizes (Story 6.17, Story
 /// 8.7): 280 / 248 / 344 B under `schnorr` / `bls-min-sig` / `bls-min-pk`,
@@ -511,15 +511,22 @@ const _: () = assert!(SMALL_BLOCK_SIZE_LIMIT == 248);
 #[cfg(feature = "bls-min-pk")]
 const _: () = assert!(SMALL_BLOCK_SIZE_LIMIT == 344);
 
-/// The entries of the balance block that exceeds [`SMALL_BLOCK_SIZE_LIMIT`].
-pub(super) fn big_balance_entries() -> [(u32, u64, u32, u8); 6] {
+/// The entries of the balance block that exceeds [`SMALL_BLOCK_SIZE_LIMIT`]:
+/// every node up to the watermark 9 (the linked transfers' actors are nodes
+/// 7 and 9), so a window-anchored segment it floors is covered at `a + W`
+/// (DEC-518, Story 9.3); node 7 is funded for those transfers.
+pub(super) fn big_balance_entries() -> [(u32, u64, u32, u8); 10] {
     [
+        (0, 0, 0, 1),
         (1, 500, 0, 0x31),
         (2, 300, 0, 0x32),
         (3, 100, 0, 0x33),
         (4, 1, 0, 0x34),
         (5, 1, 0, 0x35),
         (6, 1, 0, 0x36),
+        (7, NODE_ONE_FUNDS, 0, 0x37),
+        (8, 0, 0, 0x38),
+        (9, 0, 0, 0x39),
     ]
 }
 
@@ -1113,6 +1120,46 @@ pub(super) fn ready_genesis(w: u32) -> (TestChain, Block, Block) {
     (bc, genesis.block_zero, genesis.block_one)
 }
 
+/// The block `bc`'s active chain holds at `seq`, read back from storage.
+pub(super) fn active_block_at<S: StorageTrait>(bc: &Chain16<S>, seq: u32) -> Block {
+    let idx = bc
+        .ancestor_at(bc.active_chain_head_idx, seq)
+        .ok()
+        .flatten()
+        .expect("held on the active chain");
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    let view = bc.view_retained(idx, &mut buf).expect("readable");
+    Block::from_bytes(view.serialized_bytes())
+        .ok()
+        .expect("a block")
+}
+
+/// A genesis node on `W = 6` of [`CURRENCY`] `currency` (`TestChain`,
+/// eight slots) driven by node #0's transfers (clean on the slots #2 and #5,
+/// Story 6.7 D8) to the head #5: the next block drops #0, node #0's seed
+/// source, so it owes node #0's canonical balance replay (FR50, Story 9.3)
+/// — the first position a balance block is valid at (DEC-519). Returns the
+/// node and the head.
+pub(super) fn genesis_owing_balance(currency: u64) -> (TestChain, Block) {
+    let (crypto, storage, chain_config) = test_backends();
+    let mut bc = new_chain(crypto, storage, chain_config, 0, 0);
+    let genesis = bc
+        .process_genesis(currency, window_config_builder(W6).content())
+        .ok()
+        .expect("genesis succeeds");
+    let mut prev = genesis.block_one;
+    for seq in 2..=5 {
+        let block = transfer(seq, prev.view().hash(), 0, 5 + u64::from(seq));
+        assert_eq!(
+            receive(&mut bc, &block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        prev = block;
+    }
+    assert_eq!(bc.next_obligation, Some(TailObligation::SeedSource));
+    (bc, prev)
+}
+
 /// [`ready_genesis`] on `W = 6` over the W6 harness's fourteen-slot
 /// storage ([`W6Storage`]): a full window and a branch as long as it fit.
 pub(super) fn ready_genesis_w6() -> (Chain16<W6Storage>, Block, Block) {
@@ -1626,13 +1673,10 @@ pub(super) fn full_w6_genesis() -> (Chain16<W6Storage>, Block) {
     (bc, prev)
 }
 
+/// The canonical balance block on `bc`'s head (an alias of
+/// [`balance_snapshot`], node #0's, worth 0).
 pub(super) fn snapshot_block<S: StorageTrait>(bc: &Chain16<S>, seq: u32, prev: [u8; 32]) -> Block {
-    balance_block(
-        seq,
-        prev,
-        &[node_zero_snapshot(bc)],
-        bc.node_info.max_known_node_id(),
-    )
+    balance_snapshot(bc, seq, prev)
 }
 
 /// `block` rebuilt with header `consumed_votes` — its FR21 value — and
@@ -1947,35 +1991,66 @@ pub(super) fn status_of<S: StorageTrait>(bc: &Chain16<S>, block: &Block) -> Opti
 
 /// The window-anchored W6 segment `100..=105` with the values 2 (the
 /// chain-config anchor), 3, 5, 7, 11, 13, Ready through FR3, above the
-/// `H = 3` plain blocks of [`w6_below`] (the horizon). Returns the node
-/// and the six window blocks.
+/// `H = 3` blocks [`valued_w6_below`] (the horizon). Its FR50 shape (Story
+/// 9.3): #99 is a balance block seeding every node the segment names
+/// (`0..=9`), so the coverage check at `a + W = 103` holds (DEC-518), and
+/// below `a + H = 100` it seeds no vote, so the transfers' values stay
+/// trusted; #105, which drops it, is its canonical replay (every node at
+/// its pre-state, read off a probe's pass), and at `a + H` or above its
+/// entries seed the votes (DEC-177), so its header is judged: node #0's
+/// entry states the vote 12, which its value 13 consumes (`I(12) = 13`).
+/// Returns the node and the six window blocks.
 pub(super) fn valued_w6() -> (W6Chain, [Block; 6]) {
+    let below = valued_w6_below();
     let mut bc = new_w6_chain();
-    for below in w6_below() {
-        bc.tier1_admit(&below.view(), &below.view().hash())
+    for block in &below {
+        bc.tier1_admit(&block.view(), &block.view().hash())
             .expect("a block below the window admitted");
     }
-    let anchor = revalue(
-        &w6_config_anchor_block(100, w6_horizon_block().view().hash()),
-        2,
-    );
+    let anchor = revalue(&w6_config_anchor_block(100, below[2].view().hash()), 2);
     let mut prev = anchor.view().hash();
-    let rest: [Block; 5] = core::array::from_fn(|i| {
+    let plain: [Block; 4] = core::array::from_fn(|i| {
         let blk = revalue(
             &linked_transfer_block(101 + i as u32, prev),
-            [3, 5, 7, 11, 13][i],
+            [3, 5, 7, 11][i],
         );
         prev = blk.view().hash();
         blk
     });
-    let [b101, b102, b103, b104, b105] = rest;
-    for blk in [&anchor, &b101, &b102, &b103, &b104, &b105] {
+    let [b101, b102, b103, b104] = plain;
+    for blk in [&anchor, &b101, &b102, &b103, &b104] {
         bc.tier1_admit(&blk.view(), &blk.view().hash())
             .expect("admitted");
     }
+    let b105 = {
+        let mut probe = new_w6_chain();
+        for blk in below.iter().chain([&anchor, &b101, &b102, &b103, &b104]) {
+            probe
+                .tier1_admit(&blk.view(), &blk.view().hash())
+                .expect("admitted");
+        }
+        let at = slot(&probe, &b104);
+        assert!(probe.run_processing_pass(at).is_ok(), "the prefix derives");
+        let entries: [(u32, u64, u32, u8); 10] = core::array::from_fn(|n| {
+            let vote = if n == 0 { 12 } else { 0 };
+            (n as u32, probe.node_info.balance_of(n as u32), vote, 0)
+        });
+        revalue(&balance_block(105, b104.view().hash(), &entries, 9), 13)
+    };
+    bc.tier1_admit(&b105.view(), &b105.view().hash())
+        .expect("admitted");
     bc.drive_dominant_chain_acquisition();
     assert!(bc.is_ready(), "precondition: the segment validated");
     (bc, [anchor, b101, b102, b103, b104, b105])
+}
+
+/// [`valued_w6`]'s horizon `#97..=#99`: [`w6_below`]'s #97 and #98, and the
+/// balance block #99 seeding nodes `0..=9`
+/// ([`super::window::w6_balance_block`]).
+pub(super) fn valued_w6_below() -> [Block; 3] {
+    let [b97, b98, _] = w6_below();
+    let b99 = super::window::w6_balance_block(None, 99, b98.view().hash());
+    [b97, b98, b99]
 }
 
 /// A genesis node on a [`FaultyStorage`] whose faults are disarmed, on
@@ -2143,14 +2218,66 @@ pub(super) fn reheader(
     builder.build_signed(&signer).ok().expect("build signed")
 }
 
-/// A balance block on `prev` repeating `nodes`' state on `state` (the
-/// active head is the block's parent) with their own keys, its header to be
-/// set by [`real_on`] or [`reheader`].
+/// The canonical FR50 balance block (DEC-517) on `prev` at `seq`, its
+/// entries `state`'s (the active head is the block's parent): the
+/// generator's own selection ([`Blockchain::next_canonical`]) under the
+/// held configuration's `K_max`, each entry the node's held balance,
+/// accumulated vote and key, `max_node_id` the watermark — so a fixture
+/// cannot encode another order (C2). By node #0 in the normal form, worth
+/// 0; set the header with [`real_on`] / [`reheader`].
 pub(super) fn balance_snapshot<S: StorageTrait>(
     state: &Chain16<S>,
     seq: u32,
     prev: [u8; 32],
-    nodes: &[u32],
+) -> Block {
+    canonical_balance_mined(state, seq, prev, 0)
+}
+
+/// The canonical balance block on `blocks`' last block, at the state a
+/// window-anchored FR3 pass over `blocks` (a `TEST_W`-family chain of
+/// window `w`) derives there — for a replay whose parent no Ready node
+/// holds (an invalid block, a joiner short of `W + H`). Read off a probe
+/// node configured durably with the window `w`.
+pub(super) fn pass_snapshot(blocks: &[&Block], w: u32) -> Block {
+    let mut probe = local_node(5, local_storage(5));
+    let (crypto, _, _) = test_backends();
+    probe
+        .chain_config
+        .load_durable(window_config_builder(w).build_signed(&crypto))
+        .ok()
+        .expect("the configuration is accepted content");
+    let mut last = NONE_REF;
+    for block in blocks {
+        last = probe
+            .tier1_admit(&block.view(), &block.view().hash())
+            .expect("admitted");
+    }
+    assert!(
+        probe.run_processing_pass(last).is_ok(),
+        "the prefix derives"
+    );
+    let top = blocks.last().expect("a block").view();
+    canonical_balance_mined(&probe, top.sequence() + 1, top.hash(), 0)
+}
+
+/// [`balance_snapshot`] with a `mined_amount` (Story 7.2's chains).
+#[allow(clippy::type_complexity)]
+pub(super) fn canonical_balance_mined<S: StorageTrait, const SNAKE: u32, const BLOCKS: usize>(
+    state: &Blockchain<
+        Crypto,
+        S,
+        TestConfig,
+        16,
+        SNAKE,
+        BLOCKS,
+        4,
+        TEST_UTXO_BYTES,
+        TEST_MEMPOOL_BYTES,
+        TEST_MEMPOOL_ENTRIES,
+    >,
+    seq: u32,
+    prev: [u8; 32],
+    mined: u32,
 ) -> Block {
     use moonblokz_chain_types::NodeInfo;
     let signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("test key");
@@ -2158,7 +2285,7 @@ pub(super) fn balance_snapshot<S: StorageTrait>(
         version: 1,
         sequence: seq,
         creator: 0,
-        mined_amount: 0,
+        mined_amount: mined,
         payload_type: PAYLOAD_TYPE_BALANCE,
         consumed_votes: 0,
         first_voted_node: 0,
@@ -2166,23 +2293,32 @@ pub(super) fn balance_snapshot<S: StorageTrait>(
         previous_hash: prev,
         signature: [0u8; SIGNATURE_SIZE],
     };
+    let limit = state
+        .chain_config
+        .active_configuration()
+        .expect("a configuration")
+        .block_size_limit();
+    let watermark = state.node_info.max_known_node_id();
+    let count = (watermark as usize + 1).min(super::super::balance::balance_k_max(limit));
     let mut builder = BlockBuilder::new().header(header);
-    for &n in nodes {
-        let key = *Crypto::new([key_of(n); PRIVATE_KEY_SIZE])
-            .ok()
-            .expect("node key")
-            .public_key()
-            .serialize();
+    let mut last = None;
+    for _ in 0..count {
+        let key = state
+            .next_canonical(last)
+            .expect("every registered node seeded")
+            .expect("a next node");
+        let n = key.1;
         let ni = NodeInfo::new(
             n,
             state.node_info.balance_of(n),
             state.vote_engine.accumulated_vote_of(n),
-            &key,
+            state.node_info.public_key_of(n).expect("a seeded key"),
         );
         builder.add_node_info(&ni).ok().expect("add node info");
+        last = Some(key);
     }
     builder
-        .set_max_node_id(state.node_info.max_known_node_id())
+        .set_max_node_id(watermark)
         .ok()
         .expect("set max node id");
     builder.build_signed(&signer).ok().expect("build signed")
@@ -2317,6 +2453,20 @@ pub(super) fn support_chain_built<GS: StorageTrait, S: StorageTrait>(
     storage: S,
     config: ChainConfigPayloadBuilder,
 ) -> (Chain16<GS>, Chain16<S>, [Block; 6]) {
+    support_chain_paid(g_storage, local, storage, config, false)
+}
+
+/// [`support_chain_built`]; `paid`: every block carries the `mining_reward`
+/// resolved at its parent ([`reward_at_head`]) — for a `config` whose reward
+/// is a chain-info program (Story 9.3 review RD1). Unpaid, the blocks are
+/// byte-equal to [`support_chain_built`]'s (`mined_amount` 0).
+pub(super) fn support_chain_paid<GS: StorageTrait, S: StorageTrait>(
+    g_storage: GS,
+    local: u32,
+    storage: S,
+    config: ChainConfigPayloadBuilder,
+    paid: bool,
+) -> (Chain16<GS>, Chain16<S>, [Block; 6]) {
     let mut g = local_node(0, g_storage);
     let genesis = g
         .process_genesis(CURRENCY, config.content())
@@ -2337,7 +2487,7 @@ pub(super) fn support_chain_built<GS: StorageTrait, S: StorageTrait>(
     // registrations of #2..=#5 already vote for node #1, so the funding adds
     // no credit (one per block, DEC-176).
     let funding = transfer_tx(2, 1, NODE_ONE_FUNDS);
-    let regs = tx_block(2, b1.view().hash(), 0, |b| {
+    let regs = tx_block(2, b1.view().hash(), reward_at_head(&g, paid), |b| {
         for n in 1..=5 {
             b.add_registration(&registration_tx(1, 0, n, key_of(n)))
                 .ok()
@@ -2357,7 +2507,7 @@ pub(super) fn support_chain_built<GS: StorageTrait, S: StorageTrait>(
         assert_eq!(receive(l, prev), ReceiveBlockOutcome::AcceptedSilently);
         assert_eq!(g.vote_engine.top_creator(), Some(creator), "entitled");
         let seq = prev.view().sequence() + 1;
-        let template = tx_block(seq, prev.view().hash(), 0, |b| {
+        let template = tx_block(seq, prev.view().hash(), reward_at_head(g, paid), |b| {
             for (i, &(by, target, n)) in votes.iter().enumerate() {
                 votes_by(seq, by, target, n, 100 * u64::from(seq) + 10 * i as u64)(b);
             }
@@ -2553,13 +2703,169 @@ pub(super) fn intake<S: StorageTrait>(
 /// keys, which differ per signature scheme, so the vote's amount is
 /// searched rather than fixed.
 pub(super) fn u_block(blocks: &[Block; 6], beside: &[&Block]) -> Block {
+    u_block_on(&blocks[5], beside)
+}
+
+/// [`u_block`] on `prev`: node 1's normal-form block at `prev + 1`.
+pub(super) fn u_block_on(prev: &Block, beside: &[&Block]) -> Block {
+    let seq = prev.view().sequence() + 1;
     (0..100_000)
         .map(|salt| {
-            let template = tx_block(6, blocks[5].view().hash(), 0, votes_for(6, 0, 1, salt));
+            let template = tx_block(seq, prev.view().hash(), 0, votes_for(seq, 0, 1, salt));
             reheader(&template, 1, 0, 1, 0, key_of(1))
         })
         .find(|u| beside.iter().all(|b| u.view().hash() > b.view().hash()))
         .expect("a u-block above its siblings")
+}
+
+/// Story 9.3 — the Story 6.4 support chain ([`support_chain_built`], `W` =
+/// 16, `H` = 8) carried to #15 by the top on [`LongStorage`] (filler
+/// crediting nodes #1..=#4 in turn; clean, so the slots `≡ 3 (mod 4)` hold).
+/// #16 drops #0, node #0's seed source, so a block there owes node #0's
+/// canonical balance replay (FR50, DEC-517) — the first position a balance
+/// block is valid at (DEC-519). The replay lists every node (#0..=#5), so it
+/// moves every seed above #15: a sibling at #16 by any node but #0 is
+/// admitted unverified (Story 6.2 D6). Returns `g`, `l` (Ready on the same
+/// blocks) and the blocks #0..=#15.
+pub(super) fn seed_drop_world(
+    local: u32,
+) -> (
+    Chain16<LongStorage>,
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+) {
+    let (mut g, mut l, prefix) = support_chain_built(
+        long_storage(0),
+        local,
+        long_storage(local),
+        window_config_builder(TEST_W),
+    );
+    let mut blocks: std::vec::Vec<Block> = prefix.into_iter().collect();
+    for seq in 6..TEST_W {
+        let prev = blocks.last().expect("a block").view().hash();
+        let template = tx_block(
+            seq,
+            prev,
+            0,
+            votes_to(seq, 1 + seq % 4, 1, 1000 + u64::from(seq)),
+        );
+        let block = by_top(&g, &template);
+        assert_eq!(
+            receive(&mut g, &block),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "#{seq}"
+        );
+        assert_eq!(
+            receive(&mut l, &block),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "#{seq}"
+        );
+        blocks.push(block);
+    }
+    assert_eq!(l.next_obligation, Some(TailObligation::SeedSource));
+    (g, l, blocks)
+}
+
+/// Story 9.3 — the next block on `g`'s head by its top (I-10): the replay
+/// its drop owes, made by the production builders on `g`'s own projection
+/// (FR49's byte-equal copy, FR50's canonical set — real AC1 output), else
+/// node #0's transfer of `amount` to itself voting for `vote` (clean, so it
+/// fits any slot), paying the reward resolved at the head. Re-signed by the
+/// top ([`by_top`]).
+pub(super) fn top_extension<S: StorageTrait>(g: &Chain16<S>, vote: u32, amount: u64) -> Block {
+    let head = g.active_chain_head_idx;
+    let entry = g.blocks.get(head).expect("the head");
+    let (seq, prev) = (entry.sequence() + 1, *entry.hash());
+    let template = match g.next_obligation {
+        Some(obligation @ (TailObligation::ChainConfig | TailObligation::SeedSource)) => {
+            let w = g.active_chain_length().expect("a window");
+            let dropped = g
+                .dropped_by_extension(head, g.snake_chain_tail_idx, w)
+                .ok()
+                .flatten()
+                .expect("a dropped block");
+            let header = g.creation_header(head, seq, false).expect("a header");
+            let mut out = crate::api::creation::unbuilt_block();
+            g.build_replay_into(obligation, dropped, header, &mut out)
+                .expect("the replay builds");
+            out
+        }
+        _ => {
+            let mined = g
+                .creation_header(head, seq, false)
+                .expect("a header")
+                .mined_amount;
+            let nt = transfer_tx_vote(seq, 0, amount, vote);
+            tx_block(seq, prev, mined, |b| {
+                b.add_node_transfer(&nt).ok().expect("add transfer");
+            })
+        }
+    };
+    by_top(g, &template)
+}
+
+/// A balance block at `seq` on `prev` listing `owners` in that order, each
+/// entry `state`'s value of the node (balance, accumulated vote, key), the
+/// watermark `max_node_id` — a canonical or a deliberately non-canonical
+/// listing (Story 9.3 AC3). Node #0's placeholder header, as
+/// [`canonical_balance_mined`]'s.
+pub(super) fn listed_balance_block<S: StorageTrait>(
+    state: &Chain16<S>,
+    seq: u32,
+    prev: [u8; 32],
+    owners: &[u32],
+    max_node_id: u32,
+) -> Block {
+    use moonblokz_chain_types::NodeInfo;
+    let signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("test key");
+    let header = BlockHeader {
+        version: 1,
+        sequence: seq,
+        creator: 0,
+        mined_amount: 0,
+        payload_type: PAYLOAD_TYPE_BALANCE,
+        consumed_votes: 0,
+        first_voted_node: 0,
+        consumed_votes_from_first_voted_node: 0,
+        previous_hash: prev,
+        signature: [0u8; SIGNATURE_SIZE],
+    };
+    let mut builder = BlockBuilder::new().header(header);
+    for &n in owners {
+        let ni = NodeInfo::new(
+            n,
+            state.node_info.balance_of(n),
+            state.vote_engine.accumulated_vote_of(n),
+            state.node_info.public_key_of(n).expect("a seeded key"),
+        );
+        builder.add_node_info(&ni).ok().expect("add node info");
+    }
+    builder
+        .set_max_node_id(max_node_id)
+        .ok()
+        .expect("set max node id");
+    builder.build_signed(&signer).ok().expect("build signed")
+}
+
+/// The canonical balance replay at `prev + 1` on [`seed_drop_world`]'s `g`
+/// in deviation form by `creator` (not the top): its vote headers record
+/// the creator's and the top's snapshots.
+pub(super) fn balance_deviation<S: StorageTrait>(
+    g: &Chain16<S>,
+    prev: &Block,
+    creator: u32,
+) -> Block {
+    let top = g.vote_engine.top_creator().expect("a top");
+    let snapshot = |n| vote_snapshot(g.vote_engine.accumulated_vote_of(n));
+    let template = balance_snapshot(g, prev.view().sequence() + 1, prev.view().hash());
+    reheader(
+        &template,
+        creator,
+        snapshot(creator),
+        top,
+        snapshot(top),
+        key_of(creator),
+    )
 }
 
 /// The proposer `local` on Story 6.4's chain with its own deviation `d` at
@@ -2638,6 +2944,8 @@ pub(super) fn sibling_proposer() -> (SupportChain, SupportChain, [Block; 6], Blo
 /// Opens the accumulator and feeds the first `n` members' supports.
 pub(super) fn accumulate<S: StorageTrait>(bc: &mut Chain16<S>, d: &Block, d_idx: u32, n: usize) {
     assert!(bc.open_approval(d_idx), "open");
+    // DEC-538: what the own emission records beside the opening.
+    bc.record_run_obligation(d_idx);
     let (p, proposer, h) = (d.view().sequence(), d.view().creator(), d.view().hash());
     let members: std::vec::Vec<u32> = bc.approval.members().to_vec();
     for &member in &members[..n] {
@@ -2839,9 +3147,11 @@ pub(super) const CONFIG_RUN_P: u32 = 23;
 /// [`LongStorage`]: chain-config blocks by the top at #8..=#10 (three is
 /// the most between two slots: a chain-config block is never clean, and
 /// configuration check 21 keeps its drop off a slot), filler by the top, and
-/// the replays the chain owes past `W` — #16 node #0's balance (it drops
-/// #0), #17 the chain-config replay (it drops #1), #18 the balances of nodes
-/// #1..=#5 (it drops `a2`, their seed source) — up to the head #22. A
+/// the replays the chain owes past `W` — #16 the canonical balance block (it
+/// drops #0, node #0's seed source; it lists every node, DEC-517, so it
+/// moves the seeds of nodes #1..=#5 off `a2` too and #18's drop of `a2`
+/// owes nothing, Story 9.3), #17 the chain-config replay (it drops #1) — up
+/// to the head #22. A
 /// deviation at [`CONFIG_RUN_P`] drops the filler #7 (nothing owed); its run
 /// positions #24..=#26 drop the chain-config #8..=#10, so each owes a
 /// chain-config replay, and #27 drops the filler #11. Every block is the
@@ -3025,8 +3335,8 @@ pub(super) fn watermark_world() -> (
 }
 
 /// The top extends `g` and `l` from their head to `last`: each position's
-/// owed replay (the chain-config blocks re-issued, #16 → node #0's balance,
-/// #18 → the balances of nodes #1..=#5), filler crediting node #4 otherwise.
+/// owed replay ([`owed_replay`]: the chain-config blocks re-issued, #16 →
+/// the canonical balance block), filler crediting node #4 otherwise.
 pub(super) fn top_through(
     g: &mut Chain16<LongStorage>,
     l: &mut Chain16<LongStorage>,
@@ -3129,16 +3439,47 @@ pub(super) fn config_run_evidence(
     std::vec::Vec<Block>,
     Block,
 ) {
-    let (g, mut l, blocks) = config_run_chain(proposer);
-    let d = deviation_after(&g, &blocks[22], proposer, 1);
+    config_run_evidence_paid(proposer, false)
+}
+
+/// [`config_run_evidence`] on [`config_run_chain_paid`]: `d`, the replays
+/// and the evidence carry the reward resolved at their parents.
+pub(super) fn config_run_evidence_paid(
+    proposer: u32,
+    paid: bool,
+) -> (
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+    Block,
+    std::vec::Vec<Block>,
+    Block,
+) {
+    let top = 1 + (CONFIG_RUN_P - 1) % 4;
+    let (g, mut l, blocks) =
+        config_run_chain_paid(proposer, long_storage(proposer), top, TEST_H, paid);
+    let parent = &blocks[22];
+    let template = tx_block(
+        CONFIG_RUN_P,
+        parent.view().hash(),
+        reward_at_head(&g, paid),
+        votes_to(CONFIG_RUN_P, proposer, 1, 1),
+    );
+    let d = deviation_on(&g, &template, proposer);
     assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
     let d_idx = l.active_chain_head_idx;
-    let replays = run_replays_by(proposer, &d);
-    for replay in &replays {
+    // `run_replays_by`'s replays, each made on its parent.
+    let mut replays: std::vec::Vec<Block> = std::vec::Vec::new();
+    let mut prev = d.view().hash();
+    for seq in CONFIG_RUN_P + 1..=CONFIG_RUN_P + 3 {
+        let mined = reward_at_head(&l, paid);
+        let content = chain_config_block_mined(seq, prev, &mut run_config(TEST_H, paid), mined);
+        let replay = reheader(&content, proposer, 0, proposer, 0, key_of(proposer));
         assert_eq!(
-            receive(&mut l, replay),
+            receive(&mut l, &replay),
             ReceiveBlockOutcome::AcceptedSilently
         );
+        prev = replay.view().hash();
+        replays.push(replay);
     }
     accumulate_package(&mut l, &d, d_idx);
     let tip = l.active_chain_head_idx;
@@ -3163,9 +3504,10 @@ pub(super) fn config_run_chain_crediting<S: StorageTrait>(
 
 /// The replay position `seq` (on `prev`) owes on a chain grown from
 /// [`config_run_chain`] (`chain` indexed by sequence), as [`top_through`]
-/// issues it: the chain-config block it drops re-issued, #16 → node #0's
-/// balance, #18 → the balances of nodes #1..=#5; `None` when it owes
-/// nothing.
+/// issues it: the chain-config block it drops re-issued, #16 → the
+/// canonical balance block (every node: #0's genesis seed and the
+/// registrations at #2, DEC-517), which moves every seed, so no later drop
+/// in the world owes one; `None` when it owes nothing.
 pub(super) fn owed_replay<S: StorageTrait>(
     g: &Chain16<S>,
     chain: &[Block],
@@ -3177,8 +3519,7 @@ pub(super) fn owed_replay<S: StorageTrait>(
         _ if dropped.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG => {
             Some(chain_config_anchor_block(seq, prev))
         }
-        16 => Some(balance_snapshot(g, seq, prev, &[0])),
-        18 => Some(balance_snapshot(g, seq, prev, &[1, 2, 3, 4, 5])),
+        16 => Some(balance_snapshot(g, seq, prev)),
         _ => None,
     }
 }
@@ -3200,6 +3541,36 @@ pub(super) fn horizon_anchor_block(seq: u32, prev: [u8; 32], h: u32) -> Block {
     chain_config_block_from(seq, prev, &mut window_horizon_config_builder(TEST_W, h))
 }
 
+/// The `mining_reward` resolved at `state`'s head for the next block when
+/// `paid`, else 0 (the unpaid worlds' literal default).
+pub(super) fn reward_at_head<S: StorageTrait>(state: &Chain16<S>, paid: bool) -> u32 {
+    if !paid {
+        return 0;
+    }
+    let head = state.active_chain_head_idx;
+    let seq = state.blocks.get(head).expect("a head").sequence() + 1;
+    state
+        .creation_header(head, seq, false)
+        .expect("a header")
+        .mined_amount
+}
+
+/// The configuration of [`config_run_chain_paid`]: the window and the
+/// horizon `h`, and when `paid` the chain-info reward program.
+pub(super) fn run_config(h: u32, paid: bool) -> ChainConfigPayloadBuilder {
+    let mut builder = window_horizon_config_builder(TEST_W, h);
+    if paid {
+        builder
+            .add_bytecode(
+                parameter::MINING_REWARD,
+                &super::crediting::REWARD_PER_NODE_PROGRAM[..7],
+            )
+            .ok()
+            .expect("the program frames");
+    }
+    builder
+}
+
 /// [`config_run_chain_crediting`] on the horizon `h`: the genesis and the
 /// chain-config blocks #8..=#10 and #17 declare `h` ([`horizon_anchor_block`]).
 pub(super) fn config_run_chain_horizon<S: StorageTrait>(
@@ -3208,19 +3579,30 @@ pub(super) fn config_run_chain_horizon<S: StorageTrait>(
     top: u32,
     h: u32,
 ) -> (Chain16<LongStorage>, Chain16<S>, std::vec::Vec<Block>) {
-    let (mut g, mut l, prefix) = support_chain_built(
-        long_storage(0),
-        local,
-        storage,
-        window_horizon_config_builder(TEST_W, h),
-    );
+    config_run_chain_paid(local, storage, top, h, false)
+}
+
+/// [`config_run_chain_horizon`]; `paid`: the configuration's
+/// `mining_reward` is the chain-info program `10 · GETCHAININFO 1` (10 per
+/// registered node: 10 at #2, 60 from #3) and every block carries the
+/// reward resolved at its parent (Story 9.3 review RD1). Unpaid, the blocks
+/// are byte-equal to [`config_run_chain_horizon`]'s.
+pub(super) fn config_run_chain_paid<S: StorageTrait>(
+    local: u32,
+    storage: S,
+    top: u32,
+    h: u32,
+    paid: bool,
+) -> (Chain16<LongStorage>, Chain16<S>, std::vec::Vec<Block>) {
+    let (mut g, mut l, prefix) =
+        support_chain_paid(long_storage(0), local, storage, run_config(h, paid), paid);
     let mut blocks: std::vec::Vec<Block> = prefix.into_iter().collect();
     for seq in 6..CONFIG_RUN_P {
         let prev = blocks.last().expect("a block").view().hash();
+        let mined = reward_at_head(&g, paid);
         let template = match seq {
-            8..=10 | 17 => horizon_anchor_block(seq, prev, h),
-            16 => balance_snapshot(&g, seq, prev, &[0]),
-            18 => balance_snapshot(&g, seq, prev, &[1, 2, 3, 4, 5]),
+            8..=10 | 17 => chain_config_block_mined(seq, prev, &mut run_config(h, paid), mined),
+            16 => canonical_balance_mined(&g, seq, prev, mined),
             _ => {
                 let target = if seq == CONFIG_RUN_P - 1 {
                     top
@@ -3230,7 +3612,7 @@ pub(super) fn config_run_chain_horizon<S: StorageTrait>(
                 tx_block(
                     seq,
                     prev,
-                    0,
+                    mined,
                     votes_to(seq, target, 1, 1000 + u64::from(seq)),
                 )
             }
@@ -3278,4 +3660,67 @@ pub(super) fn run_replays_on(c: u32, d: &Block, h: u32) -> std::vec::Vec<Block> 
         replays.push(replay);
     }
     replays
+}
+
+// --- Story 9.3 AC11: the `W + H` window-anchored joiner world -------------
+
+/// The last block of [`joiner_world`]: the top of a `W + H` segment
+/// anchored at `CONFIG_RUN_P + 1`, inside node #0's run (its replays and
+/// evidence above the anchor, `d` below it).
+pub(super) const JOINER_TOP: u32 = CONFIG_RUN_P + TEST_W + TEST_H;
+
+/// Story 9.3 AC11 — the window-anchored joiner world past genesis, built
+/// once: node #0's complete run on [`config_run_chain`] (its deviation `d`
+/// at #23, the chain-config replays #24..=#26, the evidence `e` at #27, via
+/// [`config_run_evidence`]), then every block by the top up to
+/// [`JOINER_TOP`], each owed replay real output (#32 drops #16, the
+/// canonical balance block: its canonical replay; #33 drops #17, the
+/// chain-config replay of block #1's drop). Its history holds node #0's
+/// genesis, the registrations at #2, transfers, the chain-config blocks
+/// #8..=#10 and their replays. Paid ([`config_run_chain_paid`], Story 9.3
+/// review RD1): `mining_reward` is a chain-info program, so every block
+/// from #2 carries the reward resolved at its parent (10 at #2, 60 after) —
+/// one world for the joiner tests and deferred-work 870. Returns the
+/// founder at the top (a genesis-anchored node), the blocks
+/// #0..=[`JOINER_TOP`], `d` and `e`.
+pub(super) fn joiner_world() -> (Chain16<LongStorage>, std::vec::Vec<Block>, Block, Block) {
+    let (_, mut blocks, d, replays, e) = config_run_evidence_paid(0, true);
+    let mut founder = peer_on(3, long_storage(3), &blocks);
+    for block in core::iter::once(&d).chain(&replays).chain([&e]) {
+        assert_eq!(
+            receive(&mut founder, block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        blocks.push(
+            Block::from_bytes(block.view().serialized_bytes())
+                .ok()
+                .expect("a block"),
+        );
+    }
+    while (blocks.len() as u32) <= JOINER_TOP {
+        let seq = blocks.len() as u32;
+        let block = top_extension(&founder, 1 + seq % 4, u64::from(seq));
+        assert_eq!(
+            receive(&mut founder, &block),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "#{seq}"
+        );
+        blocks.push(block);
+    }
+    assert_eq!(head_of(&founder).0, JOINER_TOP);
+    (founder, blocks, d, e)
+}
+
+/// A fresh node `node` that acquires `segment` (its lowest block first) as
+/// a window-anchored candidate: Tier 1 admission, then the dominant chain's
+/// acquisition (the FR3 pass, Ready on success).
+pub(super) fn join_over(node: u32, segment: &[Block]) -> Chain16<LongStorage> {
+    let mut joiner = local_node(node, long_storage(node));
+    for block in segment {
+        joiner
+            .tier1_admit(&block.view(), &block.view().hash())
+            .expect("admitted at Tier 1");
+    }
+    joiner.drive_dominant_chain_acquisition();
+    joiner
 }

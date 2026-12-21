@@ -807,6 +807,11 @@ pub(crate) mod test_seams {
         /// DEC-478 twin scans (`due_twin_fact`) on this test thread (Story 9.2,
         /// DEC-532: one per root).
         pub(crate) static TWIN_SCANS: Cell<u32> = const { Cell::new(0) };
+        /// DEC-537 branch projections on this test thread (Story 9.3 AC7,
+        /// DEC-538: one per own off-chain emission for the classification,
+        /// and for an off-chain run replay one more before its admission,
+        /// for its content and credit; none per root).
+        pub(crate) static BRANCH_PROJECTIONS: Cell<u32> = const { Cell::new(0) };
     }
 
     /// The evidence payload room under this thread's cap.

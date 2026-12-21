@@ -591,7 +591,9 @@ impl<
     /// grace seam, false until Story 8.5; (3) no conflicting live support in
     /// the ring; `x` signature-verified (D3) on a flagged parent at `p − 1`;
     /// (4) replay completion at `p` (Story 6.6 D6, DEC-240): the block `x`
-    /// itself drops, at `p − W`, is preserved by `x`; (5) the shape (DEC-200):
+    /// itself drops, at `p − W`, is preserved by `x` — for the balance kind,
+    /// `x` is a balance block exactly when the active block at `p` is
+    /// (Story 9.3 D3, DEC-539); (5) the shape (DEC-200):
     /// `d`, the active block at `p`, is `x` or another proposer's
     /// approval-less deviation, every active block above `p` is by `d`'s
     /// creator, and `x` deviates from `u`; (6) the resolution stop (DEC-183):
@@ -634,11 +636,12 @@ impl<
         let w = self.active_chain_length()?;
         let required_support = self.chain_config.active_configuration()?.required_support();
         let x = self.blocks.get(x_idx)?;
-        let (p, x_hash, x_parent, x_verified) = (
+        let (p, x_hash, x_parent, x_verified, x_payload_type) = (
             x.sequence(),
             *x.hash(),
             x.parent_ref(),
             x.is_signature_verified(),
+            x.payload_type(),
         );
         if p <= self.non_conflict.floor() {
             return None;
@@ -659,18 +662,38 @@ impl<
         if !self.grace_admitted(x_creator, grace) {
             return None;
         }
+        // `y`, the active block at `p` (RAM), shared by steps (4) and (5):
+        // step (5) needs it, so the head stands at or above `p` here.
+        let d_idx = self.ancestor_at(head, p).ok()??;
         // (4) Replay completion at `p` (D6): `x`'s own drop, the block at
         // `p − W` (none while `p < W`), is preserved by `x`. Obligations that
         // come due above `p − 1` do not stop support. An unreadable or
         // released block gives none: local I/O never endorses.
-        if let Some(dropped_sequence) = p.checked_sub(w) {
+        //
+        // The balance half (Story 9.3 D3, DEC-539): `x` is a balance block
+        // exactly when `y` is one. Exact, where the active state is not:
+        // `x` and `y` share the parent `p − 1`, so they owe the same thing;
+        // `y` passed the binding there (it is on the active chain, so judged
+        // at Tier 3 — pending side heads and Stored-unjudged blocks are not on
+        // it), and a balance block stands only where a balance replay is owed
+        // (DEC-519; 9.4's trigger 2 makes one mandatory where it holds). The
+        // active state, past `y`'s seed moves, would endorse an `x` without
+        // the replay (deferred-work 646) and an unowed balance `x`. RAM: the
+        // entries' payload flags; `x == y` passes trivially. The chain-config
+        // and UTXO halves keep [`Self::extension_preserves`]: neither kind
+        // moves a seed, and with `y` not a balance block the drop owes no
+        // balance replay at `p − 1`, which no later seed move can create.
+        let x_balance = x_payload_type == PAYLOAD_TYPE_BALANCE;
+        if x_balance != (self.blocks.get(d_idx)?.payload_type() == PAYLOAD_TYPE_BALANCE) {
+            return None;
+        }
+        if !x_balance && let Some(dropped_sequence) = p.checked_sub(w) {
             let dropped = self.ancestor_at(x_parent, dropped_sequence).ok()??;
             if !self.extension_preserves(x_idx, dropped) {
                 return None;
             }
         }
         // (5) Shape (DEC-200), deviation and `u`. The first storage reads.
-        let d_idx = self.ancestor_at(head, p).ok()??;
         let (creator_d, u) = if d_idx == x_idx {
             (x_creator, x_first_voted)
         } else {

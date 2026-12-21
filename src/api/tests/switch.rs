@@ -260,8 +260,10 @@ fn fr22_ready_entry_and_restart_compare_side_heads() {
 /// once the head has moved on, a branch at the old head sequence waits for
 /// its own extension. Side blocks are transfers, clean on the slot #104
 /// (Story 6.7 D8). Each side branch is an honest fork (Story 6.12, FR70):
-/// its first block is node #7's beside node #0's active block, and node #7
-/// has no key on the segment, so the replay refuses it (`UnseededActor`).
+/// its first block is node #7's beside node #0's active block, signed with
+/// node #7's fixture key, which is not the key the segment seeded for it
+/// (#99 lists every node with the universal key, Story 9.3), so the replay
+/// refuses it.
 #[test]
 fn fr22_admissibility_follows_the_w6_window() {
     let (mut bc, [_, _, b102, _, _, b105]) = valued_w6();
@@ -297,7 +299,7 @@ fn fr22_admissibility_follows_the_w6_window() {
             .blocks
             .find(blk.view().sequence(), &blk.view().hash())
             .is_none()),
-        "attempted, refused by the replay (UnseededActor) and deleted"
+        "attempted, refused by the replay and deleted"
     );
     assert_eq!(
         bc.blocks.get(bc.active_chain_head_idx).map(|e| *e.hash()),
@@ -1308,47 +1310,14 @@ pub(super) fn w6_node_one_prefix() -> (Chain16<W6Storage>, Block, Block) {
     (bc, b2, b3)
 }
 
-/// Story 6.12: a balance block by node #0 (worth 0) at `seq` on `prev`
-/// seeding nodes #0 and #1 from `state` with their real keys.
+/// Story 6.12: the canonical balance block by node #0 (worth 0) at `seq`
+/// on `prev` from `state` ([`balance_snapshot`]).
 pub(super) fn seeding_balance_block<S: StorageTrait>(
     state: &Chain16<S>,
     seq: u32,
     prev: [u8; 32],
 ) -> Block {
-    use moonblokz_chain_types::NodeInfo;
-    let header = BlockHeader {
-        version: 1,
-        sequence: seq,
-        creator: 0,
-        mined_amount: 0,
-        payload_type: PAYLOAD_TYPE_BALANCE,
-        consumed_votes: 0,
-        first_voted_node: 0,
-        consumed_votes_from_first_voted_node: 0,
-        previous_hash: prev,
-        signature: [0u8; SIGNATURE_SIZE],
-    };
-    let mut builder = BlockBuilder::new().header(header);
-    for (owner, byte) in [(0, 1), (1, NODE_ONE_KEY)] {
-        let key = *Crypto::new([byte; PRIVATE_KEY_SIZE])
-            .ok()
-            .expect("key")
-            .public_key()
-            .serialize();
-        let info = NodeInfo::new(
-            owner,
-            state.node_info.balance_of(owner),
-            state.vote_engine.accumulated_vote_of(owner),
-            &key,
-        );
-        builder.add_node_info(&info).ok().expect("add node info");
-    }
-    builder
-        .set_max_node_id(state.node_info.max_known_node_id())
-        .ok()
-        .expect("max node id");
-    let signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("key");
-    builder.build_signed(&signer).ok().expect("build signed")
+    balance_snapshot(state, seq, prev)
 }
 
 /// The prefix `a2`, `c3` below a fork at #4, for the tests whose fork
@@ -1446,8 +1415,24 @@ fn fr23_switch_matches_a_fresh_node_on_the_new_chain() {
 /// step, for every block kind: applied as a head extension and undone,
 /// the node equals a replica that never saw the block; genesis #1 undone and
 /// re-applied equals itself.
+/// `bc`'s slot of the block `replica`'s window tail names.
+fn replica_tail<S: StorageTrait, T: StorageTrait>(bc: &Chain16<S>, replica: &Chain16<T>) -> u32 {
+    let tail = replica
+        .blocks
+        .get(replica.snake_chain_tail_idx)
+        .expect("a tail");
+    bc.blocks
+        .find(tail.sequence(), tail.hash())
+        .expect("the same tail block")
+}
+
 #[test]
 fn fr23_undo_inverts_every_block_kind() {
+    // Two W6 nodes in one frame (the balance case): a roomy stack.
+    roomy(undo_inverts_every_block_kind);
+}
+
+fn undo_inverts_every_block_kind() {
     fn check<S: StorageTrait, T: StorageTrait>(
         mut bc: Chain16<S>,
         replica: &Chain16<T>,
@@ -1462,6 +1447,11 @@ fn fr23_undo_inverts_every_block_kind() {
         assert_eq!(head_of(&bc).1, block.view().hash(), "{what}: applied");
         let idx = bc.active_chain_head_idx;
         assert_eq!(bc.undo_active_head(), Ok(()), "{what}: undone");
+        // The window tail is not the step's: an extension that drops a block
+        // (the balance case) advanced it, and the switch tracks the tail
+        // itself (its virtual tail), not the undo. Restored here so the
+        // comparison is the step's.
+        bc.snake_chain_tail_idx = replica_tail(&bc, replica);
         assert_eq!(
             bc.blocks.get(idx).map(|e| e.status()),
             Some(BlockStatus::Connected)
@@ -1498,10 +1488,12 @@ fn fr23_undo_inverts_every_block_kind() {
         &alt(3, a2.view().hash(), 1, 1, 2, 8, false),
         "creator credit",
     );
-    // A balance block: node #0's seed source moves back to #0.
-    let (bc, _, b1) = ready_genesis(16);
-    let (replica, _, _) = ready_genesis(16);
-    let snapshot = snapshot_block(&bc, 2, b1.view().hash());
+    // A balance block — node #0's canonical replay at #6 on `W = 6`, owed
+    // since #6 drops #0, node #0's seed source (a balance block below `W` is
+    // invalid, DEC-519): undone, node #0's seed source moves back to #0.
+    let (bc, b5) = full_w6_genesis();
+    let (replica, _) = full_w6_genesis();
+    let snapshot = snapshot_block(&bc, 6, b5.view().hash());
     check(bc, &replica, &snapshot, "balance");
     // A deviation (node #0 on node #1's top rank, fr28's `d`).
     let setup = || {
@@ -1643,49 +1635,46 @@ fn fr23_replay_resolves_utxo_against_the_new_chain() {
     assert_same_projection(&bc, &replica, "restored after a bad reference");
 }
 
-/// AC11.4 / D4 — switching back over a balance block restores each
-/// listed owner's previous seed source: node #0 its registration in #0,
-/// node #1 its registration block; a node no block names is released. The
-/// balance block is not clean, so the fork sits at #4, above the clean slot
-/// #3 (DEC-502).
+/// AC11.4 / D4; Story 9.3 — switching over a balance block restores each
+/// listed owner's previous seed source. On `W = 6` with node #1 (registered
+/// by `b3`), #6 drops #0, node #0's seed source, so both blocks at #6 are
+/// the canonical balance replay listing nodes #0 and #1 (a balance block
+/// below `W` is invalid, DEC-519): node #0's deviation `s6` beside the top
+/// node #1 (worth 0), and node #1's normal `n6`, an honest fork (Story 6.12,
+/// FR70) that wins by value. The switch undoes `s6` — the backward scan
+/// restores node #0's source #0 and node #1's `b3` — and applies `n6`,
+/// which moves both onto it; a fresh node on the same blocks agrees. A node
+/// no block names is released.
 #[test]
 fn fr23_seed_sources_are_restored_by_the_backward_scan() {
-    let (mut bc, b0, b1) = ready_genesis(16);
-    let b0i = slot(&bc, &b0);
-    assert_eq!(bc.node_info.seed_source_of(0), Some(b0i));
-    let r2 = register(2, b1.view().hash(), 1, NODE_ONE_KEY);
-    assert_eq!(receive(&mut bc, &r2), ReceiveBlockOutcome::AcceptedSilently);
-    let r2i = slot(&bc, &r2);
-    // `c3`, node #0's transfer on the clean slot, funds node #1 and votes for
-    // it: node #1 tops the order at #4 ([`slot_prefix_node_one_top`]).
-    let c3 = transfer(3, r2.view().hash(), 1, NODE_ONE_FUNDS);
-    assert_eq!(receive(&mut bc, &c3), ReceiveBlockOutcome::AcceptedSilently);
-    // Node #0's balance block listing both nodes, beside the top node #1: a
-    // deviation (I-10, Story 8.2), worth 0.
-    let s4 = deviation_on(&bc, &seeding_balance_block(&bc, 4, c3.view().hash()), 0);
-    // Node #1's normal block, an honest fork beside node #0's `s4` (Story
-    // 6.12, FR70), wins by value (`I(1000)` against 0).
-    let n4 = real_on(
-        &bc,
-        &tx_block(4, c3.view().hash(), 0, votes_for(4, 1, 3, 80)),
-        1,
-        NODE_ONE_KEY,
+    let (mut bc, b3, b5) = full_w6_genesis_with_node_one();
+    let b0i = bc.node_info.seed_source_of(0).expect("node #0 seeded");
+    let b3i = slot(&bc, &b3);
+    assert_eq!(bc.node_info.seed_source_of(1), Some(b3i));
+    let replay = seeding_balance_block(&bc, 6, b5.view().hash());
+    let s6 = deviation_on(&bc, &replay, 0);
+    let n6 = real_on(&bc, &replay, 1, NODE_ONE_KEY);
+    assert_eq!(receive(&mut bc, &s6), ReceiveBlockOutcome::AcceptedSilently);
+    let s6i = slot(&bc, &s6);
+    assert_eq!(bc.node_info.seed_source_of(0), Some(s6i));
+    assert_eq!(bc.node_info.seed_source_of(1), Some(s6i));
+    assert_eq!(receive(&mut bc, &n6), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&bc), (6, n6.view().hash()));
+    let n6i = slot(&bc, &n6);
+    assert_eq!(bc.node_info.seed_source_of(0), Some(n6i));
+    assert_eq!(bc.node_info.seed_source_of(1), Some(n6i));
+    // What the undo of `n6` would restore: the scan from its parent.
+    let mut out = [NONE_REF; 2];
+    assert_eq!(
+        bc.previous_seed_sources(slot(&bc, &b5), &[0, 1], &mut out),
+        Ok(())
     );
-    assert_eq!(receive(&mut bc, &s4), ReceiveBlockOutcome::AcceptedSilently);
-    let s4i = slot(&bc, &s4);
-    assert_eq!(bc.node_info.seed_source_of(0), Some(s4i));
-    assert_eq!(bc.node_info.seed_source_of(1), Some(s4i));
-    assert_eq!(receive(&mut bc, &n4), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(head_of(&bc), (4, n4.view().hash()));
-    assert_eq!(bc.node_info.seed_source_of(0), Some(b0i));
-    assert_eq!(bc.node_info.seed_source_of(1), Some(r2i));
-    let (mut fresh, _, _) = ready_genesis(16);
-    for blk in [&r2, &c3, &n4] {
-        assert_eq!(
-            receive(&mut fresh, blk),
-            ReceiveBlockOutcome::AcceptedSilently
-        );
-    }
+    assert_eq!(out, [b0i, b3i], "below n6: #0 and b3");
+    let (mut fresh, _, _) = full_w6_genesis_with_node_one();
+    assert_eq!(
+        receive(&mut fresh, &n6),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
     assert_same_projection(&bc, &fresh, "seed sources");
     // No block below names node 9: released.
     let mut out = [NONE_REF];
@@ -1911,24 +1900,29 @@ fn fr23_local_failures_keep_the_candidate() {
         "switched at the next trigger"
     );
 
-    // Seed-source scan: #0 cannot be read. Node #0's snapshot `s4` seeds
-    // it (its previous seed source is #0); node #1's `n4` is the fork. A
-    // snapshot is not clean, so the fork sits above the clean slot #3
-    // (DEC-502, [`slot_prefix_node_one_top`]).
-    let (mut bc, b1) = faulty_genesis(16);
-    let (a2, c3) = slot_prefix_node_one_top(&b1);
-    for blk in [&a2, &c3] {
+    // Seed-source scan: #0 cannot be read. On `W = 6` with node #1 (Story
+    // 9.3: a balance block below `W` is invalid, DEC-519), #6 drops #0,
+    // node #0's seed source: node #0's canonical replay `s6`, a deviation
+    // beside the top node #1 (I-10, Story 8.2), moves both seeds onto itself;
+    // node #1's replay `n6` is the heavier fork. Undoing `s6` scans for node
+    // #0's previous seed source, #0, which cannot be read: kept.
+    let (src, _, b5) = full_w6_genesis_with_node_one();
+    let prefix: std::vec::Vec<Block> = (2..=5).map(|s| active_block_at(&src, s)).collect();
+    let (mut bc, _) = faulty_genesis(W6);
+    for blk in &prefix {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
-    // Node #0's, beside the top node #1: a deviation (I-10, Story 8.2).
-    let s4 = deviation_on(&bc, &snapshot_block(&bc, 4, c3.view().hash()), 0);
-    assert_eq!(receive(&mut bc, &s4), ReceiveBlockOutcome::AcceptedSilently);
-    let n4 = alt(4, c3.view().hash(), 1, 1, 0, 8, false);
+    assert_eq!(head_of(&bc), (5, b5.view().hash()), "the same prefix");
+    let replay = seeding_balance_block(&src, 6, b5.view().hash());
+    let s6 = deviation_on(&bc, &replay, 0);
+    let n6 = real_on(&bc, &replay, 1, NODE_ONE_KEY);
+    assert!(v(&n6) > v(&s6), "precondition: n6 outranks s6");
+    assert_eq!(receive(&mut bc, &s6), ReceiveBlockOutcome::AcceptedSilently);
     bc.storage.failing_read_slot = 0;
-    assert_eq!(receive(&mut bc, &n4), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(head_of(&bc), (4, s4.view().hash()), "kept");
-    assert_eq!(status_of(&bc, &n4), Some(BlockStatus::Connected));
-    assert_eq!(bc.node_info.seed_source_of(0), Some(slot(&bc, &s4)));
+    assert_eq!(receive(&mut bc, &n6), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&bc), (6, s6.view().hash()), "kept");
+    assert_eq!(status_of(&bc, &n6), Some(BlockStatus::Connected));
+    assert_eq!(bc.node_info.seed_source_of(0), Some(slot(&bc, &s6)));
 }
 
 /// AC11.6 / AC6, DEC-205 — a restore failure: `a23`'s re-read fails

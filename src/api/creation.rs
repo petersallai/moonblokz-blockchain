@@ -159,8 +159,7 @@ impl<
             0 => 0,
             _ => self.rank_instant(rank)?,
         };
-        if self.next_obligation == Some(TailObligation::ChainConfig) || self.fact_due_at_head(scan)
-        {
+        if self.replay_due() || self.fact_due_at_head(scan) {
             return Some(now.max(earliest));
         }
         let (count, bound) = self.fill_bound(s)?;
@@ -187,19 +186,15 @@ impl<
         if !self.is_ready() {
             return None;
         }
-        let w = self.active_chain_length()?;
-        match self.dropped_by_extension(self.active_chain_head_idx, self.snake_chain_tail_idx, w) {
-            Ok(None) => Some(TailObligation::None),
-            Ok(Some(dropped)) => self.tail_obligation(dropped, true).ok(),
-            Err(()) => None,
-        }
+        self.obligation_after(self.active_chain_head_idx)
     }
 
     /// The pull's gates, shared with [`Self::next_call`] (AC1, AC2): Ready;
     /// a next sequence below the FR53 ceiling (DEC-435); no essential-state
     /// obligation due but a chain-config replay (DEC-448, narrowed by Story
-    /// 9.2: its replay is built, [`Self::emit_replay`]; SeedSource and Utxo
-    /// wait for Stories 9.3 / 9.5); the local node is the top of the active
+    /// 9.2: its replay is built, [`Self::emit_replay`], and again by Story
+    /// 9.3 for SeedSource; Utxo waits for Story 9.5); the local node is the
+    /// top of the active
     /// head's creator order (DEC-440) and registered with the key it signs
     /// with (DEC-446: a comparison, no verification); the head holds no
     /// stored child the local node created (DEC-451); and no run is open at
@@ -216,7 +211,9 @@ impl<
         if !self.is_ready()
             || !matches!(
                 self.next_obligation,
-                Some(TailObligation::None | TailObligation::ChainConfig)
+                Some(
+                    TailObligation::None | TailObligation::ChainConfig | TailObligation::SeedSource
+                )
             )
             || self.active_open_run != NO_OPEN_RUN
         {
@@ -225,6 +222,17 @@ impl<
         let (head, _, s) = self.next_block().ok()?;
         (self.signs_with_registered_key() && !self.holds_own_child(head))
             .then(|| (head, s, rank_of(&self.vote_engine, self.local_node_id)))
+    }
+
+    /// Whether the next block on the active head owes a replay this build
+    /// makes (DEC-448 as narrowed): a chain-config replay (FR49, Story 9.2)
+    /// or a balance replay (FR50, Story 9.3). RAM only: the recorded
+    /// obligation.
+    pub(super) fn replay_due(&self) -> bool {
+        matches!(
+            self.next_obligation,
+            Some(TailObligation::ChainConfig | TailObligation::SeedSource)
+        )
     }
 
     /// [`Self::creation_gate_open`] with FR47's admission at `now`: the top
@@ -332,6 +340,7 @@ impl<
                 if rank > 0 {
                     self.open_approval(idx);
                     self.last_emit_ms = now;
+                    self.record_run_obligation(idx);
                 }
                 Ok(StoredBlock { idx, hash })
             }

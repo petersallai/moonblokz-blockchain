@@ -29,7 +29,9 @@ use crate::approval::test_seams::{AGGREGATE_VERIFICATIONS, TX_SIGNATURE_VERIFICA
 
 mod acquisition;
 mod admission;
+mod balance;
 mod bench_inputs;
+mod branch;
 mod chain_config;
 mod creation;
 mod creator;
@@ -43,6 +45,7 @@ mod forward;
 mod genesis;
 mod grace;
 mod intake;
+mod joiner;
 mod late_hold;
 mod mempool_drive;
 mod pacing;

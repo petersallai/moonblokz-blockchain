@@ -167,28 +167,40 @@ fn an_unreadable_dropping_block_refuses_the_replay() {
     assert_eq!(replay.view().payload(), b1.view().payload());
 }
 
-/// AC2 (FR49, no lookahead) — the obligation is the next block's only: at
-/// the head #5, #6 drops the seed source #0 (Story 9.3's replay), and #1's
-/// replay, owed by #7, is not made early; the tick makes nothing.
+/// AC2 (FR49 / FR50, no lookahead; Story 9.3 AC2) — the obligation is the
+/// next block's only: at the head #4 nothing drops (#5 < `W`), so with an
+/// empty mempool no creation term is armed and the tick makes nothing,
+/// though #6 will owe #0's balance replay; at the head #5 the tick makes
+/// that balance replay at #6 — not #1's chain-config replay, owed by #7.
 #[test]
 fn no_replay_is_made_before_its_drop() {
     let (mut bc, _, b1) = ready_genesis_w6();
     let mut prev = b1.view().hash();
-    for seq in 2..=5 {
+    let extend = |bc: &mut Chain16<W6Storage>, seq: u32, prev: [u8; 32]| {
         let block = transfer(seq, prev, 0, 5 + u64::from(seq));
-        assert_eq!(
-            receive(&mut bc, &block),
-            ReceiveBlockOutcome::AcceptedSilently
-        );
-        prev = block.view().hash();
+        assert_eq!(receive(bc, &block), ReceiveBlockOutcome::AcceptedSilently);
+        block.view().hash()
+    };
+    for seq in 2..=4 {
+        prev = extend(&mut bc, seq, prev);
     }
-    assert_eq!(bc.next_obligation, Some(TailObligation::SeedSource));
+    assert_eq!(bc.next_obligation, Some(TailObligation::None));
     let now = bc.t_accept;
     assert_eq!(bc.creation_instant(now, Creation::Open, &mut None), None);
     let stored = bc.blocks.len();
     let (outcome, _) = bc.on_tick(now);
     assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
-    assert_eq!(bc.blocks.len(), stored);
+    assert_eq!(bc.blocks.len(), stored, "nothing made one block early");
+    extend(&mut bc, 5, prev);
+    assert_eq!(bc.next_obligation, Some(TailObligation::SeedSource));
+    let now = bc.t_accept;
+    let (outcome, _) = bc.on_tick(now);
+    let replay = created(&bc, outcome);
+    assert_eq!(
+        (replay.view().sequence(), replay.view().payload_type()),
+        (6, PAYLOAD_TYPE_BALANCE),
+        "#0's balance replay, not #1's"
+    );
 }
 
 /// AC2 (FR53, deferred-work 1058) — at the head `u32::MAX − 1` no block
@@ -196,7 +208,7 @@ fn no_replay_is_made_before_its_drop() {
 /// evaluable there) is held beside it, so a fact block is due at
 /// `u32::MAX` (`due_twin_fact`). With the chain's own
 /// obligation (its last drop owes nothing) and then with an owed
-/// chain-config replay (set directly), the gate stays closed, no creation
+/// chain-config or balance replay (set directly), the gate stays closed, no creation
 /// term is armed and the tick makes nothing: neither the fact block nor the
 /// replay is built.
 #[test]
@@ -219,7 +231,11 @@ fn no_replay_is_made_at_the_sequence_ceiling() {
         "precondition: a fact due at u32::MAX"
     );
     assert_eq!(bc.next_obligation, Some(TailObligation::None));
-    for owed in [TailObligation::None, TailObligation::ChainConfig] {
+    for owed in [
+        TailObligation::None,
+        TailObligation::ChainConfig,
+        TailObligation::SeedSource,
+    ] {
         bc.next_obligation = Some(owed);
         assert_eq!(bc.creation_gate_open(), None, "{owed:?}");
         let now = bc.t_accept;
@@ -238,13 +254,14 @@ fn no_replay_is_made_at_the_sequence_ceiling() {
     }
 }
 
-/// AC2 (DEC-448, deferred-work 1058) — a due fact block does not open the
-/// gate an owed SeedSource replay keeps closed (Story 9.3): at the head #5,
-/// #6 drops node #0's seed source #0, and with node #0's twin `y` of #5
-/// held beside it a fact block is due at #6; no creation term is armed and
-/// the tick makes nothing. The Utxo half is Story 9.5's.
+/// AC2 (FR45, deferred-work 1058; Story 9.3 AC2) — a due balance replay
+/// goes before a due twin fact block: at the head #5, #6 drops node #0's
+/// seed source #0, and with node #0's twin `y` of #5 held beside it a fact
+/// block is due at #6; the tick makes the balance replay at #6, the next
+/// tick #1's chain-config replay owed at #7, and the third the fact block at
+/// #8 (`f ≤ s + H`). The Utxo half stays gated (Story 9.5).
 #[test]
-fn a_due_fact_block_waits_out_an_owed_seed_source_replay() {
+fn a_due_balance_replay_goes_before_a_due_fact_block() {
     let (mut bc, _, b1) = ready_genesis_w6();
     let mut prev = b1.view().hash();
     let mut parent = prev;
@@ -266,14 +283,31 @@ fn a_due_fact_block_waits_out_an_owed_seed_source_replay() {
         "precondition: a fact due at #6"
     );
     let now = bc.t_accept;
-    assert_eq!(bc.creation_instant(now, Creation::Open, &mut None), None);
-    let stored = bc.blocks.len();
-    let (outcome, _) = bc.on_tick(now);
-    assert!(
-        !matches!(outcome, TickOutcome::SendCreatedBlock(_)),
-        "{outcome:?}"
+    assert_eq!(
+        bc.creation_instant(now, Creation::Open, &mut None),
+        Some(now),
+        "the replay at once, no fill"
     );
-    assert_eq!(bc.blocks.len(), stored, "nothing stored");
+    let (outcome, _) = bc.on_tick(now);
+    let replay = created(&bc, outcome);
+    assert_eq!(
+        (replay.view().sequence(), replay.view().payload_type()),
+        (6, PAYLOAD_TYPE_BALANCE)
+    );
+    let now = bc.t_accept;
+    let (outcome, _) = bc.on_tick(now);
+    let config = created(&bc, outcome);
+    assert_eq!(
+        (config.view().sequence(), config.view().payload_type()),
+        (7, PAYLOAD_TYPE_CHAIN_CONFIG)
+    );
+    let now = bc.t_accept;
+    let (outcome, _) = bc.on_tick(now);
+    let fact = created(&bc, outcome);
+    assert_eq!(
+        (fact.view().sequence(), fact.view().payload_type()),
+        (8, PAYLOAD_TYPE_TWIN_FACT)
+    );
 }
 
 /// AC2 (FR45, deferred-work 1058, M2) — a due replay goes before a due twin
@@ -1172,18 +1206,23 @@ fn the_fr3_pass_refuses_an_evidence_over_an_owed_replay() {
     });
 }
 
-/// AC1 (FR36, DEC-493) — an off-chain run's replay checks the credit
-/// against the active head's balance plus the own branch's credit: node #2's
-/// run on its deviation `d` at #23 is held beside the heavier `y`, so `d`'s
-/// own credit is not in the head's balances. With the head balance plus the
-/// replay's credit fitting but `d`'s credit on top overflowing, the replay at
-/// #24 is refused (nothing stored); one unit less, it is made.
+/// AC6 (FR36, DEC-537; closes deferred-work 1131, Story 9.2 code review
+/// RD1) — an off-chain run's replay checks the credit on its own branch's
+/// exact state: node #2's run on its deviation `d` at #23, which carries
+/// node #0's payment to node #2, is held beside the heavier `y`, so the
+/// active head's balance of node #2 lacks both the payment and `d`'s
+/// credit. The branch's balance is read off a peer that holds `d` alone.
+/// With it plus the replay's credit overflowing by one the replay at #24 is
+/// refused (nothing stored) — where RD1's approximation (the active balance
+/// plus `d`'s credit, without the payment) would have made it; one unit
+/// less, it is made.
 #[test]
-fn an_off_chain_runs_replay_counts_its_own_branch_credit() {
+fn an_off_chain_runs_replay_checks_the_credit_on_its_own_branch() {
     roomy(|| {
         let (g, mut l, blocks) = config_run_chain(2);
         l.replenishment_at = PARKED;
-        let d = deviation_after(&g, &blocks[22], 2, 1);
+        let pays_two = transfer_vote(CONFIG_RUN_P, blocks[22].view().hash(), 2, 1000, 1);
+        let d = deviation_on(&g, &pays_two, 2);
         let y = deviation_after(&g, &blocks[22], 0, 4);
         for block in [&d, &y] {
             assert_eq!(
@@ -1196,10 +1235,19 @@ fn an_off_chain_runs_replay_counts_its_own_branch_credit() {
             (CONFIG_RUN_P, y.view().hash()),
             "y the heavier"
         );
+        let mut branch = peer_on(3, long_storage(3), &blocks);
+        assert_eq!(
+            receive(&mut branch, &d),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        let on_branch = branch.node_info.balance_of(2);
+        let active = l.node_info.balance_of(2);
+        assert!(
+            on_branch > active + 1000,
+            "precondition: d's payment and credit"
+        );
         let d_idx = slot(&l, &d);
         accumulate(&mut l, &d, d_idx, 1);
-        let extra = l.own_branch_credit(d_idx, CONFIG_RUN_P).expect("readable");
-        assert!(extra > 0, "d credits its creator");
         let (_, _, mined) = l.creation_parameters().expect("parameters");
         let reward = l
             .chain_config
@@ -1207,9 +1255,9 @@ fn an_off_chain_runs_replay_counts_its_own_branch_credit() {
             .expect("configured")
             .replay_block_reward();
         let credit = u64::from(mined) + reward;
-        let balance = l.node_info.balance_of(2);
-        l.node_info
-            .credit(2, u64::MAX - balance - credit - extra + 1);
+        // The branch's balance plus the replay's credit is `u64::MAX + 1`.
+        let raise = u64::MAX - on_branch - credit + 1;
+        l.node_info.credit(2, raise);
         let due = l.t_accept + insertion_delay(&l);
         l.last_emit_ms = l.t_accept;
         let stored = l.blocks.len();
@@ -1219,6 +1267,7 @@ fn an_off_chain_runs_replay_counts_its_own_branch_credit() {
             "{outcome:?}"
         );
         assert_eq!(l.blocks.len(), stored, "nothing signed or stored");
+        assert_eq!(l.node_info.balance_of(2), active + raise, "restored");
         l.node_info.debit(2, 1);
         let (outcome, _) = l.on_tick(due);
         let replay = created(&l, outcome);

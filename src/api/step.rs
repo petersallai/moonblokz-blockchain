@@ -415,6 +415,24 @@ impl<
                         floor_seeded = true;
                     }
                 }
+                // DEC-517: the entry set is the canonical prefix — on every
+                // complete projection and, in a window-anchored pass, from
+                // `a + W`, where DEC-518's coverage check has seeded every
+                // node (`anchor` is `a` there). Before the commit moves any
+                // seed: the keys are the pre-state's. A node without a key
+                // is the node's own inconsistency, never evidence
+                // (`MissingSeedKey`).
+                let covered = projection.complete
+                    || self
+                        .active_chain_length()
+                        .is_some_and(|w| seq >= projection.anchor.saturating_add(w));
+                if covered
+                    && !self
+                        .balance_is_canonical(&payload)
+                        .map_err(|()| ProcessingError::MissingSeedKey)?
+                {
+                    return Err(invalid(ValidationReason::BalanceNotCanonical));
+                }
                 // The vote half of the floor seeding, and the DEC-177 vote seed.
                 // A vote-seeded entry's `vote_count` was just shown equal, so
                 // re-seeding it is a no-op.
@@ -566,6 +584,19 @@ impl<
         idx: u32,
         derivation: BlockDerivation,
     ) -> Result<(), ProcessingError> {
+        self.commit_derived(view, idx, derivation, true)
+    }
+
+    /// [`Self::commit_block`]; `mempool` false skips its FR32 tail
+    /// (`confirm_in_mempool`), which `undo_committed_block`'s re-add does
+    /// not invert exactly — DEC-537's projection mode, which skips both.
+    pub(super) fn commit_derived(
+        &mut self,
+        view: &BlockView<'_>,
+        idx: u32,
+        derivation: BlockDerivation,
+        mempool: bool,
+    ) -> Result<(), ProcessingError> {
         // Story 7.6 (DEC-384, DEC-387): the new circulating currency, before
         // any fallible effect. It cannot overflow a `u128`, and a complete
         // projection never removes more than it holds, so a failure is an
@@ -633,7 +664,9 @@ impl<
         self.active_open_run = run_after(self.active_open_run, view);
         // FR32 step (2) (Story 7.4, DEC-365): after the last fallible
         // operation, and after `derive_block`'s verified-entry lookups.
-        self.confirm_in_mempool(view);
+        if mempool {
+            self.confirm_in_mempool(view);
+        }
         Ok(())
     }
 

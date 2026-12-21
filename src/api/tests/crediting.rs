@@ -320,11 +320,11 @@ fn same_projection<S: StorageTrait, T: StorageTrait>(a: &Chain16<S>, b: &Chain16
 
 #[test]
 fn a_replay_bearing_block_pays_the_reward_once_and_undoes_it() {
-    // A balance block (FR50).
-    let (mut bc, _, b1) = ready_genesis(TEST_W);
-    let (replica, _, _) = ready_genesis(TEST_W);
+    // A balance block (FR50): node #0's replay at #6, owed by #0's drop.
+    let (mut bc, b5) = genesis_owing_balance(CURRENCY);
+    let (replica, _) = genesis_owing_balance(CURRENCY);
     let before = bc.node_info.balance_of(0);
-    let balance = snapshot_block(&bc, 2, b1.view().hash());
+    let balance = snapshot_block(&bc, 6, b5.view().hash());
     assert_eq!(
         receive(&mut bc, &balance),
         ReceiveBlockOutcome::AcceptedSilently
@@ -374,13 +374,10 @@ fn a_replay_bearing_block_pays_the_reward_once_and_undoes_it() {
 
 #[test]
 fn a_replay_reward_that_overflows_the_creator_is_invalid() {
-    let (crypto, storage, chain_config) = test_backends();
-    let mut bc = new_chain(crypto, storage, chain_config, 0, 0);
-    let genesis = bc
-        .process_genesis(u64::MAX - 50, window_config_builder(TEST_W).content())
-        .ok()
-        .expect("genesis succeeds");
-    let balance = snapshot_block(&bc, 2, genesis.block_one.view().hash());
+    // Node #0's owed replay at #6 (Story 9.3: a balance block below `W` is
+    // invalid, DEC-519).
+    let (mut bc, b5) = genesis_owing_balance(u64::MAX - 50);
+    let balance = snapshot_block(&bc, 6, b5.view().hash());
     assert_eq!(
         step_reason(&mut bc, &balance),
         Some(ValidationReason::BalanceOverflow)
@@ -609,4 +606,118 @@ fn a_deviation_whose_u_created_s_minus_h_leaves_u_at_zero() {
     );
     assert!(bc.node_info == at_four.node_info);
     assert!(bc.vote_engine == at_four.vote_engine);
+}
+
+// --- Story 9.3 AC11 (deferred-work 870): the chain-info reward past `W + H` --
+
+/// Deferred-work 870 (Story 7.2 AC4 / AC6) end to end on [`joiner_world`]
+/// (Story 9.3 review RD1: one world), whose `mining_reward` is a chain-info
+/// program (`10 · GETCHAININFO 1`) resolved at every block — through the
+/// chain-config blocks and replays, node #0's deviation run, its replays
+/// and evidence. A window-anchored joiner over the `W + H` segment
+/// #24..=[`JOINER_TOP`] reaches Ready with the founder's head and balances
+/// (its pass declines the chain-info reads, so the reward check is skipped
+/// there, DEC-340; the rewards are right anyway). Ready, it serves the
+/// reads: a heavier two-block side branch on #(top − 1) — a transfer at the
+/// top's position, then the canonical balance replay #(top + 1) owes (it
+/// drops #32) — whose replay claims one unit more than the resolved reward
+/// is admitted as a side block (side-block Tier 2 declines too) and refused
+/// on the switch replay (`MinedAmountMismatch`, FR9: the replay deleted, the
+/// head kept); with the resolved reward it switches the joiner (the
+/// control).
+#[test]
+fn a_window_anchored_joiner_serves_the_chain_info_reward_from_ready() {
+    roomy(|| {
+        let (founder, blocks, _, _) = joiner_world();
+        let top = JOINER_TOP as usize;
+        let rewards = |s: usize| blocks[s].view().mined_amount();
+        assert_eq!(
+            (rewards(2), rewards(3), rewards(top)),
+            (10, 60, 60),
+            "chain-info"
+        );
+        let segment = &blocks[(CONFIG_RUN_P + 1) as usize..=top];
+        let joiner = join_over(5, segment);
+        assert!(joiner.is_ready());
+        assert_eq!(head_of(&joiner), head_of(&founder));
+        for node in 0..=5 {
+            assert_eq!(
+                joiner.node_info.balance_of(node),
+                founder.node_info.balance_of(node)
+            );
+        }
+        // The side branch on the block below the top, built by its tops.
+        let below = &blocks[..top];
+        let mut side = peer_on(3, long_storage(3), below);
+        // The founder's #(top) and the side transfer are both the top's,
+        // equal in value: the hash breaks the tie (FR23), which differs by
+        // scheme. The amount is the first whose block loses it, so the side
+        // block stays Connected and the replay is judged on the switch.
+        let first = (7..64u64)
+            .map(|amount| {
+                let head = side.active_chain_head_idx;
+                let header = side
+                    .creation_header(head, JOINER_TOP, false)
+                    .expect("a header");
+                let template =
+                    tx_block(JOINER_TOP, header.previous_hash, header.mined_amount, |b| {
+                        b.add_node_transfer(&transfer_tx_vote(JOINER_TOP, 1, amount, 2))
+                            .ok()
+                            .expect("add transfer");
+                    });
+                by_top(&side, &template)
+            })
+            .find(|first| {
+                let mut probe = join_over(5, segment);
+                receive(&mut probe, first);
+                status_of(&probe, first) == Some(BlockStatus::Connected)
+            })
+            .expect("a block that loses the tie");
+        assert_eq!(
+            receive(&mut side, &first),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        assert_eq!(side.next_obligation, Some(TailObligation::SeedSource));
+        let replay = |extra: u32| {
+            let head = side.active_chain_head_idx;
+            let mut header = side
+                .creation_header(head, JOINER_TOP + 1, false)
+                .expect("a header");
+            header.mined_amount += extra;
+            let w = side.active_chain_length().expect("a window");
+            let dropped = side
+                .dropped_by_extension(head, side.snake_chain_tail_idx, w)
+                .ok()
+                .flatten()
+                .expect("#32");
+            let mut out = crate::api::creation::unbuilt_block();
+            side.build_replay_into(TailObligation::SeedSource, dropped, header, &mut out)
+                .expect("the replay builds");
+            by_top(&side, &out)
+        };
+        for (second, refused) in [(replay(1), true), (replay(0), false)] {
+            let mut j = join_over(5, segment);
+            assert_eq!(
+                receive(&mut j, &first),
+                ReceiveBlockOutcome::AcceptedSilently,
+                "a side block"
+            );
+            assert_eq!(status_of(&j, &first), Some(BlockStatus::Connected));
+            assert_eq!(
+                receive(&mut j, &second),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+            if refused {
+                assert_eq!(head_of(&j), head_of(&founder), "the head kept");
+                assert_eq!(status_of(&j, &second), None, "deleted (FR9)");
+                assert_eq!(status_of(&j, &first), Some(BlockStatus::Connected));
+            } else {
+                assert_eq!(
+                    head_of(&j),
+                    (JOINER_TOP + 1, second.view().hash()),
+                    "switched"
+                );
+            }
+        }
+    });
 }

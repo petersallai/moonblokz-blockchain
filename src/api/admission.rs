@@ -370,6 +370,15 @@ impl<
         // The per-block step needs it there: the UTXO resolver walks from it
         // and the commit tail sets its bits.
         self.blocks.insert_at(idx, entry);
+        // DEC-538's recorded run tip names a slot; a refilled slot holds
+        // another block, so the classification no longer names it (Story 9.3
+        // review P1). The one production insertion point, so the clear lives
+        // here rather than at every path that frees a slot; an own emission
+        // records its block again after this admission.
+        if idx == self.run_obligation_tip {
+            self.run_obligation = None;
+            self.run_obligation_tip = NONE_REF;
+        }
 
         // Story 6.0 AC3 (D2): in Ready, a direct extension of the active head
         // is judged now, against the head's derived state — its verdict is
