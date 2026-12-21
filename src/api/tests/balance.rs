@@ -324,9 +324,10 @@ fn a_replay_with_an_unkeyed_node_is_refused() {
 /// AC3 — each non-canonical listing at the owed #16 of the cut world is
 /// refused with `BalanceNotCanonical` in Ready (the per-block step) and in
 /// a genesis-anchored FR3 pass under a durable lock; the canonical block
-/// passes both. A joiner's pass, under the tentative configuration, skips
-/// the check (C5, DEC-517: `K_max` is undefined until the lock): it keeps
-/// every listing.
+/// passes both. A fresh joiner's first pass, under the configuration it has
+/// not locked yet, judges the same (DEC-542: the preload holds the
+/// candidate's own configuration, the one the pass locks): it drops a
+/// non-canonical #16 and ends Ready at #15.
 /// The listings: a short count (the last entry left out), an omitted
 /// eligible node with the node past the cut in its place (count and order
 /// hold; the third condition fails), node #0 left out (order and the third
@@ -380,17 +381,17 @@ fn non_canonical_listing_is_refused() {
             reason.map(|reason| (16, reason)),
             "{what}: the locked pass"
         );
-        // A joiner's pass (tentative): not judged.
+        // A fresh joiner's first pass, before its lock: judged the same.
         let mut fresh = local_node(0, long_storage(0));
         receive(&mut fresh, &block);
         for b in blocks.iter().rev() {
             receive(&mut fresh, b);
         }
-        assert_eq!(
-            head_of(&fresh),
-            (16, block.view().hash()),
-            "{what}: tentative"
-        );
+        let expected = match reason {
+            None => (16, block.view().hash()),
+            Some(_) => (15, blocks[15].view().hash()),
+        };
+        assert_eq!(head_of(&fresh), expected, "{what}: before the lock");
     }
 }
 
@@ -431,6 +432,65 @@ fn reordered_or_duplicated_listing_is_refused() {
             "{what}: the locked pass"
         );
     }
+}
+
+/// DEC-541 — the owed W6 replay at #6 with node #1's entry carrying the
+/// all-zero key (`NodeInfoState`'s "no key" mark) is refused at intake by a
+/// Collecting node, which runs Tier 1 only, and never stored: no pass can
+/// floor-seed a node without a key from it. The canonical block is stored.
+#[test]
+fn a_balance_entry_with_an_all_zero_key_is_refused_at_intake() {
+    roomy(|| {
+        use moonblokz_chain_types::NodeInfo;
+        let (src, _, b5) = super::switch::full_w6_genesis_with_node_one();
+        let canonical = listed_balance_block(&src, 6, b5.view().hash(), &[0, 1], 1);
+        let header = BlockHeader {
+            version: 1,
+            sequence: 6,
+            creator: 0,
+            mined_amount: 0,
+            payload_type: PAYLOAD_TYPE_BALANCE,
+            consumed_votes: 0,
+            first_voted_node: 0,
+            consumed_votes_from_first_voted_node: 0,
+            previous_hash: b5.view().hash(),
+            signature: [0u8; SIGNATURE_SIZE],
+        };
+        let mut builder = BlockBuilder::new().header(header);
+        for (n, key) in [
+            (0, *src.node_info.public_key_of(0).expect("node #0")),
+            (1, [0u8; PUBLIC_KEY_SIZE]),
+        ] {
+            let info = NodeInfo::new(
+                n,
+                src.node_info.balance_of(n),
+                src.vote_engine.accumulated_vote_of(n),
+                &key,
+            );
+            builder.add_node_info(&info).ok().expect("add node info");
+        }
+        builder.set_max_node_id(1).ok().expect("watermark");
+        let unsigned = builder
+            .build_signed(&Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("key"))
+            .ok()
+            .expect("built");
+        let zero_keyed = by_top(&src, &unsigned);
+        // A Collecting node runs Tier 1 only: without DEC-541 it would store
+        // the block for a later pass to floor-seed from.
+        let mut fresh = local_node(5, long_storage(5));
+        assert_eq!(
+            receive(&mut fresh, &zero_keyed),
+            ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
+        );
+        assert_eq!(status_of(&fresh, &zero_keyed), None, "not stored");
+        let canonical = by_top(&src, &canonical);
+        receive(&mut fresh, &canonical);
+        assert_eq!(
+            status_of(&fresh, &canonical),
+            Some(BlockStatus::Stored),
+            "the control is stored"
+        );
+    });
 }
 
 // --- AC4: the presence rule ---------------------------------------------------

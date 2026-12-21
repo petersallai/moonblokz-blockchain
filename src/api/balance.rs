@@ -147,19 +147,18 @@ impl<
     /// the entry count is `min(max_known_node_id + 1, K_max)`, the keys
     /// ascend strictly (which also refuses a duplicate owner), and exactly
     /// that many registered nodes have a key at or below the last entry's —
-    /// together, the entries are the canonical prefix. `K_max` from the
-    /// durably locked `block_size_limit`; `Ok(true)` (not judged) while the
-    /// limit is only tentative (C5: `K_max` is undefined until the lock,
-    /// DEC-015). `Err` when a node the check needs has no key: the node's own
+    /// together, the entries are the canonical prefix. `K_max` from the held
+    /// configuration's `block_size_limit`, durable or not (DEC-542): in an FR3
+    /// pass the held configuration is the candidate's own (the preload), the
+    /// one a successful pass locks, as DEC-174 judges the anchor bound. With
+    /// none held `Ok(true)`: no derivation runs then (a guard, DEC-511). `Err`
+    /// when a node the check needs has no key: the node's own
     /// inconsistency (on a covered projection every registered node is
     /// seeded, DEC-518), never evidence. O(`MAX_NODES` + count).
     pub(super) fn balance_is_canonical(
         &self,
         payload: &BalanceBlockPayloadView<'_>,
     ) -> Result<bool, ()> {
-        if self.chain_config.durable_content().is_none() {
-            return Ok(true);
-        }
         let Some(config) = self.chain_config.active_configuration() else {
             return Ok(true);
         };

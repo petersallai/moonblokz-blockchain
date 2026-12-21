@@ -603,7 +603,11 @@ impl<
     /// registers it, walking down to the root (the lowest retained block);
     /// `SEED_SOURCE_RELEASED` when the root misses too. One scan for every
     /// owner; FR50 coverage puts each previous source within `W` of `from`,
-    /// and the walk stops once every owner is found. A block that can hold
+    /// and the walk stops once every owner is found. On a valid chain the
+    /// root never misses (Story 9.3): a listed owner's previous source is at
+    /// or above `s − W`, the block's drop, which the switch bound retains;
+    /// the `SEED_SOURCE_RELEASED` arm stays as the exact inverse of a source
+    /// the horizon released (leaving `NONE_REF` would unseed the node). A block that can hold
     /// neither is skipped unread. Its own read buffer (DEC-136). `Err` on a
     /// failed read or a walk that does not reach the root (a corrupt
     /// `parent_ref` cycle): a local failure.

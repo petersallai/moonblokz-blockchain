@@ -1239,9 +1239,10 @@ fn assert_same_nodes(a: &W6Chain, b: &W6Chain) {
 /// AC4 / AC12.4 / AC5 (DEC-211, DEC-208) — a switch on a window-anchored
 /// node may undo the balance block that seeded nodes in its FR3 pass: the
 /// head #102 vote-seeds every node and moves every seed source (`a = 94`,
-/// `H = 3`, every node floor-seeded at #96; [`vote_seed_prefix`]). (Story
-/// 9.3: a floor seed at the head is no longer reachable — DEC-518 seeds
-/// every node by `a + W`, below the switch bound.) The undo is identity on
+/// `H = 3`, every node floor-seeded at #96; [`vote_seed_prefix`]). This pins
+/// the vote-seed undo, which stays reachable; a floor seed in an undone
+/// block is not since Story 9.3 (DEC-518 seeds every node by `a + W`, and
+/// the switch bound keeps every undone block at or above it). The undo is identity on
 /// the values, so the switched node ends where a node that joined the new
 /// chain directly ends — the ground truth, since a fresh pass on honest
 /// blocks is (Story 6.0's FR3 equivalence). A forged sibling of the winner is
