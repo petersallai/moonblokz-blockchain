@@ -192,7 +192,7 @@ fn no_replay_is_made_before_its_drop() {
     assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
     assert_eq!(bc.blocks.len(), stored, "nothing made one block early");
     extend(&mut bc, 5, prev);
-    assert_eq!(bc.next_obligation, Some(TailObligation::SeedSource));
+    assert_eq!(bc.next_obligation, Some(TailObligation::Balance));
     let now = bc.t_accept;
     let (outcome, _) = bc.on_tick(now);
     let replay = created(&bc, outcome);
@@ -234,7 +234,7 @@ fn no_replay_is_made_at_the_sequence_ceiling() {
     for owed in [
         TailObligation::None,
         TailObligation::ChainConfig,
-        TailObligation::SeedSource,
+        TailObligation::Balance,
     ] {
         bc.next_obligation = Some(owed);
         assert_eq!(bc.creation_gate_open(), None, "{owed:?}");
@@ -276,7 +276,7 @@ fn a_due_balance_replay_goes_before_a_due_fact_block() {
     }
     let y = transfer(5, parent, 0, 99);
     assert_eq!(receive(&mut bc, &y), ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(bc.next_obligation, Some(TailObligation::SeedSource));
+    assert_eq!(bc.next_obligation, Some(TailObligation::Balance));
     let head = bc.active_chain_head_idx;
     assert!(
         bc.due_twin_fact(head, 6).is_some(),
@@ -985,7 +985,7 @@ fn a_side_block_at_a_config_drop_is_refused_in_the_connect_walk() {
     });
 }
 
-/// AC8 (DEC-515's scope) — a SeedSource drop is still not judged at Tier 2:
+/// AC8 (DEC-515's scope) — a Balance drop is still not judged at Tier 2:
 /// on the chain carried to #30, node #0's deviation `y` at #31 opens a side
 /// run whose #32 drops #16 (node #0's balance, its seed source); a
 /// transaction block there is admitted as a side block, left to Tier 3 (9.3).

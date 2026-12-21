@@ -540,7 +540,7 @@ fn obligated_own_drop_needs_its_replay() {
     let zero = l.blocks.find(0, &blocks[0].view().hash()).expect("#0");
     assert_eq!(
         classify_tail_drop(&l.blocks, &l.node_info, zero),
-        Ok(TailObligation::SeedSource)
+        Ok(TailObligation::Balance)
     );
     let balance = balance_deviation(&g, &blocks[15], 5);
     // Node #2's `x` is lighter than the balance block (a heavier one would
@@ -564,7 +564,7 @@ fn obligated_own_drop_needs_its_replay() {
     assert_eq!(l.undo_active_head(), Ok(()));
     assert_eq!(
         classify_tail_drop(&l.blocks, &l.node_info, zero),
-        Ok(TailObligation::SeedSource),
+        Ok(TailObligation::Balance),
         "the pre-state of #16"
     );
     assert!(
@@ -819,7 +819,7 @@ fn approval_step_follows_fr29() {
             .deviation_replay_insertion_delay_ms(),
     );
     accumulate(&mut l, &d, d_idx, 1);
-    let seed = Ok(TailObligation::SeedSource);
+    let seed = Ok(TailObligation::Balance);
     assert_eq!(
         l.approval_step(6, Ok(TailObligation::None), 0, 0),
         ApprovalStep::Hold
@@ -961,7 +961,7 @@ fn an_evidence_over_an_obligated_drop_is_refused() {
     accumulate(&mut l, &d, d_idx, 2);
     let zero = l.blocks.find(0, &blocks[0].view().hash()).expect("#0");
     let obligation = classify_tail_drop(&l.blocks, &l.node_info, zero);
-    assert_eq!(obligation, Ok(TailObligation::SeedSource));
+    assert_eq!(obligation, Ok(TailObligation::Balance));
     let delay = u64::from(
         l.chain_config
             .active_configuration()

@@ -677,7 +677,7 @@ fn a_window_anchored_joiner_serves_the_chain_info_reward_from_ready() {
             receive(&mut side, &first),
             ReceiveBlockOutcome::AcceptedSilently
         );
-        assert_eq!(side.next_obligation, Some(TailObligation::SeedSource));
+        assert_eq!(side.next_obligation, Some(TailObligation::Balance));
         let replay = |extra: u32| {
             let head = side.active_chain_head_idx;
             let mut header = side
@@ -691,7 +691,7 @@ fn a_window_anchored_joiner_serves_the_chain_info_reward_from_ready() {
                 .flatten()
                 .expect("#32");
             let mut out = crate::api::creation::unbuilt_block();
-            side.build_replay_into(TailObligation::SeedSource, dropped, header, &mut out)
+            side.build_replay_into(TailObligation::Balance, dropped, header, &mut out)
                 .expect("the replay builds");
             by_top(&side, &out)
         };

@@ -449,7 +449,7 @@ impl<
             ApprovalStep::Evidence => Some((tip, ApprovalStep::Evidence)),
             step if matches!(
                 obligation,
-                Ok(TailObligation::ChainConfig | TailObligation::SeedSource)
+                Ok(TailObligation::ChainConfig | TailObligation::Balance)
             ) =>
             {
                 Some((tip, step))

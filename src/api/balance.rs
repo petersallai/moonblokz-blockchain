@@ -11,6 +11,7 @@
 
 use moonblokz_chain_types::{BALANCE_HEADER_SIZE, BalanceBlockPayloadView, NodeInfo};
 
+use super::evidence::is_clean_slot;
 use super::*;
 
 /// FR50 `K_max` (DEC-517): the number of NodeInfo entries a balance block
@@ -188,5 +189,86 @@ impl<
             }
         }
         Ok(at_or_below == expected)
+    }
+
+    /// Story 9.4 AC1 (DEC-519, DEC-543) — FR50 trigger 2 at the extension of
+    /// `tip`, on the derived state as it stands (the active head's, a branch
+    /// projection's, the FR3 pass's step): the next sequence `s` drops a block
+    /// (`s ≥ W`, never the tail's distance, which a switch replay's virtual
+    /// tail shortens); no run is open at `tip` (FR27); `s` is not a clean
+    /// slot; and none of the `expected + 1` blocks from `tip` down is a
+    /// balance block — `blocks_since > expected`, `expected =
+    /// ⌈W / ⌈N_active / K_max⌉⌉`, `N_active` the watermark plus one, `K_max`
+    /// from the held configuration's `block_size_limit` (DEC-542's source). A
+    /// due twin fact block does not stop it (DEC-543: it waits). Whether the
+    /// drop owes something is the caller's ([`Self::with_spacing`]).
+    ///
+    /// RAM only: the cached `parent_ref` and payload type, at most
+    /// `expected + 1 < W` steps, every one inside the window; with
+    /// `expected ≥ W` (`N_active ≤ K_max`) it answers `false` without a walk.
+    /// `None` when it cannot be computed — no configuration, or a block of the
+    /// walk not in the table (every block above the tail is retained, so the
+    /// node's own inconsistency; never "not owed", which would release a
+    /// position the chain binds).
+    #[inline(never)]
+    pub(super) fn spacing_due(&self, tip: u32) -> Option<bool> {
+        let config = self.chain_config.active_configuration()?;
+        let w = u64::from(config.active_chain_length());
+        let s = u64::from(self.blocks.get(tip)?.sequence()) + 1;
+        if s < w
+            || self.active_open_run != NO_OPEN_RUN
+            || is_clean_slot(s as u32, Some(config.verification_horizon()))
+        {
+            return Some(false);
+        }
+        let k_max = balance_k_max(config.block_size_limit()) as u64;
+        let n_active = u64::from(self.node_info.max_known_node_id()) + 1;
+        if k_max == 0 {
+            // No balance block fits, so none is owed. Unreachable on an accepted
+            // chain: configuration check 20 keeps room for a twin fact block
+            // (`2 · HEADER_SIZE + 36` B), more than one entry with its payload
+            // header; a guard against a division by zero (DEC-511).
+            return Some(false);
+        }
+        let expected = w.div_ceil(n_active.div_ceil(k_max));
+        if expected >= w {
+            return Some(false);
+        }
+        let mut idx = tip;
+        for _ in 0..=expected {
+            let entry = self.blocks.get(idx)?;
+            if entry.payload_type() == PAYLOAD_TYPE_BALANCE {
+                return Some(false);
+            }
+            idx = entry.parent_ref();
+        }
+        Some(true)
+    }
+
+    /// Story 9.4 AC2 (DEC-544) — the obligation of `tip`'s extension:
+    /// `obligation`, the dropping block's ([`Self::tail_obligation`]), else
+    /// `Balance` where trigger 2 holds ([`Self::spacing_due`]). Trigger 2 is the
+    /// balance obligation trigger 1 owes, derived from the position, so every
+    /// consumer — the gate, the replay-before-fact order, the binding, the
+    /// builder, the arming, the support rule — treats it as trigger 1. Called
+    /// by [`Self::obligation_for_next_block`] and at every binding site, never
+    /// by DEC-538's run classification ([`Self::obligation_after`]): inside a
+    /// run trigger 2 never holds. For the same reason the binding sites'
+    /// `run_obligated` (DEC-484), read only inside a run, is the drop's
+    /// classification there. `None` when [`Self::spacing_due`] cannot be
+    /// computed.
+    pub(super) fn with_spacing(
+        &self,
+        tip: u32,
+        obligation: TailObligation,
+    ) -> Option<TailObligation> {
+        if obligation != TailObligation::None {
+            return Some(obligation);
+        }
+        Some(if self.spacing_due(tip)? {
+            TailObligation::Balance
+        } else {
+            TailObligation::None
+        })
     }
 }

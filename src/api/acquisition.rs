@@ -1168,6 +1168,15 @@ impl<
                         break;
                     }
                     Ok((obligation, unspent)) => {
+                        // DEC-544: FR50 trigger 2 at the step's parent, on the
+                        // state the pass has derived up to it. Only where the
+                        // drop lies in the segment (`s ≥ a + W` on a
+                        // window-anchored one), so the run state is exact
+                        // (`a + W ≥ a + H`) and the spacing walk stays in it.
+                        let Some(obligation) = self.with_spacing(marked[i + 1], obligation) else {
+                            result = Err(ProcessingError::MissingBlock);
+                            break;
+                        };
                         dropped_unspent = unspent;
                         projection.run_obligated = Some(obligation != TailObligation::None);
                         if tail_drop_binding(obligation, &view) == TailBinding::Invalid {

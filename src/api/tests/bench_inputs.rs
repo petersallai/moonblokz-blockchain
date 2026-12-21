@@ -364,7 +364,7 @@ fn owed_replay<S: StorageTrait>(g: &mut Chain16<S>) -> Option<Block> {
             let w = g.active_chain_length().expect("configured");
             chain_config_block_from(s, prev, &mut window_config_builder(w))
         }
-        TailObligation::SeedSource => balance_snapshot(g, s, prev),
+        TailObligation::Balance => balance_snapshot(g, s, prev),
         TailObligation::Utxo => panic!("no fixture block carries a UTXO output"),
     };
     Some(accept(g, &template))

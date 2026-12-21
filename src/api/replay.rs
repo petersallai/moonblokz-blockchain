@@ -90,7 +90,7 @@ impl<
             TailObligation::ChainConfig => {
                 self.build_chain_config_replay_into(dropped, header, out)
             }
-            TailObligation::SeedSource => self.build_balance_replay_into(header, out),
+            TailObligation::Balance => self.build_balance_replay_into(header, out),
             TailObligation::Utxo | TailObligation::None => None,
         }
     }

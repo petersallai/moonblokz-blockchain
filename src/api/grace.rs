@@ -198,9 +198,10 @@ impl<
     /// a chain-config block can stand where nothing was owed, so its own
     /// kind would not do), or the opener at `p` is a balance block — for
     /// this kind the opener's type is exact: a balance block stands only
-    /// where a balance replay was owed (DEC-519; 9.4's trigger 2 is itself an
-    /// arming obligation). The opener is on the active chain, judged at Tier
-    /// 3 or, on a window-anchored node, in the pass's exact zone (Ready needs
+    /// where a balance block was owed (DEC-519; trigger 2 owes it as
+    /// `Balance`, DEC-544, so it arms as trigger 1 does). The opener is on
+    /// the active chain, judged at Tier 3 or, on a window-anchored node, in
+    /// the pass's exact zone (Ready needs
     /// `S_head ≥ a + W + H − 1`, a run lies within `H` of the head, so
     /// `p ≥ a + W`); pending side heads and Stored-unjudged blocks are not on
     /// it, and re-entry to Collecting discards the run (DEC-511). RAM only:
@@ -211,7 +212,7 @@ impl<
         if self.active_open_run == NO_OPEN_RUN {
             return matches!(
                 self.next_obligation,
-                Some(TailObligation::ChainConfig | TailObligation::SeedSource)
+                Some(TailObligation::ChainConfig | TailObligation::Balance)
             );
         }
         let Some((p, anchor)) = self.grace_position() else {

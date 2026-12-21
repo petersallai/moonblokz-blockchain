@@ -676,7 +676,7 @@ impl<
         // `y` passed the binding there (it is on the active chain, so judged
         // at Tier 3 — pending side heads and Stored-unjudged blocks are not on
         // it), and a balance block stands only where a balance replay is owed
-        // (DEC-519; 9.4's trigger 2 makes one mandatory where it holds). The
+        // (DEC-519; trigger 2 owes one as `Balance`, DEC-544). The
         // active state, past `y`'s seed moves, would endorse an `x` without
         // the replay (deferred-work 646) and an unowed balance `x`. RAM: the
         // entries' payload flags; `x == y` passes trivially. The chain-config

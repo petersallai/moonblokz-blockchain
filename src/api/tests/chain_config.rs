@@ -918,20 +918,38 @@ fn fr9_tentative_block_size_limit_does_not_reject_at_intake() {
 fn fr9_size_limit_is_reevaluated_at_the_durable_lock() {
     let mut bc = new_unconfigured_w6_chain();
     // A nine-block (`W + H`) window-anchored candidate whose own
-    // chain-config declares a limit the balance block near its base exceeds.
-    let below = w6_horizon_block();
-    for block in &w6_below() {
+    // chain-config declares a limit one of its blocks exceeds. Node #0 alone
+    // (Story 9.4, DEC-393): a balance block over the small limit names more
+    // nodes than the limit's `K_max`, so FR50 trigger 2 would owe a canonical
+    // balance block from `a + W = 103` (the expected spacing 1) and the pass
+    // would refuse the candidate before the lock. With one registered node
+    // `N_active ≤ K_max` and trigger 2 stays dormant. The one-entry balance
+    // block #100 seeds the segment (DEC-518); the clean slots #101 and #104
+    // hold node #0's transfers of nothing (Story 6.7 D8); the offender is the
+    // UTXO block #102, funded by #100 (FR56).
+    let mut prev = [0xAB; 32];
+    let below: [Block; 3] = core::array::from_fn(|i| {
+        let blk = transfer(97 + i as u32, prev, 0, 1);
+        prev = blk.view().hash();
+        blk
+    });
+    for block in &below {
         let (outcome, _) = bc.receive_block(block.view(), 0);
         assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
     }
-    let big = balance_block(100, below.view().hash(), &big_balance_entries(), 9);
+    let clean = |seq: u32, prev: [u8; 32]| transfer(seq, prev, 0, 0);
+    let base = balance_block(100, below[2].view().hash(), &[(0, 1_000, 0, 1)], 0);
+    let s101 = clean(101, base.view().hash());
+    let outputs = utxo_tx(102, &[], None, &BIG_TX_OUTPUTS);
+    let big = complex_tx_block(102, s101.view().hash(), 0, 0, &[&outputs]);
+    let b103 = transfer(103, big.view().hash(), 0, 1);
+    let s104 = clean(104, b103.view().hash());
+    let cfg = chain_config_block_from(105, s104.view().hash(), &mut small_limit_config_builder(W6));
+    for small in below.iter().chain([&base, &s101, &b103, &s104, &cfg]) {
+        assert!(small.len() <= SMALL_BLOCK_SIZE_LIMIT as usize);
+    }
     assert!(big.len() > SMALL_BLOCK_SIZE_LIMIT as usize);
-    let b101 = linked_transfer_block(101, big.view().hash());
-    let b102 = linked_transfer_block(102, b101.view().hash());
-    let b103 = linked_transfer_block(103, b102.view().hash());
-    let b104 = linked_transfer_block(104, b103.view().hash());
-    let cfg = chain_config_block_from(105, b104.view().hash(), &mut small_limit_config_builder(W6));
-    for block in [&big, &b101, &b102, &b103, &b104, &cfg] {
+    for block in [&base, &s101, &big, &b103, &s104, &cfg] {
         let (outcome, _) = bc.receive_block(block.view(), 0);
         assert_eq!(
             outcome,
@@ -949,7 +967,7 @@ fn fr9_size_limit_is_reevaluated_at_the_durable_lock() {
         "and nothing was locked: the verdict precedes the commitment"
     );
     assert!(
-        bc.blocks.find(100, &big.view().hash()).is_none(),
+        bc.blocks.find(102, &big.view().hash()).is_none(),
         "the offending block is the one FR5 deletes"
     );
     assert!(
