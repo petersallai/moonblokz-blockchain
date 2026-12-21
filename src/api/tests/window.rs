@@ -1858,20 +1858,19 @@ fn w6_submit_and_tick(bc: &mut W6Chain, tx: &NodeTransfer, now: u64) -> Option<u
     created
 }
 
-/// AC9 (DEC-448, M9), narrowed by Story 9.2 AC2 — the FR48 obligation of
-/// the block the next one would drop gates creation, except a chain-config
-/// replay: below `W` (no drop) node #0 creates every head; at the head #5,
-/// #6 would drop #0 (a seed source, owed a balance replay, Story 9.3): the
-/// node creates nothing, so a peer's block extends the head; at #6, #7
-/// drops the chain-config #1: the node makes its FR49 replay at once, the
-/// submitted transfer waiting (a replay is its own block, FR45); at #7, #8
-/// drops the own #2, which owes nothing, and so on to #11; at #11, #12
-/// would drop the balance block #6 (owed its replay). No creation instant
-/// is armed while a SeedSource replay is owed. FR50 trigger 2 is unbuilt
-/// (Story 9.4), so a pending chain-config replay's independence of it is
-/// this note, not a fixture (AC2).
+/// AC9 (DEC-448, M9), narrowed by Story 9.2 AC2 and Story 9.3 AC2 — the
+/// FR48 obligation of the block the next one would drop gates creation
+/// except the replays this build makes: below `W` (no drop) node #0 creates
+/// every head; at the head #5, #6 drops #0, node #0's seed source (its
+/// registration): the node makes its FR50 balance replay at once, the
+/// canonical set of one entry (node #0's pre-state), the submitted transfer
+/// waiting (a replay is its own block, FR45); at #6, #7 drops the
+/// chain-config #1: its FR49 replay; at #7 … #10 the own transfer blocks
+/// owe nothing; at #11, #12 drops the balance replay #6, node #0's seed
+/// source again: its replay at once. The carry-forward stays gated (Story
+/// 9.5, [`creation_waits_out_an_owed_carry_forward`]).
 #[test]
-fn creation_waits_out_an_owed_replay() {
+fn creation_makes_each_owed_replay_at_once() {
     let (mut founder, _, _) = w6_founder();
     let mut now = 0;
     for seq in 2..=5 {
@@ -1883,14 +1882,37 @@ fn creation_waits_out_an_owed_replay() {
         );
         now += 2 * INTERVAL;
     }
+    let head_kind = |founder: &W6Chain| {
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        founder
+            .view_retained(founder.active_chain_head_idx, &mut buf)
+            .expect("readable")
+            .payload_type()
+    };
+    let (balance, vote) = (
+        founder.node_info.balance_of(0),
+        founder.vote_engine.accumulated_vote_of(0),
+    );
     let tx = founder_transfer(5, 6);
     assert_eq!(
         w6_submit_and_tick(&mut founder, &tx, now),
-        None,
-        "#0 owes a balance replay"
+        Some(6),
+        "#0's FR50 replay"
     );
-    let balance = w6_balance_block(Some(&founder), 6, w6_head_hash(&founder));
-    extend_active_head(&mut founder, &balance, now + INTERVAL);
+    assert_eq!(head_kind(&founder), PAYLOAD_TYPE_BALANCE);
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    let head = founder
+        .view_retained(founder.active_chain_head_idx, &mut buf)
+        .expect("readable");
+    let payload = head.balances().expect("a balance payload");
+    assert_eq!((payload.count(), payload.max_node_id()), (1, 0));
+    let entry = payload.iter().next().expect("node #0");
+    assert_eq!(
+        (entry.owner(), entry.balance(), entry.vote_count()),
+        (0, balance, vote),
+        "node #0 at the pre-state"
+    );
+    assert_eq!(founder.mempool.entry_count(), 1, "the transfer waits");
     now += 2 * INTERVAL;
     let tx = founder_transfer(6, 7);
     assert_eq!(
@@ -1898,24 +1920,13 @@ fn creation_waits_out_an_owed_replay() {
         Some(7),
         "#1's FR49 replay"
     );
-    let mut buf = [0u8; MAX_BLOCK_SIZE];
-    let head = founder
-        .view_retained(founder.active_chain_head_idx, &mut buf)
-        .expect("readable");
-    assert_eq!(head.payload_type(), PAYLOAD_TYPE_CHAIN_CONFIG);
+    assert_eq!(head_kind(&founder), PAYLOAD_TYPE_CHAIN_CONFIG);
     assert_eq!(
         founder.mempool.entry_count(),
         2,
         "the transfers submitted at #5 and #6 wait"
     );
-    now += 2 * INTERVAL;
-    let tx = founder_transfer(7, 8);
-    assert_eq!(
-        w6_submit_and_tick(&mut founder, &tx, now),
-        Some(8),
-        "#2 owes nothing"
-    );
-    for seq in 9..=11 {
+    for seq in 8..=11 {
         now += 2 * INTERVAL;
         let tx = founder_transfer(seq - 1, u64::from(seq));
         assert_eq!(
@@ -1928,9 +1939,10 @@ fn creation_waits_out_an_owed_replay() {
     let tx = founder_transfer(11, 12);
     assert_eq!(
         w6_submit_and_tick(&mut founder, &tx, now),
-        None,
-        "the balance block #6 owes its replay"
+        Some(12),
+        "the balance replay #6 is replayed"
     );
+    assert_eq!(head_kind(&founder), PAYLOAD_TYPE_BALANCE);
 }
 
 /// AC9 (DEC-448, M9) — a dropped mint: with every unspent output at most the

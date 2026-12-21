@@ -69,6 +69,7 @@ pub use crate::lifecycle::LifecyclePhase;
 
 mod acquisition;
 mod admission;
+mod balance;
 mod calls;
 mod chain_config;
 mod creation;

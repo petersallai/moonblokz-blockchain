@@ -434,10 +434,7 @@ impl<
         }
         let d_idx = self.approval_live_ram()?;
         let d = self.blocks.get(d_idx)?;
-        if d.is_on_active_chain()
-            && !self.approval.is_complete()
-            && self.next_obligation != Some(TailObligation::ChainConfig)
-        {
+        if d.is_on_active_chain() && !self.approval.is_complete() && !self.replay_due() {
             return None;
         }
         let p = d.sequence();
@@ -450,7 +447,13 @@ impl<
         match self.approval_step(tip_seq, obligation, self.last_emit_ms, now) {
             ApprovalStep::Hold => None,
             ApprovalStep::Evidence => Some((tip, ApprovalStep::Evidence)),
-            step if obligation == Ok(TailObligation::ChainConfig) => Some((tip, step)),
+            step if matches!(
+                obligation,
+                Ok(TailObligation::ChainConfig | TailObligation::SeedSource)
+            ) =>
+            {
+                Some((tip, step))
+            }
             _ => None,
         }
     }
@@ -549,7 +552,7 @@ impl<
         // FR45: a due FR49 replay first, then a due fact block (DEC-501 (a):
         // an admitted lower rank makes either in deviation form).
         if let Some((head, s, rank)) = self.creation_gate(now) {
-            if self.next_obligation == Some(TailObligation::ChainConfig) {
+            if self.replay_due() {
                 return self.emit_replay(head, s, rank, now);
             }
             if let Some(due) = self.due_twin_fact(head, s) {

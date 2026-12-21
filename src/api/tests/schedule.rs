@@ -274,9 +274,11 @@ fn an_incomplete_package_arms_no_evidence_call() {
     assert!(l.approval_live());
 }
 
-/// AC6 (D6) — a complete package whose next extension owes an obligation
-/// (proposer 4's `d@7` on `W = 8` drops block #0, node #0's seed source):
-/// no evidence call, nothing built; the run holds until Epic 9.
+/// AC6 (D6), Story 9.3 AC2 — a complete package whose next extension owes
+/// an obligation (proposer 4's `d@7` on `W = 8` drops block #0, node #0's
+/// seed source) arms no evidence call: the run's step is the balance
+/// replay, which the tick makes on `d` in the run's override form (FR27),
+/// and the evidence waits for its FR29 pacing.
 #[test]
 fn an_obligated_run_arms_no_evidence_call() {
     let (mut g, mut l, blocks) = support_chain_on(4, local_storage(4), 8, |_| {});
@@ -290,12 +292,24 @@ fn an_obligated_run_arms_no_evidence_call() {
     l.replenishment_at = PARKED;
     accumulate(&mut l, &d, d_idx, 2);
     let now = 7_777_777;
-    assert_eq!(l.run_step(now).map(|(tip, _)| tip), None, "obligated");
-    let stored = l.blocks.len();
+    assert!(
+        matches!(l.run_step(now), Some((tip, ApprovalStep::Replay)) if tip == d_idx),
+        "the replay, not the evidence"
+    );
     let (outcome, next) = l.on_tick(now);
-    assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
-    assert_eq!(l.blocks.len(), stored, "nothing built");
-    assert_ne!(instant(next), Some(now), "no evidence call");
+    let TickOutcome::SendCreatedBlock(created) = outcome else {
+        panic!("the balance replay: {outcome:?}");
+    };
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    let view = l.stored_block(&created, &mut buf).expect("readable");
+    assert_eq!(view.payload_type(), PAYLOAD_TYPE_BALANCE);
+    assert_eq!(view.previous_hash(), &d.view().hash()[..], "on d");
+    assert_eq!(
+        (view.first_voted_node(), view.consumed_votes()),
+        (4, 0),
+        "the override form"
+    );
+    assert_ne!(instant(next), Some(now), "no evidence call at once");
 }
 
 /// AC6, code review RD2 — DEC-200's sibling case: proposer 2's complete

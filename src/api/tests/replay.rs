@@ -167,28 +167,40 @@ fn an_unreadable_dropping_block_refuses_the_replay() {
     assert_eq!(replay.view().payload(), b1.view().payload());
 }
 
-/// AC2 (FR49, no lookahead) — the obligation is the next block's only: at
-/// the head #5, #6 drops the seed source #0 (Story 9.3's replay), and #1's
-/// replay, owed by #7, is not made early; the tick makes nothing.
+/// AC2 (FR49 / FR50, no lookahead; Story 9.3 AC2) — the obligation is the
+/// next block's only: at the head #4 nothing drops (#5 < `W`), so with an
+/// empty mempool no creation term is armed and the tick makes nothing,
+/// though #6 will owe #0's balance replay; at the head #5 the tick makes
+/// that balance replay at #6 — not #1's chain-config replay, owed by #7.
 #[test]
 fn no_replay_is_made_before_its_drop() {
     let (mut bc, _, b1) = ready_genesis_w6();
     let mut prev = b1.view().hash();
-    for seq in 2..=5 {
+    let extend = |bc: &mut Chain16<W6Storage>, seq: u32, prev: [u8; 32]| {
         let block = transfer(seq, prev, 0, 5 + u64::from(seq));
-        assert_eq!(
-            receive(&mut bc, &block),
-            ReceiveBlockOutcome::AcceptedSilently
-        );
-        prev = block.view().hash();
+        assert_eq!(receive(bc, &block), ReceiveBlockOutcome::AcceptedSilently);
+        block.view().hash()
+    };
+    for seq in 2..=4 {
+        prev = extend(&mut bc, seq, prev);
     }
-    assert_eq!(bc.next_obligation, Some(TailObligation::SeedSource));
+    assert_eq!(bc.next_obligation, Some(TailObligation::None));
     let now = bc.t_accept;
     assert_eq!(bc.creation_instant(now, Creation::Open, &mut None), None);
     let stored = bc.blocks.len();
     let (outcome, _) = bc.on_tick(now);
     assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
-    assert_eq!(bc.blocks.len(), stored);
+    assert_eq!(bc.blocks.len(), stored, "nothing made one block early");
+    extend(&mut bc, 5, prev);
+    assert_eq!(bc.next_obligation, Some(TailObligation::SeedSource));
+    let now = bc.t_accept;
+    let (outcome, _) = bc.on_tick(now);
+    let replay = created(&bc, outcome);
+    assert_eq!(
+        (replay.view().sequence(), replay.view().payload_type()),
+        (6, PAYLOAD_TYPE_BALANCE),
+        "#0's balance replay, not #1's"
+    );
 }
 
 /// AC2 (FR53, deferred-work 1058) — at the head `u32::MAX − 1` no block
@@ -238,13 +250,14 @@ fn no_replay_is_made_at_the_sequence_ceiling() {
     }
 }
 
-/// AC2 (DEC-448, deferred-work 1058) — a due fact block does not open the
-/// gate an owed SeedSource replay keeps closed (Story 9.3): at the head #5,
-/// #6 drops node #0's seed source #0, and with node #0's twin `y` of #5
-/// held beside it a fact block is due at #6; no creation term is armed and
-/// the tick makes nothing. The Utxo half is Story 9.5's.
+/// AC2 (FR45, deferred-work 1058; Story 9.3 AC2) — a due balance replay
+/// goes before a due twin fact block: at the head #5, #6 drops node #0's
+/// seed source #0, and with node #0's twin `y` of #5 held beside it a fact
+/// block is due at #6; the tick makes the balance replay at #6, the next
+/// tick #1's chain-config replay owed at #7, and the third the fact block at
+/// #8 (`f ≤ s + H`). The Utxo half stays gated (Story 9.5).
 #[test]
-fn a_due_fact_block_waits_out_an_owed_seed_source_replay() {
+fn a_due_balance_replay_goes_before_a_due_fact_block() {
     let (mut bc, _, b1) = ready_genesis_w6();
     let mut prev = b1.view().hash();
     let mut parent = prev;
@@ -266,14 +279,31 @@ fn a_due_fact_block_waits_out_an_owed_seed_source_replay() {
         "precondition: a fact due at #6"
     );
     let now = bc.t_accept;
-    assert_eq!(bc.creation_instant(now, Creation::Open, &mut None), None);
-    let stored = bc.blocks.len();
-    let (outcome, _) = bc.on_tick(now);
-    assert!(
-        !matches!(outcome, TickOutcome::SendCreatedBlock(_)),
-        "{outcome:?}"
+    assert_eq!(
+        bc.creation_instant(now, Creation::Open, &mut None),
+        Some(now),
+        "the replay at once, no fill"
     );
-    assert_eq!(bc.blocks.len(), stored, "nothing stored");
+    let (outcome, _) = bc.on_tick(now);
+    let replay = created(&bc, outcome);
+    assert_eq!(
+        (replay.view().sequence(), replay.view().payload_type()),
+        (6, PAYLOAD_TYPE_BALANCE)
+    );
+    let now = bc.t_accept;
+    let (outcome, _) = bc.on_tick(now);
+    let config = created(&bc, outcome);
+    assert_eq!(
+        (config.view().sequence(), config.view().payload_type()),
+        (7, PAYLOAD_TYPE_CHAIN_CONFIG)
+    );
+    let now = bc.t_accept;
+    let (outcome, _) = bc.on_tick(now);
+    let fact = created(&bc, outcome);
+    assert_eq!(
+        (fact.view().sequence(), fact.view().payload_type()),
+        (8, PAYLOAD_TYPE_TWIN_FACT)
+    );
 }
 
 /// AC2 (FR45, deferred-work 1058, M2) — a due replay goes before a due twin
