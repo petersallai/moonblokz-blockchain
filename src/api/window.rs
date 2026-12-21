@@ -52,7 +52,7 @@ impl<
         served: bool,
     ) -> Result<TailObligation, TailUnreadable> {
         self.tail_judgement(dropped, served, false)
-            .map(|(obligation, _)| obligation)
+            .map(|(obligation, _)| obligation.unwrap_or(TailObligation::None))
     }
 
     /// [`Self::tail_obligation`] together with Story 7.6's part of the drop
@@ -62,12 +62,17 @@ impl<
     /// by the same rule as [`Self::unspent_of`] (a set bit). One read serves
     /// both: the dropping block is read when the fee comparison needs it or
     /// when a set bit is to be summed, never twice.
+    ///
+    /// The obligation is `None` where the drop is not judged — a `Utxo` class
+    /// whose fee read declined (DEC-330, DEC-340; only an incomplete FR3 pass,
+    /// every other caller is `served`): the caller then trusts the extension
+    /// both ways, as below `a + W` (DEC-545).
     pub(super) fn tail_judgement(
         &self,
         dropped: u32,
         served: bool,
         want_sum: bool,
-    ) -> Result<(TailObligation, u128), TailUnreadable> {
+    ) -> Result<(Option<TailObligation>, u128), TailUnreadable> {
         let class = classify_tail_drop(&self.blocks, &self.node_info, dropped)?;
         let mut fee = None;
         if class == TailObligation::Utxo {
@@ -96,9 +101,10 @@ impl<
         // A `Utxo` class whose fee read declined is not judged: the tail drops
         // as the chain carries it (DEC-330, DEC-340).
         let obligation = match class {
-            TailObligation::Utxo if fee.is_some() && above => TailObligation::Utxo,
-            TailObligation::Utxo => TailObligation::None,
-            other => other,
+            TailObligation::Utxo if fee.is_none() => None,
+            TailObligation::Utxo if above => Some(TailObligation::Utxo),
+            TailObligation::Utxo => Some(TailObligation::None),
+            other => Some(other),
         };
         Ok((obligation, if sums { unspent } else { 0 }))
     }

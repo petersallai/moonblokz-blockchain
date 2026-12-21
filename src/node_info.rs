@@ -153,7 +153,8 @@ impl<const MAX_NODES: usize> NodeInfoState<MAX_NODES> {
     }
 
     /// Whether some node's FR50 seed source is the block at table slot
-    /// `block_idx` — the snake-chain tail-drop `Balance` test (Story 9.1).
+    /// `block_idx` — FR50 trigger 1's test, which classifies the tail drop
+    /// `Balance` (Story 9.1; trigger 2 is [`crate::api`]'s spacing).
     /// O(`MAX_NODES`), bounded. Neither sentinel (`NONE_REF`,
     /// [`SEED_SOURCE_RELEASED`]) ever matches.
     pub(crate) fn is_seed_source(&self, block_idx: u32) -> bool {

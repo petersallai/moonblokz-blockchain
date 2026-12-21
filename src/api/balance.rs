@@ -204,7 +204,7 @@ impl<
     /// drop owes something is the caller's ([`Self::with_spacing`]).
     ///
     /// RAM only: the cached `parent_ref` and payload type, at most
-    /// `expected + 1 < W` steps, every one inside the window; with
+    /// `expected + 1 ≤ W` steps, every one inside the window; with
     /// `expected ≥ W` (`N_active ≤ K_max`) it answers `false` without a walk.
     /// `None` when it cannot be computed — no configuration, or a block of the
     /// walk not in the table (every block above the tail is retained, so the

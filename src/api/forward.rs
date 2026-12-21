@@ -217,7 +217,10 @@ impl<
             // be evaluated: a local failure, never trust.
             match self.dropped_by_extension(head, tail, w) {
                 Ok(Some(dropped)) => {
-                    let Ok((obligation, unspent)) = self.tail_judgement(dropped, true, true) else {
+                    // Served: the drop is always judged (DEC-545's `None` is
+                    // the incomplete pass's).
+                    let Ok((Some(obligation), unspent)) = self.tail_judgement(dropped, true, true)
+                    else {
                         return Extension::Local;
                     };
                     // DEC-544: where the drop owes nothing, FR50 trigger 2 may
