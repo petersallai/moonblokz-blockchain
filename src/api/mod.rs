@@ -732,8 +732,8 @@ pub struct Blockchain<
     // FR6/FR34/FR50 per-node derived projection (SoA), introduced by Story 5.3
     // (FR3 reconstruction substrate). Story 7.1 adds the FR34 queryable surface
     // + block-navigation/UTXO cache on top; Story 9.3 builds FR50's trigger 1
-    // on its seed-source index (DEC-516), Story 9.4 trigger 2. Accumulated
-    // vote is owned by
+    // on its seed-source index (DEC-516); Story 9.4's trigger 2 reads its
+    // watermark. Accumulated vote is owned by
     // `vote_engine` below, not duplicated here.
     node_info: NodeInfoState<MAX_NODES>,
 

@@ -177,23 +177,26 @@ impl<
     }
 
     /// DEC-448: the essential-state obligation the next block on the active
-    /// head owes — `Some(TailObligation::None)` below `W` too (the FR48
-    /// growth phase drops nothing). `None` outside Ready, or when it cannot
-    /// be computed (a block not retained, a failed read: [`TailUnreadable`]).
+    /// head owes — the dropping block's, else `Balance` where FR50 trigger 2
+    /// holds (DEC-544, [`Self::with_spacing`]); `Some(TailObligation::None)`
+    /// below `W` too (the FR48 growth phase drops nothing). `None` outside
+    /// Ready, or when it cannot be computed (a block not retained, a failed
+    /// read: [`TailUnreadable`]).
     /// The creator's `served` is true at the head, so `None` is never a
     /// declined fee (deferred-work 873).
     pub(super) fn obligation_for_next_block(&self) -> Option<TailObligation> {
         if !self.is_ready() {
             return None;
         }
-        self.obligation_after(self.active_chain_head_idx)
+        let head = self.active_chain_head_idx;
+        self.with_spacing(head, self.obligation_after(head)?)
     }
 
     /// The pull's gates, shared with [`Self::next_call`] (AC1, AC2): Ready;
     /// a next sequence below the FR53 ceiling (DEC-435); no essential-state
     /// obligation due but a chain-config replay (DEC-448, narrowed by Story
     /// 9.2: its replay is built, [`Self::emit_replay`], and again by Story
-    /// 9.3 for SeedSource; Utxo waits for Story 9.5); the local node is the
+    /// 9.3 for Balance; Utxo waits for Story 9.5); the local node is the
     /// top of the active
     /// head's creator order (DEC-440) and registered with the key it signs
     /// with (DEC-446: a comparison, no verification); the head holds no
@@ -211,9 +214,7 @@ impl<
         if !self.is_ready()
             || !matches!(
                 self.next_obligation,
-                Some(
-                    TailObligation::None | TailObligation::ChainConfig | TailObligation::SeedSource
-                )
+                Some(TailObligation::None | TailObligation::ChainConfig | TailObligation::Balance)
             )
             || self.active_open_run != NO_OPEN_RUN
         {
@@ -231,7 +232,7 @@ impl<
     pub(super) fn replay_due(&self) -> bool {
         matches!(
             self.next_obligation,
-            Some(TailObligation::ChainConfig | TailObligation::SeedSource)
+            Some(TailObligation::ChainConfig | TailObligation::Balance)
         )
     }
 

@@ -19,7 +19,8 @@
 //! ceiling, which every creation path takes its sequence from
 //! ([`next_sequence`]). The chain-config replay is built (Story 9.2,
 //! `api/replay.rs`) and the balance replay's trigger 1 (Story 9.3,
-//! `api/balance.rs`); trigger 2 and the carry-forward are Stories 9.4 / 9.5.
+//! `api/balance.rs`) and its trigger 2 (Story 9.4, the spacing, derived at
+//! the binding sites); the carry-forward is Story 9.5.
 
 use moonblokz_chain_types::{
     BlockView, PAYLOAD_TYPE_BALANCE, PAYLOAD_TYPE_CHAIN_CONFIG, PAYLOAD_TYPE_TRANSACTION,
@@ -62,8 +63,11 @@ pub(crate) enum TailObligation {
     None,
     /// FR49: a chain-config block — its content must be replayed.
     ChainConfig,
-    /// FR50: some node's seed source — a balance block must re-seed it.
-    SeedSource,
+    /// FR50: a balance block is owed — trigger 1, some node's seed source
+    /// drops (the only kind [`classify_tail_drop`] derives from the block),
+    /// or trigger 2, the spacing at the position (DEC-519, DEC-544; derived by
+    /// `Blockchain::with_spacing`, never from the dropping block).
+    Balance,
     /// FR51: a block with an unspent UTXO output — a zero-input complex
     /// transaction must carry it forward.
     Utxo,
@@ -80,7 +84,8 @@ pub(crate) struct TailUnreadable;
 ///
 /// Fixed order, cheapest first, first match wins:
 /// 1. `ChainConfig` — from the payload type cached in `BlockEntry.flags`;
-/// 2. `SeedSource` — some node's `seed_source_idx` is this slot, O(`MAX_NODES`);
+/// 2. `Balance` (trigger 1) — some node's `seed_source_idx` is this slot,
+///    O(`MAX_NODES`);
 /// 3. `Utxo` — any of the block's available-UTXO bits is set. A set bit means
 ///    an unspent output exists (DEC-132), and Tier 1 keeps every output within
 ///    the bitfield (Story 6.11).
@@ -109,7 +114,7 @@ pub(crate) fn classify_tail_drop<
         return Ok(TailObligation::ChainConfig);
     }
     if node_info.is_seed_source(tail_idx) {
-        return Ok(TailObligation::SeedSource);
+        return Ok(TailObligation::Balance);
     }
     if blocks.has_available_utxo(tail_idx) == Some(true) {
         return Ok(TailObligation::Utxo);
@@ -142,12 +147,12 @@ pub(crate) enum TailBinding {
 /// `Invalid` as a Tier-3 failure; Story 8.3 consults it on the creator side.
 pub(crate) fn tail_drop_binding(obligation: TailObligation, extension: &BlockView) -> TailBinding {
     let preserved = match obligation {
-        // FR50's presence rule (DEC-519, trigger-1 half; Story 9.4 adds
-        // trigger 2): a balance block stands only where a seed-source replay
-        // is owed.
+        // FR50's presence rule (DEC-519): a balance block stands only where
+        // one is owed — by trigger 1 or, mapped onto `Balance` (DEC-544),
+        // trigger 2.
         TailObligation::None => extension.payload_type() != PAYLOAD_TYPE_BALANCE,
         TailObligation::ChainConfig => extension.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG,
-        TailObligation::SeedSource => extension.payload_type() == PAYLOAD_TYPE_BALANCE,
+        TailObligation::Balance => extension.payload_type() == PAYLOAD_TYPE_BALANCE,
         TailObligation::Utxo => carries_carry_forward(extension),
     };
     if preserved {
@@ -325,7 +330,7 @@ mod tests {
         info.seed_node(1, &[1u8; 32], 50, idx);
         assert_eq!(
             classify_tail_drop(&table, &info, idx),
-            Ok(TailObligation::SeedSource)
+            Ok(TailObligation::Balance)
         );
     }
 
@@ -398,13 +403,14 @@ mod tests {
             spend.view(),
         ];
         // Rows: obligation × [transfer, config, balance, zero-input complex,
-        // complex with an input]. A balance block where the drop owes none
-        // is Invalid (FR50 presence, Story 9.3, DEC-519).
+        // complex with an input]. A balance block where nothing is owed —
+        // neither trigger — is Invalid (FR50 presence, DEC-519); the
+        // `Balance` row is trigger 1's and trigger 2's (DEC-544).
         use TailBinding::{Advance as A, Invalid as I};
         let table = [
             (TailObligation::None, [A, A, I, A, A]),
             (TailObligation::ChainConfig, [I, A, I, I, I]),
-            (TailObligation::SeedSource, [I, I, A, I, I]),
+            (TailObligation::Balance, [I, I, A, I, I]),
             (TailObligation::Utxo, [I, I, I, A, I]),
         ];
         for (obligation, expected) in table {

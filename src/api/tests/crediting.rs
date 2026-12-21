@@ -484,11 +484,49 @@ fn a_chain_info_custodian_fee_binds_the_tail_classification() {
             ReceiveBlockOutcome::AcceptedSilently
         );
         let mi = bc.active_chain_head_idx;
-        assert_eq!(bc.tail_obligation(mi, true), Ok(served), "{outputs:?}");
+        assert_eq!(bc.tail_obligation(mi), Ok(served), "{outputs:?}");
         assert_eq!(
-            bc.tail_obligation(mi, false),
-            Ok(TailObligation::None),
+            bc.tail_judgement(mi, false, false),
+            Ok((None, 0)),
             "declined: not judged ({outputs:?})"
+        );
+    }
+}
+
+/// Why `tail_obligation` takes no `served` flag: a served fee read does not
+/// decline. A program reading an unregistered chain-info identifier, or
+/// declaring a wrong argument count, is declined by the host before the
+/// source, so it falls through to the default fee 1 and the drop is judged —
+/// two outputs of 5 owe a carry-forward, never "not judged".
+#[test]
+fn a_served_custodian_fee_read_does_not_decline() {
+    // `GETCHAININFO 3, 0` (unregistered); `PUSH_U8 0; GETCHAININFO 1, 1`
+    // (identifier 1 takes no argument); each then `PUSH_U8 10; MUL; RET`.
+    let unregistered: &[u8] = &[0x71, 3, 0, 0x10, 10, 0x42, 0x01];
+    let wrong_count: &[u8] = &[0x10, 0, 0x71, 1, 1, 0x10, 10, 0x42, 0x01];
+    for program in [unregistered, wrong_count] {
+        let mut builder = window_config_builder(TEST_W);
+        builder
+            .add_bytecode(parameter::CUSTODIAN_FEE, program)
+            .ok()
+            .expect("the program frames");
+        let (mut bc, _, b1) = genesis_with(&builder);
+        let tx = utxo_tx(2, &[], Some((0, 100 + CX_FEE)), &[Ok(5), Ok(5)]);
+        let mint = complex_tx_block(2, b1.view().hash(), 0, 0, &[&tx]);
+        assert_eq!(
+            receive(&mut bc, &mint),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        let mi = bc.active_chain_head_idx;
+        assert_eq!(
+            bc.tail_judgement(mi, true, false),
+            Ok((Some(TailObligation::Utxo), 0)),
+            "{program:?}"
+        );
+        assert_eq!(
+            bc.tail_obligation(mi),
+            Ok(TailObligation::Utxo),
+            "{program:?}"
         );
     }
 }
@@ -677,7 +715,7 @@ fn a_window_anchored_joiner_serves_the_chain_info_reward_from_ready() {
             receive(&mut side, &first),
             ReceiveBlockOutcome::AcceptedSilently
         );
-        assert_eq!(side.next_obligation, Some(TailObligation::SeedSource));
+        assert_eq!(side.next_obligation, Some(TailObligation::Balance));
         let replay = |extra: u32| {
             let head = side.active_chain_head_idx;
             let mut header = side
@@ -691,7 +729,7 @@ fn a_window_anchored_joiner_serves_the_chain_info_reward_from_ready() {
                 .flatten()
                 .expect("#32");
             let mut out = crate::api::creation::unbuilt_block();
-            side.build_replay_into(TailObligation::SeedSource, dropped, header, &mut out)
+            side.build_replay_into(TailObligation::Balance, dropped, header, &mut out)
                 .expect("the replay builds");
             by_top(&side, &out)
         };

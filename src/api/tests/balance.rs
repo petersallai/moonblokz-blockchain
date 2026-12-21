@@ -13,7 +13,7 @@ use crate::api::balance::balance_k_max;
 /// ([`SMALL_BLOCK_SIZE_LIMIT`], the least the configuration accepts with
 /// `required_support = 1`), raised to fit block #0 (its registration and
 /// self-transfer) and a one-registration block.
-fn cut_limit() -> u32 {
+pub(super) fn cut_limit() -> u32 {
     let registration = register(2, [0u8; 32], 1, key_of(1));
     let (_, b0, _) = ready_genesis(TEST_W);
     SMALL_BLOCK_SIZE_LIMIT
@@ -21,14 +21,15 @@ fn cut_limit() -> u32 {
         .max(b0.len() as u32)
 }
 
-/// `K_max` under [`cut_limit`]: 1 to 3 entries, by scheme.
+/// `K_max` under [`cut_limit`]: 6 entries under Schnorr and BLS min-pk, 2
+/// under BLS min-sig.
 fn cut_k_max() -> usize {
     balance_k_max(cut_limit())
 }
 
 /// The cut world's configuration: `TEST_W` (`H` = 8, the clean slots
 /// `≡ 3 (mod 4)`), [`cut_limit`], `required_support = 1`.
-fn cut_config() -> ChainConfigPayloadBuilder {
+pub(super) fn cut_config() -> ChainConfigPayloadBuilder {
     let mut builder = window_config_builder(TEST_W);
     builder
         .add_literal(parameter::BLOCK_SIZE_LIMIT, &cut_limit().to_le_bytes())
@@ -97,7 +98,7 @@ fn cut_world_with(
         blocks.push(block);
     }
     assert_eq!(seeds.len(), k + 1, "N_active = K_max + 1");
-    assert_eq!(g.next_obligation, Some(TailObligation::SeedSource));
+    assert_eq!(g.next_obligation, Some(TailObligation::Balance));
     (g, blocks, seeds)
 }
 
@@ -126,7 +127,7 @@ fn made_by_the_top(g: &Chain16<LongStorage>, blocks: &[Block]) -> (Chain16<LongS
         .expect("a drop");
     let header = l.creation_header(head, s, false).expect("a header");
     let mut out = crate::api::creation::unbuilt_block();
-    l.build_replay_into(TailObligation::SeedSource, dropped, header, &mut out)
+    l.build_replay_into(TailObligation::Balance, dropped, header, &mut out)
         .expect("the replay builds");
     (l, out)
 }
@@ -136,7 +137,7 @@ fn made_by_the_top(g: &Chain16<LongStorage>, blocks: &[Block]) -> (Chain16<LongS
 /// pass judges the same before its lock, DEC-542). The pass's verdict: `None`
 /// when it derives, else the reason of the block it condemns, with that
 /// block's sequence.
-fn locked_pass(
+pub(super) fn locked_pass(
     mut config: ChainConfigPayloadBuilder,
     blocks: &[&Block],
 ) -> Option<(u32, ValidationReason)> {
@@ -251,7 +252,7 @@ fn replay_is_the_canonical_prefix() {
             ReceiveBlockOutcome::AcceptedSilently
         );
     }
-    assert_eq!(g.next_obligation, Some(TailObligation::SeedSource));
+    assert_eq!(g.next_obligation, Some(TailObligation::Balance));
     let replay = top_extension(&g, 1, 0);
     let (owners, _) = owners_of(&replay);
     assert_eq!(owners.len(), k, "cut at K_max again");
@@ -1255,16 +1256,13 @@ fn run_balance_replay(blocks: &[Block], deviation: &Block) -> Block {
         .ok()
         .flatten()
         .expect("a drop");
-    assert_eq!(
-        c.tail_obligation(dropped, true),
-        Ok(TailObligation::SeedSource)
-    );
+    assert_eq!(c.tail_obligation(dropped), Ok(TailObligation::Balance));
     let view = deviation.view();
     let header = c
         .post_deviation_header(view.sequence(), view.hash())
         .expect("a header");
     let mut out = crate::api::creation::unbuilt_block();
-    c.build_replay_into(TailObligation::SeedSource, dropped, header, &mut out)
+    c.build_replay_into(TailObligation::Balance, dropped, header, &mut out)
         .expect("the replay builds");
     out
 }
@@ -1275,7 +1273,7 @@ fn run_balance_replay(blocks: &[Block], deviation: &Block) -> Block {
 /// replay is owed there on every branch. The local node's deviation `d` at
 /// `p` is held beside a heavier deviation `y` on the same `u`, whose creator
 /// carries its run's balance replay at `p + 1` (the active head). The local
-/// run's next position is classified SeedSource on `d`'s branch (DEC-538),
+/// run's next position is classified Balance on `d`'s branch (DEC-538),
 /// paced by FR29 (ID 27), and its replay lists `d`'s branch's own canonical
 /// set — what `d`'s creator builds with `d` as its head — not the active
 /// side's (the two differ in the creators' credits). A peer admits it; the
@@ -1362,7 +1360,7 @@ fn off_chain_runs_balance_replay_lists_its_own_branch() {
     accumulate(&mut l, &d, d_idx, 1);
     assert_eq!(
         (l.run_obligation, l.run_obligation_tip),
-        (Some(TailObligation::SeedSource), d_idx),
+        (Some(TailObligation::Balance), d_idx),
         "owed on d's branch too"
     );
     let due = l.t_accept + insertion_delay(&l);
@@ -1461,7 +1459,7 @@ type BalanceEvent = (
 /// node, its schedule armed (as a pending transaction would arm it; the
 /// arming is AC9's), makes the sibling of `y` — `y`'s payload on `p − 1` —
 /// off the active chain. Its run's next position `p + 1` is classified
-/// SeedSource on the sibling's branch and paced by FR29 (ID 27); the replay
+/// Balance on the sibling's branch and paced by FR29 (ID 27); the replay
 /// lists the sibling branch's canonical set (what its creator builds with
 /// the sibling as its head), not the active side's: the two differ in the
 /// creators' credits. A peer admits it; the run's evidence switches the node
@@ -1510,7 +1508,7 @@ fn siblings_run_owes_its_own_branchs_balance_replay() {
     let s_idx = slot(&l, &sibling);
     assert_eq!(
         (l.run_obligation, l.run_obligation_tip),
-        (Some(TailObligation::SeedSource), s_idx),
+        (Some(TailObligation::Balance), s_idx),
         "owed on the sibling's branch"
     );
     let due = l.last_emit_ms + insertion_delay(&l);
@@ -1618,7 +1616,7 @@ fn off_chain_balance_events() -> std::vec::Vec<BalanceEvent> {
 /// AC13 (FR63) — the fixed event sequence of an off-chain run whose next
 /// position drops a seed-source block, run twice from identical
 /// construction inputs, gives the same detection point (the recorded
-/// SeedSource, DEC-538), the same balance replay bytes (the branch's
+/// Balance, DEC-538), the same balance replay bytes (the branch's
 /// canonical set, DEC-537), `NextCall` sequence and heads; the sequence
 /// holds the replay at `p + 1` and the evidence at `p + 2`.
 #[test]

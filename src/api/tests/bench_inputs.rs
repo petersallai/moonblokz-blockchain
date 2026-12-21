@@ -349,7 +349,7 @@ fn owed<S: StorageTrait>(g: &Chain16<S>) -> TailObligation {
     if head - tail + 1 < w {
         return TailObligation::None;
     }
-    g.tail_obligation(g.snake_chain_tail_idx, true)
+    g.tail_obligation(g.snake_chain_tail_idx)
         .expect("the tail classifies")
 }
 
@@ -364,7 +364,7 @@ fn owed_replay<S: StorageTrait>(g: &mut Chain16<S>) -> Option<Block> {
             let w = g.active_chain_length().expect("configured");
             chain_config_block_from(s, prev, &mut window_config_builder(w))
         }
-        TailObligation::SeedSource => balance_snapshot(g, s, prev),
+        TailObligation::Balance => balance_snapshot(g, s, prev),
         TailObligation::Utxo => panic!("no fixture block carries a UTXO output"),
     };
     Some(accept(g, &template))
@@ -786,7 +786,7 @@ fn approval_chain(
                 .ok()
                 .flatten()
                 .expect("the block the evidence drops");
-            if g.tail_obligation(after, true) == Ok(TailObligation::None) {
+            if g.tail_obligation(after) == Ok(TailObligation::None) {
                 break s;
             }
         }

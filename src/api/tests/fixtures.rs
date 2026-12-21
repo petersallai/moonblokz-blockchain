@@ -1156,7 +1156,7 @@ pub(super) fn genesis_owing_balance(currency: u64) -> (TestChain, Block) {
         );
         prev = block;
     }
-    assert_eq!(bc.next_obligation, Some(TailObligation::SeedSource));
+    assert_eq!(bc.next_obligation, Some(TailObligation::Balance));
     (bc, prev)
 }
 
@@ -2762,7 +2762,7 @@ pub(super) fn seed_drop_world(
         );
         blocks.push(block);
     }
-    assert_eq!(l.next_obligation, Some(TailObligation::SeedSource));
+    assert_eq!(l.next_obligation, Some(TailObligation::Balance));
     (g, l, blocks)
 }
 
@@ -2777,7 +2777,7 @@ pub(super) fn top_extension<S: StorageTrait>(g: &Chain16<S>, vote: u32, amount: 
     let entry = g.blocks.get(head).expect("the head");
     let (seq, prev) = (entry.sequence() + 1, *entry.hash());
     let template = match g.next_obligation {
-        Some(obligation @ (TailObligation::ChainConfig | TailObligation::SeedSource)) => {
+        Some(obligation @ (TailObligation::ChainConfig | TailObligation::Balance)) => {
             let w = g.active_chain_length().expect("a window");
             let dropped = g
                 .dropped_by_extension(head, g.snake_chain_tail_idx, w)

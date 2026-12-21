@@ -57,7 +57,7 @@ impl<
     /// together: `mined_amount` (7.2, below), the FR56 fee policy and the
     /// registration price (7.3, below), the approval threshold (6.7), and
     /// of the structural `snake_chain` checks only the chain-config drop's
-    /// kind (9.2, DEC-515, below); the SeedSource binding stays Tier 3 (9.3,
+    /// kind (9.2, DEC-515, below); the Balance binding stays Tier 3 (9.3,
     /// DEC-515: it needs the branch's projection), the Utxo binding is 9.5's.
     /// Registration-key uniqueness is Tier 3 on a side branch (D6).
     pub(super) fn tier2_check(
@@ -99,7 +99,7 @@ impl<
         // a side head still pending its parent's judgement, a Stored block
         // left unjudged by a read fault, a re-entry to Collecting that cleared
         // the tree's marks, and an FR22 pass in the same call that moved the
-        // root. SeedSource drops stay Tier 3 (9.3, DEC-515), Utxo drops 9.5's.
+        // root. Balance drops stay Tier 3 (9.3, DEC-515), Utxo drops 9.5's.
         if let Some(dropped) = self
             .active_chain_length()
             .and_then(|w| view.sequence().checked_sub(w))
@@ -217,7 +217,15 @@ impl<
             // be evaluated: a local failure, never trust.
             match self.dropped_by_extension(head, tail, w) {
                 Ok(Some(dropped)) => {
-                    let Ok((obligation, unspent)) = self.tail_judgement(dropped, true, true) else {
+                    // Served: the drop is always judged (DEC-545's `None` is
+                    // the incomplete pass's).
+                    let Ok((Some(obligation), unspent)) = self.tail_judgement(dropped, true, true)
+                    else {
+                        return Extension::Local;
+                    };
+                    // DEC-544: where the drop owes nothing, FR50 trigger 2 may
+                    // owe a balance block at this position.
+                    let Some(obligation) = self.with_spacing(head, obligation) else {
                         return Extension::Local;
                     };
                     dropped_unspent = unspent;

@@ -322,8 +322,8 @@ fn snake_ready_entry_on_exactly_w_plus_h_releases_nothing() {
 /// leaves the horizon: the node stays seeded, and the unrelated block that
 /// reuses the slot does not classify as a seed source. The node is #10,
 /// above the watermark 9: the canonical replay at #108 (DEC-517) does not
-/// list it, so its pointer stays on #100 — a node beyond `K_max`'s shape
-/// (Story 9.4's trigger 2).
+/// list it, so its pointer stays on #100 — a node above the watermark, which
+/// no canonical listing names (DEC-517).
 #[test]
 fn snake_released_seed_source_does_not_follow_the_slot() {
     let (mut bc, h) = w6_ready_on_segment(105);

@@ -1167,7 +1167,21 @@ impl<
                         result = Err(ProcessingError::MissingBlock);
                         break;
                     }
-                    Ok((obligation, unspent)) => {
+                    // DEC-545: a drop the incomplete pass cannot judge (a
+                    // declined fee read, DEC-330 / DEC-340) is trusted both
+                    // ways, as below `a + W`: no binding, no trigger 2, the
+                    // run content unknown (`run_obligated` stays `None`).
+                    Ok((None, unspent)) => dropped_unspent = unspent,
+                    Ok((Some(obligation), unspent)) => {
+                        // DEC-544: FR50 trigger 2 at the step's parent, on the
+                        // state the pass has derived up to it. Only where the
+                        // drop lies in the segment (`s ≥ a + W` on a
+                        // window-anchored one), so the run state is exact
+                        // (`a + W ≥ a + H`) and the spacing walk stays in it.
+                        let Some(obligation) = self.with_spacing(marked[i + 1], obligation) else {
+                            result = Err(ProcessingError::MissingBlock);
+                            break;
+                        };
                         dropped_unspent = unspent;
                         projection.run_obligated = Some(obligation != TailObligation::None);
                         if tail_drop_binding(obligation, &view) == TailBinding::Invalid {

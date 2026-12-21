@@ -39,20 +39,23 @@ impl<
     /// obligation gate (Story 8.3, DEC-448; Story 9.5 builds the replays it
     /// names).
     ///
-    /// The fee is resolved at the carrying head's pre-state under the per-block
-    /// chain-info source (DEC-305), `served` as for the step (DEC-340): where
-    /// a computed fee's chain-info read declined, the binding is not judged —
-    /// the tail drops as the chain carries it, trusted like the pre-seed zone,
-    /// never classified against the fall-through fee (DEC-330). A
+    /// The fee is resolved at the carrying head's pre-state under the served
+    /// per-block chain-info source (DEC-305, DEC-340) — every caller of this
+    /// function judges a complete projection (the creator's head, a branch
+    /// projection, support, a run replay); the incomplete FR3 pass calls
+    /// [`Self::tail_judgement`]. A served read does not decline: the source
+    /// serves every registered chain-info identifier, and the host declines
+    /// an unregistered one or a wrong argument count before the source, so
+    /// the program falls through to its fallback and the drop is judged.
+    /// Should it decline, the drop is not judged, which here is the node's
+    /// own failure, as at the Ready extension — never "no obligation", on
+    /// which the creator would make a block every Ready peer holds Stored. A
     /// configuration not held, an empty slot or a failed read is the node's
-    /// own failure ([`TailUnreadable`]), never "no obligation".
-    pub(super) fn tail_obligation(
-        &self,
-        dropped: u32,
-        served: bool,
-    ) -> Result<TailObligation, TailUnreadable> {
-        self.tail_judgement(dropped, served, false)
-            .map(|(obligation, _)| obligation)
+    /// own failure too ([`TailUnreadable`]).
+    pub(super) fn tail_obligation(&self, dropped: u32) -> Result<TailObligation, TailUnreadable> {
+        self.tail_judgement(dropped, true, false)?
+            .0
+            .ok_or(TailUnreadable)
     }
 
     /// [`Self::tail_obligation`] together with Story 7.6's part of the drop
@@ -62,12 +65,17 @@ impl<
     /// by the same rule as [`Self::unspent_of`] (a set bit). One read serves
     /// both: the dropping block is read when the fee comparison needs it or
     /// when a set bit is to be summed, never twice.
+    ///
+    /// The obligation is `None` where the drop is not judged — a `Utxo` class
+    /// whose fee read declined (DEC-330, DEC-340; only an incomplete FR3 pass,
+    /// every other caller is `served`): the caller then trusts the extension
+    /// both ways, as below `a + W` (DEC-545).
     pub(super) fn tail_judgement(
         &self,
         dropped: u32,
         served: bool,
         want_sum: bool,
-    ) -> Result<(TailObligation, u128), TailUnreadable> {
+    ) -> Result<(Option<TailObligation>, u128), TailUnreadable> {
         let class = classify_tail_drop(&self.blocks, &self.node_info, dropped)?;
         let mut fee = None;
         if class == TailObligation::Utxo {
@@ -96,9 +104,10 @@ impl<
         // A `Utxo` class whose fee read declined is not judged: the tail drops
         // as the chain carries it (DEC-330, DEC-340).
         let obligation = match class {
-            TailObligation::Utxo if fee.is_some() && above => TailObligation::Utxo,
-            TailObligation::Utxo => TailObligation::None,
-            other => other,
+            TailObligation::Utxo if fee.is_none() => None,
+            TailObligation::Utxo if above => Some(TailObligation::Utxo),
+            TailObligation::Utxo => Some(TailObligation::None),
+            other => Some(other),
         };
         Ok((obligation, if sums { unspent } else { 0 }))
     }
