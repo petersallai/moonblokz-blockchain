@@ -417,9 +417,9 @@ impl<
     /// its registered key (DEC-446), no own evidence held above `d` yet, and
     /// the tip's next sequence below the FR53 ceiling (DEC-435), what
     /// [`Self::approval_step`] answers at the run's tip, paced from
-    /// `last_emit_ms`: `Evidence` (never paced), or for a chain-config drop
-    /// `Replay` / `WaitUntil` (FR29's ID 27 term). `None` for `Hold`, and for
-    /// another kind's replay (Stories 9.3 / 9.5 build them).
+    /// `last_emit_ms`: `Evidence` (never paced), or for a chain-config or a
+    /// seed-source drop `Replay` / `WaitUntil` (FR29's ID 27 term). `None`
+    /// for `Hold`, and for a Utxo drop (Story 9.5 builds its replay).
     ///
     /// In the direct case (`d` on the active chain) an incomplete package
     /// with no chain-config replay recorded as due answers `None` from RAM,

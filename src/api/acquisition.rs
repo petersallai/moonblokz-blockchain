@@ -1266,8 +1266,10 @@ impl<
     ///
     /// An unknown vote is at most its true value, so it could hide the true
     /// top. A node the segment never seeded shows that its FR50 premise failed
-    /// (a segment whose replays omit it, content-checked by Story 9.3): it
-    /// stays not known, so the check is trusted rather than judged on an
+    /// (a segment whose replays omit it, which the pass refuses at `a + W`
+    /// since Story 9.3, DEC-518 — before `a + W` such a node is still
+    /// unseeded): it stays not known, so the check is trusted rather than
+    /// judged on an
     /// unknown vote. A seeded node past the FR50 bound on such a segment is
     /// judged on its pass vote (DEC-442 amends DEC-438); the pass has no
     /// branch for an invalid chain (DEC-393). Pass-local, no stored state.

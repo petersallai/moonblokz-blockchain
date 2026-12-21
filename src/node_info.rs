@@ -8,7 +8,8 @@
 //! - `balances: [u64; MAX_NODES]` — per-node money balance (FR36)
 //! - `seed_source_idx: [u32; MAX_NODES]` — FR50 per-node seed-source block-table
 //!   index (`NONE_REF` = node not yet seeded in the current pass;
-//!   `SEED_SOURCE_RELEASED` = seeded, source block released off the tail)
+//!   `SEED_SOURCE_RELEASED` = seeded, source block released by the FR58
+//!   horizon release)
 //! - `max_known_node_id: u32` — FR34 registration-sequence watermark
 //!
 //! **Scope.** Story 5.3 (FR3) introduced this substrate; Stories 6.0 and 6.3
@@ -17,7 +18,8 @@
 //! projection set — audited by Story 7.1 (DEC-303). FR34's sixth projection,
 //! the per-node `seed_source_sequence`, is realised as `seed_source_idx`, a
 //! block-table index whose sequence `BlockEntry::sequence` gives in O(1), as
-//! FR34 permits; whether Story 9.3 converts it is that story's decision. The FR37
+//! FR34 permits; Story 9.3 keeps the index form (DEC-516): the FR50 seed key
+//! `(seed sequence, node_id)` reads the sequence through it. The FR37
 //! accumulated-vote registry is **owned by the `moonblokz-vote` crate**
 //! (`VoteEngine`, held separately on `Blockchain`), indexed by the same
 //! `node_id` — it is deliberately *not* duplicated here.
@@ -25,16 +27,18 @@
 use crate::blocks::NONE_REF;
 
 /// `seed_source_idx` value of a node that **is** seeded but whose seed-source
-/// block has dropped off the snake-chain tail (Story 9.1). Distinct from
+/// block the FR58 horizon release freed (Stories 9.1, 6.14). Distinct from
 /// `NONE_REF` (unseeded), so `is_seeded` / `key_is_registered` still count the
 /// node; never a table slot (`MAX_BLOCKS` is far below it), so it never
-/// matches a reused slot. Story 9.3 replaces the slot index with
-/// `seed_source_sequence`, retiring this sentinel.
+/// matches a reused slot. Story 9.3 keeps the index form (DEC-516): on a
+/// valid chain a node's source is re-seeded before it drops (DEC-518), so
+/// the sentinel marks only a node whose replay is outstanding (9.4's
+/// trigger 2) or a local inconsistency, which the FR50 generator refuses.
 pub(crate) const SEED_SOURCE_RELEASED: u32 = NONE_REF - 1;
 use moonblokz_crypto::PUBLIC_KEY_SIZE;
 
 /// Per-node derived projection (SoA). See the module doc for the field roles
-/// and the Story-5.3-vs-7.1/9.3 scope split.
+/// and the scope split (Stories 5.3, 7.1 and 9.3).
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub(crate) struct NodeInfoState<const MAX_NODES: usize> {
     public_keys: [[u8; PUBLIC_KEY_SIZE]; MAX_NODES],
@@ -131,7 +135,7 @@ impl<const MAX_NODES: usize> NodeInfoState<MAX_NODES> {
     }
 
     /// `node_id`'s FR50 seed-source block-table index, or
-    /// [`SEED_SOURCE_RELEASED`] once that block left the tail; `None` while the
+    /// [`SEED_SOURCE_RELEASED`] once the horizon released it; `None` while the
     /// node is unseeded. Read by the ready-state intake's branch-independent-key
     /// test (Story 6.2 D6).
     pub(crate) fn seed_source_of(&self, node_id: u32) -> Option<u32> {

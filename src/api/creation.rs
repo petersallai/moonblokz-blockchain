@@ -192,8 +192,9 @@ impl<
     /// The pull's gates, shared with [`Self::next_call`] (AC1, AC2): Ready;
     /// a next sequence below the FR53 ceiling (DEC-435); no essential-state
     /// obligation due but a chain-config replay (DEC-448, narrowed by Story
-    /// 9.2: its replay is built, [`Self::emit_replay`]; SeedSource and Utxo
-    /// wait for Stories 9.3 / 9.5); the local node is the top of the active
+    /// 9.2: its replay is built, [`Self::emit_replay`], and again by Story
+    /// 9.3 for SeedSource; Utxo waits for Story 9.5); the local node is the
+    /// top of the active
     /// head's creator order (DEC-440) and registered with the key it signs
     /// with (DEC-446: a comparison, no verification); the head holds no
     /// stored child the local node created (DEC-451); and no run is open at

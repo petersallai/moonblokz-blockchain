@@ -18,7 +18,8 @@
 //! preservation-binding decision on a head extension — and FR53's sequence
 //! ceiling, which every creation path takes its sequence from
 //! ([`next_sequence`]). The chain-config replay is built (Story 9.2,
-//! `api/replay.rs`); the balance and carry-forward replays are Stories 9.3–9.5.
+//! `api/replay.rs`) and the balance replay's trigger 1 (Story 9.3,
+//! `api/balance.rs`); trigger 2 and the carry-forward are Stories 9.4 / 9.5.
 
 use moonblokz_chain_types::{
     BlockView, PAYLOAD_TYPE_BALANCE, PAYLOAD_TYPE_CHAIN_CONFIG, PAYLOAD_TYPE_TRANSACTION,
@@ -136,7 +137,8 @@ pub(crate) enum TailBinding {
 /// Content equivalence: the step checks a chain-config replay's content
 /// region against the held configuration (Story 5.9, `ChainConfigMismatch`;
 /// the creator copies it byte-equal since Story 9.2, DEC-512);
-/// FR50 / FR51 are Stories 9.3 / 9.5. Story 6.0 enforces
+/// FR50's canonical set is the step's (Story 9.3, DEC-517), FR51 Story 9.5's.
+/// Story 6.0 enforces
 /// `Invalid` as a Tier-3 failure; Story 8.3 consults it on the creator side.
 pub(crate) fn tail_drop_binding(obligation: TailObligation, extension: &BlockView) -> TailBinding {
     let preserved = match obligation {

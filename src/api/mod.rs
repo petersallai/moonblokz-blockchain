@@ -724,8 +724,9 @@ pub struct Blockchain<
 
     // FR6/FR34/FR50 per-node derived projection (SoA), introduced by Story 5.3
     // (FR3 reconstruction substrate). Story 7.1 adds the FR34 queryable surface
-    // + block-navigation/UTXO cache on top; FR50 `seed_source_sequence`
-    // two-trigger machinery lands in Story 9.3. Accumulated vote is owned by
+    // + block-navigation/UTXO cache on top; Story 9.3 builds FR50's trigger 1
+    // on its seed-source index (DEC-516), Story 9.4 trigger 2. Accumulated
+    // vote is owned by
     // `vote_engine` below, not duplicated here.
     node_info: NodeInfoState<MAX_NODES>,
 
@@ -835,7 +836,8 @@ pub struct Blockchain<
     // the undo subtracts (DEC-384); meaningless inside a
     // window-anchored pass, whose exact seed checks recount it (DEC-385).
     // Every Ready entry recounts it in the active set's window walk, relying
-    // on FR50 coverage (content-bound by Story 9.3), so no other reset site
+    // on FR50 coverage (checked at `a + W` since Story 9.3, DEC-518), so no
+    // other reset site
     // touches it; a failed walk escalates to the DEC-205 re-entry (DEC-390).
     circulating_currency: u128,
     // FR12 active set `A` (Story 6.4 D2, DEC-213): per node, its blocks in the
