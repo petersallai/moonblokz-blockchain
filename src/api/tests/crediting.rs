@@ -716,13 +716,26 @@ fn a_window_anchored_joiner_serves_the_chain_info_reward_from_ready() {
         // The side branch on the block below the top, built by its tops.
         let below = &blocks[..PAID_TOP as usize];
         let mut side = peer_on(3, long_storage(3), below);
-        let first = paid_extension(&side, |seq, prev, mined| {
-            tx_block(seq, prev, mined, |b| {
-                b.add_node_transfer(&transfer_tx_vote(seq, 1, 7, 2))
-                    .ok()
-                    .expect("add transfer");
+        // The founder's #(top) and the side transfer are both the top's,
+        // equal in value: the hash breaks the tie (FR23), which differs by
+        // scheme. The amount is the first whose block loses it, so the side
+        // block stays Connected and the replay is judged on the switch.
+        let first = (7..64u64)
+            .map(|amount| {
+                paid_extension(&side, |seq, prev, mined| {
+                    tx_block(seq, prev, mined, |b| {
+                        b.add_node_transfer(&transfer_tx_vote(seq, 1, amount, 2))
+                            .ok()
+                            .expect("add transfer");
+                    })
+                })
             })
-        });
+            .find(|first| {
+                let mut probe = join_over(5, segment);
+                receive(&mut probe, first);
+                status_of(&probe, first) == Some(BlockStatus::Connected)
+            })
+            .expect("a block that loses the tie");
         assert_eq!(
             receive(&mut side, &first),
             ReceiveBlockOutcome::AcceptedSilently
