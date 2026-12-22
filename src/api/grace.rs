@@ -157,9 +157,10 @@ impl<
     /// (DEC-478's scan) arms an unarmed schedule as a candidate does (DEC-501
     /// (a): the top has content to make, DEC-477), so a silent top is
     /// replaced with an empty mempool too; the scan runs only when no
-    /// candidate armed it. A chain-config replay due at `P_g` arms it too
-    /// (DEC-535), in the direct and the run case, before the fact scan (RAM
-    /// only).
+    /// candidate armed it. A replay due at `P_g` arms it too (DEC-535), in
+    /// the direct and the run case, before the fact scan: RAM only, but for
+    /// a run opener's carry-forward (DEC-549, one read behind a RAM
+    /// pre-filter).
     pub(super) fn settle_grace(
         &mut self,
         start: &mut CallStart,
@@ -192,22 +193,26 @@ impl<
 
     /// DEC-535 — whether `P_g` owes a replay: a chain-config replay (FR49)
     /// or a balance replay (FR50 trigger 1; Story 9.3 D4, DEC-540). In the
-    /// direct case the recorded obligation of `S_head + 1`. In the run case:
-    /// block `p − W` on the anchor's chain is a chain-config block (the
-    /// opener's position owed it, so the run's proposer had content to make;
-    /// a chain-config block can stand where nothing was owed, so its own
-    /// kind would not do), or the opener at `p` is a balance block — for
-    /// this kind the opener's type is exact: a balance block stands only
-    /// where a balance block was owed (DEC-519; trigger 2 owes it as
-    /// `Balance`, DEC-544, so it arms as trigger 1 does). The opener is on
-    /// the active chain, judged at Tier 3 or, on a window-anchored node, in
-    /// the pass's exact zone (Ready needs
+    /// direct case the recorded obligation of `S_head + 1`; a due
+    /// carry-forward (FR51) arms there as a fill candidate
+    /// ([`Self::fill_bound`]). In the run case: block `p − W` on the
+    /// anchor's chain is a chain-config block (the opener's position owed
+    /// it, so the run's proposer had content to make; a chain-config block
+    /// can stand where nothing was owed, so its own kind would not do), or
+    /// the opener at `p` is a balance block — for this kind the opener's
+    /// type is exact: a balance block stands only where a balance block was
+    /// owed (DEC-519; trigger 2 owes it as `Balance`, DEC-544, so it arms as
+    /// trigger 1 does) —, or the opener carries a carry-forward (DEC-549:
+    /// exact both ways under DEC-546 and the binding; RAM pre-filter first —
+    /// the opener a transaction block, `p − W` with a set bit, which only a
+    /// spend clears and nothing at or above `p` can spend — then one read
+    /// of the opener). The opener is on the active chain, judged at Tier 3
+    /// or, on a window-anchored node, in the pass's exact zone (Ready needs
     /// `S_head ≥ a + W + H − 1`, a run lies within `H` of the head, so
     /// `p ≥ a + W`); pending side heads and Stored-unjudged blocks are not on
-    /// it, and re-entry to Collecting discards the run (DEC-511). RAM only:
-    /// the slots' payload flags. 9.5's UTXO kind adds its own condition here
-    /// (DEC-521). Configuration check 21 keeps a chain-config drop off a
-    /// clean slot, so DEC-492's filter needs no case for it.
+    /// it, and re-entry to Collecting discards the run (DEC-511). Configuration
+    /// check 21 keeps a chain-config drop off a clean slot, so DEC-492's
+    /// filter needs no case for it.
     fn replay_due_at_awaited(&self) -> bool {
         if self.active_open_run == NO_OPEN_RUN {
             return matches!(
@@ -218,20 +223,40 @@ impl<
         let Some((p, anchor)) = self.grace_position() else {
             return false;
         };
-        let kind_at = |s: Option<u32>| {
-            s.and_then(|s| self.ancestor_at(anchor, s).ok().flatten())
-                .and_then(|idx| self.blocks.get(idx))
+        let kind = |idx: Option<u32>| {
+            idx.and_then(|idx| self.blocks.get(idx))
                 .map(|entry| entry.payload_type())
         };
         let opener = self
             .ancestor_at(self.active_chain_head_idx, p)
             .ok()
-            .flatten()
-            .and_then(|idx| self.blocks.get(idx))
-            .map(|entry| entry.payload_type());
-        opener == Some(PAYLOAD_TYPE_BALANCE)
-            || kind_at(self.active_chain_length().and_then(|w| p.checked_sub(w)))
-                == Some(PAYLOAD_TYPE_CHAIN_CONFIG)
+            .flatten();
+        let opener_kind = kind(opener);
+        // A balance opener settles it without the walk to `p − W`.
+        if opener_kind == Some(PAYLOAD_TYPE_BALANCE) {
+            return true;
+        }
+        let dropped = self
+            .active_chain_length()
+            .and_then(|w| p.checked_sub(w))
+            .and_then(|s| self.ancestor_at(anchor, s).ok().flatten());
+        kind(dropped) == Some(PAYLOAD_TYPE_CHAIN_CONFIG)
+            || (opener_kind == Some(PAYLOAD_TYPE_TRANSACTION)
+                && dropped.and_then(|idx| self.blocks.has_available_utxo(idx)) == Some(true)
+                && opener.and_then(|idx| self.carries_carry_forward_at(idx)) == Some(true))
+    }
+
+    /// DEC-549 / DEC-550 — whether the block at `idx` carries a
+    /// carry-forward: one read, in its own frame, behind the caller's RAM
+    /// pre-filter; `None` on a failed read (it arms nothing, the next root
+    /// looks again; it endorses nothing).
+    #[inline(never)]
+    pub(super) fn carries_carry_forward_at(&self, idx: u32) -> Option<bool> {
+        #[cfg(test)]
+        crate::approval::test_seams::count(&crate::approval::test_seams::CARRY_FORWARD_READS);
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        self.view_retained(idx, &mut buf)
+            .map(|view| carry_forward_of(&view).is_some())
     }
 
     /// DEC-501 (a) — whether a fact block is due at `S_head + 1` on the

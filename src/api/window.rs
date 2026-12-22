@@ -36,8 +36,8 @@ impl<
     /// the block could never drop. No set bit, no read; a set bit costs one
     /// read of the dropping block, in its own frame. The one decision for the
     /// Ready extension, the FR3 pass, FR12 eligibility and the creator's
-    /// obligation gate (Story 8.3, DEC-448; Story 9.5 builds the replays it
-    /// names).
+    /// obligation gate (Story 8.3, DEC-448; every kind it names is built,
+    /// Stories 9.2–9.5).
     ///
     /// The fee is resolved at the carrying head's pre-state under the served
     /// per-block chain-info source (DEC-305, DEC-340) — every caller of this
@@ -53,7 +53,7 @@ impl<
     /// configuration not held, an empty slot or a failed read is the node's
     /// own failure too ([`TailUnreadable`]).
     pub(super) fn tail_obligation(&self, dropped: u32) -> Result<TailObligation, TailUnreadable> {
-        self.tail_judgement(dropped, true, false)?
+        self.tail_judgement(dropped, true, false, None)?
             .0
             .ok_or(TailUnreadable)
     }
@@ -66,6 +66,14 @@ impl<
     /// both: the dropping block is read when the fee comparison needs it or
     /// when a set bit is to be summed, never twice.
     ///
+    /// With `extension`, the block that drops `dropped`, the same read also
+    /// checks its carry-forward's content (FR51 (iii)–(v), DEC-520): the third
+    /// value is `false` exactly when the extension carries a carry-forward
+    /// whose outputs are not the owed ones — also where nothing is owed (the
+    /// owed stream is then empty), a case every caller has already refused as
+    /// `TailBinding::Unowed` from the first value. Where the drop is not
+    /// judged the content is not checked either (DEC-545).
+    ///
     /// The obligation is `None` where the drop is not judged — a `Utxo` class
     /// whose fee read declined (DEC-330, DEC-340; only an incomplete FR3 pass,
     /// every other caller is `served`): the caller then trusts the extension
@@ -75,7 +83,8 @@ impl<
         dropped: u32,
         served: bool,
         want_sum: bool,
-    ) -> Result<(Option<TailObligation>, u128), TailUnreadable> {
+        extension: Option<&BlockView>,
+    ) -> Result<(Option<TailObligation>, u128, bool), TailUnreadable> {
         let class = classify_tail_drop(&self.blocks, &self.node_info, dropped)?;
         let mut fee = None;
         if class == TailObligation::Utxo {
@@ -96,10 +105,11 @@ impl<
                 .blocks
                 .has_available_utxo(dropped)
                 .ok_or(TailUnreadable)?;
-        let (above, unspent) = if fee.is_some() || sums {
-            self.scan_dropping_block(dropped, fee)?
+        let carry = extension.and_then(carry_forward_of);
+        let (above, unspent, matches) = if fee.is_some() || sums {
+            self.scan_dropping_block(dropped, fee, carry.as_ref())?
         } else {
-            (false, 0)
+            (false, 0, true)
         };
         // A `Utxo` class whose fee read declined is not judged: the tail drops
         // as the chain carries it (DEC-330, DEC-340).
@@ -109,7 +119,7 @@ impl<
             TailObligation::Utxo => Some(TailObligation::None),
             other => Some(other),
         };
-        Ok((obligation, if sums { unspent } else { 0 }))
+        Ok((obligation, if sums { unspent } else { 0 }, matches))
     }
 
     /// Story 7.6 (DEC-384): the available UTXO amounts of the block at `idx` —
@@ -118,8 +128,8 @@ impl<
         if !self.blocks.has_available_utxo(idx).ok_or(TailUnreadable)? {
             return Ok(0);
         }
-        self.scan_dropping_block(idx, None)
-            .map(|(_, unspent)| unspent)
+        self.scan_dropping_block(idx, None, None)
+            .map(|(_, unspent, _)| unspent)
     }
 
     /// Story 7.6: what the block at sequence `seq` on the ancestry of `idx`
@@ -142,7 +152,9 @@ impl<
     /// The read half of [`Self::tail_judgement`]: one read of the block at
     /// `idx` through [`Self::read_retained`], into its own buffer (DEC-136):
     /// whether an available output exceeds `fee` (DEC-330; `false` without a
-    /// fee) and the available amounts' sum (DEC-384). A failed read or bytes
+    /// fee), the available amounts' sum (DEC-384) and, with a fee and a
+    /// `carry`, whether the carry-forward is the owed one (FR51 (iii)–(v),
+    /// DEC-520; `true` otherwise) — all from the one read. A failed read or bytes
     /// that no longer parse are local. An `IntegrityFailure` is matched apart
     /// from other read errors, because a slot that fails its own hash is
     /// permanently unusable and is DEC-320's to release and re-fetch (Epic 9);
@@ -152,7 +164,8 @@ impl<
         &self,
         idx: u32,
         fee: Option<u64>,
-    ) -> Result<(bool, u128), TailUnreadable> {
+        carry: Option<&ComplexTransactionView>,
+    ) -> Result<(bool, u128, bool), TailUnreadable> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let view = match self.read_retained(idx, &mut buf) {
             Ok((view, _)) => view.ok_or(TailUnreadable)?,
@@ -165,7 +178,67 @@ impl<
             None => false,
         };
         let unspent = unspent_sum(&view, available).ok_or(TailUnreadable)?;
-        Ok((above, unspent))
+        let matches = match (fee, carry) {
+            (Some(fee), Some(carry)) => {
+                carry_forward_matches(&view, available, fee, carry).ok_or(TailUnreadable)?
+            }
+            _ => true,
+        };
+        Ok((above, unspent, matches))
+    }
+
+    /// FR51's generator (Story 9.5): the carry-forward the drop of block
+    /// `dropped` owes on the derived state as it stands (the head's, or a
+    /// branch projected in place), written into `out` — its unspent UTXO
+    /// outputs above the custodian fee, each as
+    /// `(address, amount − fee)` in the block's UTXO-output order (DEC-520,
+    /// DEC-196 (d)), vote 0 (DEC-547). The fee is resolved at the carrying
+    /// block's pre-state under the served chain-info source (DEC-330); inside a
+    /// branch projection that is the branch's (DEC-537). The dropping block is
+    /// read once, in this frame. Returns the transaction's length; `None`
+    /// when nothing is owed or on a local failure (a declined fee, a failed
+    /// read).
+    #[inline(never)]
+    pub(super) fn build_carry_forward_into(
+        &self,
+        dropped: u32,
+        out: &mut [u8; MAX_TRANSACTION_SIZE],
+    ) -> Option<usize> {
+        let source = self.projection_chain_info(true);
+        let fee = self
+            .chain_config
+            .active_configuration()?
+            .with_chain_info(&source)
+            .custodian_fee();
+        if source.declined() {
+            return None;
+        }
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        let (view, _) = self.read_retained(dropped, &mut buf).ok()?;
+        let view = view?;
+        let mut carry = ComplexTransaction::new(0);
+        let mut outputs = 0usize;
+        for (i, utxo) in view
+            .transactions()?
+            .iter()
+            .filter_map(|tx| tx.as_complex())
+            .flat_map(|cx| cx.outputs())
+            .filter_map(|output| output.as_utxo())
+            .enumerate()
+        {
+            if self.blocks.utxo_available(dropped, i) == Some(true) && utxo.amount() > fee {
+                carry
+                    .add_utxo_output(utxo.address().try_into().ok()?, utxo.amount() - fee)
+                    .ok()?;
+                outputs += 1;
+            }
+        }
+        if outputs == 0 {
+            return None;
+        }
+        let bytes = carry.as_bytes();
+        out.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        Some(bytes.len())
     }
 
     /// Story 7.6 (DEC-385): the circulating currency recounted at `top` —

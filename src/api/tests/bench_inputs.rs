@@ -354,8 +354,8 @@ fn owed<S: StorageTrait>(g: &Chain16<S>) -> TailObligation {
 }
 
 /// The replay `g`'s next extension owes (FR49: the configuration; FR50:
-/// the canonical set, DEC-517), by the
-/// top, or `None`.
+/// the canonical set, DEC-517; FR51: the carry-forward, by the production
+/// generator, Story 9.5), by the top, or `None`.
 fn owed_replay<S: StorageTrait>(g: &mut Chain16<S>) -> Option<Block> {
     let (s, prev) = next_slot(g);
     let template = match owed(g) {
@@ -365,7 +365,15 @@ fn owed_replay<S: StorageTrait>(g: &mut Chain16<S>) -> Option<Block> {
             chain_config_block_from(s, prev, &mut window_config_builder(w))
         }
         TailObligation::Balance => balance_snapshot(g, s, prev),
-        TailObligation::Utxo => panic!("no fixture block carries a UTXO output"),
+        TailObligation::Utxo => {
+            let mut buf = [0u8; MAX_TRANSACTION_SIZE];
+            let dropped = g.dropped_at_head().expect("a drop");
+            let len = g.build_carry_forward_into(dropped, &mut buf).expect("owed");
+            let bytes = buf[..len].to_vec();
+            tx_block(s, prev, 0, move |b| {
+                b.add_transaction_bytes(&bytes).ok().expect("fits");
+            })
+        }
     };
     Some(accept(g, &template))
 }

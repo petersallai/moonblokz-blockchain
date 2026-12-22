@@ -1,7 +1,7 @@
 //! `blocks.rs` — FR18.
 //!
-//! Owns the bounded `BlockTable<MAX_BLOCKS, AVAILABLE_UTXO_BYTES>` (31.2 KB at
-//! the default `MAX_BLOCKS = 600` and the production 4-byte bitfield, DEC-318) — every retained block with its ancestry metadata,
+//! Owns the bounded `BlockTable<MAX_BLOCKS, AVAILABLE_UTXO_BYTES>` (31.4 KB at
+//! the default `MAX_BLOCKS = 604` and the production 4-byte bitfield, DEC-318) — every retained block with its ancestry metadata,
 //! the single authoritative `(sequence, block_hash)` duplicate-detection
 //! index, and the co-located ADR-016 available-UTXO bitfields.
 //!
@@ -38,7 +38,7 @@
 //! `chain_heads.rs`'s eviction (FR19 chain_heads-eviction).
 //!
 //! **No per-block arrival timestamp.** A `u64` per `BlockEntry` would cost
-//! +7.2 KB at `MAX_BLOCKS = 600`. FR18 keeps only the active head's local
+//! +7.2 KB at `MAX_BLOCKS = 604`. FR18 keeps only the active head's local
 //! acceptance time, one `Blockchain` field (Story 8.3, DEC-444; the
 //! head-scoped stamp Story 4.4 put in `ChainHeadEntry` was never read and is
 //! gone).
@@ -426,8 +426,8 @@ impl<const MAX_BLOCKS: usize, const AVAILABLE_UTXO_BYTES: usize>
     /// Constructs the empty table in place, inside caller-provided storage,
     /// and hands back a `&mut` to it: each `BlockEntry` is written directly
     /// to its final address, one at a time, so no value the size of the
-    /// whole `[BlockEntry; MAX_BLOCKS]` array (31.2 KB at the default
-    /// `MAX_BLOCKS = 600` and 4-byte bitfields) ever exists anywhere in this function — and, as a
+    /// whole `[BlockEntry; MAX_BLOCKS]` array (31.4 KB at the default
+    /// `MAX_BLOCKS = 604` and 4-byte bitfields) ever exists anywhere in this function — and, as a
     /// side effect, no whole-table constant exists for the compiler to bake
     /// into flash either. This is the table's only constructor.
     ///
@@ -478,7 +478,7 @@ impl<const MAX_BLOCKS: usize, const AVAILABLE_UTXO_BYTES: usize>
     }
 
     /// FR11 single authoritative duplicate-detection index: a bounded
-    /// linear scan over `blocks`. `MAX_BLOCKS` is small (600 default) and
+    /// linear scan over `blocks`. `MAX_BLOCKS` is small (604 default) and
     /// no_std/no-alloc rules out a `HashMap`; this mirrors the O(N) lookup
     /// pattern already used by `moonblokz-vote`'s `top_creator`/
     /// `creator_at_rank` and `moonblokz-mempool`'s `get_by_hash`/
@@ -817,6 +817,19 @@ impl<const MAX_BLOCKS: usize, const AVAILABLE_UTXO_BYTES: usize>
     pub(crate) fn has_available_utxo(&self, idx: u32) -> Option<bool> {
         self.get(idx)
             .map(|entry| entry.available_utxo.iter().any(|&byte| byte != 0))
+    }
+
+    /// How many UTXO outputs of the block at `idx` are still available (its
+    /// set bits), or `None` for an empty/out-of-bounds slot. Bounds the FR51
+    /// carry-forward its drop owes without a storage read (Story 9.5).
+    pub(crate) fn available_utxo_count(&self, idx: u32) -> Option<usize> {
+        self.get(idx).map(|entry| {
+            entry
+                .available_utxo
+                .iter()
+                .map(|byte| byte.count_ones() as usize)
+                .sum()
+        })
     }
 
     /// ADR-016 available-UTXO bit value setter on an **already-inserted** block.

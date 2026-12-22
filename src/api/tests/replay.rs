@@ -259,7 +259,8 @@ fn no_replay_is_made_at_the_sequence_ceiling() {
 /// seed source #0, and with node #0's twin `y` of #5 held beside it a fact
 /// block is due at #6; the tick makes the balance replay at #6, the next
 /// tick #1's chain-config replay owed at #7, and the third the fact block at
-/// #8 (`f ≤ s + H`). The Utxo half stays gated (Story 9.5).
+/// #8 (`f ≤ s + H`). The Utxo half: Story 9.5's
+/// `carry_forward::a_due_carry_forward_goes_before_a_due_fact_block`.
 #[test]
 fn a_due_balance_replay_goes_before_a_due_fact_block() {
     let (mut bc, _, b1) = ready_genesis_w6();
@@ -1007,7 +1008,8 @@ fn a_side_block_at_a_seed_source_drop_is_not_judged_at_tier_2() {
 /// chain to #43 (node #0 its top there); node #1's deviation `y` at #43 opens
 /// a side run whose #44 drops the unspent mint, owing its carry-forward
 /// (FR51). Node #1's transaction block there carries none, yet Tier 2 passes
-/// it: a Connected side block, the binding left to Tier 3 (9.5).
+/// it: a Connected side block, the binding left to Tier 3 (Story 9.5's
+/// carry-forward check, DEC-515's scope kept).
 #[test]
 fn a_side_block_at_a_utxo_drop_is_not_judged_at_tier_2() {
     roomy(|| {

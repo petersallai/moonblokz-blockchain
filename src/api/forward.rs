@@ -58,7 +58,8 @@ impl<
     /// registration price (7.3, below), the approval threshold (6.7), and
     /// of the structural `snake_chain` checks only the chain-config drop's
     /// kind (9.2, DEC-515, below); the Balance binding stays Tier 3 (9.3,
-    /// DEC-515: it needs the branch's projection), the Utxo binding is 9.5's.
+    /// DEC-515: it needs the branch's projection), and so does the Utxo
+    /// binding (9.5: the content check reads the dropping block).
     /// Registration-key uniqueness is Tier 3 on a side branch (D6).
     pub(super) fn tier2_check(
         &self,
@@ -99,7 +100,7 @@ impl<
         // a side head still pending its parent's judgement, a Stored block
         // left unjudged by a read fault, a re-entry to Collecting that cleared
         // the tree's marks, and an FR22 pass in the same call that moved the
-        // root. Balance drops stay Tier 3 (9.3, DEC-515), Utxo drops 9.5's.
+        // root. Balance and Utxo drops stay Tier 3 (9.3, 9.5, DEC-515).
         if let Some(dropped) = self
             .active_chain_length()
             .and_then(|w| view.sequence().checked_sub(w))
@@ -108,7 +109,7 @@ impl<
                 .blocks
                 .get(dropped)
                 .is_some_and(|entry| entry.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG)
-            && tail_drop_binding(TailObligation::ChainConfig, view) == TailBinding::Invalid
+            && tail_drop_binding(TailObligation::ChainConfig, view) != TailBinding::Advance
         {
             return Err(invalid(ValidationReason::TailDropUnpreserved));
         }
@@ -219,7 +220,8 @@ impl<
                 Ok(Some(dropped)) => {
                     // Served: the drop is always judged (DEC-545's `None` is
                     // the incomplete pass's).
-                    let Ok((Some(obligation), unspent)) = self.tail_judgement(dropped, true, true)
+                    let Ok((Some(obligation), unspent, carry_matches)) =
+                        self.tail_judgement(dropped, true, true, Some(view))
                     else {
                         return Extension::Local;
                     };
@@ -230,14 +232,20 @@ impl<
                     };
                     dropped_unspent = unspent;
                     run_obligated = Some(obligation != TailObligation::None);
-                    if tail_drop_binding(obligation, view) == TailBinding::Invalid {
+                    if tail_drop_binding(obligation, view) != TailBinding::Advance {
+                        return Extension::Invalid;
+                    }
+                    // FR51 (iii)–(v) (DEC-520): the carry-forward's content,
+                    // checked in the drop's single read.
+                    if !carry_matches {
                         return Extension::Invalid;
                     }
                 }
                 // DEC-519: nothing drops below `W`, so nothing is owed — a
-                // balance block there is invalid by the same binding.
+                // balance block or a carry-forward there is invalid by the
+                // same binding (FR51, DEC-392).
                 Ok(None) => {
-                    if tail_drop_binding(TailObligation::None, view) == TailBinding::Invalid {
+                    if tail_drop_binding(TailObligation::None, view) != TailBinding::Advance {
                         return Extension::Invalid;
                     }
                 }
@@ -701,5 +709,15 @@ impl<
             Extension::Invalid => ChildStep::Invalid,
             Extension::Local => ChildStep::Local,
         }
+    }
+}
+
+/// The FR3 pass's reason for a binding that does not advance: FR48's
+/// unpreserved drop, or FR51's carry-forward where none is owed (DEC-392).
+pub(super) fn binding_reason(binding: TailBinding) -> Option<ValidationReason> {
+    match binding {
+        TailBinding::Advance => None,
+        TailBinding::Invalid => Some(ValidationReason::TailDropUnpreserved),
+        TailBinding::Unowed => Some(ValidationReason::CarryForwardUnowed),
     }
 }

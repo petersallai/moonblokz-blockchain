@@ -89,7 +89,10 @@ pub(super) fn at(next: NextCall) -> Option<u64> {
 
 /// The block `on_tick(now)` created, read through the accessor, and the
 /// returned call; `None` for any other outcome.
-pub(super) fn tick<S: StorageTrait>(bc: &mut Chain16<S>, now: u64) -> (Option<Block>, NextCall) {
+pub(super) fn tick<S: StorageTrait, const SN: u32, const MB: usize>(
+    bc: &mut ChainCap<S, SN, MB>,
+    now: u64,
+) -> (Option<Block>, NextCall) {
     let (outcome, next) = bc.on_tick(now);
     let block = match outcome {
         TickOutcome::SendCreatedBlock(created) => {

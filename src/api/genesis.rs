@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::prng::derive_subseed;
+use moonblokz_chain_types::MAX_COMPLEX_OUTPUTS;
 use rand_xoshiro::rand_core::SeedableRng;
 
 /// The PRNG sub-seed label of the mempool's FR33 eviction stream (DEC-090,
@@ -66,7 +67,10 @@ impl<
     ///
     /// - `utxo_unspent_bits` — `Self::UTXO_BITFIELD_WIDTH`, the per-block
     ///   available-UTXO bitfield width of `BlockEntry`, `AVAILABLE_UTXO_BYTES ·
-    ///   8` (DEC-318).
+    ///   8` (DEC-318), capped at `MAX_COMPLEX_OUTPUTS` (255): FR51's
+    ///   carry-forward re-creates a block's outputs in one complex
+    ///   transaction, whose output count is a `u8`, so a chain allowing more
+    ///   per block could owe a carry-forward no creator can build (DEC-552).
     /// - `snake_chain_length_max` — `SNAKE_CHAIN_LENGTH_MAX`, the active-chain
     ///   capacity. The chain's own window `W` must fit inside it, whether the
     ///   content declares `W` or leaves it at its default.
@@ -83,7 +87,11 @@ impl<
     ///   scheme. The chain's `signature_scheme` (ID 33, default `schnorr`) must
     ///   equal it (§6 check 19, DEC-252).
     pub const BUILD_LIMITS: BuildLimits = BuildLimits {
-        utxo_unspent_bits: Self::UTXO_BITFIELD_WIDTH,
+        utxo_unspent_bits: if (Self::UTXO_BITFIELD_WIDTH as usize) < MAX_COMPLEX_OUTPUTS {
+            Self::UTXO_BITFIELD_WIDTH
+        } else {
+            MAX_COMPLEX_OUTPUTS as u16
+        },
         snake_chain_length_max: {
             // Every chain declares `W >= 1` (configuration §6 check 7), so a
             // zero capacity would compile into a node that refuses every chain.
@@ -133,7 +141,7 @@ impl<
     /// **only** constructor.
     ///
     /// `Self` is large (dominated by `blocks: BlockTable<MAX_BLOCKS, …>`,
-    /// e.g. 31.2 KB at the default `MAX_BLOCKS = 600`) — large enough that no
+    /// e.g. 31.4 KB at the default `MAX_BLOCKS = 604`) — large enough that no
     /// construction technique *inside* a function that returns `Self` by
     /// value can avoid needing a full `size_of::<Self>()`-sized stack
     /// allocation somewhere (measured across several approaches: a

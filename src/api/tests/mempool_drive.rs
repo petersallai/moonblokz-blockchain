@@ -475,18 +475,29 @@ fn a_restore_readd_never_displaces_an_ordinary_entry() {
 /// submittable transaction (DEC-360).
 #[test]
 fn an_undo_re_adds_no_carry_forward() {
-    let (mut bc, _, b1) = ready_genesis(16);
-    let carry = utxo_tx(2, &[], None, &[Ok(5)]);
-    let ordinary = utxo_tx(2, &[], Some((0, 10 + CX_FEE)), &[Err((0, 10))]);
-    let block = complex_tx_block(2, b1.view().hash(), 0, 0, &[&carry, &ordinary]);
+    // The W6 founder's mint of 5 at #3 drops at #9, which carries it as 4
+    // (custodian fee 1) beside an ordinary transaction: an owed carry-forward
+    // (FR51, DEC-392).
+    let (mut bc, chain) = super::window::w6_founder_with_mint(&[Ok(5)]);
+    let carry = utxo_tx(9, &[], None, &[Ok(4)]);
+    let ordinary = utxo_tx(9, &[], Some((0, 10 + CX_FEE)), &[Err((0, 10))]);
+    let block = complex_tx_block(9, chain[8].view().hash(), 0, 0, &[&carry, &ordinary]);
     assert_eq!(
         receive(&mut bc, &block),
         ReceiveBlockOutcome::AcceptedSilently
     );
     assert_eq!(bc.undo_active_head(), Ok(()));
     assert_eq!(bc.mempool.entry_count(), 1);
-    assert!(is_deferred(&bc, ordinary.as_bytes()));
-    assert!(!in_pool(&bc, carry.as_bytes()));
+    let ordinary_hash = hash_of(ordinary.as_bytes());
+    assert!(
+        bc.mempool.contains(&ordinary_hash)
+            && !bc
+                .mempool
+                .eligible_iter()
+                .any(|tx| tx.as_bytes() == ordinary.as_bytes()),
+        "the ordinary transaction is re-added, Deferred"
+    );
+    assert!(!bc.mempool.contains(&hash_of(carry.as_bytes())));
 }
 
 /// DEC-309 / DEC-364 — undoing a balance block re-adds nothing but still

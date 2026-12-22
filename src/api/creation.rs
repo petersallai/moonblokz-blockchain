@@ -141,6 +141,8 @@ impl<
     /// trigger (a)'s threshold, else trigger (b)'s instant `t_accept + ID 1`
     /// (a past instant calls back at once) — only while
     /// [`Self::creation_gate_open`] holds and the bound counts a candidate.
+    /// A due carry-forward (FR51, DEC-521) is such a candidate, with an empty
+    /// mempool too, and the twin scan waits for the next position (C6).
     /// For a local node below the top, never before its rank's grace expiry
     /// (FR47, Story 8.5 AC5), and nothing while the schedule is unarmed; its
     /// due fact block is made in deviation form (DEC-501 (a)). A due FR49
@@ -159,7 +161,7 @@ impl<
             0 => 0,
             _ => self.rank_instant(rank)?,
         };
-        if self.replay_due() || self.fact_due_at_head(scan) {
+        if self.replay_due() || (!self.carry_due() && self.fact_due_at_head(scan)) {
             return Some(now.max(earliest));
         }
         let (count, bound) = self.fill_bound(s)?;
@@ -193,11 +195,11 @@ impl<
     }
 
     /// The pull's gates, shared with [`Self::next_call`] (AC1, AC2): Ready;
-    /// a next sequence below the FR53 ceiling (DEC-435); no essential-state
-    /// obligation due but a chain-config replay (DEC-448, narrowed by Story
-    /// 9.2: its replay is built, [`Self::emit_replay`], and again by Story
-    /// 9.3 for Balance; Utxo waits for Story 9.5); the local node is the
-    /// top of the active
+    /// a next sequence below the FR53 ceiling (DEC-435); an essential-state
+    /// obligation that could be computed (DEC-448 as narrowed by Stories
+    /// 9.2, 9.3 and 9.5: every kind's block is built — the replays by
+    /// [`Self::emit_replay`], the carry-forward by [`Self::assemble`]); the
+    /// local node is the top of the active
     /// head's creator order (DEC-440) and registered with the key it signs
     /// with (DEC-446: a comparison, no verification); the head holds no
     /// stored child the local node created (DEC-451); and no run is open at
@@ -211,12 +213,7 @@ impl<
     /// order (DEC-440; ranks from 0, the top); the grace admission is
     /// [`Self::creation_gate`]'s.
     pub(super) fn creation_gate_open(&self) -> Option<(u32, u32, u32)> {
-        if !self.is_ready()
-            || !matches!(
-                self.next_obligation,
-                Some(TailObligation::None | TailObligation::ChainConfig | TailObligation::Balance)
-            )
-            || self.active_open_run != NO_OPEN_RUN
+        if !self.is_ready() || self.next_obligation.is_none() || self.active_open_run != NO_OPEN_RUN
         {
             return None;
         }
@@ -227,13 +224,40 @@ impl<
 
     /// Whether the next block on the active head owes a replay this build
     /// makes (DEC-448 as narrowed): a chain-config replay (FR49, Story 9.2)
-    /// or a balance replay (FR50, Story 9.3). RAM only: the recorded
-    /// obligation.
+    /// or a balance replay (FR50, Story 9.3) — the unpaced replays. RAM only:
+    /// the recorded obligation. A due carry-forward is [`Self::carry_due`].
     pub(super) fn replay_due(&self) -> bool {
         matches!(
             self.next_obligation,
             Some(TailObligation::ChainConfig | TailObligation::Balance)
         )
+    }
+
+    /// Whether the next block on the active head owes a carry-forward (FR51,
+    /// Story 9.5): a transaction block, paced and filled (DEC-521), that goes
+    /// before a due twin fact block (C6). RAM only: the recorded obligation.
+    pub(super) fn carry_due(&self) -> bool {
+        self.next_obligation == Some(TailObligation::Utxo)
+    }
+
+    /// A bound on the encoded size of the carry-forward the next block on the
+    /// active head owes: every available output of the dropping block carried
+    /// (those at most the fee are not, so it is never below the built one).
+    /// RAM only; `None` where the dropping block is not in the table.
+    fn carry_forward_bound(&self) -> Option<usize> {
+        let dropped = self.dropped_at_head()?;
+        Some(
+            COMPLEX_TRANSACTION_BASE_SIZE
+                + UTXO_OUTPUT_SIZE * self.blocks.available_utxo_count(dropped)?,
+        )
+    }
+
+    /// The block the next extension of the active head drops (RAM); `None`
+    /// below `W` or where it is not in the table.
+    pub(super) fn dropped_at_head(&self) -> Option<u32> {
+        let w = self.active_chain_length()?;
+        self.dropped_by_extension(self.active_chain_head_idx, self.snake_chain_tail_idx, w)
+            .ok()?
     }
 
     /// [`Self::creation_gate_open`] with FR47's admission at `now`: the top
@@ -269,6 +293,10 @@ impl<
     /// DEC-450: the candidates for block `s` passing FR45 (1) and (3) — RAM
     /// only, one pass — and the payload bound `2 + Σ transfers +
     /// max(Σ registrations, Σ complex)` (the two kinds never share a block).
+    /// A carry-forward due at the head's next position outside a run (FR51)
+    /// counts as a candidate and adds its bound
+    /// ([`Self::carry_forward_bound`]); no registration shares its block. So
+    /// it also arms the grace schedule there (DEC-535's direct case).
     /// Never below the exact fill: every included candidate passes (1) and
     /// (3), and at most one of the two kinds is included.
     pub(super) fn fill_bound(&self, s: u32) -> Option<(usize, usize)> {
@@ -287,6 +315,12 @@ impl<
             } else {
                 transfers += tx.len();
             }
+        }
+        // The head's next position, the direct case only: a run's own fill
+        // level (DEC-488's `P_g = p`) owes no carry-forward of the head's.
+        if self.carry_due() && self.active_open_run == NO_OPEN_RUN {
+            let carry = self.carry_forward_bound()?;
+            return Some((count + 1, 2 + transfers + complex + carry));
         }
         Some((count, 2 + transfers + registrations.max(complex)))
     }
@@ -402,7 +436,9 @@ impl<
     }
 
     /// FR45's greedy fill (DEC-405, DEC-449) on the head's post-state, then
-    /// the triggers, then the build. The walk follows the mempool's priority
+    /// the triggers, then the build. A due carry-forward (FR51, DEC-521) is
+    /// the block's first transaction, fixed ([`Self::build_carry_forward_into`]),
+    /// and the fill follows it (a carry-forward-only block is valid). The walk follows the mempool's priority
     /// order (Deferred entries are not candidates) and includes a candidate
     /// iff, in this order: (1) its references lie below `s` and inside its
     /// window; (2) it fits the content class and repeats no included
@@ -450,6 +486,28 @@ impl<
         // not hold the pool's bytes borrowed.
         let mut buf = [0u8; MAX_TRANSACTION_SIZE];
         let (mut payload, mut outputs, mut included) = (2usize, 0usize, 0usize);
+        if self.carry_due() {
+            let len = self
+                .dropped_at_head()
+                .and_then(|dropped| self.build_carry_forward_into(dropped, &mut buf))
+                .ok_or(Creation::Refused)?;
+            let tx = TransactionView::from_bytes(&buf[..len]).ok_or(Creation::Refused)?;
+            let projection = Projection::COMPLETE;
+            if HEADER_SIZE + payload + len > limit
+                || self
+                    .apply_transaction(&tx, NONE_REF, head, s, &projection, &mut derivation)
+                    .is_err()
+            {
+                return Err(Creation::Refused);
+            }
+            if builder.add_transaction_bytes(tx.as_bytes()).is_err() {
+                self.invert_transaction(&tx, head, false);
+                return Err(Creation::Refused);
+            }
+            payload += len;
+            outputs += utxo_outputs(&tx);
+            included += 1;
+        }
         let mut cursor = None;
         while let Some((slot, len)) = self.mempool.top_after(cursor).map(|(slot, tx)| {
             let len = tx.len().min(MAX_TRANSACTION_SIZE);

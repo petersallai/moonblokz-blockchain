@@ -501,13 +501,14 @@ impl<
     /// DEC-514 — [`Self::watermark_below`] relative to `tip`, the block
     /// `node_info` stands at (the active head, or a judged block's parent in
     /// the connect walk and the FR3 pass): `tip`'s watermark less every
-    /// registration in `p ..= S_tip` on `tip`'s chain. Inside a run only the
-    /// opener can carry a registration (replays carry none; DEC-449 keeps
-    /// them out of a carry-forward's complex transaction), but the walk reads
-    /// every transaction block in the range: today only `d` (the run's
-    /// replays are chain-config blocks); each FR51 carry-forward replay (a
-    /// type-1 block, Story 9.5) adds one read. Its own frame (one read
-    /// buffer): call it outside any projection closure (DEC-136).
+    /// registration in `p ..= S_tip` on `tip`'s chain. A transaction block
+    /// is read, but for a run's replays: while the run opened at `p` is
+    /// still open at `tip` (`active_open_run`, which moves with `node_info`),
+    /// every block above `p` is its proposer's replay, and a transaction
+    /// block there holds the carry-forward alone (DEC-548), no registration —
+    /// so inside a run only the opener is read (Story 9.5, deferred-work
+    /// 1132). Its own frame (one read buffer): call it outside any
+    /// projection closure (DEC-136).
     #[inline(never)]
     pub(super) fn watermark_below_from(&self, tip: u32, p: u32) -> Option<u32> {
         let s_tip = self.blocks.get(tip)?.sequence();
@@ -517,9 +518,11 @@ impl<
         let mut watermark = self.node_info.max_known_node_id();
         let mut cur = tip;
         let mut buf = [0u8; MAX_BLOCK_SIZE];
+        let in_run = self.active_open_run == p;
         for _ in p..=s_tip {
             let entry = self.blocks.get(cur)?;
-            if entry.payload_type() == PAYLOAD_TYPE_TRANSACTION {
+            if entry.payload_type() == PAYLOAD_TYPE_TRANSACTION && !(in_run && entry.sequence() > p)
+            {
                 let view = self.view_retained(cur, &mut buf)?;
                 let registrations = view
                     .transactions()?
@@ -679,17 +682,30 @@ impl<
         // (DEC-519; trigger 2 owes one as `Balance`, DEC-544). The
         // active state, past `y`'s seed moves, would endorse an `x` without
         // the replay (deferred-work 646) and an unowed balance `x`. RAM: the
-        // entries' payload flags; `x == y` passes trivially. The chain-config
-        // and UTXO halves keep [`Self::extension_preserves`]: neither kind
-        // moves a seed, and with `y` not a balance block the drop owes no
-        // balance replay at `p − 1`, which no later seed move can create.
+        // entries' payload flags; `x == y` passes trivially. With `y` not a
+        // balance block the drop owes no balance replay at `p − 1`, which no
+        // later seed move can create. The chain-config half keeps
+        // [`Self::extension_preserves`] (its flag is RAM-exact, no fee); the
+        // UTXO half (Story 9.5 D5, DEC-550) is the balance half's shape:
+        // [`Self::carry_forward_agrees`], below `W` too, where nothing is
+        // owed and `x` must carry none (DEC-550 as amended by the 9.5 review).
         let x_balance = x_payload_type == PAYLOAD_TYPE_BALANCE;
         if x_balance != (self.blocks.get(d_idx)?.payload_type() == PAYLOAD_TYPE_BALANCE) {
             return None;
         }
-        if !x_balance && let Some(dropped_sequence) = p.checked_sub(w) {
-            let dropped = self.ancestor_at(x_parent, dropped_sequence).ok()??;
-            if !self.extension_preserves(x_idx, dropped) {
+        if !x_balance {
+            let preserved = match p.checked_sub(w) {
+                Some(dropped_sequence) => {
+                    let dropped = self.ancestor_at(x_parent, dropped_sequence).ok()??;
+                    if self.blocks.get(dropped)?.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG {
+                        self.extension_preserves(x_idx, dropped)
+                    } else {
+                        self.carry_forward_agrees(x_idx, d_idx, Some(dropped))?
+                    }
+                }
+                None => self.carry_forward_agrees(x_idx, d_idx, None)?,
+            };
+            if !preserved {
                 return None;
             }
         }
@@ -768,6 +784,42 @@ impl<
             deviation_block_hash: x_hash,
             support_signature,
         })
+    }
+
+    /// DEC-550 — FR12 step (4), the UTXO half: `x` carries a carry-forward
+    /// exactly when `y` at `y_idx`, the active block at `p`, carries one.
+    /// They share the parent `p − 1`, so they owe the same thing, and `y`
+    /// passed the binding on the active chain (DEC-546: a valid block
+    /// carries a carry-forward exactly where its position owed one); the
+    /// active state stands above `p`, where a chain-info custodian fee is the
+    /// head's, not `p − 1`'s (deferred-work 646 / 650). RAM pre-filter: a
+    /// carry-forward is owed only where the dropping block `dropped` has a
+    /// set bit (a carry-forward clears none; nothing at or above `p` can
+    /// spend `p − W`'s outputs) — `dropped` is `None` below `W`, where
+    /// nothing is owed —, and only a transaction block carries one. So `y`
+    /// is read only behind the set bit, while a transaction-block `x` is
+    /// read either way: where nothing is owed it must carry none, or the
+    /// support would endorse a block every validator refuses
+    /// (`CarryForwardUnowed`; the one-way form DEC-539 rejected for the
+    /// balance half). `x == y` passes. `None` on a failed read: local I/O
+    /// never endorses.
+    fn carry_forward_agrees(&self, x_idx: u32, y_idx: u32, dropped: Option<u32>) -> Option<bool> {
+        if x_idx == y_idx {
+            return Some(true);
+        }
+        let carries = |idx: u32| {
+            if self.blocks.get(idx)?.payload_type() == PAYLOAD_TYPE_TRANSACTION {
+                self.carries_carry_forward_at(idx)
+            } else {
+                Some(false)
+            }
+        };
+        let owed = match dropped {
+            Some(dropped) => self.blocks.has_available_utxo(dropped)?,
+            None => false,
+        };
+        let y_carries = if owed { carries(y_idx)? } else { false };
+        Some(carries(x_idx)? == y_carries)
     }
 
     /// FR48 / FR12 (Story 6.6 D6) — whether the block at `x_idx` preserves the

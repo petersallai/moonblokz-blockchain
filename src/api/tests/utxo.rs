@@ -460,14 +460,17 @@ fn utxo_value_overflow_is_invalid() {
     );
     admit(&mut bc, &seed);
     let h100 = seed.view().hash();
-    // Two zero-input carry-forwards, each a UTXO output of 2^63.
+    // Two zero-input carry-forwards, each a UTXO output of 2^63, in #101 and
+    // #102 (one per block, DEC-546; trusted below `a + W`).
     let a = utxo_tx(101, &[], None, &[Ok(HALF)]);
-    let b = utxo_tx(101, &[], None, &[Ok(HALF)]);
-    let mint = complex_tx_block(101, h100, 3, 0, &[&a, &b]);
+    let mint = complex_tx_block(101, h100, 3, 0, &[&a]);
     admit(&mut bc, &mint);
+    let b = utxo_tx(102, &[], None, &[Ok(HALF)]);
+    let mint2 = complex_tx_block(102, mint.view().hash(), 3, 0, &[&b]);
+    admit(&mut bc, &mint2);
 
-    let both = utxo_tx(102, &[(101, 0, HALF), (101, 1, HALF)], None, &[]);
-    let both = complex_tx_block(102, mint.view().hash(), 3, 0, &[&both]);
+    let both = utxo_tx(103, &[(101, 0, HALF), (102, 0, HALF)], None, &[]);
+    let both = complex_tx_block(103, mint2.view().hash(), 3, 0, &[&both]);
     assert_eq!(
         bc.tier1_admit(&both.view(), &both.view().hash()),
         Err(AdmitError::Rejected(Tier1Failure::AmountOverflow))
@@ -475,9 +478,9 @@ fn utxo_value_overflow_is_invalid() {
 
     // Each needs an output (DEC-308); a 0-amount one keeps the whole input
     // as the fee, so the two fees still overflow.
-    let first = utxo_tx(102, &[(101, 0, HALF)], None, &[Err((2, 0))]);
-    let second = utxo_tx(102, &[(101, 1, HALF)], None, &[Err((2, 0))]);
-    let spend = complex_tx_block(102, mint.view().hash(), 3, 0, &[&first, &second]);
+    let first = utxo_tx(103, &[(101, 0, HALF)], None, &[Err((2, 0))]);
+    let second = utxo_tx(103, &[(102, 0, HALF)], None, &[Err((2, 0))]);
+    let spend = complex_tx_block(103, mint2.view().hash(), 3, 0, &[&first, &second]);
     let si = admit(&mut bc, &spend);
     assert_eq!(
         bc.run_processing_pass(si),

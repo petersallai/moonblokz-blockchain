@@ -162,15 +162,15 @@ fn mint_by_top(g: &Chain16<LongStorage>, s: u32) -> Block {
 
 /// The top's block at `s` on `g`'s head carrying the FR51 carry-forward of
 /// [`mint_by_top`]'s output: a zero-input complex transaction re-carrying
-/// the 500 (no balance input).
+/// the 500 less the custodian fee at the carrying block's pre-state (DEC-330),
+/// vote 0 (DEC-547).
 fn carry_by_top(g: &Chain16<LongStorage>, s: u32) -> Block {
-    let top = g.vote_engine.top_creator().expect("a top");
     let head = g.active_chain_head_idx;
     let mined = g
         .creation_header(head, s, false)
         .expect("a header")
         .mined_amount;
-    let tx = utxo_tx_vote(if top == 1 { 2 } else { 1 }, s, &[], None, &[Ok(500)]);
+    let tx = utxo_tx(s, &[], None, &[Ok(500 - fee_at(g))]);
     by_top(g, &complex_tx_block(s, head_of(g).1, 0, mined, &[&tx]))
 }
 
@@ -1002,6 +1002,67 @@ fn unjudged_drop_is_trusted() {
         head_of(&joiner),
         (top.view().sequence(), top.view().hash()),
         "the carry-forward at a + W is trusted"
+    );
+}
+
+// --- Story 9.5 review P4: the carry-forward's fee at its pre-state ------------
+
+/// The chain-info custodian fee at `g`'s head's post-state, the pre-state of
+/// the next block (DEC-330).
+fn fee_at(g: &Chain16<LongStorage>) -> u64 {
+    g.chain_config
+        .active_configuration()
+        .expect("locked")
+        .with_chain_info(&g.projection_chain_info(true))
+        .custodian_fee()
+}
+
+/// Story 9.5 AC2 / AC9 (DEC-330, review P4) — the carry-forward's custodian
+/// fee is the carrying block's pre-state's, not the dropping block's: under
+/// `custodian_fee = 10 · N_active`, nodes register between the mint at
+/// `s − W` and `s` (under Schnorr and `bls-min-pk`; under `bls-min-sig` the
+/// world's registrations all precede the mint), so the two fees differ. At `s` a Ready node admits the
+/// carry-forward of `500 − fee(s − 1)` and refuses the one of
+/// `500 − fee(s − W − 1)`. (A joiner on this world is window-anchored, its
+/// chain-info declines, and it trusts the drop both ways, DEC-545:
+/// [`an_unjudged_drop_at_a_trigger_2_position_is_trusted`].)
+#[test]
+fn the_carry_forwards_fee_is_its_pre_states() {
+    roomy(carry_forwards_fee_is_its_pre_states);
+}
+
+fn carry_forwards_fee_is_its_pre_states() {
+    let (_, plain, _) = spacing_world_on(fee_config(), None);
+    let s = parent_of_s(&plain).view().sequence() + 1;
+    let (g, chain, _) = spacing_world_on(fee_config(), Some(s - TEST_W));
+    let at_mint = peer_on(0, long_storage(0), &chain[..(s - TEST_W) as usize]);
+    let (then, now) = (fee_at(&at_mint), fee_at(&g));
+    // Under `bls-min-sig` (`K_max = 2`) the world's four registrations all
+    // precede the mint, so the two fees agree there and the stale block is
+    // the valid one: the scheme only checks that both readings agree.
+    if then == now {
+        assert_eq!(balance_k_max(cut_limit()), 2, "only the small-K_max world");
+        return;
+    }
+    let good = carry_by_top(&g, s);
+    let stale = {
+        let mined = g
+            .creation_header(g.active_chain_head_idx, s, false)
+            .expect("a header")
+            .mined_amount;
+        let tx = utxo_tx(s, &[], None, &[Ok(500 - then)]);
+        by_top(&g, &complex_tx_block(s, head_of(&g).1, 0, mined, &[&tx]))
+    };
+    let mut ready = peer_on(0, long_storage(0), &chain);
+    assert_eq!(
+        receive(&mut ready, &stale),
+        ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence),
+        "the dropping block's fee"
+    );
+    assert_eq!(
+        receive(&mut ready, &good),
+        ReceiveBlockOutcome::AcceptedSilently,
+        "the pre-state's fee"
     );
 }
 

@@ -285,7 +285,7 @@ mod tests {
 
     /// The base override set as a **content region**: the window `W` declared
     /// at `TestChain`'s capacity, every other parameter at its code-baked
-    /// default. Leaving the window out would resolve it to the default 500,
+    /// default. Leaving the window out would resolve it to the default 504,
     /// which this harness cannot hold, so acceptance would refuse it (FR8). The
     /// last entry declares the build's signature scheme, which a chain on any
     /// scheme but `schnorr` must state (configuration check 19, DEC-252).

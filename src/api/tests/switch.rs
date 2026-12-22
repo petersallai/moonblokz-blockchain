@@ -362,15 +362,24 @@ fn fr22_non_triggers_compare_nothing() {
     bc.storage.failing_slot = bc.blocks.next_free_index().expect("a free slot");
     bc.storage.reads_left.set(1);
     bc.storage.attempts.set(0);
+    let carry_reads =
+        crate::approval::test_seams::counted(&crate::approval::test_seams::CARRY_FORWARD_READS);
     assert_eq!(receive(&mut bc, &f3), ReceiveBlockOutcome::AcceptedSilently);
     bc.storage.failing_slot = NONE_REF;
     assert_eq!(
         bc.storage.attempts.get(),
-        3,
+        4,
         "the pre-pass, then the replay failed, then the end-of-root twin \
          scan's creator read, shared by the origin's arming (DEC-501 (a)) and \
          the creation term (Story 8.6, DEC-478: the local node is the top; \
-         DEC-532: one scan per root)"
+         DEC-532: one scan per root), and FR12 support's read of `f3` (below \
+         `W` nothing is owed, so a transaction block must carry no \
+         carry-forward: DEC-550 as amended by the 9.5 review)"
+    );
+    assert_eq!(
+        crate::approval::test_seams::counted(&crate::approval::test_seams::CARRY_FORWARD_READS),
+        carry_reads + 1,
+        "the fourth read is support's carry-forward read"
     );
     assert_eq!(status_of(&bc, &f3), Some(BlockStatus::Connected), "kept");
     assert_eq!(head_of(&bc), (3, a3.view().hash()));

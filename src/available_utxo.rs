@@ -26,9 +26,11 @@
 //! that one block for the output's amount and address ([`utxo_output_at`]).
 //!
 //! No per-output amount cache exists (DEC-304): every amount comes from the
-//! block's bytes. The carry-forward driver is Story 9.5.
+//! block's bytes. FR51's carry-forward content is checked against the same
+//! stream in the dropping block's one read ([`carry_forward_matches`], Story
+//! 9.5, DEC-520).
 
-use moonblokz_chain_types::{BlockView, PAYLOAD_TYPE_TRANSACTION};
+use moonblokz_chain_types::{BlockView, ComplexTransactionView, PAYLOAD_TYPE_TRANSACTION};
 use moonblokz_crypto::PUBLIC_KEY_SIZE;
 
 /// Returns the `output_index`-th output of `view`'s UTXO-output stream as
@@ -92,4 +94,42 @@ pub(crate) fn carries_output_above(
             .enumerate()
             .any(|(i, utxo)| available(i) && utxo.amount() > fee),
     )
+}
+/// FR51 (iii)–(v) (DEC-520, DEC-196 (d)): whether `carry`'s outputs are
+/// exactly the dropping block's owed outputs — every available output
+/// (`available(i)`, its bit `i`) whose amount exceeds `fee`, in the block's
+/// UTXO-output order, each as a UTXO output `(address, amount − fee)` — and
+/// nothing else. One lockstep pass over both streams, inside the dropping
+/// block's single read. `None` when the dropping block's transactions do
+/// not parse (the caller's local failure, as for [`carries_output_above`]).
+pub(crate) fn carry_forward_matches(
+    dropping: &BlockView,
+    available: impl Fn(usize) -> bool,
+    fee: u64,
+    carry: &ComplexTransactionView,
+) -> Option<bool> {
+    let transactions = dropping.transactions()?;
+    let mut owed = transactions
+        .iter()
+        .filter_map(|tx| tx.as_complex())
+        .flat_map(|cx| cx.outputs())
+        .filter_map(|output| output.as_utxo())
+        .enumerate()
+        .filter(|(i, utxo)| available(*i) && utxo.amount() > fee)
+        .map(|(_, utxo)| utxo);
+    let mut carried = carry.outputs();
+    loop {
+        match (owed.next(), carried.next()) {
+            (None, None) => return Some(true),
+            (Some(owed), Some(output)) => {
+                let Some(output) = output.as_utxo() else {
+                    return Some(false);
+                };
+                if output.address() != owed.address() || output.amount() != owed.amount() - fee {
+                    return Some(false);
+                }
+            }
+            _ => return Some(false),
+        }
+    }
 }

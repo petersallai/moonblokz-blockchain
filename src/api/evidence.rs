@@ -139,8 +139,9 @@ pub(super) fn run_rules(
     slot_rule(block, h)
 }
 
-/// Story 6.7 AC4 rule 5 (D8, DEC-265, DEC-502; DEC-506: the spacing lets a
-/// fact block delayed by one full run land within `s + H`): a block at
+/// Story 6.7 AC4 rule 5 (D8, DEC-265, DEC-502; DEC-506 / DEC-551: the
+/// spacing lets a fact block delayed by back-to-back runs land within
+/// `s + H`): a block at
 /// `s ≡ K − 1 (mod K)`, `K` the slot spacing of [`is_clean_slot`], is
 /// clean — an approval evidence block, or a transaction block with no
 /// registration and no UTXO output (a balance output leaves no obligation) —
@@ -167,13 +168,14 @@ pub(super) fn slot_rule(block: &BlockView<'_>, h: Option<u32>) -> Result<(), Val
     }
 }
 
-/// DEC-265, DEC-502, DEC-506: whether a block at `sequence` must be clean
-/// under the horizon `h` — `sequence ≡ K − 1 (mod K)`, `K =
-/// clean_slot_spacing(h)` (`⌊H/2⌋` from `H = 6`, else `H`). From `H = 6` a
-/// twin fact block held back by one full deviation run still lands by
-/// `s + K + 2 ≤ s + H`, inside the FR58 horizon; below it (`K = H`) a carrier
-/// delayed by a full run can miss the horizon (DEC-506's residual). No locked
-/// `H`, no slot.
+/// DEC-265, DEC-502, DEC-506, DEC-551: whether a block at `sequence` must be
+/// clean under the horizon `h` — `sequence ≡ K − 1 (mod K)`, `K =
+/// clean_slot_spacing(h)` (`⌊H/4⌋` from `H = 12`, `⌊H/2⌋` from `H = 6`,
+/// else `H`). A twin fact block held back by `r` back-to-back runs lands by
+/// `s + 1 + (r + 1)·K`: from `H = 12` two runs always fit inside the FR58
+/// horizon `s + H` (three at the defaults), from `H = 6` one; below it
+/// (`K = H`) a carrier delayed by a full run can miss the horizon (DEC-506's
+/// residual). No locked `H`, no slot.
 pub(super) fn is_clean_slot(sequence: u32, h: Option<u32>) -> bool {
     h.map(clean_slot_spacing)
         .filter(|&k| k > 1)
@@ -738,6 +740,18 @@ impl<
         if run.is_some()
             && view.payload_type() != PAYLOAD_TYPE_APPROVAL
             && projection.run_obligated == Some(false)
+        {
+            return Err(invalid(ValidationReason::RunContent));
+        }
+        // DEC-548 (FR51): inside a run, a transaction block is the run's
+        // carry-forward replay and holds that one transaction (the binding
+        // requires the carry-forward, Tier 1 admits one zero-input
+        // transaction per block, DEC-546).
+        if run.is_some()
+            && view.payload_type() == PAYLOAD_TYPE_TRANSACTION
+            && view
+                .transactions()
+                .is_none_or(|txs| txs.iter().nth(1).is_some())
         {
             return Err(invalid(ValidationReason::RunContent));
         }
