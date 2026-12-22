@@ -288,8 +288,10 @@ impl<
     /// DEC-450: the candidates for block `s` passing FR45 (1) and (3) — RAM
     /// only, one pass — and the payload bound `2 + Σ transfers +
     /// max(Σ registrations, Σ complex)` (the two kinds never share a block).
-    /// A due carry-forward (FR51) counts as a candidate and adds its bound
-    /// ([`Self::carry_forward_bound`]); no registration shares its block.
+    /// A carry-forward due at the head's next position outside a run (FR51)
+    /// counts as a candidate and adds its bound
+    /// ([`Self::carry_forward_bound`]); no registration shares its block. So
+    /// it also arms the grace schedule there (DEC-535's direct case).
     /// Never below the exact fill: every included candidate passes (1) and
     /// (3), and at most one of the two kinds is included.
     pub(super) fn fill_bound(&self, s: u32) -> Option<(usize, usize)> {
@@ -309,7 +311,9 @@ impl<
                 transfers += tx.len();
             }
         }
-        if self.carry_due() {
+        // The head's next position, the direct case only: a run's own fill
+        // level (DEC-488's `P_g = p`) owes no carry-forward of the head's.
+        if self.carry_due() && self.active_open_run == NO_OPEN_RUN {
             let carry = self.carry_forward_bound()?;
             return Some((count + 1, 2 + transfers + complex + carry));
         }

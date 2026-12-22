@@ -3,6 +3,7 @@
 //! byte-decidable shape at Tier 1 (AC3).
 
 use super::creation::PARKED;
+use super::fact::LongStorage;
 use super::window::{admit_all, w6_founder_with_mint, w6_founder_with_mint_spending};
 use super::*;
 use crate::api::creation::reaches_threshold;
@@ -501,4 +502,231 @@ fn a_carry_forward_only_block_is_held_until_the_interval() {
     );
     let _ = founder.on_tick(at);
     assert_eq!(founder.active_chain_head_idx, idx, "released");
+}
+
+// --- The carry-forward run world -----------------------------------------------
+
+/// Node #0's mint at `seq` on `prev`: a complex transaction from node #0's
+/// balance paying UTXO outputs of `amounts` (above the custodian fee),
+/// voting as [`config_run_chain`]'s filler there would.
+fn mint_block(seq: u32, prev: [u8; 32], amounts: &[u64]) -> Block {
+    let outputs: std::vec::Vec<Result<u64, (u32, u64)>> = amounts.iter().map(|&a| Ok(a)).collect();
+    let total: u64 = amounts.iter().sum();
+    let tx = utxo_tx_vote(1 + seq % 4, seq, &[], Some((0, total + CX_FEE)), &outputs);
+    complex_tx_block(seq, prev, 0, 0, &[&tx])
+}
+
+/// The amounts of the mint at `seq` ([`carry_run_chain`]): two outputs.
+fn mint_amounts(seq: u32) -> [u64; 2] {
+    [1_000 + u64::from(seq), 2_000 + u64::from(seq)]
+}
+
+/// The carry-forward the block at `seq` on `g`'s head owes, built by the
+/// production generator on `g`, as a transaction block template.
+fn carry_template(g: &Chain16<LongStorage>, seq: u32, prev: [u8; 32]) -> Option<Block> {
+    let mut buf = [0u8; MAX_TRANSACTION_SIZE];
+    let len = g.build_carry_forward_into(g.active_chain_head_idx, seq, &mut buf)?;
+    let bytes = buf[..len].to_vec();
+    Some(tx_block(seq, prev, 0, move |b| {
+        b.add_transaction_bytes(&bytes).ok().expect("fits");
+    }))
+}
+
+/// Story 9.5 — [`config_run_chain`] with the chain-config blocks #8..=#10
+/// replaced by node #0's mints ([`mint_block`], two outputs above the fee
+/// each): a deviation at [`CONFIG_RUN_P`] drops the filler #7 (nothing
+/// owed), its run positions #24..=#26 drop the mints, so each owes a
+/// carry-forward, and #27 (a slot) drops the filler #11 — the evidence's
+/// position. #16 and #17 are the balance and chain-config replays the chain
+/// owes. Every block is the top's. Returns `g`, the local node `l` (Ready on
+/// the same blocks) and the blocks #0..=#22.
+fn carry_run_chain(
+    local: u32,
+) -> (
+    Chain16<LongStorage>,
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+) {
+    let top = 1 + (CONFIG_RUN_P - 1) % 4;
+    let (mut g, mut l, prefix) = support_chain_paid(
+        long_storage(0),
+        local,
+        long_storage(local),
+        run_config(TEST_H, false),
+        false,
+    );
+    let mut blocks: std::vec::Vec<Block> = prefix.into_iter().collect();
+    for seq in 6..CONFIG_RUN_P {
+        let prev = blocks.last().expect("a block").view().hash();
+        let template = match seq {
+            8..=10 => mint_block(seq, prev, &mint_amounts(seq)),
+            17 => chain_config_block_mined(seq, prev, &mut run_config(TEST_H, false), 0),
+            16 => canonical_balance_mined(&g, seq, prev, 0),
+            _ => {
+                let target = if seq == CONFIG_RUN_P - 1 {
+                    top
+                } else {
+                    1 + seq % 4
+                };
+                tx_block(
+                    seq,
+                    prev,
+                    0,
+                    votes_to(seq, target, 1, 1000 + u64::from(seq)),
+                )
+            }
+        };
+        let block = by_top(&g, &template);
+        for chain in [&mut g, &mut l] {
+            assert_eq!(
+                receive(chain, &block),
+                ReceiveBlockOutcome::AcceptedSilently,
+                "#{seq}"
+            );
+        }
+        blocks.push(block);
+    }
+    assert_eq!(head_of(&l).0, CONFIG_RUN_P - 1);
+    (g, l, blocks)
+}
+
+/// [`top_through`] on [`carry_run_chain`]: each owed carry-forward by the
+/// production generator, else the owed replay, else the filler.
+fn carry_top_through(
+    g: &mut Chain16<LongStorage>,
+    l: &mut Chain16<LongStorage>,
+    blocks: &mut std::vec::Vec<Block>,
+    last: u32,
+) {
+    for seq in blocks.len() as u32..=last {
+        let prev = blocks.last().expect("a block").view().hash();
+        let template = carry_template(g, seq, prev)
+            .or_else(|| owed_replay(g, blocks, seq, prev))
+            .unwrap_or_else(|| tx_block(seq, prev, 0, votes_to(seq, 4, 1, 1000 + u64::from(seq))));
+        let block = by_top(g, &template);
+        for chain in [&mut *g, &mut *l] {
+            assert_eq!(
+                receive(chain, &block),
+                ReceiveBlockOutcome::AcceptedSilently,
+                "#{seq}"
+            );
+        }
+        blocks.push(block);
+    }
+}
+
+/// The world's geometry: #23 owes nothing, #24..=#26 owe the carry-forwards
+/// of the mints #8..=#10 (each its two outputs less the fee), #27 nothing.
+#[test]
+fn the_carry_run_chain_owes_carry_forwards_above_p() {
+    roomy(carry_run_chain_owes_carry_forwards_above_p);
+}
+
+fn carry_run_chain_owes_carry_forwards_above_p() {
+    let (mut g, mut l, mut blocks) = carry_run_chain(2);
+    assert_eq!(g.next_obligation, Some(TailObligation::None), "#23");
+    carry_top_through(&mut g, &mut l, &mut blocks, CONFIG_RUN_P);
+    for seq in CONFIG_RUN_P + 1..=CONFIG_RUN_P + 3 {
+        assert_eq!(g.next_obligation, Some(TailObligation::Utxo), "#{seq}");
+        carry_top_through(&mut g, &mut l, &mut blocks, seq);
+    }
+    assert_eq!(g.next_obligation, Some(TailObligation::None), "#27");
+    assert_eq!(head_of(&l), head_of(&g));
+}
+
+// --- AC6: grace arming ---------------------------------------------------------------
+
+/// The node of `rank` in `g`'s head's creator order.
+fn node_of_rank(g: &Chain16<LongStorage>, rank: u32) -> u32 {
+    (0..=5)
+        .find(|&n| crate::creator::rank_of(&g.vote_engine, n) == rank)
+        .expect("a node of that rank")
+}
+
+/// The created block a tick returned, owned.
+fn created_block(bc: &Chain16<LongStorage>, outcome: TickOutcome) -> Block {
+    super::fixtures::created(bc, outcome)
+}
+
+/// AC6 (DEC-535 direct case, `armedFallbackMakesTheReplayTest`) — at the head
+/// #23 of [`carry_run_chain`], #24 owes the carry-forward of the mint #8; the
+/// top is silent and the mempool empty. The owed carry-forward arms the
+/// schedule (a fill candidate), so rank 1 makes it at its first rank instant
+/// in deviation form — the carry-forward alone, the one the top would have
+/// made — and opens its accumulator; a peer admits it.
+#[test]
+fn a_silent_tops_carry_forward_is_made_by_rank_one() {
+    roomy(silent_tops_carry_forward_is_made_by_rank_one);
+}
+
+fn silent_tops_carry_forward_is_made_by_rank_one() {
+    let (mut g, _, mut blocks) = carry_run_chain(2);
+    let mut scratch = super::fixtures::peer_on(2, long_storage(2), &blocks);
+    carry_top_through(&mut g, &mut scratch, &mut blocks, CONFIG_RUN_P);
+    let r1 = node_of_rank(&g, 1);
+    let mut l = super::fixtures::peer_on(r1, long_storage(r1), &blocks);
+    l.replenishment_at = PARKED;
+    assert_eq!(l.next_obligation, Some(TailObligation::Utxo));
+    assert_eq!(l.mempool.entry_count(), 0);
+    assert_eq!(
+        l.grace_state,
+        GraceState::Armed,
+        "armed by the owed carry-forward"
+    );
+    let top = g.vote_engine.top_creator().expect("a top");
+    let at = l.rank_instant(1).expect("rank 1's instant");
+    let (outcome, _) = l.on_tick(at - 1);
+    assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
+    let (outcome, _) = l.on_tick(at);
+    let made = created_block(&l, outcome);
+    let view = made.view();
+    assert_eq!(
+        (view.sequence(), view.creator(), view.first_voted_node()),
+        (CONFIG_RUN_P + 1, r1, top),
+        "rank 1's deviation form"
+    );
+    let owed = carry_template(&g, CONFIG_RUN_P + 1, blocks[23].view().hash()).expect("owed");
+    assert_eq!(
+        view.payload(),
+        owed.view().payload(),
+        "the carry-forward alone"
+    );
+    assert_eq!(
+        l.approval.deviation(),
+        Some((CONFIG_RUN_P + 1, &view.hash()))
+    );
+    assert!(matches!(
+        receive(&mut g, &made),
+        ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+    ));
+    assert_eq!(head_of(&g), (CONFIG_RUN_P + 1, view.hash()));
+}
+
+/// AC6 (DEC-549, M15) — the run case's RAM pre-filter: node #0's deviation
+/// at #23, a transaction block, opens a run whose `p − W` (#7, the filler)
+/// has no set bit, so an unarmed node with an empty mempool reads nothing
+/// and stays unarmed (nothing owed).
+#[test]
+fn a_run_opener_without_a_set_bit_below_reads_nothing() {
+    roomy(run_opener_without_a_set_bit_below_reads_nothing);
+}
+
+fn run_opener_without_a_set_bit_below_reads_nothing() {
+    let (g, mut l, blocks) = carry_run_chain(2);
+    let prev = blocks[22].view().hash();
+    let d = deviation_on(&g, &tx_block(23, prev, 0, votes_to(23, 1, 1, 3023)), 0);
+    assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(l.active_open_run, CONFIG_RUN_P);
+    l.replenishment_at = PARKED;
+    l.grace_state = GraceState::Unarmed;
+    let reads = counted(&crate::approval::test_seams::CARRY_OPENER_READS);
+    let t = l.t_accept;
+    let (outcome, _) = l.on_tick(t);
+    assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
+    assert_eq!(l.grace_state, GraceState::Unarmed, "nothing owed");
+    assert_eq!(
+        counted(&crate::approval::test_seams::CARRY_OPENER_READS),
+        reads,
+        "no read"
+    );
 }

@@ -812,6 +812,9 @@ pub(crate) mod test_seams {
         /// and for an off-chain run replay one more before its admission,
         /// for its content and credit; none per root).
         pub(crate) static BRANCH_PROJECTIONS: Cell<u32> = const { Cell::new(0) };
+        /// DEC-549 reads of a run opener for a carry-forward on this test
+        /// thread (Story 9.5 AC6: none where the RAM pre-filter fails).
+        pub(crate) static CARRY_OPENER_READS: Cell<u32> = const { Cell::new(0) };
     }
 
     /// The evidence payload room under this thread's cap.
