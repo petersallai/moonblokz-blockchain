@@ -240,19 +240,20 @@ impl<
             || kind(dropped) == Some(PAYLOAD_TYPE_CHAIN_CONFIG)
             || (opener_kind == Some(PAYLOAD_TYPE_TRANSACTION)
                 && dropped.and_then(|idx| self.blocks.has_available_utxo(idx)) == Some(true)
-                && opener.is_some_and(|idx| self.carries_carry_forward_at(idx)))
+                && opener.and_then(|idx| self.carries_carry_forward_at(idx)) == Some(true))
     }
 
-    /// DEC-549 — whether the block at `idx` carries a carry-forward: one
-    /// read, in its own frame, behind the caller's RAM pre-filter. A failed
-    /// read arms nothing (the next root looks again).
+    /// DEC-549 / DEC-550 — whether the block at `idx` carries a
+    /// carry-forward: one read, in its own frame, behind the caller's RAM
+    /// pre-filter; `None` on a failed read (it arms nothing, the next root
+    /// looks again; it endorses nothing).
     #[inline(never)]
-    fn carries_carry_forward_at(&self, idx: u32) -> bool {
+    pub(super) fn carries_carry_forward_at(&self, idx: u32) -> Option<bool> {
         #[cfg(test)]
-        crate::approval::test_seams::count(&crate::approval::test_seams::CARRY_OPENER_READS);
+        crate::approval::test_seams::count(&crate::approval::test_seams::CARRY_FORWARD_READS);
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         self.view_retained(idx, &mut buf)
-            .is_some_and(|view| carry_forward_of(&view).is_some())
+            .map(|view| carry_forward_of(&view).is_some())
     }
 
     /// DEC-501 (a) — whether a fact block is due at `S_head + 1` on the

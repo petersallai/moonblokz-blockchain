@@ -521,6 +521,9 @@ fn mint_amounts(seq: u32) -> [u64; 2] {
     [1_000 + u64::from(seq), 2_000 + u64::from(seq)]
 }
 
+/// Two outputs at the custodian fee (1): set bits, nothing owed (DEC-330).
+const AT_FEE: [u64; 2] = [1, 1];
+
 /// The carry-forward the block at `seq` on `g`'s head owes, built by the
 /// production generator on `g`, as a transaction block template.
 fn carry_template(g: &Chain16<LongStorage>, seq: u32, prev: [u8; 32]) -> Option<Block> {
@@ -548,6 +551,19 @@ fn carry_run_chain(
     Chain16<LongStorage>,
     std::vec::Vec<Block>,
 ) {
+    carry_run_chain_with(local, false)
+}
+
+/// [`carry_run_chain`]; `at_fee`: the mint #10 pays [`AT_FEE`], so #26
+/// owes nothing over its set bits.
+fn carry_run_chain_with(
+    local: u32,
+    at_fee: bool,
+) -> (
+    Chain16<LongStorage>,
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+) {
     let top = 1 + (CONFIG_RUN_P - 1) % 4;
     let (mut g, mut l, prefix) = support_chain_paid(
         long_storage(0),
@@ -560,6 +576,7 @@ fn carry_run_chain(
     for seq in 6..CONFIG_RUN_P {
         let prev = blocks.last().expect("a block").view().hash();
         let template = match seq {
+            10 if at_fee => mint_block(seq, prev, &AT_FEE),
             8..=10 => mint_block(seq, prev, &mint_amounts(seq)),
             17 => chain_config_block_mined(seq, prev, &mut run_config(TEST_H, false), 0),
             16 => canonical_balance_mined(&g, seq, prev, 0),
@@ -720,13 +737,13 @@ fn run_opener_without_a_set_bit_below_reads_nothing() {
     assert_eq!(l.active_open_run, CONFIG_RUN_P);
     l.replenishment_at = PARKED;
     l.grace_state = GraceState::Unarmed;
-    let reads = counted(&crate::approval::test_seams::CARRY_OPENER_READS);
+    let reads = counted(&crate::approval::test_seams::CARRY_FORWARD_READS);
     let t = l.t_accept;
     let (outcome, _) = l.on_tick(t);
     assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
     assert_eq!(l.grace_state, GraceState::Unarmed, "nothing owed");
     assert_eq!(
-        counted(&crate::approval::test_seams::CARRY_OPENER_READS),
+        counted(&crate::approval::test_seams::CARRY_FORWARD_READS),
         reads,
         "no read"
     );
@@ -953,13 +970,13 @@ fn unarmed_node_in_a_quiet_carry_run_makes_the_sibling() {
     assert_eq!(l.active_open_run, 24);
     l.replenishment_at = PARKED;
     l.grace_state = GraceState::Unarmed;
-    let reads = counted(&crate::approval::test_seams::CARRY_OPENER_READS);
+    let reads = counted(&crate::approval::test_seams::CARRY_FORWARD_READS);
     let t = l.t_accept;
     let (outcome, _) = l.on_tick(t);
     assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
     assert_eq!(l.grace_state, GraceState::Armed, "the run case arms it");
     assert_eq!(
-        counted(&crate::approval::test_seams::CARRY_OPENER_READS),
+        counted(&crate::approval::test_seams::CARRY_FORWARD_READS),
         reads + 1,
         "one read of the opener"
     );
@@ -1066,5 +1083,115 @@ fn off_chain_runs_carry_forward_carries_its_own_branch() {
         receive(&mut g, &replay),
         ReceiveBlockOutcome::AcceptedSilently,
         "a peer admits it"
+    );
+}
+
+// --- AC8: support ---------------------------------------------------------------------
+
+/// How many of the peers other than `skip` (each holding `blocks` and `y`,
+/// its schedule settled — and with `arm`, armed at its `t_accept` where
+/// nothing armed it, so FR47's admission is not what decides) support `x`
+/// received at its creator's rank instant.
+fn supporters_of(
+    blocks: &[Block],
+    y: &Block,
+    x: &Block,
+    rank: u32,
+    skip: &[u32],
+    arm: bool,
+) -> usize {
+    let mut supporters = 0;
+    for peer_id in (0..=5u32).filter(|n| !skip.contains(n)) {
+        let mut peer = super::fixtures::peer_on(peer_id, long_storage(peer_id), blocks);
+        assert!(matches!(
+            receive(&mut peer, y),
+            ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+        ));
+        peer.replenishment_at = PARKED;
+        let t = peer.t_accept;
+        let _ = peer.on_tick(t);
+        if arm && peer.grace_state == GraceState::Unarmed {
+            peer.grace_state = GraceState::Armed;
+            peer.grace_base = t;
+        }
+        let at = peer.rank_instant(rank).unwrap_or(t);
+        let (outcome, _) = peer.receive_block(x.view(), at);
+        match outcome {
+            ReceiveBlockOutcome::AcceptedAndSendSupport(_) => supporters += 1,
+            ReceiveBlockOutcome::AcceptedSilently => {}
+            other => panic!("node {peer_id}: {other:?}"),
+        }
+    }
+    supporters
+}
+
+/// AC8 (D5, DEC-550, M17) — at #24, owing the carry-forward of the mint #8,
+/// rank 1's deviation `y` carries it. Rank 2's DEC-200 sibling `x` carrying
+/// it too is supported; `x` without it (a transfer) is not.
+#[test]
+fn support_requires_the_carry_forward_where_y_carries_one() {
+    roomy(support_requires_the_carry_forward_where_y_carries_one_body);
+}
+
+fn support_requires_the_carry_forward_where_y_carries_one_body() {
+    let (mut g, _, mut blocks) = carry_run_chain(2);
+    let mut scratch = super::fixtures::peer_on(2, long_storage(2), &blocks);
+    carry_top_through(&mut g, &mut scratch, &mut blocks, CONFIG_RUN_P);
+    let (r1, r2) = (node_of_rank(&g, 1), node_of_rank(&g, 2));
+    let prev = blocks[23].view().hash();
+    let owed = carry_template(&g, 24, prev).expect("owed");
+    let y = deviation_on(&g, &owed, r1);
+    let with = deviation_on(&g, &owed, r2);
+    let without = deviation_after(&g, &blocks[23], r2, 7);
+    assert!(
+        supporters_of(&blocks, &y, &with, 2, &[r1, r2], false) > 0,
+        "x carries it as y does"
+    );
+    assert_eq!(
+        supporters_of(&blocks, &y, &without, 2, &[r1, r2], false),
+        0,
+        "x without it"
+    );
+}
+
+/// AC8 (DEC-550) — at #26 the mint #10's outputs are at the fee: set bits,
+/// nothing owed, so rank 1's deviation `y` there carries no carry-forward.
+/// Rank 2's sibling `x` carrying one (Tier 1 valid: vote 0) is not
+/// supported; `x` without one is (the peers armed: nothing owed and an
+/// empty mempool arm no schedule, DEC-535, which is not under test here).
+#[test]
+fn support_refuses_a_carry_forward_where_y_carries_none() {
+    roomy(support_refuses_a_carry_forward_where_y_carries_none_body);
+}
+
+fn support_refuses_a_carry_forward_where_y_carries_none_body() {
+    let (mut g, _, mut blocks) = carry_run_chain_with(2, true);
+    let mut scratch = super::fixtures::peer_on(2, long_storage(2), &blocks);
+    carry_top_through(&mut g, &mut scratch, &mut blocks, CONFIG_RUN_P + 2);
+    assert_eq!(
+        g.next_obligation,
+        Some(TailObligation::None),
+        "#26 owes nothing"
+    );
+    let dropped = g.dropped_at_head().expect("#10");
+    assert_eq!(g.blocks.has_available_utxo(dropped), Some(true), "set bits");
+    let (r1, r2) = (node_of_rank(&g, 1), node_of_rank(&g, 2));
+    let last = blocks.last().expect("#25");
+    let y = deviation_after(&g, last, r1, 5);
+    let carry = carry_tx(0, &[(address(), 1)]);
+    let with = deviation_on(
+        &g,
+        &complex_tx_block(26, last.view().hash(), 0, 0, &[&carry]),
+        r2,
+    );
+    let without = deviation_after(&g, last, r2, 7);
+    assert_eq!(
+        supporters_of(&blocks, &y, &with, 2, &[r1, r2], true),
+        0,
+        "an unowed carry-forward"
+    );
+    assert!(
+        supporters_of(&blocks, &y, &without, 2, &[r1, r2], true) > 0,
+        "x as y"
     );
 }
