@@ -339,7 +339,9 @@ fn an_owed_carry_forward_alone_is_made_at_the_interval() {
 /// transfer after it.
 #[test]
 fn the_carry_forward_counts_toward_the_fill_threshold() {
-    const OUTPUTS: usize = 10;
+    // Six outputs: the carry-forward outweighs a transfer, and the mint stays
+    // under `CX_FEE` bytes (the fee policy's per-byte floor) in every scheme.
+    const OUTPUTS: usize = 6;
     let (mut founder, _) = w6_founder_with_mint(&[Ok(1_000); OUTPUTS]);
     founder.replenishment_at = PARKED;
     let now = founder.t_accept;
