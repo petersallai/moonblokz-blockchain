@@ -245,14 +245,19 @@ impl<
     /// (those at most the fee are not, so it is never below the built one).
     /// RAM only; `None` where the dropping block is not in the table.
     fn carry_forward_bound(&self) -> Option<usize> {
-        let w = self.active_chain_length()?;
-        let dropped = self
-            .dropped_by_extension(self.active_chain_head_idx, self.snake_chain_tail_idx, w)
-            .ok()??;
+        let dropped = self.dropped_at_head()?;
         Some(
             COMPLEX_TRANSACTION_BASE_SIZE
                 + UTXO_OUTPUT_SIZE * self.blocks.available_utxo_count(dropped)?,
         )
+    }
+
+    /// The block the next extension of the active head drops (RAM); `None`
+    /// below `W` or where it is not in the table.
+    pub(super) fn dropped_at_head(&self) -> Option<u32> {
+        let w = self.active_chain_length()?;
+        self.dropped_by_extension(self.active_chain_head_idx, self.snake_chain_tail_idx, w)
+            .ok()?
     }
 
     /// [`Self::creation_gate_open`] with FR47's admission at `now`: the top
@@ -483,7 +488,8 @@ impl<
         let (mut payload, mut outputs, mut included) = (2usize, 0usize, 0usize);
         if self.carry_due() {
             let len = self
-                .build_carry_forward_into(head, s, &mut buf)
+                .dropped_at_head()
+                .and_then(|dropped| self.build_carry_forward_into(dropped, &mut buf))
                 .ok_or(Creation::Refused)?;
             let tx = TransactionView::from_bytes(&buf[..len]).ok_or(Creation::Refused)?;
             let projection = Projection::COMPLETE;

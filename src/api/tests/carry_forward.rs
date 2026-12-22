@@ -525,7 +525,8 @@ fn mint_amounts(seq: u32) -> [u64; 2] {
 /// production generator on `g`, as a transaction block template.
 fn carry_template(g: &Chain16<LongStorage>, seq: u32, prev: [u8; 32]) -> Option<Block> {
     let mut buf = [0u8; MAX_TRANSACTION_SIZE];
-    let len = g.build_carry_forward_into(g.active_chain_head_idx, seq, &mut buf)?;
+    assert_eq!(head_of(g), (seq - 1, prev), "on g's head");
+    let len = g.build_carry_forward_into(g.dropped_at_head()?, &mut buf)?;
     let bytes = buf[..len].to_vec();
     Some(tx_block(seq, prev, 0, move |b| {
         b.add_transaction_bytes(&bytes).ok().expect("fits");
@@ -728,5 +729,342 @@ fn run_opener_without_a_set_bit_below_reads_nothing() {
         counted(&crate::approval::test_seams::CARRY_OPENER_READS),
         reads,
         "no read"
+    );
+}
+
+// --- AC7: runs ------------------------------------------------------------------------
+
+/// The carry-forward `seq` owes on the branch ending in `tip`: built on a
+/// fresh peer holding `blocks` and `above` (the branch's blocks above them)
+/// as its head.
+fn branch_carry(blocks: &[Block], above: &[&Block], seq: u32) -> Block {
+    let mut c = super::fixtures::peer_on(5, long_storage(5), blocks);
+    for block in above {
+        assert!(matches!(
+            receive(&mut c, block),
+            ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+        ));
+    }
+    let prev = head_of(&c).1;
+    carry_template(&c, seq, prev).expect("owed")
+}
+
+/// The UTXO amounts of `block`'s single carry-forward.
+fn carried_amounts(block: &Block) -> std::vec::Vec<u64> {
+    let view = block.view();
+    let txs = view.transactions().expect("a transaction block");
+    let mut iter = txs.iter();
+    let carry = iter
+        .next()
+        .and_then(|tx| tx.as_complex())
+        .expect("a carry-forward");
+    assert!(iter.next().is_none(), "alone");
+    carry
+        .outputs()
+        .filter_map(|o| o.as_utxo().map(|u| u.amount()))
+        .collect()
+}
+
+/// AC7 (DEC-513's Utxo half, DEC-548, FR29) — node #2's direct run on
+/// [`carry_run_chain`]: #24..=#26 owe the carry-forwards of the mints
+/// #8..=#10. Each is emitted ID 27 after the previous emission, in the
+/// override form, holding the carry-forward alone — what the top would have
+/// carried there — and a peer admits it as a direct extension at once,
+/// before `t_accept + ID 1` (no pacing hold inside a run, AC5). At #26 the
+/// package completes and the evidence follows at #27, never paced; the peer
+/// admits it (its DEC-514 walk reads only the opener).
+#[test]
+fn a_direct_runs_carry_forwards_are_paced_by_fr29() {
+    roomy(direct_runs_carry_forwards_are_paced_by_fr29);
+}
+
+fn direct_runs_carry_forwards_are_paced_by_fr29() {
+    let (mut g, mut l, blocks) = carry_run_chain(2);
+    l.replenishment_at = PARKED;
+    let d = deviation_after(&g, &blocks[22], 2, 1);
+    for chain in [&mut g, &mut l] {
+        assert_eq!(receive(chain, &d), ReceiveBlockOutcome::AcceptedSilently);
+    }
+    assert_eq!(l.active_open_run, CONFIG_RUN_P);
+    let d_idx = l.active_chain_head_idx;
+    accumulate(&mut l, &d, d_idx, 1);
+    let delay = insertion_delay(&l);
+    let mut emitted = l.t_accept;
+    l.last_emit_ms = emitted;
+    for k in 0..3u32 {
+        let seq = CONFIG_RUN_P + 1 + k;
+        let tip = l.active_chain_head_idx;
+        let due = emitted + delay;
+        assert_eq!(
+            l.run_step(due - 1),
+            Some((tip, ApprovalStep::WaitUntil(due))),
+            "#{seq}: paced"
+        );
+        let expected = carry_template(&g, seq, head_of(&g).1).expect("owed");
+        let (outcome, _) = l.on_tick(due);
+        let replay = created_block(&l, outcome);
+        let view = replay.view();
+        assert_eq!(view.sequence(), seq);
+        assert_eq!(
+            view.payload(),
+            expected.view().payload(),
+            "#{seq}: the carry-forward"
+        );
+        assert_eq!(
+            carried_amounts(&replay),
+            mint_amounts(8 + k).map(|a| a - 1),
+            "#{seq}: less the fee"
+        );
+        assert_eq!(
+            (
+                view.creator(),
+                view.first_voted_node(),
+                view.consumed_votes()
+            ),
+            (2, 2, 0),
+            "the override form"
+        );
+        let early = g.t_accept + 1;
+        assert_eq!(
+            g.receive_block(replay.view(), early).0,
+            ReceiveBlockOutcome::AcceptedSilently,
+            "#{seq}: no hold inside the run"
+        );
+        assert_eq!(head_of(&g), (seq, view.hash()));
+        emitted = due;
+    }
+    let (_, r_eff, _) = l.approval.counts();
+    let members: std::vec::Vec<u32> = l.approval.members().to_vec();
+    for &member in &members[1..usize::from(r_eff)] {
+        assert_eq!(
+            intake(
+                &mut l,
+                &support_by(member, 2, CONFIG_RUN_P, d.view().hash())
+            ),
+            ReceiveSupportOutcome::Accepted
+        );
+    }
+    let tip = l.active_chain_head_idx;
+    assert_eq!(l.run_step(emitted), Some((tip, ApprovalStep::Evidence)));
+    let (outcome, _) = l.on_tick(emitted);
+    let evidence = created_block(&l, outcome);
+    assert_eq!(
+        (evidence.view().sequence(), evidence.view().payload_type()),
+        (CONFIG_RUN_P + 4, PAYLOAD_TYPE_APPROVAL)
+    );
+    assert_eq!(
+        receive(&mut g, &evidence),
+        ReceiveBlockOutcome::AcceptedSilently,
+        "a peer admits the evidence"
+    );
+}
+
+/// AC7 (DEC-548, M16) — inside a run, a transaction block at a position
+/// owing a carry-forward holds it alone: the exact carry-forward with a
+/// transfer beside it is refused (`RunContent`, deleted in Ready); the
+/// carry-forward alone is admitted.
+#[test]
+fn a_run_carry_forward_beside_a_transfer_is_refused() {
+    roomy(run_carry_forward_beside_a_transfer_is_refused);
+}
+
+fn run_carry_forward_beside_a_transfer_is_refused() {
+    let (mut g, _, blocks) = carry_run_chain(2);
+    let d = deviation_after(&g, &blocks[22], 2, 1);
+    assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
+    let seq = CONFIG_RUN_P + 1;
+    let prev = d.view().hash();
+    let mut buf = [0u8; MAX_TRANSACTION_SIZE];
+    let len = g
+        .build_carry_forward_into(g.dropped_at_head().expect("a drop"), &mut buf)
+        .expect("owed");
+    let carry = buf[..len].to_vec();
+    let transfer = super::intake::transfer_by(2, 3, 0, 5, 1, TEST_TRANSFER_FEE, CONFIG_RUN_P, 0);
+    let both = {
+        let carry = carry.clone();
+        let transfer = transfer.as_bytes().to_vec();
+        tx_block(seq, prev, 0, move |b| {
+            b.add_transaction_bytes(&carry).ok().expect("fits");
+            b.add_transaction_bytes(&transfer).ok().expect("fits");
+        })
+    };
+    let both = reheader(&both, 2, 0, 2, 0, key_of(2));
+    assert_eq!(
+        step_reason_obligated(&mut g, &both, Some(true)),
+        Some(ValidationReason::RunContent)
+    );
+    assert_eq!(
+        receive(&mut g, &both),
+        ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
+    );
+    assert_eq!(
+        head_of(&g),
+        (CONFIG_RUN_P, d.view().hash()),
+        "the head stays"
+    );
+    let alone = tx_block(seq, prev, 0, move |b| {
+        b.add_transaction_bytes(&carry).ok().expect("fits");
+    });
+    let alone = reheader(&alone, 2, 0, 2, 0, key_of(2));
+    assert_eq!(
+        receive(&mut g, &alone),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+}
+
+/// AC6 (DEC-549 run case, `armedSiblingMakesTheReplayTest`), AC7 (deferred-
+/// work 1066) — rank 1's deviation `d1` at #24 carries the carry-forward of
+/// the mint #8 and opens its run; its override-form carry-forward of #9 at
+/// #25 is the run's head; the proposer falls silent. A node with an
+/// unarmed schedule is armed by the run case alone — the opener carries a
+/// carry-forward (one read) — and at its rank instant makes the DEC-200
+/// sibling of `d1`, `d1`'s payload on #23 (FR36's credit check holds),
+/// which a peer admits.
+#[test]
+fn an_unarmed_node_in_a_quiet_carry_run_makes_the_sibling() {
+    roomy(unarmed_node_in_a_quiet_carry_run_makes_the_sibling);
+}
+
+fn unarmed_node_in_a_quiet_carry_run_makes_the_sibling() {
+    let (mut g, _, mut blocks) = carry_run_chain(2);
+    let mut scratch = super::fixtures::peer_on(2, long_storage(2), &blocks);
+    carry_top_through(&mut g, &mut scratch, &mut blocks, CONFIG_RUN_P);
+    let (r1, r2) = (node_of_rank(&g, 1), node_of_rank(&g, 2));
+    let mut l = super::fixtures::peer_on(r2, long_storage(r2), &blocks);
+    let prev = blocks[23].view().hash();
+    let d1 = deviation_on(&g, &carry_template(&g, 24, prev).expect("owed"), r1);
+    assert_eq!(receive(&mut g, &d1), ReceiveBlockOutcome::AcceptedSilently);
+    let r25 = reheader(
+        &carry_template(&g, 25, d1.view().hash()).expect("owed"),
+        r1,
+        0,
+        r1,
+        0,
+        key_of(r1),
+    );
+    assert_eq!(receive(&mut g, &r25), ReceiveBlockOutcome::AcceptedSilently);
+    for block in [&d1, &r25] {
+        assert!(matches!(
+            receive(&mut l, block),
+            ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+        ));
+    }
+    assert_eq!(head_of(&l), (25, r25.view().hash()), "the run's head");
+    assert_eq!(l.active_open_run, 24);
+    l.replenishment_at = PARKED;
+    l.grace_state = GraceState::Unarmed;
+    let reads = counted(&crate::approval::test_seams::CARRY_OPENER_READS);
+    let t = l.t_accept;
+    let (outcome, _) = l.on_tick(t);
+    assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
+    assert_eq!(l.grace_state, GraceState::Armed, "the run case arms it");
+    assert_eq!(
+        counted(&crate::approval::test_seams::CARRY_OPENER_READS),
+        reads + 1,
+        "one read of the opener"
+    );
+    assert_eq!(l.mempool.entry_count(), 0);
+    let at = l.rank_instant(2).expect("an instant");
+    let (outcome, _) = l.on_tick(at);
+    let sibling = created_block(&l, outcome);
+    let view = sibling.view();
+    assert_eq!(
+        (view.sequence(), view.creator(), view.first_voted_node()),
+        (24, r2, d1.view().first_voted_node())
+    );
+    assert_eq!(view.previous_hash(), &prev[..]);
+    assert_eq!(view.payload(), d1.view().payload(), "d1's content");
+    assert!(matches!(
+        receive(&mut g, &sibling),
+        ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
+    ));
+}
+
+/// AC7 (DEC-537, DEC-538 off the active chain) — the local node's deviation
+/// `d` at #23 is held beside another node's heavier deviation `y` on the
+/// same `u` (DEC-200's sibling case), which spends the mint #8's first
+/// output; `d` spends nothing. The local run on `d` owes
+/// at #24 the carry-forward of #8 on `d`'s branch — both outputs — not the
+/// active branch's one: built inside the branch projection, handed out as a
+/// side block, and admitted by a peer, whose switch replay later judges it.
+#[test]
+fn an_off_chain_runs_carry_forward_carries_its_own_branch() {
+    roomy(off_chain_runs_carry_forward_carries_its_own_branch);
+}
+
+fn off_chain_runs_carry_forward_carries_its_own_branch() {
+    let (mut g, _, blocks) = carry_run_chain(2);
+    // Two non-top nodes, the lighter `d`'s creator (the local node), the
+    // heavier `y`'s, by value (no hash tie).
+    let top = g.vote_engine.top_creator().expect("a top");
+    let mut others: std::vec::Vec<u32> = (0..=5u32).filter(|&n| n != top).collect();
+    others.sort_by_key(|&n| g.vote_engine.accumulated_vote_of(n));
+    let (light, heavy) = (others[0], others[others.len() - 1]);
+    assert!(
+        g.vote_engine.accumulated_vote_of(heavy) > g.vote_engine.accumulated_vote_of(light),
+        "precondition: y outweighs d by value"
+    );
+    let mut l = super::fixtures::peer_on(light, long_storage(light), &blocks);
+    l.replenishment_at = PARKED;
+    let d = deviation_after(&g, &blocks[22], light, 1);
+    let [first, _] = mint_amounts(8);
+    let spend = utxo_tx_vote(
+        top,
+        CONFIG_RUN_P,
+        &[(8, 0, first)],
+        None,
+        &[Err((0, first - CX_FEE))],
+    );
+    let y = deviation_on(
+        &g,
+        &complex_tx_block(CONFIG_RUN_P, blocks[22].view().hash(), 0, 0, &[&spend]),
+        heavy,
+    );
+    for chain in [&mut g, &mut l] {
+        for block in [&d, &y] {
+            assert_eq!(receive(chain, block), ReceiveBlockOutcome::AcceptedSilently);
+        }
+    }
+    assert_eq!(
+        head_of(&l),
+        (CONFIG_RUN_P, y.view().hash()),
+        "y the heavier"
+    );
+    let active = branch_carry(&blocks, &[&y], CONFIG_RUN_P + 1);
+    let own = branch_carry(&blocks, &[&d], CONFIG_RUN_P + 1);
+    assert_eq!(
+        carried_amounts(&active),
+        [mint_amounts(8)[1] - 1],
+        "y spent the first"
+    );
+    assert_eq!(
+        carried_amounts(&own),
+        mint_amounts(8).map(|a| a - 1),
+        "d did not"
+    );
+    let d_idx = l.blocks.find(CONFIG_RUN_P, &d.view().hash()).expect("d");
+    accumulate(&mut l, &d, d_idx, 1);
+    assert_eq!(
+        l.evidence_run_tip(d_idx, CONFIG_RUN_P),
+        Some((d_idx, Ok(TailObligation::Utxo))),
+        "DEC-538: exact off the active branch"
+    );
+    let due = l.t_accept + insertion_delay(&l);
+    l.last_emit_ms = l.t_accept;
+    let (outcome, _) = l.on_tick(due);
+    let replay = created_block(&l, outcome);
+    let view = replay.view();
+    assert_eq!(view.previous_hash(), &d.view().hash()[..], "on the own tip");
+    assert_eq!(
+        view.payload(),
+        own.view().payload(),
+        "d's branch's carry-forward"
+    );
+    assert_eq!((view.creator(), view.first_voted_node()), (light, light));
+    assert_eq!(head_of(&l), (CONFIG_RUN_P, y.view().hash()), "a side block");
+    assert_eq!(
+        receive(&mut g, &replay),
+        ReceiveBlockOutcome::AcceptedSilently,
+        "a peer admits it"
     );
 }

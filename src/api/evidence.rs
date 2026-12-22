@@ -741,6 +741,18 @@ impl<
         {
             return Err(invalid(ValidationReason::RunContent));
         }
+        // DEC-548 (FR51): inside a run, a transaction block is the run's
+        // carry-forward replay and holds that one transaction (the binding
+        // requires the carry-forward, Tier 1 admits one zero-input
+        // transaction per block, DEC-546).
+        if run.is_some()
+            && view.payload_type() == PAYLOAD_TYPE_TRANSACTION
+            && view
+                .transactions()
+                .is_none_or(|txs| txs.iter().nth(1).is_some())
+        {
+            return Err(invalid(ValidationReason::RunContent));
+        }
         if run.is_none()
             && view.first_voted_node() == view.creator()
             && self.vote_engine.top_creator() != Some(view.creator())

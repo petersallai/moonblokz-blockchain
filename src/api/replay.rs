@@ -77,8 +77,9 @@ impl<
     /// `out`: the chain-config block at `dropped` copied (FR49,
     /// [`Self::build_chain_config_replay_into`]) or the canonical balance
     /// block on the current projection (FR50, Story 9.3,
-    /// [`Self::build_balance_replay_into`]). The carry-forward (FR51) is
-    /// Story 9.5's; `None` for it and for no obligation.
+    /// [`Self::build_balance_replay_into`]) or the carry-forward block (FR51,
+    /// Story 9.5, [`Self::build_carry_forward_replay_into`]); `None` for no
+    /// obligation.
     pub(super) fn build_replay_into(
         &self,
         obligation: TailObligation,
@@ -91,8 +92,34 @@ impl<
                 self.build_chain_config_replay_into(dropped, header, out)
             }
             TailObligation::Balance => self.build_balance_replay_into(header, out),
-            TailObligation::Utxo | TailObligation::None => None,
+            TailObligation::Utxo => self.build_carry_forward_replay_into(dropped, header, out),
+            TailObligation::None => None,
         }
+    }
+
+    /// A run's carry-forward replay (FR51 inside a run, DEC-548): a
+    /// transaction block under `header` holding only the carry-forward the
+    /// drop of `dropped` owes ([`Self::build_carry_forward_into`]), on the
+    /// derived state as it stands, checked by FR36's pre-sign credit check
+    /// (DEC-493: `mined_amount` plus `replay_block_reward`; no fee). Its own
+    /// frame: the transaction buffer and the builder.
+    #[inline(never)]
+    fn build_carry_forward_replay_into(
+        &self,
+        dropped: u32,
+        header: BlockHeader,
+        out: &mut Block,
+    ) -> Option<()> {
+        let reward = self
+            .chain_config
+            .active_configuration()?
+            .replay_block_reward();
+        self.own_credit_fits(header.mined_amount, 0, reward)?;
+        let mut tx = [0u8; MAX_TRANSACTION_SIZE];
+        let len = self.build_carry_forward_into(dropped, &mut tx)?;
+        let mut builder = BlockBuilder::new().header(header);
+        builder.add_transaction_bytes(&tx[..len]).ok()?;
+        builder.build_signed_into(&self.crypto, out).ok()
     }
 
     /// The FR49 / FR50 replay at `s` on the active head `head` outside any run

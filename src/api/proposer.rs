@@ -417,24 +417,27 @@ impl<
     /// its registered key (DEC-446), no own evidence held above `d` yet, and
     /// the tip's next sequence below the FR53 ceiling (DEC-435), what
     /// [`Self::approval_step`] answers at the run's tip, paced from
-    /// `last_emit_ms`: `Evidence` (never paced), or for a chain-config or a
-    /// seed-source drop `Replay` / `WaitUntil` (FR29's ID 27 term). `None`
-    /// for `Hold`, and for a Utxo drop (Story 9.5 builds its replay).
+    /// `last_emit_ms`: `Evidence` (never paced), or for an owed drop — a
+    /// chain-config replay, a balance replay, a carry-forward (Story 9.5,
+    /// DEC-548) — `Replay` / `WaitUntil` (FR29's ID 27 term). `None` for
+    /// `Hold`.
     ///
     /// In the direct case (`d` on the active chain) an incomplete package
-    /// with no chain-config replay recorded as due answers `None` from RAM,
-    /// before the scans (`holds_own_evidence`, `holds_own_child`): with no
-    /// obligation `approval_step` holds until the package completes, and
-    /// another kind's replay answers `None` (Story 9.2 code review P18,
-    /// decided by the Project Lead). The sibling case has no such exit: its
-    /// obligation is known only once its tip is found.
+    /// with no replay recorded as due answers `None` from RAM, before the
+    /// scans (`holds_own_evidence`, `holds_own_child`): with no obligation
+    /// `approval_step` holds until the package completes (Story 9.2 code
+    /// review P18, decided by the Project Lead). The sibling case has no
+    /// such exit: its obligation is known only once its tip is found.
     pub(super) fn run_step(&self, now: u64) -> Option<(u32, ApprovalStep)> {
         if !self.is_ready() {
             return None;
         }
         let d_idx = self.approval_live_ram()?;
         let d = self.blocks.get(d_idx)?;
-        if d.is_on_active_chain() && !self.approval.is_complete() && !self.replay_due() {
+        if d.is_on_active_chain()
+            && !self.approval.is_complete()
+            && !(self.replay_due() || self.carry_due())
+        {
             return None;
         }
         let p = d.sequence();
@@ -444,17 +447,10 @@ impl<
         let (tip, obligation) = self.evidence_run_tip(d_idx, p)?;
         let tip_seq = self.blocks.get(tip)?.sequence();
         crate::snake_chain::next_sequence(tip_seq)?;
+        // `Replay` / `WaitUntil` only for an owed drop (`approval_step`).
         match self.approval_step(tip_seq, obligation, self.last_emit_ms, now) {
             ApprovalStep::Hold => None,
-            ApprovalStep::Evidence => Some((tip, ApprovalStep::Evidence)),
-            step if matches!(
-                obligation,
-                Ok(TailObligation::ChainConfig | TailObligation::Balance)
-            ) =>
-            {
-                Some((tip, step))
-            }
-            _ => None,
+            step => Some((tip, step)),
         }
     }
 

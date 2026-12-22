@@ -501,13 +501,14 @@ impl<
     /// DEC-514 — [`Self::watermark_below`] relative to `tip`, the block
     /// `node_info` stands at (the active head, or a judged block's parent in
     /// the connect walk and the FR3 pass): `tip`'s watermark less every
-    /// registration in `p ..= S_tip` on `tip`'s chain. Inside a run only the
-    /// opener can carry a registration (replays carry none; DEC-449 keeps
-    /// them out of a carry-forward's complex transaction), but the walk reads
-    /// every transaction block in the range: today only `d` (the run's
-    /// replays are chain-config blocks); each FR51 carry-forward replay (a
-    /// type-1 block, Story 9.5) adds one read. Its own frame (one read
-    /// buffer): call it outside any projection closure (DEC-136).
+    /// registration in `p ..= S_tip` on `tip`'s chain. A transaction block
+    /// is read, but for a run's replays: while the run opened at `p` is
+    /// still open at `tip` (`active_open_run`, which moves with `node_info`),
+    /// every block above `p` is its proposer's replay, and a transaction
+    /// block there holds the carry-forward alone (DEC-548), no registration —
+    /// so inside a run only the opener is read (Story 9.5, deferred-work
+    /// 1132). Its own frame (one read buffer): call it outside any
+    /// projection closure (DEC-136).
     #[inline(never)]
     pub(super) fn watermark_below_from(&self, tip: u32, p: u32) -> Option<u32> {
         let s_tip = self.blocks.get(tip)?.sequence();
@@ -517,9 +518,11 @@ impl<
         let mut watermark = self.node_info.max_known_node_id();
         let mut cur = tip;
         let mut buf = [0u8; MAX_BLOCK_SIZE];
+        let in_run = self.active_open_run == p;
         for _ in p..=s_tip {
             let entry = self.blocks.get(cur)?;
-            if entry.payload_type() == PAYLOAD_TYPE_TRANSACTION {
+            if entry.payload_type() == PAYLOAD_TYPE_TRANSACTION && !(in_run && entry.sequence() > p)
+            {
                 let view = self.view_retained(cur, &mut buf)?;
                 let registrations = view
                     .transactions()?
