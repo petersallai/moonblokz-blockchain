@@ -4,7 +4,9 @@
 //! the shared chain constructors among them, live in `fixtures.rs`.
 
 use super::*;
-use moonblokz_chain_types::{ChainConfigPayloadBuilder, MAX_BLOCK_SIZE, NODE_TRANSFER_SIZE};
+use moonblokz_chain_types::{
+    ChainConfigPayloadBuilder, MAX_BLOCK_SIZE, MAX_COMPLEX_OUTPUTS, NODE_TRANSFER_SIZE,
+};
 use moonblokz_configuration::{ChainConfiguration, NoopConfigChangeSink, parameter};
 use moonblokz_crypto::{
     AggregatedSignature, Crypto, CryptoError, MultiSignature, PRIVATE_KEY_SIZE, PublicKey,
@@ -51,6 +53,7 @@ mod late_hold;
 mod mempool_drive;
 mod pacing;
 mod proposer;
+mod quarter;
 mod redissemination;
 mod replay;
 mod restart;

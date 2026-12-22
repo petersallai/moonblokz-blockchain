@@ -68,9 +68,11 @@ impl<
     ///
     /// With `extension`, the block that drops `dropped`, the same read also
     /// checks its carry-forward's content (FR51 (iii)–(v), DEC-520): the third
-    /// value is `false` exactly when the extension carries a carry-forward,
-    /// the drop owes one and its outputs are not the owed ones. Where the drop
-    /// is not judged the content is not checked either (DEC-545).
+    /// value is `false` exactly when the extension carries a carry-forward
+    /// whose outputs are not the owed ones — also where nothing is owed (the
+    /// owed stream is then empty), a case every caller has already refused as
+    /// `TailBinding::Unowed` from the first value. Where the drop is not
+    /// judged the content is not checked either (DEC-545).
     ///
     /// The obligation is `None` where the drop is not judged — a `Utxo` class
     /// whose fee read declined (DEC-330, DEC-340; only an incomplete FR3 pass,

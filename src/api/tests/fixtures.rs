@@ -1091,13 +1091,18 @@ impl<const N: usize> StorageTrait for FailingReadStorage<N> {
 
 /// Every chain of this section shares `TestChain`'s capacities; only the
 /// storage differs (the fault-injecting one of AC6).
-pub(super) type Chain16<S> = Blockchain<
+pub(super) type Chain16<S> = ChainCap<S, 16, TEST_MAX_BLOCKS>;
+
+/// `TestChain`'s parameters with the window capacity (`SN`, the
+/// `SNAKE_CHAIN_LENGTH_MAX`) and the block table (`MB`, `MAX_BLOCKS`) open:
+/// [`Chain16`], and Story 9.5's `W = 24`, `H = 12` world (review RD4).
+pub(super) type ChainCap<S, const SN: u32, const MB: usize> = Blockchain<
     Crypto,
     S,
     TestConfig,
     16,
-    16,
-    TEST_MAX_BLOCKS,
+    SN,
+    MB,
     4,
     TEST_UTXO_BYTES,
     TEST_MEMPOOL_BYTES,
@@ -1184,7 +1189,9 @@ pub(super) fn ready_genesis_w6() -> (Chain16<W6Storage>, Block, Block) {
     (bc, genesis.block_zero, genesis.block_one)
 }
 
-pub(super) fn head_of<S: StorageTrait>(bc: &Chain16<S>) -> (u32, [u8; 32]) {
+pub(super) fn head_of<S: StorageTrait, const SN: u32, const MB: usize>(
+    bc: &ChainCap<S, SN, MB>,
+) -> (u32, [u8; 32]) {
     let entry = bc.blocks.get(bc.active_chain_head_idx).expect("a head");
     (entry.sequence(), *entry.hash())
 }
@@ -2328,8 +2335,8 @@ pub(super) fn canonical_balance_mined<S: StorageTrait, const SNAKE: u32, const B
 /// the block's parent: real snapshots, `first_voted_node` the top of the
 /// order at `p − 1` (I-09, FR37) — how a node other than the top creates a
 /// valid block there (I-10, Story 8.2). It opens a run (Story 6.7).
-pub(super) fn deviation_on<S: StorageTrait>(
-    state: &Chain16<S>,
+pub(super) fn deviation_on<S: StorageTrait, const SN: u32, const MB: usize>(
+    state: &ChainCap<S, SN, MB>,
     template: &Block,
     creator: u32,
 ) -> Block {
@@ -2349,7 +2356,10 @@ pub(super) fn deviation_on<S: StorageTrait>(
 /// the block's parent — the only node whose normal-form block extends it
 /// (I-10, Story 8.2) — signed with its fixture key ([`key_of`]) at its real
 /// snapshot.
-pub(super) fn by_top<S: StorageTrait>(state: &Chain16<S>, template: &Block) -> Block {
+pub(super) fn by_top<S: StorageTrait, const SN: u32, const MB: usize>(
+    state: &ChainCap<S, SN, MB>,
+    template: &Block,
+) -> Block {
     let top = state.vote_engine.top_creator().expect("a top creator");
     real_on(state, template, top, key_of(top))
 }
@@ -2375,6 +2385,15 @@ pub(super) fn key_of(n: u32) -> u8 {
 /// A node with its own key and id over `storage`, trusting node #0's key
 /// as the FR69 anchor, not yet configured.
 pub(super) fn local_node<S: StorageTrait>(local: u32, storage: S) -> Chain16<S> {
+    local_node_cap(local, storage)
+}
+
+/// [`local_node`] at the capacities `SN`, `MB`, declaring that build's
+/// limits.
+pub(super) fn local_node_cap<S: StorageTrait, const SN: u32, const MB: usize>(
+    local: u32,
+    storage: S,
+) -> ChainCap<S, SN, MB> {
     let crypto = Crypto::new([key_of(local); PRIVATE_KEY_SIZE])
         .ok()
         .expect("local key");
@@ -2388,7 +2407,7 @@ pub(super) fn local_node<S: StorageTrait>(local: u32, storage: S) -> Chain16<S> 
         &mut slot,
         crypto,
         storage,
-        empty_chain_config(TestChain::BUILD_LIMITS),
+        empty_chain_config(ChainCap::<S, SN, MB>::BUILD_LIMITS),
         local,
         node_zero,
         crate::test_seed(0),
@@ -2554,8 +2573,8 @@ pub(super) fn support_to_clean_slot<S: StorageTrait>(
 
 /// A deviation by `creator` on `prev` (the active head of `g`), its
 /// transaction from `salt`.
-pub(super) fn deviation_after<S: StorageTrait>(
-    g: &Chain16<S>,
+pub(super) fn deviation_after<S: StorageTrait, const SN: u32, const MB: usize>(
+    g: &ChainCap<S, SN, MB>,
     prev: &Block,
     creator: u32,
     salt: u64,
@@ -2687,8 +2706,8 @@ pub(super) fn forged(mut message: SupportMessage) -> SupportMessage {
     message
 }
 
-pub(super) fn intake<S: StorageTrait>(
-    node: &mut Chain16<S>,
+pub(super) fn intake<S: StorageTrait, const SN: u32, const MB: usize>(
+    node: &mut ChainCap<S, SN, MB>,
     message: &SupportMessage,
 ) -> ReceiveSupportOutcome {
     let body = body_of(message);
@@ -2772,7 +2791,11 @@ pub(super) fn seed_drop_world(
 /// node #0's transfer of `amount` to itself voting for `vote` (clean, so it
 /// fits any slot), paying the reward resolved at the head. Re-signed by the
 /// top ([`by_top`]).
-pub(super) fn top_extension<S: StorageTrait>(g: &Chain16<S>, vote: u32, amount: u64) -> Block {
+pub(super) fn top_extension<S: StorageTrait, const SN: u32, const MB: usize>(
+    g: &ChainCap<S, SN, MB>,
+    vote: u32,
+    amount: u64,
+) -> Block {
     let head = g.active_chain_head_idx;
     let entry = g.blocks.get(head).expect("the head");
     let (seq, prev) = (entry.sequence() + 1, *entry.hash());
@@ -2885,7 +2908,9 @@ pub(super) fn engine_votes<S: StorageTrait>(bc: &Chain16<S>) -> [u32; 16] {
     core::array::from_fn(|n| bc.vote_engine.accumulated_vote_of(n as u32))
 }
 
-pub(super) fn held<S: StorageTrait>(bc: &Chain16<S>) -> u8 {
+pub(super) fn held<S: StorageTrait, const SN: u32, const MB: usize>(
+    bc: &ChainCap<S, SN, MB>,
+) -> u8 {
     bc.approval.counts().2
 }
 
@@ -2942,7 +2967,12 @@ pub(super) fn sibling_proposer() -> (SupportChain, SupportChain, [Block; 6], Blo
 }
 
 /// Opens the accumulator and feeds the first `n` members' supports.
-pub(super) fn accumulate<S: StorageTrait>(bc: &mut Chain16<S>, d: &Block, d_idx: u32, n: usize) {
+pub(super) fn accumulate<S: StorageTrait, const SN: u32, const MB: usize>(
+    bc: &mut ChainCap<S, SN, MB>,
+    d: &Block,
+    d_idx: u32,
+    n: usize,
+) {
     assert!(bc.open_approval(d_idx), "open");
     // DEC-538: what the own emission records beside the opening.
     bc.record_run_obligation(d_idx);
@@ -3180,7 +3210,10 @@ pub(super) fn config_run_chain_on<S: StorageTrait>(
 // --- Story 9.2: worlds whose run positions drop chain-config blocks ---------
 
 /// The created block a tick returned, owned.
-pub(super) fn created<S: StorageTrait>(bc: &Chain16<S>, outcome: TickOutcome) -> Block {
+pub(super) fn created<S: StorageTrait, const SN: u32, const MB: usize>(
+    bc: &ChainCap<S, SN, MB>,
+    outcome: TickOutcome,
+) -> Block {
     let TickOutcome::SendCreatedBlock(created) = outcome else {
         panic!("a created block: {outcome:?}");
     };
@@ -3192,7 +3225,9 @@ pub(super) fn created<S: StorageTrait>(bc: &Chain16<S>, outcome: TickOutcome) ->
 }
 
 /// FR29's insertion delay (ID 27) at `bc`'s head.
-pub(super) fn insertion_delay<S: StorageTrait>(bc: &Chain16<S>) -> u64 {
+pub(super) fn insertion_delay<S: StorageTrait, const SN: u32, const MB: usize>(
+    bc: &ChainCap<S, SN, MB>,
+) -> u64 {
     let chain_info = bc.chain_info_at_head();
     u64::from(
         bc.chain_config

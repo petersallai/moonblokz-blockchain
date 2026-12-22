@@ -196,6 +196,32 @@ fn fr8_window_is_bounded_by_this_builds_capacity() {
     assert_eq!(bc.active_chain_length(), Some(TEST_W));
 }
 
+/// Story 9.5 review RD2 (DEC-552) — the UTXO-output capacity this build
+/// states is its bitfield width capped at a complex transaction's output
+/// count: FR51's carry-forward re-creates a block's above-fee outputs in one
+/// transaction, so a chain allowing more per block is refused at acceptance
+/// (§6 check 1) instead of owing a carry-forward nobody can build.
+#[test]
+fn the_utxo_capacity_is_capped_at_one_transactions_outputs() {
+    type Bytes<const B: usize> = Blockchain<
+        Crypto,
+        MemoryBackend<{ 8 * MAX_BLOCK_SIZE + 8000 }>,
+        TestConfig,
+        16,
+        16,
+        TEST_MAX_BLOCKS,
+        4,
+        B,
+        TEST_MEMPOOL_BYTES,
+        TEST_MEMPOOL_ENTRIES,
+    >;
+    assert_eq!(MAX_COMPLEX_OUTPUTS, 255);
+    assert_eq!(TestChain::BUILD_LIMITS.utxo_unspent_bits, 32);
+    assert_eq!(Bytes::<31>::BUILD_LIMITS.utxo_unspent_bits, 248);
+    assert_eq!(Bytes::<32>::BUILD_LIMITS.utxo_unspent_bits, 255);
+    assert_eq!(Bytes::<64>::BUILD_LIMITS.utxo_unspent_bits, 255);
+}
+
 /// AC2/AC5/AC6 + Story 5.4 — receiving the genesis (a length-1
 /// genesis-anchored segment) satisfies FR2 at once and, since block #0 passes
 /// the (genesis-waived) FR6 invariant set, the node runs the full

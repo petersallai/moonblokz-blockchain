@@ -687,18 +687,23 @@ impl<
         // later seed move can create. The chain-config half keeps
         // [`Self::extension_preserves`] (its flag is RAM-exact, no fee); the
         // UTXO half (Story 9.5 D5, DEC-550) is the balance half's shape:
-        // [`Self::carry_forward_agrees`].
+        // [`Self::carry_forward_agrees`], below `W` too, where nothing is
+        // owed and `x` must carry none (DEC-550 as amended by the 9.5 review).
         let x_balance = x_payload_type == PAYLOAD_TYPE_BALANCE;
         if x_balance != (self.blocks.get(d_idx)?.payload_type() == PAYLOAD_TYPE_BALANCE) {
             return None;
         }
-        if !x_balance && let Some(dropped_sequence) = p.checked_sub(w) {
-            let dropped = self.ancestor_at(x_parent, dropped_sequence).ok()??;
-            let preserved = if self.blocks.get(dropped)?.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG
-            {
-                self.extension_preserves(x_idx, dropped)
-            } else {
-                self.carry_forward_agrees(x_idx, d_idx, dropped)?
+        if !x_balance {
+            let preserved = match p.checked_sub(w) {
+                Some(dropped_sequence) => {
+                    let dropped = self.ancestor_at(x_parent, dropped_sequence).ok()??;
+                    if self.blocks.get(dropped)?.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG {
+                        self.extension_preserves(x_idx, dropped)
+                    } else {
+                        self.carry_forward_agrees(x_idx, d_idx, Some(dropped))?
+                    }
+                }
+                None => self.carry_forward_agrees(x_idx, d_idx, None)?,
             };
             if !preserved {
                 return None;
@@ -790,28 +795,31 @@ impl<
     /// head's, not `p − 1`'s (deferred-work 646 / 650). RAM pre-filter: a
     /// carry-forward is owed only where the dropping block `dropped` has a
     /// set bit (a carry-forward clears none; nothing at or above `p` can
-    /// spend `p − W`'s outputs), and only a transaction block carries one —
-    /// so a pair of non-transaction blocks reads nothing, and otherwise each
-    /// transaction block of the pair is read once. `x == y` passes. `None`
-    /// on a failed read: local I/O never endorses.
-    fn carry_forward_agrees(&self, x_idx: u32, y_idx: u32, dropped: u32) -> Option<bool> {
-        let is_tx = |idx: u32| {
-            self.blocks
-                .get(idx)
-                .map(|entry| entry.payload_type() == PAYLOAD_TYPE_TRANSACTION)
-        };
-        let (x_tx, y_tx) = (is_tx(x_idx)?, is_tx(y_idx)?);
-        if x_idx == y_idx || !(x_tx || y_tx) || !self.blocks.has_available_utxo(dropped)? {
+    /// spend `p − W`'s outputs) — `dropped` is `None` below `W`, where
+    /// nothing is owed —, and only a transaction block carries one. So `y`
+    /// is read only behind the set bit, while a transaction-block `x` is
+    /// read either way: where nothing is owed it must carry none, or the
+    /// support would endorse a block every validator refuses
+    /// (`CarryForwardUnowed`; the one-way form DEC-539 rejected for the
+    /// balance half). `x == y` passes. `None` on a failed read: local I/O
+    /// never endorses.
+    fn carry_forward_agrees(&self, x_idx: u32, y_idx: u32, dropped: Option<u32>) -> Option<bool> {
+        if x_idx == y_idx {
             return Some(true);
         }
-        let carries = |idx: u32, tx: bool| {
-            if tx {
+        let carries = |idx: u32| {
+            if self.blocks.get(idx)?.payload_type() == PAYLOAD_TYPE_TRANSACTION {
                 self.carries_carry_forward_at(idx)
             } else {
                 Some(false)
             }
         };
-        Some(carries(x_idx, x_tx)? == carries(y_idx, y_tx)?)
+        let owed = match dropped {
+            Some(dropped) => self.blocks.has_available_utxo(dropped)?,
+            None => false,
+        };
+        let y_carries = if owed { carries(y_idx)? } else { false };
+        Some(carries(x_idx)? == y_carries)
     }
 
     /// FR48 / FR12 (Story 6.6 D6) — whether the block at `x_idx` preserves the

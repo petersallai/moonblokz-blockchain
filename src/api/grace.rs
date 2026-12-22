@@ -223,21 +223,24 @@ impl<
         let Some((p, anchor)) = self.grace_position() else {
             return false;
         };
-        let dropped = self
-            .active_chain_length()
-            .and_then(|w| p.checked_sub(w))
-            .and_then(|s| self.ancestor_at(anchor, s).ok().flatten());
-        let opener = self
-            .ancestor_at(self.active_chain_head_idx, p)
-            .ok()
-            .flatten();
         let kind = |idx: Option<u32>| {
             idx.and_then(|idx| self.blocks.get(idx))
                 .map(|entry| entry.payload_type())
         };
+        let opener = self
+            .ancestor_at(self.active_chain_head_idx, p)
+            .ok()
+            .flatten();
         let opener_kind = kind(opener);
-        opener_kind == Some(PAYLOAD_TYPE_BALANCE)
-            || kind(dropped) == Some(PAYLOAD_TYPE_CHAIN_CONFIG)
+        // A balance opener settles it without the walk to `p − W`.
+        if opener_kind == Some(PAYLOAD_TYPE_BALANCE) {
+            return true;
+        }
+        let dropped = self
+            .active_chain_length()
+            .and_then(|w| p.checked_sub(w))
+            .and_then(|s| self.ancestor_at(anchor, s).ok().flatten());
+        kind(dropped) == Some(PAYLOAD_TYPE_CHAIN_CONFIG)
             || (opener_kind == Some(PAYLOAD_TYPE_TRANSACTION)
                 && dropped.and_then(|idx| self.blocks.has_available_utxo(idx)) == Some(true)
                 && opener.and_then(|idx| self.carries_carry_forward_at(idx)) == Some(true))
