@@ -684,7 +684,7 @@ enum ConfigPreload {
 ///   concrete implementation.
 ///
 /// Defaults (architecture §5): `MAX_NODES = 1000`,
-/// `SNAKE_CHAIN_LENGTH_MAX = 500`, `MAX_BLOCKS = 600`,
+/// `SNAKE_CHAIN_LENGTH_MAX = 504`, `MAX_BLOCKS = 604` (DEC-551),
 /// `MAX_BRANCH_COUNT = 40`, `AVAILABLE_UTXO_BYTES = 4` (DEC-318: the
 /// available-UTXO bitfield in bytes, 32 outputs per block).
 ///
@@ -1065,7 +1065,7 @@ impl<
     fn delete_subtree_with_followup(&mut self, target: u32) -> usize {
         // Collect before deleting, so every ancestry walk runs against the
         // pre-deletion tree. Stack: `[u32; MAX_BLOCKS]` is 2.4 KB at the default
-        // `MAX_BLOCKS = 600`. Every caller runs outside `run_processing_pass` —
+        // `MAX_BLOCKS = 604`. Every caller runs outside `run_processing_pass` —
         // the `receive_block` seam, the post-promotion FR8 cleanups, and the
         // snake-chain release step (reached from the promotion, from genesis and,
         // from Story 6.0, from the head extension) — so its equally-sized

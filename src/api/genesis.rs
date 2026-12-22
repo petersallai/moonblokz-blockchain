@@ -133,7 +133,7 @@ impl<
     /// **only** constructor.
     ///
     /// `Self` is large (dominated by `blocks: BlockTable<MAX_BLOCKS, …>`,
-    /// e.g. 31.2 KB at the default `MAX_BLOCKS = 600`) — large enough that no
+    /// e.g. 31.4 KB at the default `MAX_BLOCKS = 604`) — large enough that no
     /// construction technique *inside* a function that returns `Self` by
     /// value can avoid needing a full `size_of::<Self>()`-sized stack
     /// allocation somewhere (measured across several approaches: a

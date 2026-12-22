@@ -582,8 +582,8 @@ impl<
     /// by construction — the delete-set comes from
     /// [`BlockTable::mark_subtree`], which examines at most `MAX_BLOCKS` slots
     /// and walks each one's ancestry under a `MAX_BLOCKS` step bound. That is a
-    /// `MAX_BLOCKS²` worst case — on the order of 360 000 `BlockTable::get`
-    /// hops at the production `MAX_BLOCKS = 600`, an order of magnitude above
+    /// `MAX_BLOCKS²` worst case — on the order of 365 000 `BlockTable::get`
+    /// hops at the production `MAX_BLOCKS = 604`, an order of magnitude above
     /// the ~24 k hops the `head_ref_count` recompute costs. Bounded and
     /// allocation-free, but it is the dominant per-recovery cost, and recovery
     /// is a rare path by design. Because `blocks[i] ⟷ storage_index = i`,
@@ -698,7 +698,7 @@ impl<
         // empty/out-of-range slot yields an empty set: the rollback and the
         // phase reversion still happen, nothing is deleted, nothing panics.
         //
-        // Stack: `[u32; MAX_BLOCKS]` is 2.4 KB at the default `MAX_BLOCKS = 600`
+        // Stack: `[u32; MAX_BLOCKS]` is 2.4 KB at the default `MAX_BLOCKS = 604`
         // on the Core 1 blockchain-task stack (DEC-137, sized per scheme). It does not coexist with
         // `run_processing_pass`'s equally-sized `marked` buffer — that is a local
         // of *that* function, whose frame is already released at this seam. This
