@@ -6,6 +6,9 @@ use super::window::{admit_all, w6_founder_with_mint, w6_founder_with_mint_spendi
 use super::*;
 use moonblokz_chain_types::ComplexTransaction;
 
+/// A carry-forward's outputs, in order.
+type Outputs = std::vec::Vec<([u8; PUBLIC_KEY_SIZE], u64)>;
+
 /// The universal test address every `utxo_tx` output pays.
 fn address() -> [u8; PUBLIC_KEY_SIZE] {
     *Crypto::new([1u8; PRIVATE_KEY_SIZE])
@@ -154,7 +157,7 @@ fn the_carry_forward_content_is_checked_in_the_drops_read() {
     let a = address();
     let other = [7u8; PUBLIC_KEY_SIZE];
     let exact = [(a, 49_999), (a, 1), (a, 89_999)];
-    let cases: [(&str, std::vec::Vec<([u8; PUBLIC_KEY_SIZE], u64)>); 8] = [
+    let cases: [(&str, Outputs); 8] = [
         (
             "an amount one above",
             std::vec![(a, 50_000), (a, 1), (a, 89_999)],
