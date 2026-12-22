@@ -185,6 +185,63 @@ impl<
         Ok((above, unspent, matches))
     }
 
+    /// FR51's generator (Story 9.5): the carry-forward the block at `s` on
+    /// `head` owes, written into `out` — the outputs of block `s − W`'s
+    /// unspent UTXO outputs above the custodian fee, each as
+    /// `(address, amount − fee)` in the block's UTXO-output order (DEC-520,
+    /// DEC-196 (d)), vote 0 (DEC-547). The fee is resolved at the carrying
+    /// block's pre-state under the served chain-info source (DEC-330); inside a
+    /// branch projection that is the branch's (DEC-537). The dropping block is
+    /// read once, in this frame. Returns the transaction's length; `None`
+    /// when nothing is owed or on a local failure (no window, a missing
+    /// ancestor, a declined fee, a failed read).
+    #[inline(never)]
+    pub(super) fn build_carry_forward_into(
+        &self,
+        head: u32,
+        s: u32,
+        out: &mut [u8; MAX_TRANSACTION_SIZE],
+    ) -> Option<usize> {
+        let dropped = self
+            .ancestor_at(head, s.checked_sub(self.active_chain_length()?)?)
+            .ok()??;
+        let source = self.projection_chain_info(true);
+        let fee = self
+            .chain_config
+            .active_configuration()?
+            .with_chain_info(&source)
+            .custodian_fee();
+        if source.declined() {
+            return None;
+        }
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        let (view, _) = self.read_retained(dropped, &mut buf).ok()?;
+        let view = view?;
+        let mut carry = ComplexTransaction::new(0);
+        let mut outputs = 0usize;
+        for (i, utxo) in view
+            .transactions()?
+            .iter()
+            .filter_map(|tx| tx.as_complex())
+            .flat_map(|cx| cx.outputs())
+            .filter_map(|output| output.as_utxo())
+            .enumerate()
+        {
+            if self.blocks.utxo_available(dropped, i) == Some(true) && utxo.amount() > fee {
+                carry
+                    .add_utxo_output(utxo.address().try_into().ok()?, utxo.amount() - fee)
+                    .ok()?;
+                outputs += 1;
+            }
+        }
+        if outputs == 0 {
+            return None;
+        }
+        let bytes = carry.as_bytes();
+        out.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        Some(bytes.len())
+    }
+
     /// Story 7.6 (DEC-385): the circulating currency recounted at `top` —
     /// every balance plus the available UTXO amounts of the `W` blocks ending
     /// at `top` — for an exact seed check inside a window-anchored FR3 pass,

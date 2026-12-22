@@ -819,6 +819,19 @@ impl<const MAX_BLOCKS: usize, const AVAILABLE_UTXO_BYTES: usize>
             .map(|entry| entry.available_utxo.iter().any(|&byte| byte != 0))
     }
 
+    /// How many UTXO outputs of the block at `idx` are still available (its
+    /// set bits), or `None` for an empty/out-of-bounds slot. Bounds the FR51
+    /// carry-forward its drop owes without a storage read (Story 9.5).
+    pub(crate) fn available_utxo_count(&self, idx: u32) -> Option<usize> {
+        self.get(idx).map(|entry| {
+            entry
+                .available_utxo
+                .iter()
+                .map(|byte| byte.count_ones() as usize)
+                .sum()
+        })
+    }
+
     /// ADR-016 available-UTXO bit value setter on an **already-inserted** block.
     /// Bidirectional: the FR6 forward pass sets a bit on deriving the output and
     /// clears it on the spend. Returns `false` for an empty/out-of-bounds slot.

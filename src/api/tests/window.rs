@@ -1931,8 +1931,8 @@ fn w6_submit_and_tick(bc: &mut W6Chain, tx: &NodeTransfer, now: u64) -> Option<u
 /// waiting (a replay is its own block, FR45); at #6, #7 drops the
 /// chain-config #1: its FR49 replay; at #7 … #10 the own transfer blocks
 /// owe nothing; at #11, #12 drops the balance replay #6, node #0's seed
-/// source again: its replay at once. The carry-forward stays gated (Story
-/// 9.5, [`creation_waits_out_an_owed_carry_forward`]).
+/// source again: its replay at once. The carry-forward is made in a
+/// transaction block (Story 9.5, [`creation_makes_an_owed_carry_forward`]).
 #[test]
 fn creation_makes_each_owed_replay_at_once() {
     let (mut founder, _, _) = w6_founder();
@@ -2009,20 +2009,46 @@ fn creation_makes_each_owed_replay_at_once() {
     assert_eq!(head_kind(&founder), PAYLOAD_TYPE_BALANCE);
 }
 
-/// AC9 (DEC-448, M9) — a dropped mint: with every unspent output at most the
-/// custodian fee nothing is owed and node #0 creates #9 over it; with one
-/// above, the carry-forward is owed and it creates nothing.
+/// AC9 (DEC-448, M9), Story 9.5 AC4 (DEC-521) — a dropped mint: with every
+/// unspent output at most the custodian fee (1) nothing is owed and node #0
+/// creates #9 over it with the transfer alone; with one above, #9 carries
+/// the carry-forward first — `(a, 2 − 1)`, vote 0 — and the transfer after
+/// it (FR45's fill follows the fixed content).
 #[test]
-fn creation_waits_out_an_owed_carry_forward() {
-    for (outputs, created) in [(&[Ok(1), Ok(1)][..], true), (&[Ok(1), Ok(2)][..], false)] {
+fn creation_makes_an_owed_carry_forward() {
+    for (outputs, carried) in [
+        (&[Ok(1), Ok(1)][..], None),
+        (&[Ok(1), Ok(2)][..], Some(1u64)),
+    ] {
         let (mut founder, _) = w6_founder_with_mint(outputs);
         let tx = founder_transfer(8, 9);
-        let expected = created.then_some(9);
         assert_eq!(
             w6_submit_and_tick(&mut founder, &tx, 0),
-            expected,
+            Some(9),
             "{outputs:?}"
         );
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        let view = founder
+            .view_retained(founder.active_chain_head_idx, &mut buf)
+            .expect("the head");
+        let txs = view.transactions().expect("a transaction block");
+        let mut iter = txs.iter();
+        if let Some(amount) = carried {
+            let first = iter.next().expect("first");
+            let carry = first.as_complex().expect("complex");
+            assert_eq!((carry.input_count(), first.vote()), (0, 0), "{outputs:?}");
+            let amounts: std::vec::Vec<u64> = carry
+                .outputs()
+                .filter_map(|o| o.as_utxo().map(|u| u.amount()))
+                .collect();
+            assert_eq!(amounts, [amount], "{outputs:?}");
+        }
+        assert_eq!(
+            iter.next().map(|tx| tx.as_bytes().to_vec()),
+            Some(tx.as_bytes().to_vec()),
+            "{outputs:?}: the transfer"
+        );
+        assert!(iter.next().is_none(), "{outputs:?}");
     }
 }
 

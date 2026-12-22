@@ -558,11 +558,15 @@ impl<
             if self.replay_due() {
                 return self.emit_replay(head, s, rank, now);
             }
-            if let Some(due) = self.due_twin_fact(head, s) {
-                return self.emit_twin_fact(head, s, due, rank, now);
+            // A due carry-forward goes first; a due fact block follows at
+            // `s + 1` (FR51, Story 9.5 C6): no scan here.
+            if !self.carry_due() {
+                if let Some(due) = self.due_twin_fact(head, s) {
+                    return self.emit_twin_fact(head, s, due, rank, now);
+                }
+                // DEC-532: no fact due on this head; the root's settle reuses it.
+                *scan = Some(TwinScan::none_due(self.head_mark()));
             }
-            // DEC-532: no fact due on this head; the root's settle reuses it.
-            *scan = Some(TwinScan::none_due(self.head_mark()));
         }
         self.create_block(now)
     }
