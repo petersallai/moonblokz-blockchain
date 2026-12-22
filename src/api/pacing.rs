@@ -52,15 +52,6 @@ pub(super) enum HeldVotes {
     Invalid,
 }
 
-/// An ordinary transaction (AC3): a node transfer, a registration, or a
-/// complex transaction with an input. A zero-input complex transaction is a
-/// carry-forward (FR51), which does not pace a block until Story 9.5 removes
-/// the exemption (DEC-521: a carry-forward's block is paced like any type-1
-/// block).
-fn is_ordinary(tx: &TransactionView<'_>) -> bool {
-    tx.as_complex().is_none_or(|cx| cx.input_count() > 0)
-}
-
 impl<
     Crypto: CryptoTrait,
     Storage: StorageTrait,
@@ -111,18 +102,18 @@ impl<
 
     /// AC3 — the wait `block`, an inbound direct extension of the active head
     /// in Ready, owes under FR9: `Some(origin + ID 1 − now)` when it is a
-    /// transaction block with an ordinary transaction, its payload (`2 + Σ
-    /// len`, trigger (a)'s measure) below ID 20 % of the limit, arriving
-    /// before the instant. Intake runs before anything in its root moves the
-    /// head, so the origin is the head's `t_accept` (F3).
+    /// transaction block — whatever it carries, a carry-forward-only block
+    /// included (DEC-521, Story 9.5) — its payload (`2 + Σ len`, trigger
+    /// (a)'s measure) below ID 20 % of the limit, arriving before the
+    /// instant. Not inside a run open at the head (DEC-548): its type-1 block
+    /// is the run's carry-forward replay, timed by FR29's ID 27. Intake runs
+    /// before anything in its root moves the head, so the origin is the
+    /// head's `t_accept` (F3).
     pub(super) fn pace_wait(&self, block: &BlockView<'_>, now: u64) -> Option<u64> {
         let pacing = self.pacing()?;
-        let small = block.payload_type() == PAYLOAD_TYPE_TRANSACTION
-            && !reaches_threshold(block.len() - HEADER_SIZE, pacing.limit, pacing.percent);
-        if !small
-            || !block
-                .transactions()
-                .is_some_and(|txs| txs.iter().any(|tx| is_ordinary(&tx)))
+        if block.payload_type() != PAYLOAD_TYPE_TRANSACTION
+            || reaches_threshold(block.len() - HEADER_SIZE, pacing.limit, pacing.percent)
+            || self.active_open_run != NO_OPEN_RUN
         {
             return None;
         }

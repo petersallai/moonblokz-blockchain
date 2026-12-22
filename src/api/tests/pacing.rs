@@ -6,7 +6,7 @@ use super::creation::PARKED;
 use super::intake::transfer_by;
 use super::mempool_drive::in_pool;
 use super::*;
-use crate::api::creation::Creation;
+use crate::api::creation::{Creation, reaches_threshold};
 
 /// ID 1's code-baked default: the FR9 pacing window (and trigger (b)'s wait).
 pub(super) const I: u64 = 900_000;
@@ -229,11 +229,12 @@ fn a_full_block_is_promoted_and_a_small_one_held() {
     let _ = &mut bc;
 }
 
-/// AC3 — the content conditions: only a transaction block with an ordinary
-/// transaction paces. A chain-config block, a balance block and a block
-/// carrying only a zero-input (carry-forward) complex transaction do not.
+/// AC3, Story 9.5 AC5 (DEC-521, M12) — the content conditions: every small
+/// transaction block paces, a carry-forward-only one included (its owed
+/// placement is checked at the release, as any block's); a chain-config
+/// block and a balance block do not.
 #[test]
-fn only_a_block_with_an_ordinary_transaction_paces() {
+fn every_small_transaction_block_paces() {
     let (bc, b1) = paced();
     let prev = b1.view().hash();
     let early = T0 + 10;
@@ -246,7 +247,7 @@ fn only_a_block_with_an_ordinary_transaction_paces() {
     let carry_block = complex_tx_block(2, prev, 0, 0, &[&carry]);
     assert_eq!(
         bc.pace_wait(&carry_block.view(), early),
-        None,
+        Some(I - 10),
         "carry-forward only"
     );
     let spend = utxo_tx(2, &[(1, 0, 10)], None, &[Ok(5)]);
@@ -254,7 +255,7 @@ fn only_a_block_with_an_ordinary_transaction_paces() {
     assert_eq!(
         bc.pace_wait(&spend_block.view(), early),
         Some(I - 10),
-        "a complex transaction with an input is ordinary"
+        "a complex transaction with an input"
     );
 }
 
@@ -340,8 +341,15 @@ fn a_switch_replay_promotes_a_small_block() {
     let (mut bc, _, a2, z3) = super::switch::zero_tip_chain();
     clock(&mut bc);
     let s3 = alt(3, a2.view().hash(), 1, 1, 3, 40, false);
+    // Small and early: held were it a direct extension outside a run (the
+    // head `z3` is a deviation, so `pace_wait` itself exempts any block
+    // there, DEC-548).
+    let (percent, interval, _) = bc.creation_parameters().expect("parameters");
+    let limit = bc.enforceable_block_size_limit() as usize;
     assert!(
-        bc.pace_wait(&s3.view(), T0 + 10).is_some(),
+        s3.view().payload_type() == PAYLOAD_TYPE_TRANSACTION
+            && !reaches_threshold(s3.view().len() - HEADER_SIZE, limit, percent)
+            && T0 + 10 < bc.t_accept + u64::from(interval),
         "small and early"
     );
     let (outcome, _) = bc.receive_block(s3.view(), T0 + 10);

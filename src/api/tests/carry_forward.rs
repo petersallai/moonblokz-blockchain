@@ -471,3 +471,34 @@ fn an_uncomputable_obligation_makes_nothing() {
     assert_eq!(tick(&mut founder, t + 10 * 900_000), None);
     assert_eq!(founder.blocks.len(), stored);
 }
+
+// --- AC5: pacing ------------------------------------------------------------------
+
+/// AC5 (DEC-521, D3 (a)) — outside a run, a peer's carry-forward-only block
+/// arriving before `t_accept + ID 1` is held (Stored, the head stays), and
+/// the tick at the instant releases it onto the head.
+#[test]
+fn a_carry_forward_only_block_is_held_until_the_interval() {
+    let carry = carry_tx(0, &[(address(), 4)]);
+    let (mut founder, _, nine) = world(&[5], None, &[&carry]);
+    founder.replenishment_at = PARKED;
+    let (_, interval, _) = founder.creation_parameters().expect("parameters");
+    let at = founder.t_accept + u64::from(interval);
+    let eight = founder.active_chain_head_idx;
+    assert_eq!(founder.pace_wait(&nine.view(), at - 10), Some(10));
+    let (outcome, _) = founder.receive_block(nine.view(), at - 10);
+    assert_eq!(
+        outcome,
+        ReceiveBlockOutcome::Deferred {
+            remaining_wait_time_ms: 10
+        }
+    );
+    assert_eq!(founder.active_chain_head_idx, eight, "held");
+    let idx = founder.blocks.find(9, &nine.view().hash()).expect("stored");
+    assert_eq!(
+        founder.blocks.get(idx).map(|e| e.status()),
+        Some(BlockStatus::Stored)
+    );
+    let _ = founder.on_tick(at);
+    assert_eq!(founder.active_chain_head_idx, idx, "released");
+}
