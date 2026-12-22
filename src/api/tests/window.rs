@@ -795,7 +795,7 @@ fn snake_restart_rereleases_a_resurrected_tail_block() {
 
 /// Admits `blocks` on a Collecting W6 node through Tier 1 only, without the
 /// FR2 hook, so a test can run the pass on a tip of its choice.
-fn admit_all(bc: &mut W6Chain, blocks: &[&Block]) {
+pub(super) fn admit_all(bc: &mut W6Chain, blocks: &[&Block]) {
     for blk in blocks {
         let view = blk.view();
         bc.tier1_admit(&view, &view.hash()).expect("admitted");
@@ -1582,7 +1582,18 @@ fn horizon_switch_and_release_are_replay_deterministic() {
 /// balance), #6 its balance replay, #7 the chain-config replay, the others
 /// [`w6_clean_block`]s. The block #9 drops #3 (FR48). Returns the node and
 /// the blocks #0..=#8.
-fn w6_founder_with_mint(outputs: &[Result<u64, (u32, u64)>]) -> (W6Chain, std::vec::Vec<Block>) {
+pub(super) fn w6_founder_with_mint(
+    outputs: &[Result<u64, (u32, u64)>],
+) -> (W6Chain, std::vec::Vec<Block>) {
+    w6_founder_with_mint_spending(outputs, None)
+}
+
+/// [`w6_founder_with_mint`] whose #4 carries `spend` (a spend of the mint's
+/// outputs) instead of a plain transfer (Story 9.5).
+pub(super) fn w6_founder_with_mint_spending(
+    outputs: &[Result<u64, (u32, u64)>],
+    spend: Option<&moonblokz_chain_types::ComplexTransaction>,
+) -> (W6Chain, std::vec::Vec<Block>) {
     let (mut founder, g, c1) = w6_founder();
     let mut chain = std::vec![g, c1];
     let mut prev = chain[1].view().hash();
@@ -1593,6 +1604,7 @@ fn w6_founder_with_mint(outputs: &[Result<u64, (u32, u64)>]) -> (W6Chain, std::v
                 let tx = utxo_tx(3, &[], Some((0, paid + CX_FEE)), outputs);
                 complex_tx_block(3, prev, 0, 0, &[&tx])
             }
+            4 if spend.is_some() => complex_tx_block(4, prev, 0, 0, &[spend.expect("a spend")]),
             6 => w6_balance_block(Some(&founder), seq, prev),
             7 => w6_config_anchor_block(seq, prev),
             _ => w6_clean_block(seq, prev, 0),

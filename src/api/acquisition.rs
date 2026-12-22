@@ -1,6 +1,7 @@
 //! FR2 dominant-chain acquisition, the FR3 processing pass and FR5 recovery
 //! (Stories 5.2, 5.3, 5.5).
 
+use super::forward::binding_reason;
 use super::*;
 
 impl<
@@ -1160,7 +1161,7 @@ impl<
                 .filter(|&d| d < count)
                 .and_then(|d| marked.get(d))
             {
-                match self.tail_judgement(*dropped, projection.complete, true) {
+                match self.tail_judgement(*dropped, projection.complete, true, Some(&view)) {
                     // An empty slot or a failed read of the dropping block
                     // (DEC-330) is the node's own failure: local.
                     Err(_) => {
@@ -1171,8 +1172,8 @@ impl<
                     // declined fee read, DEC-330 / DEC-340) is trusted both
                     // ways, as below `a + W`: no binding, no trigger 2, the
                     // run content unknown (`run_obligated` stays `None`).
-                    Ok((None, unspent)) => dropped_unspent = unspent,
-                    Ok((Some(obligation), unspent)) => {
+                    Ok((None, unspent, _)) => dropped_unspent = unspent,
+                    Ok((Some(obligation), unspent, carry_matches)) => {
                         // DEC-544: FR50 trigger 2 at the step's parent, on the
                         // state the pass has derived up to it. Only where the
                         // drop lies in the segment (`s ≥ a + W` on a
@@ -1184,10 +1185,19 @@ impl<
                         };
                         dropped_unspent = unspent;
                         projection.run_obligated = Some(obligation != TailObligation::None);
-                        if tail_drop_binding(obligation, &view) == TailBinding::Invalid {
+                        if let Some(reason) = binding_reason(tail_drop_binding(obligation, &view)) {
                             result = Err(ProcessingError::Invalid {
                                 block_idx: idx,
-                                reason: ValidationReason::TailDropUnpreserved,
+                                reason,
+                            });
+                            break;
+                        }
+                        // FR51 (iii)–(v) (DEC-520): the carry-forward's content,
+                        // in the drop's single read.
+                        if !carry_matches {
+                            result = Err(ProcessingError::Invalid {
+                                block_idx: idx,
+                                reason: ValidationReason::CarryForwardMismatch,
                             });
                             break;
                         }
@@ -1195,14 +1205,15 @@ impl<
                 }
             } else if projection.complete
                 && w.is_some()
-                && tail_drop_binding(TailObligation::None, &view) == TailBinding::Invalid
+                && let Some(reason) = binding_reason(tail_drop_binding(TailObligation::None, &view))
             {
                 // DEC-519: a complete segment below `W` drops nothing, so a
-                // balance block there is owed nothing. A window-anchored
-                // segment cannot see the drop below `a + W`: trusted.
+                // balance block or a carry-forward (FR51, DEC-392) there is
+                // owed nothing. A window-anchored segment cannot see the drop
+                // below `a + W`: trusted.
                 result = Err(ProcessingError::Invalid {
                     block_idx: idx,
-                    reason: ValidationReason::TailDropUnpreserved,
+                    reason,
                 });
                 break;
             }

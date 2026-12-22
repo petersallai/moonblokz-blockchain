@@ -43,7 +43,9 @@ use crate::approval::{
     in_subgroup, node_value, required_signers, subgroup_seed, subgroup_size, support_body_tail,
     support_message_bytes,
 };
-use crate::available_utxo::{carries_output_above, unspent_sum, utxo_output_at};
+use crate::available_utxo::{
+    carries_output_above, carry_forward_matches, unspent_sum, utxo_output_at,
+};
 use crate::blocks::{BlockEntry, BlockTable, NONE_REF};
 use crate::branch_value::{Rank, block_value, value_cap};
 use crate::chain_heads::ChainHeadsTable;
@@ -51,8 +53,8 @@ use crate::intake::classify_block;
 use crate::lifecycle::is_legal_transition;
 use crate::node_info::{NodeInfoState, SEED_SOURCE_RELEASED};
 use crate::snake_chain::{
-    TailBinding, TailObligation, TailUnreadable, classify_tail_drop, is_replay_bearing,
-    tail_drop_binding,
+    TailBinding, TailObligation, TailUnreadable, carry_forward_of, classify_tail_drop,
+    is_replay_bearing, tail_drop_binding,
 };
 use crate::staged_validation::{
     BlockStatus, SUPPORTED_VERSION, Tier1Failure, tier1_chain_config_block, tier1_gate,
@@ -355,6 +357,14 @@ pub(crate) enum ValidationReason {
     /// (DEC-519, Story 9.3): a balance block where no balance replay is owed,
     /// including below `W` on a complete projection.
     TailDropUnpreserved,
+    /// FR51 (DEC-392): a carry-forward — a zero-input complex transaction —
+    /// where the block's drop owes none: no dropping block, or one with no
+    /// unspent UTXO output above the custodian fee. Money from nothing.
+    CarryForwardUnowed,
+    /// FR51 (iii)–(v) (DEC-520, Story 9.5): the carry-forward's outputs are not
+    /// the dropping block's unspent outputs above the custodian fee, each as
+    /// `(address, amount − fee)`, in its UTXO-output order, and nothing else.
+    CarryForwardMismatch,
     /// FR50 (DEC-517, Story 9.3): a balance block whose entries are not the
     /// canonical set — the first `min(N_active, K_max)` registered nodes
     /// strictly ascending by (seed sequence, `node_id`).

@@ -23,7 +23,8 @@
 //! the binding sites); the carry-forward is Story 9.5.
 
 use moonblokz_chain_types::{
-    BlockView, PAYLOAD_TYPE_BALANCE, PAYLOAD_TYPE_CHAIN_CONFIG, PAYLOAD_TYPE_TRANSACTION,
+    BlockView, ComplexTransactionView, PAYLOAD_TYPE_BALANCE, PAYLOAD_TYPE_CHAIN_CONFIG,
+    PAYLOAD_TYPE_TRANSACTION,
 };
 
 use crate::blocks::BlockTable;
@@ -132,6 +133,10 @@ pub(crate) enum TailBinding {
     /// The extension would drop an obligated block without preserving it —
     /// exact evidence of invalidity (FR16).
     Invalid,
+    /// The extension carries a carry-forward where nothing is owed — no
+    /// dropping block, or one owing no carry-forward (FR51's "only when",
+    /// DEC-392): exact evidence of invalidity, money from nothing.
+    Unowed,
 }
 
 /// FR48 binding (AC8): does `extension` — the block that would become the new
@@ -142,14 +147,16 @@ pub(crate) enum TailBinding {
 /// Content equivalence: the step checks a chain-config replay's content
 /// region against the held configuration (Story 5.9, `ChainConfigMismatch`;
 /// the creator copies it byte-equal since Story 9.2, DEC-512);
-/// FR50's canonical set is the step's (Story 9.3, DEC-517), FR51 Story 9.5's.
+/// FR50's canonical set is the step's (Story 9.3, DEC-517), FR51's content the
+/// tail judgement's single read (Story 9.5, DEC-520).
 /// Story 6.0 enforces
 /// `Invalid` as a Tier-3 failure; Story 8.3 consults it on the creator side.
 pub(crate) fn tail_drop_binding(obligation: TailObligation, extension: &BlockView) -> TailBinding {
     let preserved = match obligation {
         // FR50's presence rule (DEC-519): a balance block stands only where
         // one is owed — by trigger 1 or, mapped onto `Balance` (DEC-544),
-        // trigger 2.
+        // trigger 2. FR51's likewise: a carry-forward only where one is owed.
+        TailObligation::None if carries_carry_forward(extension) => return TailBinding::Unowed,
         TailObligation::None => extension.payload_type() != PAYLOAD_TYPE_BALANCE,
         TailObligation::ChainConfig => extension.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG,
         TailObligation::Balance => extension.payload_type() == PAYLOAD_TYPE_BALANCE,
@@ -166,10 +173,17 @@ pub(crate) fn tail_drop_binding(obligation: TailObligation, extension: &BlockVie
 /// carry-forward shape. One definition for the FR48 binding above and the
 /// FR36(c) replay predicate.
 pub(crate) fn carries_carry_forward(block: &BlockView) -> bool {
-    block.transactions().is_some_and(|txs| {
-        txs.iter()
-            .any(|tx| tx.as_complex().is_some_and(|cx| cx.input_count() == 0))
-    })
+    carry_forward_of(block).is_some()
+}
+
+/// The block's carry-forward — its zero-input complex transaction, at most one
+/// by Tier 1 (FR51 (vi), DEC-546) — or `None`.
+pub(crate) fn carry_forward_of<'a>(block: &BlockView<'a>) -> Option<ComplexTransactionView<'a>> {
+    block
+        .transactions()?
+        .iter()
+        .filter_map(|tx| tx.as_complex())
+        .find(|cx| cx.input_count() == 0)
 }
 
 /// FR36(c) (DEC-306): whether `block` carries an essential-state replay
@@ -405,10 +419,11 @@ mod tests {
         // Rows: obligation × [transfer, config, balance, zero-input complex,
         // complex with an input]. A balance block where nothing is owed —
         // neither trigger — is Invalid (FR50 presence, DEC-519); the
-        // `Balance` row is trigger 1's and trigger 2's (DEC-544).
-        use TailBinding::{Advance as A, Invalid as I};
+        // `Balance` row is trigger 1's and trigger 2's (DEC-544). A
+        // carry-forward where nothing is owed is Unowed (FR51, DEC-392).
+        use TailBinding::{Advance as A, Invalid as I, Unowed as U};
         let table = [
-            (TailObligation::None, [A, A, I, A, A]),
+            (TailObligation::None, [A, A, I, U, A]),
             (TailObligation::ChainConfig, [I, A, I, I, I]),
             (TailObligation::Balance, [I, I, A, I, I]),
             (TailObligation::Utxo, [I, I, I, A, I]),

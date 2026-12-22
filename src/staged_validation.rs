@@ -142,6 +142,11 @@ pub(crate) enum Tier1Failure {
     /// zero-input one is never a carry-forward, because no FR51 obligation
     /// arises unless an unspent output exceeds the custodian fee (DEC-330).
     ComplexWithoutOutput,
+    /// FR51's shape, decided from the bytes in every phase (DEC-546,
+    /// DEC-547): a zero-input complex transaction — the carry-forward — with a
+    /// balance output or a non-zero `vote`, or a transaction block holding more
+    /// than one (FR51 (vi)).
+    CarryForwardMalformed,
     /// `block.sequence ≤ block_sequence` for a complex-tx UTXO input: the
     /// referenced output's block is not a strict ancestor (ADR-016 causality).
     UtxoInputNotBeforeBlock,
@@ -418,12 +423,14 @@ fn tier1_transaction_block<C: CryptoTrait>(
     let mut seen = 0usize;
     let mut has_registration = false;
     let mut has_complex = false;
+    let mut carry_forwards = 0usize;
     let mut utxo_outputs = 0u32;
 
     for tx in payload.iter() {
         seen += 1;
         has_registration |= tx.as_registration().is_some();
         has_complex |= tx.as_complex().is_some();
+        carry_forwards += usize::from(tx.as_complex().is_some_and(|cx| cx.input_count() == 0));
         utxo_outputs += tier1_transaction(&tx, block_sequence, w, node_zero_public_key, crypto)?;
     }
 
@@ -438,6 +445,11 @@ fn tier1_transaction_block<C: CryptoTrait>(
     // alone; applies in every lifecycle state.
     if has_registration && has_complex {
         return Err(Tier1Failure::RegistrationComplexMutualExclusion);
+    }
+
+    // FR51 (vi) (DEC-520, DEC-546): one dropping block, one carry-forward.
+    if carry_forwards > 1 {
+        return Err(Tier1Failure::CarryForwardMalformed);
     }
 
     // I-07: the cap counts the block's whole UTXO-output stream, so no output
@@ -581,6 +593,10 @@ fn tier1_complex_tx(
             utxo_outputs += 1;
             output_sum = output_sum.saturating_add(u.amount() as u128);
         } else if let Some(b) = output.as_balance() {
+            // DEC-546: a carry-forward reproduces unspent UTXO outputs only.
+            if input_seen == 0 {
+                return Err(Tier1Failure::CarryForwardMalformed);
+            }
             output_sum = output_sum.saturating_add(b.amount() as u128);
         } else {
             return Err(Tier1Failure::MalformedPayload);
@@ -599,8 +615,13 @@ fn tier1_complex_tx(
     }
 
     // Zero-input complex tx (UTXO carry-forward, FR51) is exempt from the
-    // structural sum rule entirely.
+    // structural sum rule entirely. Its vote credits nothing, so it is fixed
+    // to node #0 (DEC-547): the carry-forward is a function of the dropping
+    // block and the fee alone, with no grinding surface on the block hash.
     if input_seen == 0 {
+        if vote != NODE_ZERO_ID {
+            return Err(Tier1Failure::CarryForwardMalformed);
+        }
         return Ok(utxo_outputs);
     }
     // Every input declares its amount (a UTXO input since DEC-131), so the
@@ -1756,21 +1777,26 @@ mod tests {
     }
 
     /// Story 6.11 AC5 / AC6.6 — the UTXO-output cap counts the whole block:
-    /// two zero-input transactions of two UTXO outputs each pass a cap of 4 and
-    /// fail a cap of 3, though neither transaction alone exceeds it.
+    /// a carry-forward and a spending transaction of two UTXO outputs each
+    /// pass a cap of 4 and fail a cap of 3, though neither transaction alone
+    /// exceeds it. (One zero-input transaction per block since DEC-546.)
     #[test]
     fn tier1_caps_utxo_outputs_across_the_whole_block() {
         let c = crypto(1);
-        let mut cx = ComplexTransaction::new(3);
-        cx.add_utxo_output(&[1u8; PUBLIC_KEY_SIZE], 10)
-            .ok()
-            .unwrap();
-        cx.add_utxo_output(&[2u8; PUBLIC_KEY_SIZE], 20)
-            .ok()
-            .unwrap();
+        let mut carry = ComplexTransaction::new(0);
+        let mut spend = ComplexTransaction::new(3);
+        spend.add_utxo_input(4, 0, 30, &DUMMY_SIG).ok().unwrap();
+        for cx in [&mut carry, &mut spend] {
+            cx.add_utxo_output(&[1u8; PUBLIC_KEY_SIZE], 10)
+                .ok()
+                .unwrap();
+            cx.add_utxo_output(&[2u8; PUBLIC_KEY_SIZE], 20)
+                .ok()
+                .unwrap();
+        }
         let mut builder = BlockBuilder::new().header(header(5, PAYLOAD_TYPE_TRANSACTION));
-        builder.add_complex_transaction(&cx).ok().unwrap();
-        builder.add_complex_transaction(&cx).ok().unwrap();
+        builder.add_complex_transaction(&carry).ok().unwrap();
+        builder.add_complex_transaction(&spend).ok().unwrap();
         let block = builder.build_signed(&c).ok().unwrap();
         let pk = pubkey_bytes(&crypto(2));
         assert_eq!(
@@ -1832,7 +1858,10 @@ mod tests {
     #[test]
     fn tier1_rejects_amount_overflow() {
         let c = crypto(1);
+        // An input, so the balance outputs are a spend's, not a carry-forward's
+        // (DEC-546); the output sum overflows before the sum rule is read.
         let outputs = complex_block(5, 3, &c, |cx| {
+            cx.add_utxo_input(4, 0, 1, &DUMMY_SIG).ok().unwrap();
             cx.add_balance_output(9, u64::MAX).ok().unwrap();
             cx.add_balance_output(9, 1).ok().unwrap();
         });

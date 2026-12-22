@@ -162,15 +162,21 @@ fn mint_by_top(g: &Chain16<LongStorage>, s: u32) -> Block {
 
 /// The top's block at `s` on `g`'s head carrying the FR51 carry-forward of
 /// [`mint_by_top`]'s output: a zero-input complex transaction re-carrying
-/// the 500 (no balance input).
+/// the 500 less the custodian fee at the carrying block's pre-state (DEC-330),
+/// vote 0 (DEC-547).
 fn carry_by_top(g: &Chain16<LongStorage>, s: u32) -> Block {
-    let top = g.vote_engine.top_creator().expect("a top");
     let head = g.active_chain_head_idx;
     let mined = g
         .creation_header(head, s, false)
         .expect("a header")
         .mined_amount;
-    let tx = utxo_tx_vote(if top == 1 { 2 } else { 1 }, s, &[], None, &[Ok(500)]);
+    let fee = g
+        .chain_config
+        .active_configuration()
+        .expect("locked")
+        .with_chain_info(&g.projection_chain_info(true))
+        .custodian_fee();
+    let tx = utxo_tx(s, &[], None, &[Ok(500 - fee)]);
     by_top(g, &complex_tx_block(s, head_of(g).1, 0, mined, &[&tx]))
 }
 

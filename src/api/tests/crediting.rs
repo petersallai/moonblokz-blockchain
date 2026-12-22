@@ -333,25 +333,35 @@ fn a_replay_bearing_block_pays_the_reward_once_and_undoes_it() {
     assert_eq!(bc.undo_active_head(), Ok(()));
     same_projection(&bc, &replica, "balance block undone");
 
-    // A transaction block with two zero-input carry-forwards (FR51): one
-    // reward, however many carry-forwards it holds.
-    let (mut bc, _, b1) = ready_genesis(TEST_W);
-    let (replica, _, _) = ready_genesis(TEST_W);
+    // A transaction block carrying a carry-forward (FR51): the W6 founder's
+    // mint of 5 at #3 drops when #9 extends the head, which carries it as 4
+    // (custodian fee 1). One reward per block; a block holds one
+    // carry-forward (DEC-546).
+    let (mut bc, chain) = super::window::w6_founder_with_mint(&[Ok(5)]);
+    let (replica, _) = super::window::w6_founder_with_mint(&[Ok(5)]);
+    let reward = bc
+        .chain_config
+        .active_configuration()
+        .expect("locked")
+        .replay_block_reward();
+    assert!(reward > 0, "the default reward");
     let before = bc.node_info.balance_of(0);
-    let carry_a = utxo_tx(2, &[], None, &[Ok(5)]);
-    let carry_b = utxo_tx(2, &[], None, &[Ok(6)]);
-    let carrying = complex_tx_block(2, b1.view().hash(), 0, 0, &[&carry_a, &carry_b]);
+    let carry = utxo_tx(9, &[], None, &[Ok(4)]);
+    let carrying = complex_tx_block(9, chain[8].view().hash(), 0, 0, &[&carry]);
     assert_eq!(
         receive(&mut bc, &carrying),
         ReceiveBlockOutcome::AcceptedSilently
     );
     assert_eq!(
         bc.node_info.balance_of(0),
-        before + 100,
-        "two carry-forwards"
+        before + reward,
+        "the carry-forward block"
     );
     assert_eq!(bc.undo_active_head(), Ok(()));
-    same_projection(&bc, &replica, "carry-forward block undone");
+    assert!(
+        bc.node_info == replica.node_info && bc.vote_engine == replica.vote_engine,
+        "carry-forward block undone"
+    );
 
     // An ordinary transfer block earns only its fee.
     let (mut bc, _, b1) = ready_genesis(TEST_W);
@@ -486,7 +496,8 @@ fn a_chain_info_custodian_fee_binds_the_tail_classification() {
         let mi = bc.active_chain_head_idx;
         assert_eq!(bc.tail_obligation(mi), Ok(served), "{outputs:?}");
         assert_eq!(
-            bc.tail_judgement(mi, false, false),
+            bc.tail_judgement(mi, false, false, None)
+                .map(|(o, u, _)| (o, u)),
             Ok((None, 0)),
             "declined: not judged ({outputs:?})"
         );
@@ -519,7 +530,8 @@ fn a_served_custodian_fee_read_does_not_decline() {
         );
         let mi = bc.active_chain_head_idx;
         assert_eq!(
-            bc.tail_judgement(mi, true, false),
+            bc.tail_judgement(mi, true, false, None)
+                .map(|(o, u, _)| (o, u)),
             Ok((Some(TailObligation::Utxo), 0)),
             "{program:?}"
         );

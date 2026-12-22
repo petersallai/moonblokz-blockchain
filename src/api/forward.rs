@@ -108,7 +108,7 @@ impl<
                 .blocks
                 .get(dropped)
                 .is_some_and(|entry| entry.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG)
-            && tail_drop_binding(TailObligation::ChainConfig, view) == TailBinding::Invalid
+            && tail_drop_binding(TailObligation::ChainConfig, view) != TailBinding::Advance
         {
             return Err(invalid(ValidationReason::TailDropUnpreserved));
         }
@@ -219,7 +219,8 @@ impl<
                 Ok(Some(dropped)) => {
                     // Served: the drop is always judged (DEC-545's `None` is
                     // the incomplete pass's).
-                    let Ok((Some(obligation), unspent)) = self.tail_judgement(dropped, true, true)
+                    let Ok((Some(obligation), unspent, carry_matches)) =
+                        self.tail_judgement(dropped, true, true, Some(view))
                     else {
                         return Extension::Local;
                     };
@@ -230,14 +231,20 @@ impl<
                     };
                     dropped_unspent = unspent;
                     run_obligated = Some(obligation != TailObligation::None);
-                    if tail_drop_binding(obligation, view) == TailBinding::Invalid {
+                    if tail_drop_binding(obligation, view) != TailBinding::Advance {
+                        return Extension::Invalid;
+                    }
+                    // FR51 (iii)–(v) (DEC-520): the carry-forward's content,
+                    // checked in the drop's single read.
+                    if !carry_matches {
                         return Extension::Invalid;
                     }
                 }
                 // DEC-519: nothing drops below `W`, so nothing is owed — a
-                // balance block there is invalid by the same binding.
+                // balance block or a carry-forward there is invalid by the
+                // same binding (FR51, DEC-392).
                 Ok(None) => {
-                    if tail_drop_binding(TailObligation::None, view) == TailBinding::Invalid {
+                    if tail_drop_binding(TailObligation::None, view) != TailBinding::Advance {
                         return Extension::Invalid;
                     }
                 }
@@ -701,5 +708,15 @@ impl<
             Extension::Invalid => ChildStep::Invalid,
             Extension::Local => ChildStep::Local,
         }
+    }
+}
+
+/// The FR3 pass's reason for a binding that does not advance: FR48's
+/// unpreserved drop, or FR51's carry-forward where none is owed (DEC-392).
+pub(super) fn binding_reason(binding: TailBinding) -> Option<ValidationReason> {
+    match binding {
+        TailBinding::Advance => None,
+        TailBinding::Invalid => Some(ValidationReason::TailDropUnpreserved),
+        TailBinding::Unowed => Some(ValidationReason::CarryForwardUnowed),
     }
 }
