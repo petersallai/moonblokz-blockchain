@@ -1195,3 +1195,371 @@ fn support_refuses_a_carry_forward_where_y_carries_none_body() {
         "x as y"
     );
 }
+
+// --- AC9: self-clearing -------------------------------------------------------------
+
+/// AC9 (DEC-196 (d), DEC-330) — the custodian fee clears an output over
+/// repeated carries. The W6 founder's #3 mints 3 (fee 1); its own creation,
+/// a transfer submitted whenever nothing is owed, carries it at #9 as 2
+/// and at #15 as 1; at #21 the output is at the fee: the drop owes nothing
+/// (its bit set, `TailObligation::None`) and #21 carries no carry-forward,
+/// so the 1 leaves the window and the total.
+#[test]
+fn an_output_is_carried_until_it_reaches_the_fee() {
+    let (mut founder, _) = w6_founder_with_mint(&[Ok(3)]);
+    founder.replenishment_at = PARKED;
+    let (_, interval, _) = founder.creation_parameters().expect("parameters");
+    let signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("test key");
+    let mut now = founder.t_accept;
+    let mut carried = std::vec::Vec::new();
+    let mut nothing_owed_at_21 = None;
+    while w6_head(&founder).0 < 21 {
+        let seq = w6_head(&founder).0 + 1;
+        if founder.next_obligation == Some(TailObligation::None) {
+            if seq == 21 {
+                let dropped = founder.dropped_at_head().expect("#15 drops");
+                nothing_owed_at_21 = Some(founder.blocks.has_available_utxo(dropped));
+            }
+            let tx = NodeTransfer::new_signed(
+                0,
+                seq - 1,
+                0,
+                0,
+                0,
+                TEST_TRANSFER_FEE,
+                u64::from(seq),
+                &signer,
+            );
+            let view = TransactionView::from_bytes(tx.as_bytes()).expect("a transaction");
+            founder.receive_transaction(view, now);
+        }
+        now += 2 * u64::from(interval);
+        assert_eq!(tick(&mut founder, now), Some(seq), "#{seq} made");
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        let kind = founder
+            .view_retained(founder.active_chain_head_idx, &mut buf)
+            .expect("the head")
+            .payload_type();
+        let first = (kind == PAYLOAD_TYPE_TRANSACTION)
+            .then(|| head_txs(&founder).into_iter().next())
+            .flatten();
+        let carry = first.and_then(|bytes| {
+            let view = TransactionView::from_bytes(&bytes).expect("a transaction");
+            let cx = view.as_complex()?;
+            (cx.inputs().count() == 0).then(|| {
+                cx.outputs()
+                    .filter_map(|o| o.as_utxo().map(|u| u.amount()))
+                    .collect::<std::vec::Vec<u64>>()
+            })
+        });
+        if let Some(amounts) = carry {
+            carried.push((seq, amounts));
+        }
+    }
+    assert_eq!(carried, [(9, std::vec![2]), (15, std::vec![1])]);
+    assert_eq!(
+        nothing_owed_at_21,
+        Some(Some(true)),
+        "#15's output, at the fee, still set: owed nothing"
+    );
+}
+
+// --- AC10: the clean slots at `K = ⌊H/4⌋` (D6) ---------------------------------------
+
+/// AC10 (DEC-551) — the blockchain's slot predicate at `H = 12` (`K = 3`,
+/// `W = 24`): the slots are `s ≡ 2 (mod 3)`, and [`slot_rule`] refuses a
+/// carry-forward there (an obligation-bearing drop) while a position off
+/// the slot takes it; under `TEST_H = 8` the spacing stays `K = 4`, so no
+/// `TEST_H` world moves.
+///
+/// [`slot_rule`]: crate::api::evidence::slot_rule
+#[test]
+fn the_slot_rule_reads_the_quarter_spacing_from_twelve() {
+    use crate::api::evidence::{is_clean_slot, slot_rule};
+    let slots = |h: u32| {
+        (0..16u32)
+            .filter(|&s| is_clean_slot(s, Some(h)))
+            .collect::<std::vec::Vec<_>>()
+    };
+    assert_eq!(slots(12), [2, 5, 8, 11, 14]);
+    assert_eq!(slots(TEST_H), [3, 7, 11, 15]);
+    let carry =
+        |seq: u32| complex_tx_block(seq, [0x11; 32], 0, 0, &[&carry_tx(0, &[(address(), 5)])]);
+    assert_eq!(
+        slot_rule(&carry(5).view(), Some(12)),
+        Err(ValidationReason::SlotNotClean)
+    );
+    assert_eq!(slot_rule(&carry(6).view(), Some(12)), Ok(()));
+    assert_eq!(slot_rule(&carry(5).view(), Some(TEST_H)), Ok(()));
+}
+
+/// AC10 (DEC-551's restatement of DEC-506) — on the blockchain's slot
+/// predicate: a twin fact block held back from `s + 1` by `r` back-to-back
+/// runs, each spending one slot, takes the `(r + 1)`-th slot after `s`,
+/// which lies by DEC-551's `s + 1 + (r + 1)·K`. At `H = 12` (`K = 3`) two
+/// runs always land by `s + H`; at the defaults (`H = 50`, `K = 12`) three.
+/// The residual (`r + 1 > (H − 1)/K`) is the model's
+/// (`lifecycleCarryDenseQuarter`): this enumeration spends exactly one slot
+/// per run, so it is not tight there.
+#[test]
+fn back_to_back_runs_land_the_fact_block_by_s_plus_h() {
+    use crate::api::evidence::is_clean_slot;
+    let landing = |s: u32, h: u32, runs: usize| {
+        (s + 1..)
+            .filter(|&q| is_clean_slot(q, Some(h)))
+            .nth(runs)
+            .expect("a slot")
+    };
+    for (h, k, fit) in [(12u32, 3u32, 2usize), (50, 12, 3)] {
+        for s in 0..4 * h {
+            for runs in 0..=fit {
+                let q = landing(s, h, runs);
+                assert!(
+                    q <= s + 1 + (runs as u32 + 1) * k,
+                    "H = {h}, s = {s}, r = {runs}"
+                );
+                assert!(q <= s + h, "H = {h}, s = {s}, r = {runs}: lands by s + H");
+            }
+        }
+    }
+}
+
+// --- AC11: FR63 -------------------------------------------------------------------------
+
+/// One event of [`carry_events`]: the created block's bytes, the `NextCall`
+/// instant and the head.
+type CarryEvent = (Option<std::vec::Vec<u8>>, Option<u64>, (u32, [u8; 32]));
+
+/// A fixed event sequence on the W6 founder whose #3 mints 5, 1 and 9 (the
+/// 1 at the fee): a transfer submitted at `t_accept`, then ticks every ID 1
+/// / 2 — the carry-forward block #9 and the blocks after it — and the FR3
+/// pass's verdict over #0..=#9 on a fresh node.
+fn carry_events() -> (std::vec::Vec<CarryEvent>, Result<(), ProcessingError>) {
+    let (mut founder, chain) = w6_founder_with_mint(&[Ok(5), Ok(1), Ok(9)]);
+    founder.replenishment_at = PARKED;
+    let (_, interval, _) = founder.creation_parameters().expect("parameters");
+    let start = founder.t_accept;
+    let mut events = std::vec::Vec::new();
+    let tx = transfer_tx(1);
+    let view = TransactionView::from_bytes(tx.as_bytes()).expect("a transaction");
+    let (_, next) = founder.receive_transaction(view, start);
+    events.push((None, instant_of(next), w6_head(&founder)));
+    let mut nine = None;
+    for k in 1..=6u64 {
+        let (outcome, next) = founder.on_tick(start + k * u64::from(interval) / 2);
+        let bytes = match outcome {
+            TickOutcome::SendCreatedBlock(created) => {
+                let mut buf = [0u8; MAX_BLOCK_SIZE];
+                let view = founder.stored_block(&created, &mut buf).expect("readable");
+                let bytes = view.serialized_bytes().to_vec();
+                if view.sequence() == 9 {
+                    nine = Block::from_bytes(&bytes).ok();
+                }
+                Some(bytes)
+            }
+            _ => None,
+        };
+        events.push((bytes, instant_of(next), w6_head(&founder)));
+    }
+    let nine = nine.expect("#9 created");
+    (events, pass(&chain, &nine))
+}
+
+fn instant_of(next: NextCall) -> Option<u64> {
+    match next {
+        NextCall::At(at) if at != PARKED => Some(at),
+        _ => None,
+    }
+}
+
+fn w6_head(bc: &W6Chain) -> (u32, [u8; 32]) {
+    let entry = bc.blocks.get(bc.active_chain_head_idx).expect("a head");
+    (entry.sequence(), *entry.hash())
+}
+
+/// AC11 (FR63) — the carry-forward run twice from identical construction
+/// inputs: the same carried output set (4 and 8; the 1 at the fee
+/// discarded), the same block bytes, the same `NextCall` sequence and heads,
+/// and the same verdict of the validator (valid).
+#[test]
+fn a_carry_forward_is_deterministic() {
+    let (first, verdict) = carry_events();
+    let (second, again) = carry_events();
+    assert!(first == second, "FR63: identical inputs, identical outputs");
+    assert_eq!(verdict, again);
+    assert_eq!(verdict, Ok(()), "valid");
+    let nine = first
+        .iter()
+        .filter_map(|(bytes, ..)| bytes.as_ref())
+        .map(|bytes| Block::from_bytes(bytes).ok().expect("a block"))
+        .find(|block| block.view().sequence() == 9)
+        .expect("#9");
+    let view = nine.view();
+    let txs = view.transactions().expect("a transaction block");
+    let carry = txs
+        .iter()
+        .next()
+        .and_then(|tx| tx.as_complex())
+        .expect("first");
+    let amounts: std::vec::Vec<u64> = carry
+        .outputs()
+        .filter_map(|o| o.as_utxo().map(|u| u.amount()))
+        .collect();
+    assert_eq!(amounts, [4, 8]);
+}
+
+// --- AC12: deferred-work 552 ------------------------------------------------------
+
+/// Deferred-work 552 (AC12) — a UTXO reference into the verification
+/// horizon, and its bit restored by a switch. On [`carry_run_chain`] a lower
+/// rank's deviation `d` at #23 (a clean slot) spends the mint #8's first
+/// output; its run's carry-forward at #24 drops #8 and carries the second,
+/// so #8 now lies below the tail, in the horizon, with its first bit clear.
+/// The top's branch — its #23 spending the same output, then a #24 — is
+/// heavier: the switch undoes #24 and `d`, restoring #8's bit, and replays
+/// the top's #23, a reference into the block now in the horizon, which the
+/// restored bit resolves and clears. Then:
+/// - the top's #24 carries the second output: the switch wins;
+/// - the top's #24 carries nothing (owed: `CarryForwardMismatch`): it is
+///   refused on the replay and the switch fails — `d` and #24 re-applied,
+///   #8's first bit clear again, its second set, the head unchanged.
+#[test]
+fn a_switch_restores_a_horizon_blocks_bit() {
+    roomy(switch_restores_a_horizon_blocks_bit);
+}
+
+fn switch_restores_a_horizon_blocks_bit() {
+    let (g, _, blocks) = carry_run_chain(2);
+    let prev = blocks[22].view().hash();
+    let top = g.vote_engine.top_creator().expect("a top");
+    let [first, second] = mint_amounts(8);
+    let spend = || {
+        let tx = utxo_tx_vote(
+            top,
+            CONFIG_RUN_P,
+            &[(8, 0, first)],
+            None,
+            &[Err((0, first - CX_FEE))],
+        );
+        complex_tx_block(CONFIG_RUN_P, prev, 0, 0, &[&tx])
+    };
+    let t23 = by_top(&g, &spend());
+    // #24 on the top's branch: signed by that branch's top (`t23`'s vote
+    // moves it).
+    let mut q = super::fixtures::peer_on(4, long_storage(4), &blocks);
+    assert_eq!(receive(&mut q, &t23), ReceiveBlockOutcome::AcceptedSilently);
+    let carried = by_top(&q, &branch_carry(&blocks, &[&t23], CONFIG_RUN_P + 1));
+    assert_eq!(
+        carried_amounts(&carried),
+        [second - 1],
+        "the unspent second output"
+    );
+    let filler = by_top(
+        &q,
+        &tx_block(
+            CONFIG_RUN_P + 1,
+            t23.view().hash(),
+            0,
+            votes_to(CONFIG_RUN_P + 1, 4, 1, 5024),
+        ),
+    );
+    // The filler is invalid where the carry-forward is owed; Tier 2 leaves a
+    // Utxo drop to Tier 3 (`replay::a_side_block_at_a_utxo_drop_is_not_
+    // judged_at_tier_2`), so on the node below only the switch replay can
+    // refuse it.
+    let mut r = super::fixtures::peer_on(4, long_storage(4), &blocks);
+    assert_eq!(receive(&mut r, &t23), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(
+        receive(&mut r, &filler),
+        ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence),
+        "precondition: the filler is invalid as an extension"
+    );
+    assert_eq!(
+        receive(&mut q, &carried),
+        ReceiveBlockOutcome::AcceptedSilently,
+        "precondition"
+    );
+    let (c, d) = (0..=5u32)
+        .filter(|&c| c != top)
+        .map(|c| (c, deviation_on(&g, &spend(), c)))
+        .find(|(_, d)| v(d) < v(&t23))
+        .expect("a lower rank whose deviation is lighter than the top's block");
+    let r24 = reheader(
+        &branch_carry(&blocks, &[&d], CONFIG_RUN_P + 1),
+        c,
+        0,
+        c,
+        0,
+        key_of(c),
+    );
+    assert_eq!(carried_amounts(&r24), [second - 1]);
+    assert!(
+        v(&t23) + v(&filler).min(v(&carried)) > v(&d) + v(&r24),
+        "precondition: the top's branch is heavier"
+    );
+    for (what, t24, switched) in [("valid", &carried, true), ("invalid", &filler, false)] {
+        let local = if c == 5 { 4 } else { 5 };
+        let mut node = super::fixtures::peer_on(local, long_storage(local), &blocks);
+        for block in [&d, &r24] {
+            assert_eq!(
+                receive(&mut node, block),
+                ReceiveBlockOutcome::AcceptedSilently,
+                "{what}"
+            );
+        }
+        let eight = node.blocks.find(8, &blocks[8].view().hash()).expect("#8");
+        let tail = node
+            .blocks
+            .get(node.snake_chain_tail_idx)
+            .expect("a tail")
+            .sequence();
+        assert!(tail > 8, "{what}: #8 in the horizon");
+        assert_eq!(
+            node.blocks.utxo_available(eight, 0),
+            Some(false),
+            "{what}: spent by d"
+        );
+        assert_eq!(
+            node.blocks.utxo_available(eight, 1),
+            Some(true),
+            "{what}: carried, not spent"
+        );
+        let _ = receive(&mut node, &t23);
+        assert_eq!(
+            head_of(&node).1,
+            r24.view().hash(),
+            "{what}: #23 alone is lighter"
+        );
+        let _ = receive(&mut node, t24);
+        if switched {
+            assert_eq!(
+                head_of(&node),
+                (CONFIG_RUN_P + 1, t24.view().hash()),
+                "{what}: switched"
+            );
+            assert_eq!(
+                node.blocks.utxo_available(eight, 0),
+                Some(false),
+                "{what}: the restored bit spent by the top's #23"
+            );
+        } else {
+            assert_eq!(
+                head_of(&node),
+                (CONFIG_RUN_P + 1, r24.view().hash()),
+                "{what}: the head stays"
+            );
+            assert!(
+                node.blocks
+                    .find(CONFIG_RUN_P + 1, &t24.view().hash())
+                    .is_none(),
+                "{what}: refused"
+            );
+            assert_eq!(
+                node.blocks.utxo_available(eight, 0),
+                Some(false),
+                "{what}: clear again"
+            );
+            assert_eq!(node.blocks.utxo_available(eight, 1), Some(true), "{what}");
+        }
+    }
+}

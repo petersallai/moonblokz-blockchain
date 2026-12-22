@@ -475,3 +475,82 @@ fn the_window_bound_needs_a_seeded_node() {
         "never seeded: not known"
     );
 }
+
+/// Story 9.5 AC12 — [`currency_chain`]'s shape with a bound carry-forward:
+/// #3 mints 1 and 5 from node #0's balance (net 0), both unspent; #6 and #7
+/// the replays; #9 drops #3 and carries its 5 as 4 (custodian fee 1; the 1,
+/// at the fee, is discarded) — a carry-forward-only block, which earns the
+/// replay reward. Returns the founder, the blocks #0..=#10 and the totals.
+fn currency_carry_chain() -> (W6Chain, std::vec::Vec<Block>, std::vec::Vec<u128>) {
+    let (mut founder, g, c1) = w6_founder();
+    let mut totals = std::vec![CURRENCY as u128, founder.circulating_currency];
+    let mut chain = std::vec![g, c1];
+    for seq in 2..=10u32 {
+        let prev = chain.last().expect("a head").view().hash();
+        let block = match seq {
+            3 => {
+                let tx = utxo_tx(3, &[], Some((0, 1 + 5 + CX_FEE)), &[Ok(1), Ok(5)]);
+                complex_tx_block(3, prev, 0, 0, &[&tx])
+            }
+            6 => w6_balance_block(Some(&founder), seq, prev),
+            7 => w6_config_anchor_block(seq, prev),
+            9 => {
+                let carry = utxo_tx(9, &[], None, &[Ok(4)]);
+                complex_tx_block(9, prev, 0, 0, &[&carry])
+            }
+            _ => w6_clean_block(seq, prev, 0),
+        };
+        extend_active_head(&mut founder, &block, 0);
+        assert_eq!(
+            founder.circulating_currency,
+            oracle(&founder, W6),
+            "the oracle at #{seq}"
+        );
+        totals.push(founder.circulating_currency);
+        chain.push(block);
+    }
+    (founder, chain, totals)
+}
+
+/// Story 9.5 AC12 (DEC-384, Story 7.6) — over a bound carry-forward the
+/// total nets `−fee` per carried output and `−amount` per discarded one
+/// (beside the carry-forward block's replay reward): #9 adds the reward,
+/// 4 carried, and removes #3's unspent 1 + 5. A genesis-anchored pass and a
+/// window-anchored joiner (`#2..=#10`, whose pass judges #9's carry-forward
+/// at `a + W` and above) read the founder's total.
+#[test]
+fn a_window_anchored_joiner_reads_the_total_over_a_carry_forward() {
+    let (founder, chain, totals) = currency_carry_chain();
+    let reward = 100u128;
+    assert_eq!(totals[3], CURRENCY as u128, "#3: the mint nets 0");
+    assert_eq!(
+        totals[9],
+        totals[8] + reward - 1 - 1,
+        "#9: −fee for the carried 5, −1 for the discarded 1"
+    );
+
+    let mut pass = new_w6_chain();
+    for block in &chain {
+        pass.tier1_admit(&block.view(), &block.view().hash())
+            .expect("admitted");
+    }
+    let t = pass.blocks.find(10, &chain[10].view().hash()).expect("tip");
+    pass.run_processing_pass(t).expect("the pass");
+    assert_eq!(pass.circulating_currency, founder.circulating_currency);
+
+    let mut joiner = new_w6_chain();
+    for block in &chain[2..] {
+        joiner
+            .tier1_admit(&block.view(), &block.view().hash())
+            .expect("admitted");
+    }
+    joiner.drive_dominant_chain_acquisition();
+    assert!(joiner.is_ready(), "the segment validated");
+    let nine = joiner.blocks.find(9, &chain[9].view().hash()).expect("#9");
+    assert_eq!(
+        joiner.blocks.has_available_utxo(nine),
+        Some(true),
+        "the carried output is unspent in the recounted window"
+    );
+    assert_eq!(joiner.circulating_currency, founder.circulating_currency);
+}
