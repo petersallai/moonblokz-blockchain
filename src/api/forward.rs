@@ -58,7 +58,8 @@ impl<
     /// registration price (7.3, below), the approval threshold (6.7), and
     /// of the structural `snake_chain` checks only the chain-config drop's
     /// kind (9.2, DEC-515, below); the Balance binding stays Tier 3 (9.3,
-    /// DEC-515: it needs the branch's projection), the Utxo binding is 9.5's.
+    /// DEC-515: it needs the branch's projection), and so does the Utxo
+    /// binding (9.5: the content check reads the dropping block).
     /// Registration-key uniqueness is Tier 3 on a side branch (D6).
     pub(super) fn tier2_check(
         &self,
@@ -99,7 +100,7 @@ impl<
         // a side head still pending its parent's judgement, a Stored block
         // left unjudged by a read fault, a re-entry to Collecting that cleared
         // the tree's marks, and an FR22 pass in the same call that moved the
-        // root. Balance drops stay Tier 3 (9.3, DEC-515), Utxo drops 9.5's.
+        // root. Balance and Utxo drops stay Tier 3 (9.3, 9.5, DEC-515).
         if let Some(dropped) = self
             .active_chain_length()
             .and_then(|w| view.sequence().checked_sub(w))

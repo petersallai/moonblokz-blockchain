@@ -36,8 +36,8 @@ impl<
     /// the block could never drop. No set bit, no read; a set bit costs one
     /// read of the dropping block, in its own frame. The one decision for the
     /// Ready extension, the FR3 pass, FR12 eligibility and the creator's
-    /// obligation gate (Story 8.3, DEC-448; Story 9.5 builds the replays it
-    /// names).
+    /// obligation gate (Story 8.3, DEC-448; every kind it names is built,
+    /// Stories 9.2–9.5).
     ///
     /// The fee is resolved at the carrying head's pre-state under the served
     /// per-block chain-info source (DEC-305, DEC-340) — every caller of this

@@ -155,9 +155,11 @@ impl<
     }
 
     /// AC4 — a Stored child of the active head held by its content, from RAM
-    /// (payload type and length). A carry-forward-only child also matches —
-    /// RAM does not hold the transaction types — and waits for the release
-    /// too; none is produced before Story 9.5. A child that already has a
+    /// (payload type and length): a carry-forward-only child too, paced on
+    /// purpose (DEC-521). Not inside a run open at the head (DEC-548, as
+    /// [`Self::pace_wait`]): a child that arrived before its parent is the
+    /// run's carry-forward replay, promoted by the continuation. A child that
+    /// already has a
     /// stored child of its own is not held (code review RD1): the network has
     /// built on it, so the continuation promotes it, and a node catching up
     /// waits only at the last block it recovered. Any Tier-1-admissible
@@ -167,20 +169,22 @@ impl<
     /// validity verdict — the continuation judges the block in full.
     pub(super) fn is_held_child(&self, idx: u32, pacing: Pacing) -> bool {
         let head = self.active_chain_head_idx;
-        self.blocks.get(idx).is_some_and(|entry| {
-            entry.parent_ref() == head
-                && entry.status() == BlockStatus::Stored
-                && entry.payload_type() == PAYLOAD_TYPE_TRANSACTION
-                && !reaches_threshold(
-                    (entry.len() as usize).saturating_sub(HEADER_SIZE),
-                    pacing.limit,
-                    pacing.percent,
-                )
-        }) && !(0..MAX_BLOCKS as u32).any(|other| {
-            self.blocks
-                .get(other)
-                .is_some_and(|e| e.parent_ref() == idx)
-        })
+        self.active_open_run == NO_OPEN_RUN
+            && self.blocks.get(idx).is_some_and(|entry| {
+                entry.parent_ref() == head
+                    && entry.status() == BlockStatus::Stored
+                    && entry.payload_type() == PAYLOAD_TYPE_TRANSACTION
+                    && !reaches_threshold(
+                        (entry.len() as usize).saturating_sub(HEADER_SIZE),
+                        pacing.limit,
+                        pacing.percent,
+                    )
+            })
+            && !(0..MAX_BLOCKS as u32).any(|other| {
+                self.blocks
+                    .get(other)
+                    .is_some_and(|e| e.parent_ref() == idx)
+            })
     }
 
     /// The release term of the `NextCall` rule (AC1 (iii), AC4): in Ready,

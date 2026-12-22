@@ -26,7 +26,9 @@
 //! that one block for the output's amount and address ([`utxo_output_at`]).
 //!
 //! No per-output amount cache exists (DEC-304): every amount comes from the
-//! block's bytes. The carry-forward driver is Story 9.5.
+//! block's bytes. FR51's carry-forward content is checked against the same
+//! stream in the dropping block's one read ([`carry_forward_matches`], Story
+//! 9.5, DEC-520).
 
 use moonblokz_chain_types::{BlockView, ComplexTransactionView, PAYLOAD_TYPE_TRANSACTION};
 use moonblokz_crypto::PUBLIC_KEY_SIZE;

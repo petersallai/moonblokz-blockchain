@@ -20,7 +20,8 @@
 //! ([`next_sequence`]). The chain-config replay is built (Story 9.2,
 //! `api/replay.rs`) and the balance replay's trigger 1 (Story 9.3,
 //! `api/balance.rs`) and its trigger 2 (Story 9.4, the spacing, derived at
-//! the binding sites); the carry-forward is Story 9.5.
+//! the binding sites) and the carry-forward (Story 9.5, `api/window.rs`
+//! `build_carry_forward_into`, bound by [`tail_drop_binding`]'s `Utxo` row).
 
 use moonblokz_chain_types::{
     BlockView, ComplexTransactionView, PAYLOAD_TYPE_BALANCE, PAYLOAD_TYPE_CHAIN_CONFIG,

@@ -878,6 +878,55 @@ fn direct_runs_carry_forwards_are_paced_by_fr29() {
     );
 }
 
+/// AC7 (DEC-548) — no hold inside a run, for a child that arrives early
+/// too: a peer holding `d` receives node #2's #25 before #24 (stored, its
+/// parent unknown); #24's admission makes the run's #25 a Stored child of
+/// the head, a small transaction block, which the continuation promotes at
+/// once instead of holding it to `t_accept + ID 1`.
+#[test]
+fn a_runs_early_child_is_not_held() {
+    roomy(runs_early_child_is_not_held);
+}
+
+fn runs_early_child_is_not_held() {
+    let (g, _, blocks) = carry_run_chain(2);
+    let d = deviation_after(&g, &blocks[22], 2, 1);
+    let r24 = reheader(
+        &branch_carry(&blocks, &[&d], CONFIG_RUN_P + 1),
+        2,
+        0,
+        2,
+        0,
+        key_of(2),
+    );
+    let r25 = reheader(
+        &branch_carry(&blocks, &[&d, &r24], CONFIG_RUN_P + 2),
+        2,
+        0,
+        2,
+        0,
+        key_of(2),
+    );
+    let mut peer = super::fixtures::peer_on(4, long_storage(4), &blocks);
+    assert_eq!(
+        receive(&mut peer, &d),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    let early = peer.t_accept + 1;
+    peer.receive_block(r25.view(), early);
+    assert!(status_of(&peer, &r25).is_some(), "stored before its parent");
+    assert_eq!(
+        peer.receive_block(r24.view(), early).0,
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    assert_eq!(peer.active_open_run, CONFIG_RUN_P, "inside the run");
+    assert_eq!(
+        head_of(&peer),
+        (CONFIG_RUN_P + 2, r25.view().hash()),
+        "promoted at once, not held"
+    );
+}
+
 /// AC7 (DEC-548, M16) — inside a run, a transaction block at a position
 /// owing a carry-forward holds it alone: the exact carry-forward with a
 /// transfer beside it is refused (`RunContent`, deleted in Ready); the

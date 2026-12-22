@@ -118,8 +118,9 @@ pub(super) fn replay_reward<Config: ChainConfigTrait>(
 /// subtracts.
 /// - Added: `mined_amount` and the FR36 (c) `replay_reward` of a block that
 ///   is not FR36-exempt; block #0's self-transfer, the FR54 (d) mint; every
-///   output of a zero-input complex transaction (an FR51 carry-forward, whose
-///   amounts are unbound until Story 9.5).
+///   output of a zero-input complex transaction (an FR51 carry-forward, its
+///   amounts bound to the dropping block's unspent outputs less the fee by
+///   the tail binding, Story 9.5, DEC-520).
 /// - Removed: every `registration_price` (burned, credited to nobody), and
 ///   `dropped_unspent`, the available UTXO amounts of block `s − W`, which
 ///   leaves the logical window with this block (its bits are frozen from step
