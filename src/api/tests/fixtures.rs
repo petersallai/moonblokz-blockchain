@@ -1246,6 +1246,33 @@ pub(super) fn receive<
     outcome
 }
 
+/// Answers `next` with a tick at every instant it asks for, up to 40 times
+/// (DEC-587). The tick consumes a pending re-entry: it asks for another one
+/// only when it released a slot, so their number is bounded by the blocks held.
+/// Other terms bring at most four calls to one instant here.
+pub(super) fn assert_no_spin<S: StorageTrait>(bc: &mut Chain16<S>, mut next: NextCall, from: u64) {
+    let blocks_held = |bc: &Chain16<S>| {
+        (0..bc.storage.capacity())
+            .filter(|&idx| bc.blocks.get(idx).is_some())
+            .count()
+    };
+    let (mut now, mut at_once) = (from, 0);
+    for _ in 0..40 {
+        let NextCall::At(at) = next else {
+            return;
+        };
+        at_once = if at <= now { at_once + 1 } else { 0 };
+        assert!(at_once <= 4, "the tick spins at {now}");
+        now = now.max(at);
+        let (pending, held) = (bc.reentry_due, blocks_held(bc));
+        next = bc.on_tick(now).1;
+        assert!(
+            !(pending && bc.reentry_due) || blocks_held(bc) < held,
+            "the tick did not consume the re-entry"
+        );
+    }
+}
+
 /// AC2.1 of Story 9.9: a call that ends in Ready leaves the active head's slot
 /// marked, whatever moved the head.
 #[allow(clippy::type_complexity)]

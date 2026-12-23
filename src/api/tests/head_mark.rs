@@ -1066,6 +1066,46 @@ fn a_slot_can_turn_corrupt_at_any_read() {
     assert!(met >= 6, "{met}");
 }
 
+/// DEC-587: every pending re-entry asks for the next tick at once, whatever set
+/// it, and that tick consumes it. A slot that goes bad for good at any read, as
+/// an I/O error or a failed hash, never makes the ticks repeat at one instant.
+#[test]
+fn a_bad_slot_never_spins_the_tick() {
+    let (_, a, r) = grown();
+    let r5 = rival_head(&a, &r);
+    let mut met = 0;
+    for corrupts in [false, true] {
+        for arriving in [None, Some(&a[6]), Some(&r5)] {
+            for victim in a[..6].iter().chain(&r) {
+                for reads in 0..50 {
+                    let (mut bc, _, _) = world();
+                    let idx = slot_in(&bc.storage, victim);
+                    bc.storage.fuse_corrupts = corrupts;
+                    bc.storage.fuse.set((idx, reads));
+                    let now = unpaced_now(&mut bc);
+                    let next = match arriving {
+                        Some(block) => bc.receive_block(block.view(), now).1,
+                        None => {
+                            bc.reentry_due = true;
+                            let before = bc.begin_call(now);
+                            let open = crate::api::creation::Creation::Open;
+                            let next = bc.settle_call(before, now, open, false, None);
+                            assert!(matches!(next, NextCall::At(at) if at == now));
+                            next
+                        }
+                    };
+                    assert_no_spin(&mut bc, next, now);
+                    if !bc.storage.fused.get() {
+                        break;
+                    }
+                    met += 1;
+                }
+            }
+        }
+    }
+    assert!(met >= 60, "{met}");
+}
+
 /// FR59 says Ready only when the node is: block #1 turns corrupt after the pass,
 /// at a read of the lock's cleanup or of the settling, and the release leaves
 /// Ready in the same call.

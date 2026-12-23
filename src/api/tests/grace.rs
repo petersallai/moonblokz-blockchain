@@ -467,6 +467,52 @@ fn a_refused_candidate_is_supported_at_its_expiry_exactly_once() {
     assert!(instant(next).is_some_and(|t| t > at), "no loop");
 }
 
+/// DEC-587 — the expiry tick reads blocks after the tick's own re-entry: the
+/// rewind to the order at `p − 1`. A slot that goes bad for good at any of
+/// these reads never makes the ticks repeat at one instant: a re-entry disarms
+/// the grace schedule.
+#[test]
+fn a_bad_slot_at_the_expiry_never_spins_the_tick() {
+    use crate::approval::test_seams::{READY_EXITS, counted};
+    let (mut met, mut reentered) = (0, 0);
+    for victim in 0..8 {
+        for reads in 0..50 {
+            let storage = FailingReadStorage {
+                inner: local_storage(3),
+                failing_slot: NONE_REF,
+                reads_left: core::cell::Cell::new(reads),
+                failures_left: core::cell::Cell::new(u32::MAX),
+                attempts: core::cell::Cell::new(0),
+                reads: core::cell::Cell::new(0),
+            };
+            let (g, mut l, blocks) = support_chain_on(3, storage, TEST_W, |_| {});
+            accepted_at_zero(&mut l);
+            // No own creation (DEC-446): each tick reaches the support arm.
+            l.crypto = Crypto::new([key_of(9); PRIVATE_KEY_SIZE])
+                .ok()
+                .expect("a key");
+            submit_at(&mut l, &pay(10, F, 1), 10);
+            // The run case: `d` is the head, `x` waits for its rank at #5.
+            let d = deviation_after(&g, &blocks[5], 5, 1);
+            let x = deviation_after(&g, &blocks[5], 4, 1);
+            let at = l.rank_instant(rank(&l, 4)).expect("armed");
+            let _ = receive_at(&mut l, &d, I + 10);
+            let _ = receive_at(&mut l, &x, I + 20);
+            assert!(l.grace_marker < l.grace_rank(at), "the arm is due");
+            l.storage.failing_slot = victim;
+            let exits = counted(&READY_EXITS);
+            let next = l.on_tick(at).1;
+            reentered += u32::from(counted(&READY_EXITS) > exits);
+            assert_no_spin(&mut l, next, at);
+            if l.storage.failures_left.get() == u32::MAX {
+                break;
+            }
+            met += 1;
+        }
+    }
+    assert!(met >= 10 && reentered >= 1, "{met}, {reentered}");
+}
+
 /// AC4 — two candidates due at once: one support per call, `At(now)`
 /// between them, in rank order.
 #[test]
