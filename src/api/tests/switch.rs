@@ -2665,8 +2665,8 @@ fn the_ready_entry_and_the_restart_retry() {
 /// against the head `n6`). Wherever `d6`'s read fails, the call ends Ready
 /// with the re-entry consumed, on `n6` (kept) or on `e7`, equal to a node
 /// without the fault. At some point the evidence check cannot restore the
-/// vote engine: the walk ends as a local failure, yet the node re-enters and
-/// ends on `e7` in the same call.
+/// vote engine; the walk's own restore then fails on it too, and the node
+/// re-enters and ends on `e7` in the same call.
 #[test]
 fn a_read_fault_in_a_switch_over_evidence_leaves_a_sound_node() {
     roomy(|| {
@@ -2762,4 +2762,106 @@ fn a_replayed_sequence_around_the_bound_ends_equal() {
         )
     };
     assert_eq!(run(), run());
+}
+
+/// DEC-574 — the retry covers `chain_heads`' first entry, the first active
+/// branch's: the node moved from `a3` to its heavier twin `x`; `a4` outranks
+/// `x`, but its switch met a read fault. The forged `f3` on `a2` then
+/// fails, and the same call goes on to `a4`.
+#[test]
+fn the_retry_finds_a_head_in_the_first_entry() {
+    let (mut bc, b1) = failing_genesis(16);
+    let a2 = alt(2, b1.view().hash(), 0, 0, 1, 7, true);
+    let a3 = alt(3, a2.view().hash(), 1, 1, 1, 8, false);
+    let x = alt(3, a2.view().hash(), 1, 1, 3, 110, false);
+    for blk in [&a2, &a3, &x] {
+        assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
+    }
+    assert_eq!(head_of(&bc), (3, x.view().hash()));
+    let a4 = alt(4, a3.view().hash(), 0, 1, 0, 111, false);
+    // `a4` is valued before its write, so its first read is the switch's.
+    bc.storage.failing_slot = bc.blocks.next_free_index().expect("a free slot");
+    bc.storage.failures_left.set(1);
+    assert_eq!(receive(&mut bc, &a4), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&bc), (3, x.view().hash()), "the switch was kept");
+    assert_eq!(
+        bc.chain_heads.connected_head_at(0),
+        Some(slot(&bc, &a4)),
+        "precondition: `a4` holds the first entry"
+    );
+    let f3 = valued_by(3, a2.view().hash(), 5000, 112, 1, NODE_ONE_KEY);
+    assert_eq!(receive(&mut bc, &f3), ReceiveBlockOutcome::AcceptedSilently);
+    assert!(attempted(&bc, &f3));
+    assert_eq!(head_of(&bc), (4, a4.view().hash()));
+}
+
+/// AC3.2 (DEC-205, DEC-574) — the one comparison after a re-entry retries
+/// too. Two reads of `x3` in a row fail, tried at every point. Where the
+/// first is the restore's undo, the second is FR2's valuation, which then
+/// takes `x3` as worth 0 and picks the lighter `z3`; the comparison finds
+/// `y4` on `x3` (forged, worth 0), deletes it and goes on to `x3`. (A read
+/// that fails while `y4` is connected leaves it Stored on `x3`, which then
+/// is no head; those points are not this test's.)
+#[test]
+fn the_comparison_after_a_re_entry_retries_too() {
+    let (_, _, a2, z3) = zero_tip_chain();
+    let x3 = alt(3, a2.view().hash(), 1, 1, 1, 120, false);
+    let x4 = valued_by(4, x3.view().hash(), 2000, 121, 0, 1);
+    let y4 = (122..186)
+        .map(|salt| valued_by(4, x3.view().hash(), 0, salt, 0, 1))
+        .find(|y4| !tip_rank(y4).outranks(&tip_rank(&z3)))
+        .expect("within 64 salts, one that loses a tie to z3");
+    let run = |reads: u32| {
+        let (mut bc, _, _, _) = failing_zero_tip_chain();
+        for blk in [&x4, &y4] {
+            assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
+        }
+        bc.storage.failing_slot = bc.blocks.next_free_index().expect("a free slot");
+        bc.storage.reads_left.set(reads);
+        bc.storage.failures_left.set(2);
+        assert_eq!(receive(&mut bc, &x3), ReceiveBlockOutcome::AcceptedSilently);
+        bc
+    };
+    let clean = run(u32::MAX);
+    assert_eq!(head_of(&clean), (3, x3.view().hash()));
+    let mut both_failed_after_the_offender = 0;
+    for reads in 0..clean.storage.attempts.get() {
+        let bc = run(reads);
+        assert!(bc.is_ready() && !bc.reentry_due, "fault at {reads}");
+        if status_of(&bc, &x4).is_none()
+            && status_of(&bc, &y4) != Some(BlockStatus::Stored)
+            && bc.storage.failures_left.get() == 0
+        {
+            both_failed_after_the_offender += 1;
+            assert_eq!(head_of(&bc), (3, x3.view().hash()), "fault at {reads}");
+            assert_eq!(status_of(&bc, &y4), None, "fault at {reads}");
+        }
+    }
+    assert!(both_failed_after_the_offender > 0);
+}
+
+/// AC3.2 (DEC-205, DEC-390) — no comparison runs while a re-entry is due: the
+/// currency total may be stale, and a walk on it could condemn a valid block.
+/// `p4` outranks the head (its own switch met a read fault); with the re-entry
+/// due the comparison leaves it alone, and without it takes it.
+#[test]
+fn no_comparison_while_a_re_entry_is_due() {
+    let (_, _, a2, z3) = zero_tip_chain();
+    let x3 = alt(3, a2.view().hash(), 1, 1, 1, 82, false);
+    let p4 = alt(4, x3.view().hash(), 0, 1, 3, 83, false);
+    let (mut bc, _, _, _) = failing_zero_tip_chain();
+    assert_eq!(receive(&mut bc, &p4), ReceiveBlockOutcome::AcceptedSilently);
+    bc.storage.failing_slot = slot(&bc, &p4);
+    bc.storage.reads_left.set(1);
+    bc.storage.failures_left.set(1);
+    assert_eq!(receive(&mut bc, &x3), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&bc), (3, z3.view().hash()), "precondition: kept");
+    let winner = Some(slot(&bc, &p4));
+    bc.reentry_due = true;
+    bc.compare_and_switch([winner, None]);
+    assert!(bc.reentry_due, "left to the root");
+    assert_eq!(head_of(&bc), (3, z3.view().hash()));
+    bc.reentry_due = false;
+    bc.compare_and_switch([winner, None]);
+    assert_eq!(head_of(&bc), (4, p4.view().hash()));
 }

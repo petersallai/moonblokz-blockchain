@@ -232,7 +232,7 @@ impl<
         // Story 6.1 AC3: side branches get their Tier 2 and their values after
         // the cleanups, so no retarget lands on a value computed before them.
         // Every head valued here went Stored → Connected, an FR22 trigger
-        // (Story 6.2 D1): one comparison follows.
+        // (Story 6.2 D1): FR22's comparison follows, with its retry.
         if self.is_ready() {
             let driver_best = self.connect_side_branches();
             self.compare_and_switch([None, driver_best]);

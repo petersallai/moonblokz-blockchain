@@ -174,7 +174,10 @@ impl<
     pub(super) fn compare_and_switch(&mut self, candidates: [Option<u32>; 2]) {
         let mut candidates = candidates;
         for comparisons_left in [true, false] {
-            if !self.switch_with_retry(candidates) {
+            // A Ready entry whose recount failed left the currency total stale
+            // (DEC-390), and a program may read it: no walk before the root
+            // re-enters, or it could condemn a valid block.
+            if self.reentry_due || !self.switch_with_retry(candidates) {
                 return;
             }
             let Some(driver_best) = self.reenter_collecting() else {

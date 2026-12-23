@@ -3490,9 +3490,24 @@ pub(super) fn config_run_evidence_paid(
     std::vec::Vec<Block>,
     Block,
 ) {
+    config_run_evidence_voting(proposer, paid, turn_targets)
+}
+
+/// [`config_run_evidence_paid`] on [`config_run_chain_voting`].
+pub(super) fn config_run_evidence_voting(
+    proposer: u32,
+    paid: bool,
+    targets: fn(u32) -> std::vec::Vec<u32>,
+) -> (
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+    Block,
+    std::vec::Vec<Block>,
+    Block,
+) {
     let top = 1 + (CONFIG_RUN_P - 1) % 4;
     let (g, mut l, blocks) =
-        config_run_chain_paid(proposer, long_storage(proposer), top, TEST_H, paid);
+        config_run_chain_voting(proposer, long_storage(proposer), top, TEST_H, paid, targets);
     let parent = &blocks[22];
     let template = tx_block(
         CONFIG_RUN_P,
@@ -3630,6 +3645,25 @@ pub(super) fn config_run_chain_paid<S: StorageTrait>(
     h: u32,
     paid: bool,
 ) -> (Chain16<LongStorage>, Chain16<S>, std::vec::Vec<Block>) {
+    config_run_chain_voting(local, storage, top, h, paid, turn_targets)
+}
+
+/// [`config_run_chain_paid`]'s vote targets: nodes #1..=#4 in turn.
+pub(super) fn turn_targets(seq: u32) -> std::vec::Vec<u32> {
+    std::vec![1 + seq % 4]
+}
+
+/// [`config_run_chain_paid`] whose filler at `seq` votes once for each of
+/// `targets(seq)` (#22 for `top`), which decides the creators above it
+/// (Story 9.7's N27 test).
+pub(super) fn config_run_chain_voting<S: StorageTrait>(
+    local: u32,
+    storage: S,
+    top: u32,
+    h: u32,
+    paid: bool,
+    targets: fn(u32) -> std::vec::Vec<u32>,
+) -> (Chain16<LongStorage>, Chain16<S>, std::vec::Vec<Block>) {
     let (mut g, mut l, prefix) =
         support_chain_paid(long_storage(0), local, storage, run_config(h, paid), paid);
     let mut blocks: std::vec::Vec<Block> = prefix.into_iter().collect();
@@ -3640,17 +3674,16 @@ pub(super) fn config_run_chain_paid<S: StorageTrait>(
             8..=10 | 17 => chain_config_block_mined(seq, prev, &mut run_config(h, paid), mined),
             16 => canonical_balance_mined(&g, seq, prev, mined),
             _ => {
-                let target = if seq == CONFIG_RUN_P - 1 {
-                    top
+                let targets = if seq == CONFIG_RUN_P - 1 {
+                    std::vec![top]
                 } else {
-                    1 + seq % 4
+                    targets(seq)
                 };
-                tx_block(
-                    seq,
-                    prev,
-                    mined,
-                    votes_to(seq, target, 1, 1000 + u64::from(seq)),
-                )
+                tx_block(seq, prev, mined, |b| {
+                    for (salt, target) in (1u64..).zip(targets) {
+                        votes_to(seq, target, 1, 1000 * salt + u64::from(seq))(b);
+                    }
+                })
             }
         };
         let block = by_top(&g, &template);

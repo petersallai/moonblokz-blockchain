@@ -2878,44 +2878,51 @@ fn a_deviation_sum_with_no_rank_above_the_proposer_is_refused() {
 
 // -- Story 9.7: the residuals 667 (N27, N29b) and 674 --
 
-/// N27 (deferred-work 667) — the active-set correction on a switch walk with
-/// a full window: node #0's run at #23 is the active branch, node 4's lighter
-/// run a side branch, and node 4's evidence at #27 lifts its branch above.
-/// The replay's virtual tail has moved four blocks when the walk judges the
-/// evidence, so the blocks `[p − W, tail − 1]` it returns to the set are read
-/// from that tail, not from the physical one. The switch ends on the
-/// evidence, in the state of a node that saw node 4's run alone.
+/// N27 (deferred-work 667) — the active-set correction on a switch walk
+/// reads the walk's own tail. Node #2 creates only #9 in `[7, 22]`, the window
+/// of `A'` at #23, and it is in node #5's subgroup. The active branch is node
+/// #0's deviation at #23 (tail #8); node #5's lighter run is a side branch,
+/// and its evidence at #27 lifts it above. When the walk judges the evidence,
+/// its virtual tail is #11: `[7, 10]` returns to the set, node #2 with it.
+/// From the physical tail only #7 would return, the subgroup would lose node
+/// #2, and the valid evidence would be deleted.
 #[test]
 fn a_switch_judges_evidence_against_its_virtual_tail() {
+    /// Node #2's votes stop once it created #9.
+    fn targets(seq: u32) -> std::vec::Vec<u32> {
+        match seq {
+            7 => std::vec![4, 2],
+            13.. => std::vec![1, 3, 4, 5],
+            _ => turn_targets(seq),
+        }
+    }
     roomy(|| {
-        let (g, blocks, d_other, other_replays, e_other) = config_run_evidence(4);
-        let d = deviation_on(
-            &g,
-            &tx_block(
-                CONFIG_RUN_P,
-                blocks[22].view().hash(),
-                0,
-                votes_by(CONFIG_RUN_P, 0, 5, 1, 1),
-            ),
+        let (g, blocks, d_other, other_replays, e_other) =
+            config_run_evidence_voting(5, false, targets);
+        let by_two: std::vec::Vec<u32> = blocks[7..]
+            .iter()
+            .map(|b| b.view())
+            .filter(|b| b.creator() == 2)
+            .map(|b| b.sequence())
+            .collect();
+        assert_eq!(by_two, [9], "precondition: node #2 only at #9");
+        let content = tx_block(
+            CONFIG_RUN_P,
+            blocks[22].view().hash(),
             0,
+            votes_by(CONFIG_RUN_P, 0, 5, 1, 1),
         );
+        let d = deviation_on(&g, &content, 0);
         assert!(v(&d_other) < v(&d), "precondition: lighter by value");
-        let replays = run_replays_by(0, &d);
         let mut l = peer_of(3, &blocks);
-        for block in core::iter::once(&d)
-            .chain(&replays)
-            .chain(core::iter::once(&d_other))
-            .chain(&other_replays)
-        {
+        for block in core::iter::once(&d).chain([&d_other]).chain(&other_replays) {
             assert_eq!(
                 receive(&mut l, block),
                 ReceiveBlockOutcome::AcceptedSilently
             );
         }
-        let top = replays.last().expect("the run's head");
-        assert_eq!(head_of(&l), (CONFIG_RUN_P + 3, top.view().hash()));
-        let (tail, _) = l.active_snake_chain_window().expect("a window");
-        assert!(tail > 0, "the window is full");
+        assert_eq!(head_of(&l), (CONFIG_RUN_P, d.view().hash()));
+        assert_eq!(l.physical_counter_tail(), CONFIG_RUN_P + 1 - TEST_W);
         let verified = counted(&AGGREGATE_VERIFICATIONS);
         assert_eq!(
             receive(&mut l, &e_other),
@@ -2926,7 +2933,7 @@ fn a_switch_judges_evidence_against_its_virtual_tail() {
         let mut alone = peer_of(3, &blocks);
         for block in core::iter::once(&d_other)
             .chain(&other_replays)
-            .chain(core::iter::once(&e_other))
+            .chain([&e_other])
         {
             assert_eq!(
                 receive(&mut alone, block),
@@ -3021,5 +3028,46 @@ fn a_read_fault_under_a_continued_evidence_leaves_a_sound_node() {
             assert_active_set_matches(&l, "after the fault");
         }
         assert!(stored > 0 && on_e > 0, "both ends are reached");
+    });
+}
+
+/// FR5 (DEC-037, DEC-577) — the drive asks FR2 again only after evidence: a
+/// pass that ends in a read fault is not repeated in the call. It deletes
+/// nothing, and the next admission's pass makes the node Ready.
+#[test]
+fn a_pass_that_ends_in_a_read_fault_waits_for_the_next_admission() {
+    roomy(|| {
+        let (_, _, blocks) = config_run_chain(3);
+        let (top, held) = blocks.split_last().expect("blocks");
+        let run = |fault: u32| {
+            let mut l = local_node(3, failing_long_storage(3));
+            for block in &held[1..] {
+                assert_eq!(
+                    receive(&mut l, block),
+                    ReceiveBlockOutcome::AcceptedSilently
+                );
+            }
+            l.storage.failing_slot = l.blocks.find(7, &blocks[7].view().hash()).expect("#7");
+            l.storage.attempts.set(0);
+            l.storage.reads_left.set(fault);
+            l.storage.failures_left.set(1);
+            assert_eq!(
+                receive(&mut l, &blocks[0]),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+            l
+        };
+        let clean = run(u32::MAX);
+        assert!(clean.is_ready());
+        let mut waited = 0;
+        for fault in 0..clean.storage.attempts.get() {
+            let mut l = run(fault);
+            assert_eq!(l.blocks.len(), held.len(), "fault {fault}: all kept");
+            waited += u32::from(!l.is_ready());
+            assert_eq!(receive(&mut l, top), ReceiveBlockOutcome::AcceptedSilently);
+            assert!(l.is_ready(), "fault {fault}");
+            assert_eq!(head_of(&l), (CONFIG_RUN_P - 1, top.view().hash()));
+        }
+        assert!(waited > 0, "the pass's own read is among the faults");
     });
 }
