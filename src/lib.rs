@@ -38,7 +38,6 @@ pub(crate) mod intake;
 pub(crate) mod lifecycle;
 pub(crate) mod node_info;
 pub(crate) mod prng;
-pub(crate) mod queries;
 pub(crate) mod reconciliation;
 pub(crate) mod snake_chain;
 pub(crate) mod staged_validation;

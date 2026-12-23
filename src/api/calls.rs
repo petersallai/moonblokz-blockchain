@@ -1,5 +1,5 @@
-//! `on_tick`, the transaction entry points and the read-only queries (FR14,
-//! FR19, FR40-FR44, FR55).
+//! `on_tick`, the transaction entry points and the RAM readers beside them
+//! (FR14, FR19, FR55).
 
 use super::pacing::Release;
 use super::*;
@@ -220,60 +220,6 @@ impl<
         self.blocks
             .get(self.active_chain_head_idx)
             .map(|entry| entry.sequence())
-    }
-
-    // --- Read-only queries, served only in Ready (FR40-FR44) -----------------
-    // Not-ready-gated in Story 5.1 (FR1). Read-only (no `NextCall`, AR4) and
-    // served only in `Ready`: while Collecting/Processing each returns
-    // `Err(E::NotReady)`. `Result<T, E>` (not `Option`) so `NotReady` ≠ the
-    // domain "absent" case. Ready-state lookup is built by the owning epic
-    // (`todo!()` forward-tag, reachable only by a genesis(Ready) node in tests).
-    // (The state-changing intake entry points `receive_transaction` /
-    // `submit_local_transaction` are grouped above with the state-changing
-    // methods, not here — they carry a `NextCall`.)
-
-    /// FR41 node-balance query (Ready-state-only). `Err(BalanceQueryError::NotReady)`
-    /// while not `Ready`; the ready-state lookup (and the `UnknownNode` arm) is
-    /// **Epic 10**. A `Result`, not `Option`, so not-ready stays distinct from a
-    /// missing node and from a legitimate zero balance.
-    pub fn query_balance(&self, _node_id: u32) -> Result<u64, BalanceQueryError> {
-        if !self.is_ready() {
-            return Err(BalanceQueryError::NotReady);
-        }
-        todo!("FR41 ready-state balance lookup — Epic 10")
-    }
-
-    /// FR42 block-retrieval by hash (Ready-state-only). `Err(BlockQueryError::NotReady)`
-    /// while not `Ready` — a collecting node does not serve blocks, including
-    /// radio-forwarded peer requests (FR1). Ready-state lookup (and the
-    /// `NotFound` arm) is **Epic 10**.
-    pub fn query_block_by_hash(&self, _hash: &[u8; 32]) -> Result<BlockView<'_>, BlockQueryError> {
-        if !self.is_ready() {
-            return Err(BlockQueryError::NotReady);
-        }
-        todo!("FR42 ready-state block retrieval by hash — Epic 10")
-    }
-
-    /// FR42 block-retrieval by sequence (Ready-state-only). `Err(BlockQueryError::NotReady)`
-    /// while not `Ready`. Ready-state lookup is **Epic 10**.
-    pub fn query_block_by_sequence(&self, _seq: u32) -> Result<BlockView<'_>, BlockQueryError> {
-        if !self.is_ready() {
-            return Err(BlockQueryError::NotReady);
-        }
-        todo!("FR42 ready-state block retrieval by sequence — Epic 10")
-    }
-
-    /// FR40 transaction-state query (Ready-state-only). `Err(TxStateQueryError::NotReady)`
-    /// while not `Ready`; the `Unknown`/`InMempool`/`Confirmed` lookup against the
-    /// mempool + active chain is **Epic 10**.
-    pub fn query_transaction_state(
-        &self,
-        _tx_hash: &[u8; 32],
-    ) -> Result<TransactionState, TxStateQueryError> {
-        if !self.is_ready() {
-            return Err(TxStateQueryError::NotReady);
-        }
-        todo!("FR40 ready-state transaction-state query — Epic 10")
     }
 
     /// The bytes of the mempool transaction with this hash, for the bridge to

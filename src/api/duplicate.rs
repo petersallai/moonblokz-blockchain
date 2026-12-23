@@ -168,6 +168,7 @@ impl<
             txs.iter()
                 .any(|tx| is_balance_only(&tx) && same_key(&tx, included))
         })
+        .map(|at| at.is_some())
     }
 
     /// The lowest sequence at which a valid transaction of a block `s` can
@@ -184,11 +185,13 @@ impl<
             })
     }
 
-    /// Whether a transaction block on the ancestry from `parent` down to
-    /// sequence `floor` carries a transaction `matches` accepts (DEC-349): a
+    /// The sequence of the highest transaction block on the ancestry from
+    /// `parent` down to sequence `floor` that carries a transaction `matches`
+    /// accepts (DEC-349), for the duplicate check, FR14 and FR40 (DEC-606): a
     /// RAM walk up `parent_ref`; a block whose cached payload type is not a
     /// transaction block costs no read, every other one read once into this
-    /// frame's buffer (DEC-136). `Err` on a failed read or an inconsistent
+    /// frame's buffer (DEC-136). A block that cannot be read is passed over;
+    /// without a match the answer is then `Err`, as at once on an inconsistent
     /// ancestry.
     #[inline(never)]
     pub(super) fn ancestry_carries(
@@ -196,10 +199,11 @@ impl<
         parent: u32,
         floor: u32,
         matches: &mut dyn FnMut(&TransactionView<'_>) -> bool,
-    ) -> Result<bool, ()> {
+    ) -> Result<Option<u32>, ()> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let mut idx = parent;
         let mut steps = 0usize;
+        let mut unread = false;
         while idx != NONE_REF {
             let entry = self.blocks.get(idx).ok_or(())?;
             if entry.sequence() < floor {
@@ -214,15 +218,19 @@ impl<
                 crate::approval::test_seams::count(
                     &crate::approval::test_seams::DUPLICATE_SCAN_READS,
                 );
-                let view = self.view_retained(idx, &mut buf).ok_or(())?;
-                if let Some(txs) = view.transactions()
-                    && txs.iter().any(|tx| matches(&tx))
-                {
-                    return Ok(true);
+                match self.view_retained(idx, &mut buf) {
+                    Some(view) => {
+                        if let Some(txs) = view.transactions()
+                            && txs.iter().any(|tx| matches(&tx))
+                        {
+                            return Ok(Some(entry.sequence()));
+                        }
+                    }
+                    None => unread = true,
                 }
             }
             idx = entry.parent_ref();
         }
-        Ok(false)
+        if unread { Err(()) } else { Ok(None) }
     }
 }

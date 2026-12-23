@@ -289,6 +289,31 @@ fn a_refilled_slot_does_not_keep_the_classification() {
     });
 }
 
+/// Story 10.1 (DEC-594) — the same slot refilled by another node's block: the
+/// recorded tip does not name it, and every step leaves the indices
+/// consistent, the freed slot in between included.
+#[test]
+fn a_slot_refilled_by_another_node_is_not_the_runs_tip() {
+    roomy(|| {
+        let (g, mut l, blocks, d, _) = off_chain_run_on(long_storage(2));
+        let d_idx = slot(&l, &d);
+        accumulate_package(&mut l, &d, d_idx);
+        let due = l.t_accept + insertion_delay(&l);
+        l.last_emit_ms = l.t_accept;
+        let (outcome, _) = l.on_tick(due);
+        let r_idx = slot(&l, &created(&l, outcome));
+        assert_eq!(l.run_obligation_tip, r_idx);
+        consistent(&l);
+        l.delete_offender(r_idx, None);
+        assert_eq!(l.run_obligation_tip, r_idx, "it names the freed slot");
+        consistent(&l);
+        let foreign = deviation_after(&g, &blocks[22], 0, 5);
+        receive(&mut l, &foreign);
+        assert_eq!(slot(&l, &foreign), r_idx, "the freed slot refilled");
+        consistent(&l);
+    });
+}
+
 /// AC7 (DEC-538) — a run that moves from the active chain to off it and
 /// back keeps the right classification: `d` opened as the head records the
 /// head's (ChainConfig, #24 drops #8); the heavier `y` moves the run off the

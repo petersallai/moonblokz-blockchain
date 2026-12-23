@@ -315,7 +315,9 @@ fn collecting_gates_ready_only_queries() {
         Err(BlockQueryError::NotReady)
     ));
     assert_eq!(
-        bc.query_transaction_state(&[0u8; 32]),
+        bc.query_transaction_state(
+            &TransactionView::from_bytes(transfer_tx(1, 0, 5).as_bytes()).expect("a transaction")
+        ),
         Err(TxStateQueryError::NotReady)
     );
 }

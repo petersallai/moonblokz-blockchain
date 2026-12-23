@@ -122,42 +122,6 @@ fn orphan(seq: u32, creator: u32, salt: u64) -> Block {
     side(seq, [0xA0 + salt as u8; 32], 0, creator, salt)
 }
 
-/// The invariants after every step: each tip has one entry, each entry a tip;
-/// the reference counts equal a full recompute; an active head is held.
-fn consistent<S: StorageTrait>(bc: &Small<S>) {
-    let tips = bc.tips();
-    for (idx, tip) in tips.iter().enumerate() {
-        assert_eq!(bc.chain_heads.is_head(idx as u32), *tip, "slot {idx}");
-    }
-    assert_eq!(
-        bc.chain_heads.count(),
-        tips.iter().filter(|tip| **tip).count()
-    );
-    let mut recomputed = bc.blocks.clone();
-    ChainHeadsTable::<HEADS>::recompute_head_ref_counts(&mut recomputed);
-    assert!(recomputed == bc.blocks, "reference counts");
-    let head = bc.active_chain_head_idx;
-    assert!(bc.blocks.get(head).is_some() || (head == NONE_REF && !bc.is_ready()));
-    // F8: in Ready a seed source is a block of the active chain, elsewhere
-    // there is none.
-    let sources = (0..16).filter_map(|node| bc.node_info.seed_source_of(node));
-    if !bc.is_ready() {
-        assert_eq!(sources.count(), 0);
-    } else {
-        assert!(sources.clone().any(|source| source != SEED_SOURCE_RELEASED));
-        for source in sources {
-            assert!(
-                source == SEED_SOURCE_RELEASED
-                    || bc
-                        .blocks
-                        .get(source)
-                        .is_some_and(|entry| entry.is_on_active_chain()),
-                "seed source {source}"
-            );
-        }
-    }
-}
-
 /// Everything a refused block must leave as it was.
 fn refused<S: StorageTrait>(bc: &mut Small<S>, block: &Block) {
     let blocks = bc.blocks.clone();

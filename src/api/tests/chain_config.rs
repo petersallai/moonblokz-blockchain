@@ -1015,3 +1015,55 @@ fn fr8_bound_violating_content_is_refused_even_when_not_loading() {
         "the held configuration is untouched by the refusal"
     );
 }
+
+/// Story 10.1 AC5 — the active chain's configuration block may turn unreadable
+/// at any read of the call that locks the configuration: whenever the node
+/// gets Ready, the whole chain is held. The last reads are the lock-time
+/// comparison's.
+#[test]
+fn an_unreadable_config_block_survives_the_lock() {
+    let genesis = genesis_zero_block(CURRENCY);
+    let config = chain_config_block_from(1, genesis.view().hash(), &mut window_config_builder(16));
+    let two = transfer(2, config.view().hash(), 0, 7);
+    // How the lock goes when reads of the block fail after the first `reads`.
+    let lock = |reads: u32| {
+        let mut bc = local_node(5, failing_long_storage(5));
+        receive(&mut bc, &config);
+        receive(&mut bc, &two);
+        bc.storage.failing_slot = slot(&bc, &config);
+        bc.storage.attempts.set(0);
+        bc.storage.reads_left.set(reads);
+        receive(&mut bc, &genesis);
+        bc
+    };
+    let all = lock(u32::MAX).storage.attempts.get();
+    let mut ready_after_a_fault = 0;
+    for reads in 0..all {
+        let bc = lock(reads);
+        if bc.is_ready() {
+            ready_after_a_fault += 1;
+            for block in [&genesis, &config, &two] {
+                slot(&bc, block);
+            }
+        }
+    }
+    // A release build compiles the comparison out.
+    if cfg!(debug_assertions) {
+        assert!(ready_after_a_fault > 0, "the comparison met the fault");
+    }
+}
+
+/// Story 10.1 AC5 — a configuration on the active chain that was read and
+/// differs from the lock is a defect of the node, and a debug build says so.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "differs from the lock")]
+fn a_differing_config_on_the_active_chain_is_a_defect() {
+    let (mut bc, genesis, _) = ready_genesis(16);
+    let other = chain_config_block_from(1, genesis.view().hash(), &mut alt_config_builder());
+    let parent = slot(&bc, &genesis);
+    plant_child(&mut bc, &other, parent, true, true);
+    let idx = slot(&bc, &other);
+    bc.blocks.set_on_active_chain(idx, true);
+    bc.delete_mismatching_chain_config_blocks();
+}

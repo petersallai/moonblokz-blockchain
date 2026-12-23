@@ -211,9 +211,7 @@ pub enum BlockQueryError {
     NotReady,
 }
 
-/// FR40 transaction-state query result: the three states FR40 fixes. The
-/// ready-state lookup that produces `InMempool`/`Confirmed`/`Unknown` is
-/// **Epic 10**; the value type is defined here so the gated query can be typed.
+/// The answer of [`Blockchain::query_transaction_state`] (FR40).
 #[cfg_attr(test, derive(Debug))]
 #[derive(PartialEq, Eq)]
 pub enum TransactionState {
@@ -221,17 +219,31 @@ pub enum TransactionState {
     Unknown,
     /// Present in the mempool but not yet confirmed on the active chain.
     InMempool,
-    /// Confirmed on the active chain.
-    Confirmed,
+    /// In a block of the active chain. The exposure at each depth, per value of
+    /// `H`, is the depth table of the algorithmic risk register's AR-020.
+    Confirmed {
+        /// How many blocks stand above the confirming block.
+        depth: u32,
+        /// The confirming block, or a block below it that is not yet final,
+        /// has a signed twin (FR70): the chain may still move to the other one.
+        /// An approval of the block does not clear it.
+        is_disputed: bool,
+        /// The confirming block is at least `H` deep on a chain at least `W`
+        /// long: no branch switch can drop it.
+        is_final: bool,
+    },
 }
 
 /// Why a transaction-state query [`Blockchain::query_transaction_state`]
-/// returned no value. `NotReady` now (FR1/FR40); Epic 10 adds any domain arms.
+/// returned no state.
 #[cfg_attr(test, derive(Debug))]
 #[derive(PartialEq, Eq)]
 pub enum TxStateQueryError {
     /// FR1/FR40 — the module is not in `Ready`; transaction state is unavailable.
     NotReady,
+    /// A block that could change the answer could not be read (DEC-597,
+    /// DEC-607). Ask again after a state-changing call.
+    Unreadable,
 }
 
 /// Single-outcome classification returned by [`Blockchain::receive_block`]

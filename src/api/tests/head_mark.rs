@@ -179,25 +179,14 @@ fn take(bc: &mut Node, block: &Block) {
     settled(bc);
 }
 
-/// What every call leaves: in Ready the head is marked; the tip table and the
-/// counts match the tree; no reference names a freed slot.
+/// What every call leaves: [`consistent`], and in Ready the head is marked.
 fn settled(bc: &Node) {
-    assert_eq!(bc.corrupt_slot.get(), NONE_REF, "released by the call");
+    consistent(bc);
     if bc.is_ready() && !bc.storage.fail_marks {
         assert!(matches!(
             bc.storage.is_marked(bc.active_chain_head_idx),
             Ok(true)
         ));
-    }
-    for (idx, tip) in bc.tips().iter().enumerate() {
-        assert_eq!(bc.chain_heads.is_head(idx as u32), *tip, "slot {idx}");
-    }
-    let mut counted = bc.blocks.clone();
-    ChainHeadsTable::<4>::recompute_head_ref_counts(&mut counted);
-    assert!(counted == bc.blocks, "head_ref_count");
-    for idx in 0..TEST_MAX_BLOCKS as u32 {
-        let parent = bc.blocks.get(idx).map_or(NONE_REF, BlockEntry::parent_ref);
-        assert!(parent == NONE_REF || bc.blocks.get(parent).is_some());
     }
 }
 
@@ -1020,6 +1009,39 @@ fn only_an_integrity_failure_is_noted() {
     assert_eq!(bc.corrupt_slot.get(), first);
 }
 
+/// Story 10.1, FR40: a query passes over a corrupt slot, notes it, and leaves
+/// the release to the next state-changing call (DEC-588).
+#[test]
+fn a_query_leaves_the_release_to_the_next_call() {
+    let (mut bc, a, _) = world();
+    let first = |block: &Block| {
+        let view = block.view();
+        let txs = view.transactions().expect("transactions");
+        txs.iter().next().expect("one").as_bytes().to_vec()
+    };
+    let (held, absent) = (first(&a[3]), transfer_tx(4, 0, 99));
+    let ask = |bc: &Node, bytes: &[u8]| {
+        bc.query_transaction_state(&TransactionView::from_bytes(bytes).expect("a transaction"))
+    };
+    corrupt(&mut bc, &a[4]);
+    let blocks = bc.blocks.clone();
+    assert_eq!(
+        ask(&bc, absent.as_bytes()),
+        Err(TxStateQueryError::Unreadable)
+    );
+    assert!(matches!(
+        ask(&bc, &held),
+        Ok(TransactionState::Confirmed { depth: 2, .. })
+    ));
+    assert!(blocks == bc.blocks, "nothing released by a query");
+    assert_eq!(bc.corrupt_slot.get(), slot_in(&bc.storage, &a[4]));
+    let now = unpaced_now(&mut bc);
+    bc.on_tick(now);
+    settled(&bc);
+    assert!(!holds(&bc, &a[4]));
+    assert_eq!(ask(&bc, &held), Err(TxStateQueryError::NotReady));
+}
+
 /// Two corrupt slots met in one call: releasing the first reads its child, for
 /// the hash of the missing parent, and finds the second.
 #[test]
@@ -1049,8 +1071,10 @@ fn a_slot_can_turn_corrupt_at_any_read() {
                 bc.storage.fuse_corrupts = true;
                 bc.storage.fuse.set((idx, reads));
                 receive(&mut bc, arriving);
+                // Before the check below, which reads the slots as well.
+                let fused = bc.storage.fused.get();
                 settled(&bc);
-                if !bc.storage.fused.get() {
+                if !fused {
                     let reclaimed = !holds(&bc, &r[0]) && !holds(&bc, &r[1]);
                     assert!(
                         holds(&bc, victim)

@@ -103,6 +103,26 @@ impl<
         due
     }
 
+    /// The entry at `y` when RAM alone allows it to be the twin of an active
+    /// block at a sequence in `range`: off the active chain, on an active
+    /// parent, a payload type 1..=5 (DEC-483). The creators decide it.
+    pub(super) fn twin_candidate(
+        &self,
+        y: u32,
+        range: &core::ops::RangeInclusive<u32>,
+    ) -> Option<&BlockEntry<AVAILABLE_UTXO_BYTES>> {
+        self.blocks.get(y).filter(|entry| {
+            !entry.is_on_active_chain()
+                && range.contains(&entry.sequence())
+                && (PAYLOAD_TYPE_TRANSACTION..=PAYLOAD_TYPE_TWIN_FACT)
+                    .contains(&entry.payload_type())
+                && self.blocks.get(entry.parent_ref()).is_some_and(|parent| {
+                    parent.is_on_active_chain()
+                        && parent.sequence().checked_add(1) == Some(entry.sequence())
+                })
+        })
+    }
+
     /// DEC-478 — the twin conflict the next block `f` on `head` records, if
     /// any: an active block `x` at `s ∈ [max(1, f − H), f − 1]` with a held
     /// sibling `y` (same parent, same creator `c`, payload type 1..=5,
@@ -119,24 +139,13 @@ impl<
         #[cfg(test)]
         crate::approval::test_seams::count(&crate::approval::test_seams::TWIN_SCANS);
         let (h, w) = (self.verification_horizon()?, self.active_chain_length()?);
-        let low = f.saturating_sub(h).max(1);
+        let range = f.saturating_sub(h).max(1)..=f.saturating_sub(1);
         let mut best: Option<(DueFact, bool)> = None;
         for y in 0..MAX_BLOCKS as u32 {
-            let Some(entry) = self.blocks.get(y) else {
+            let Some(entry) = self.twin_candidate(y, &range) else {
                 continue;
             };
             let s = entry.sequence();
-            if entry.is_on_active_chain()
-                || s < low
-                || s >= f
-                || !(PAYLOAD_TYPE_TRANSACTION..=PAYLOAD_TYPE_TWIN_FACT)
-                    .contains(&entry.payload_type())
-                || !self.blocks.get(entry.parent_ref()).is_some_and(|parent| {
-                    parent.is_on_active_chain() && parent.sequence().checked_add(1) == Some(s)
-                })
-            {
-                continue;
-            }
             let verified = entry.is_signature_verified();
             if let Some((held, held_verified)) = best
                 && (s > held.s || (s == held.s && (held_verified || !verified)))

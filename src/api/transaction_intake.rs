@@ -329,5 +329,6 @@ impl<
         }
         let floor = inclusion_floor(tx).max(self.window_floor(s));
         self.ancestry_carries(head, floor, &mut |included| same_key(included, tx))
+            .map(|at| at.is_some())
     }
 }

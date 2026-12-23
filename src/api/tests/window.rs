@@ -338,6 +338,7 @@ fn snake_released_seed_source_does_not_follow_the_slot() {
         extend_active_head(&mut bc, &blk, 0);
         prev = blk.view().hash();
         head = prev;
+        consistent(&bc);
         assert_eq!(bc.active_snake_chain_window(), Ok((seq - 5, seq)));
         if seq < 109 {
             assert!(
@@ -725,6 +726,7 @@ fn snake_reset_sites_clear_the_tail() {
     bc.snake_chain_tail_idx = gi;
     bc.recover_from_failed_pass(ProcessingError::MissingBlock, gi);
     assert!(!bc.is_ready());
+    consistent(&bc);
     assert_eq!(bc.snake_chain_tail_idx, NONE_REF);
 
     // Restart rebuild.
@@ -742,7 +744,10 @@ fn snake_reset_sites_clear_the_tail() {
     bc.lifecycle_phase = LifecyclePhase::Processing;
     let head = bc.active_chain_head_idx;
     bc.delete_subtree_with_followup(head);
+    // The adopt path discards the derived state for its next pass.
+    bc.node_info.reset();
     assert!(!bc.is_ready());
+    consistent(&bc);
     assert_eq!(bc.active_chain_head_idx, NONE_REF);
     assert_eq!(bc.snake_chain_tail_idx, NONE_REF);
 }

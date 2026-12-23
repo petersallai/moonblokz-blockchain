@@ -3948,3 +3948,107 @@ pub(super) fn join_over(node: u32, segment: &[Block]) -> Chain16<LongStorage> {
     joiner.drive_dominant_chain_acquisition();
     joiner
 }
+
+/// The retained block at `idx`, read past the module's own reader (no note of
+/// a corrupt slot); `None` when the slot cannot be read.
+fn stored_block<S: StorageTrait>(storage: &S, idx: u32, len: u32) -> Option<Block> {
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    storage.read_block_into(idx, &mut buf).ok()?;
+    Block::from_bytes(&buf[..len as usize]).ok()
+}
+
+/// What every state-changing call leaves (DEC-594): each stored block index
+/// names a held block of its kind, each tip has one entry and each entry a
+/// tip, and the reference counts equal a full recompute. The fields are
+/// architecture §6.4's list.
+pub(super) fn consistent<
+    C: CryptoTrait,
+    S: StorageTrait,
+    G: ChainConfigTrait,
+    const N: usize,
+    const L: u32,
+    const B: usize,
+    const H: usize,
+    const U: usize,
+    const MB: usize,
+    const ME: usize,
+>(
+    bc: &Blockchain<C, S, G, N, L, B, H, U, MB, ME>,
+) {
+    let held = |idx| bc.blocks.get(idx);
+    let block = |idx| stored_block(&bc.storage, idx, held(idx)?.len());
+
+    // `chain_heads`
+    let tips = bc.tips();
+    for (idx, tip) in tips.iter().enumerate() {
+        assert_eq!(bc.chain_heads.is_head(idx as u32), *tip, "slot {idx}");
+    }
+    assert_eq!(
+        bc.chain_heads.count(),
+        tips.iter().filter(|tip| **tip).count()
+    );
+    for (head, tail_or_connection) in bc.chain_heads.occupied_heads() {
+        assert!(
+            held(tail_or_connection).is_some(),
+            "the tail or connection point of head {head}"
+        );
+    }
+    let mut recomputed = bc.blocks.clone();
+    ChainHeadsTable::<H>::recompute_head_ref_counts(&mut recomputed);
+    assert!(recomputed == bc.blocks, "reference counts");
+
+    // `parent_ref`
+    for idx in 0..MB as u32 {
+        let Some(entry) = held(idx).filter(|entry| entry.parent_ref() != NONE_REF) else {
+            continue;
+        };
+        let parent = held(entry.parent_ref()).expect("a held parent");
+        assert_eq!(parent.sequence() + 1, entry.sequence(), "slot {idx}");
+        if let Some(child) = block(idx) {
+            assert_eq!(child.view().previous_hash(), parent.hash(), "slot {idx}");
+        }
+    }
+
+    // `active_chain_head_idx`, `snake_chain_tail_idx`
+    let (head, tail) = (held(bc.active_chain_head_idx), bc.snake_chain_tail_idx);
+    if bc.is_ready() {
+        let (head, tail) = (head.expect("a held head"), held(tail).expect("a held tail"));
+        assert!(head.is_on_active_chain() && tail.is_on_active_chain());
+        assert!(tail.sequence() <= head.sequence());
+    } else {
+        assert!(head.is_some() || bc.active_chain_head_idx == NONE_REF);
+        assert_eq!(tail, NONE_REF);
+    }
+
+    // The seed sources: in Ready blocks of the active chain, elsewhere none.
+    let sources = (0..N as u32).filter_map(|node| bc.node_info.seed_source_of(node));
+    if !bc.is_ready() {
+        assert_eq!(sources.count(), 0);
+    } else {
+        assert!(sources.clone().any(|source| source != SEED_SOURCE_RELEASED));
+        for source in sources {
+            assert!(
+                source == SEED_SOURCE_RELEASED
+                    || held(source).is_some_and(|entry| entry.is_on_active_chain()),
+                "seed source {source}"
+            );
+        }
+    }
+
+    // `tentative_config_block_idx`: none once the configuration is locked.
+    if bc.tentative_config_block_idx != NONE_REF {
+        assert!(!bc.chain_config.is_durable_locked());
+        assert_eq!(
+            held(bc.tentative_config_block_idx).map(|entry| entry.payload_type()),
+            Some(PAYLOAD_TYPE_CHAIN_CONFIG),
+            "the tentative configuration's block"
+        );
+    }
+
+    // `run_obligation_tip`: a freed slot, or a block of the local node.
+    if let Some(tip) = block(bc.run_obligation_tip) {
+        assert_eq!(tip.view().creator(), bc.local_node_id, "the run's own tip");
+    }
+
+    assert_eq!(bc.corrupt_slot.get(), NONE_REF, "released by the call");
+}
