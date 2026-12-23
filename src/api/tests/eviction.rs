@@ -219,6 +219,18 @@ fn equally_far_unconnected_branches_go_by_hash() {
         lower_sequence_went[usize::from(expected)] = true;
     }
     assert_eq!(lower_sequence_went, [true; 2], "both cases occurred");
+    // Nor the creator.
+    let mut lower_creator_went = [false; 2];
+    for salt in 2..18 {
+        let (two, three) = (orphan(6, 2, salt), orphan(6, 3, salt + 20));
+        let expected = hash(&two) < hash(&three);
+        assert_eq!(
+            gone([&light, &two, &three], &new),
+            [false, expected, !expected]
+        );
+        lower_creator_went[usize::from(expected)] = true;
+    }
+    assert_eq!(lower_creator_went, [true; 2], "both cases occurred");
 }
 
 /// Connected branches: the value, then the tip sequence, then the tip creator,
@@ -288,8 +300,19 @@ fn a_held_child_ranks_with_the_active_value() {
     for block in &sides {
         take(&mut bc, block);
     }
-    let kept: std::vec::Vec<bool> = sides.iter().map(|b| holds(&bc, b)).collect();
-    assert_eq!(kept, [false, false, true, true, true]);
+    assert_eq!(kept(&bc, &sides), [false, false, true, true, true]);
+    assert!(holds(&bc, &child));
+
+    // For a slot too, where the child alone could go.
+    let (mut bc, c) = world();
+    hold(&mut bc, &child);
+    let light = run(3, hash(&c[2]), 20, &[0; 3], 1);
+    let own = run(3, hash(&c[2]), 1, &[OWN; 3], 10);
+    take_all(&mut bc, &light);
+    take_all(&mut bc, &own);
+    assert_eq!(bc.blocks.len(), BLOCKS);
+    take(&mut bc, &side(4, hash(&c[3]), 1, 0, 20));
+    assert_eq!(kept(&bc, &light), [false; 3]);
     assert!(holds(&bc, &child));
 }
 
