@@ -458,6 +458,9 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
         active_head_idx: u32,
     ) {
         debug_assert!(self.count() == 0, "rebuild expects an empty table");
+        // Before the loop: an eviction in it stops at a block another branch
+        // needs, which only the counts tell (Story 9.8 F1).
+        Self::recompute_head_ref_counts(blocks);
 
         for idx in 0..MAX_BLOCKS {
             let idx = idx as u32;
@@ -501,8 +504,6 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
             // it: from a sibling head's cache, else from the entry's own value.
             self.recompute_caches(slot, blocks, NONE_REF, &[0u8; 32]);
         }
-
-        Self::recompute_head_ref_counts(blocks);
     }
 
     /// FR59 — the tail point of the Stored head in `slot`, or `None` when that
@@ -1234,6 +1235,28 @@ mod tests {
         assert_eq!(ch.count(), 0);
         assert!(blocks.get(a).is_none());
         assert!(blocks.get(b).is_none(), "whole unshared branch deleted");
+    }
+
+    /// Story 9.6 AC1 (Story 9.8 F1) — a rebuild over more tips than the table
+    /// holds keeps every ancestor another branch still needs: the counts exist
+    /// before the first eviction. `g ← a ← {x, y, b ← c}`, two entries.
+    #[test]
+    fn a_rebuild_over_more_tips_than_entries_keeps_shared_ancestors() {
+        let mut blocks = empty_blocks::<8>();
+        let mut ch = empty_chain_heads::<2>();
+        let g = put(&mut blocks, 1, NONE_REF, 5);
+        let a = put(&mut blocks, 2, g, 6);
+        let x = put(&mut blocks, 3, a, 7);
+        let y = put(&mut blocks, 4, a, 7);
+        let b = put(&mut blocks, 5, a, 7);
+        let c = put(&mut blocks, 6, b, 8);
+        ch.rebuild_from_blocks(&mut blocks, NONE_REF);
+        assert_eq!(ch.count(), 2);
+        assert!(blocks.get(x).is_none(), "the lowest tip goes");
+        for kept in [g, a, y, b, c] {
+            assert!(blocks.get(kept).is_some(), "block {kept} is still needed");
+        }
+        assert_eq!(blocks.head_ref_count(a), Some(2));
     }
 
     #[test]
