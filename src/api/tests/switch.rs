@@ -1771,12 +1771,15 @@ fn fr23_replay_checks_key_uniqueness_on_the_new_branch() {
 /// block: the original chain is restored exactly, the offender goes with
 /// its descendants, and the entry retargeted onto its parent carries the
 /// parent's value. The new branch is an honest fork (Story 6.12, FR70):
-/// node #1's `x3` beside node #0's `z3`.
+/// node #0's `g3` beside node #1's `d3` ([`tie_fork`]). Its valid rest `g3`
+/// ties `d3` on value and loses on size, so the restored chain stays; the
+/// rest `g3`, `g4` wins, and the retry (DEC-574) ends on it, equal to a node
+/// that never saw the offender.
 #[test]
 fn fr23_evidence_restores_and_deletes_the_offender() {
     for bad in 0..3 {
-        let (mut bc, _, a2, a3) = zero_tip_chain();
-        let (replica, _, _, _) = zero_tip_chain();
+        let (mut bc, _, d3, g3, g4) = tie_fork_chain(50);
+        let (mut replica, _, _, _, _) = tie_fork_chain(50);
         let forge = |i: usize, block: Block, creator: u32, key: u8| {
             if i == bad {
                 resign(&block, creator, block.view().consumed_votes() + 7, key)
@@ -1784,32 +1787,43 @@ fn fr23_evidence_restores_and_deletes_the_offender() {
                 block
             }
         };
-        let x3 = forge(
-            0,
-            alt(3, a2.view().hash(), 1, 1, 1, 50, false),
-            1,
-            NODE_ONE_KEY,
-        );
-        let x4 = forge(1, alt(4, x3.view().hash(), 0, 1, 1, 51, false), 0, 1);
-        let x5 = forge(
-            2,
-            alt(5, x4.view().hash(), 1, 1, 0, 52, false),
-            1,
-            NODE_ONE_KEY,
-        );
+        let x3 = forge(0, g3, 0, 1);
+        let x4 = if bad == 0 {
+            alt(4, x3.view().hash(), 1, 1, 0, 53, false)
+        } else {
+            forge(1, g4, 1, NODE_ONE_KEY)
+        };
+        let x5 = forge(2, alt(5, x4.view().hash(), 0, 1, 1, 54, false), 0, 1);
         let blocks = [&x3, &x4, &x5];
         for blk in [&x5, &x4, &x3] {
             assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
         }
-        assert_eq!(head_of(&bc), (3, a3.view().hash()), "bad #{}", bad + 3);
+        let kept = if bad == 2 {
+            for blk in [&x3, &x4] {
+                assert_eq!(
+                    receive(&mut replica, blk),
+                    ReceiveBlockOutcome::AcceptedSilently
+                );
+            }
+            BlockStatus::Active
+        } else {
+            BlockStatus::Connected
+        };
+        let head = if bad == 2 { &x4 } else { &d3 };
+        assert_eq!(
+            head_of(&bc),
+            (head.view().sequence(), head.view().hash()),
+            "bad #{}",
+            bad + 3
+        );
         for (i, blk) in blocks.iter().enumerate() {
             if i >= bad {
                 assert_eq!(status_of(&bc, blk), None, "bad #{}: deleted", bad + 3);
             } else {
-                assert_eq!(status_of(&bc, blk), Some(BlockStatus::Connected));
+                assert_eq!(status_of(&bc, blk), Some(kept));
             }
         }
-        if bad > 0 {
+        if bad == 1 {
             let pi = slot(&bc, blocks[bad - 1]);
             assert_eq!(
                 bc.chain_heads.branch_value_of(pi),
@@ -2030,7 +2044,11 @@ fn fr23_restore_failure_reenters_collecting() {
 /// #0, #1, `b2` and finally `b3`, the common ancestor. The failing case:
 /// #8's header breaks FR6 at Tier 3 (its snapshot is one above its
 /// creator's vote at #7) after the virtual tail passed #0 and #1, and the
-/// original branch is restored exactly, #0 still retained. (Story 9.2: it
+/// original branch is restored exactly, #0 still retained; or #9's does,
+/// after the virtual tail passed the common ancestor `b3` itself. The blocks
+/// are admitted without a comparison and the switch is called directly, so
+/// the restored state is seen before the retry (DEC-574); the comparison
+/// then takes the valid rest. (Story 9.2: it
 /// was `n7` skipping #1's chain-config replay, which DEC-515 now refuses at
 /// Tier 2, before any switch.) The success case: the commit moves #0, #1, `b2` and
 /// `b3`, the common ancestor, out of the window, and with it releases the
@@ -2053,7 +2071,7 @@ fn fr23_tail_advances_wait_for_the_commit() {
     // `b3` holds no obligation when `n9` drops it; `n8` drops `b2`, which
     // holds none either, and `n9` is larger than `b4`. #5 and #8 are clean
     // slots.
-    let branch = |last_is_replay: bool| {
+    let branch = |forged: Option<u32>| {
         let (mut fresh, _, b3) = w6_node_one_prefix();
         let n4 = real_on(
             &fresh,
@@ -2098,8 +2116,19 @@ fn fr23_tail_advances_wait_for_the_commit() {
             &fresh,
             &tx_block(9, n8.view().hash(), 0, votes_by(9, 1, 0, 3, 57)),
         );
-        if last_is_replay {
-            return [n4, n5, n6, n7, n8, n9];
+        match forged {
+            None => return [n4, n5, n6, n7, n8, n9],
+            Some(9) => {
+                let creator = n9.view().creator();
+                let s9 = resign(
+                    &n9,
+                    creator,
+                    n9.view().consumed_votes() + 1,
+                    key_of(creator),
+                );
+                return [n4, n5, n6, n7, n8, s9];
+            }
+            Some(_) => {}
         }
         // `n8` with a forged snapshot (one above its creator's vote at #7),
         // and `n9`'s header above it (the switch never applies it).
@@ -2118,15 +2147,15 @@ fn fr23_tail_advances_wait_for_the_commit() {
         );
         [n4, n5, n6, n7, s8, s9]
     };
-    for last_is_replay in [false, true] {
+    for forged in [Some(8), Some(9), None] {
         let (mut bc, _, b4) = w6_node_one_deviation();
         let (replica, _, _) = w6_node_one_deviation();
-        let blocks = branch(last_is_replay);
+        let blocks = branch(forged);
         assert!(blocks[5].view().len() > b4.view().len());
-        for blk in blocks.iter().rev() {
-            assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
-        }
-        if last_is_replay {
+        let Some(bad) = forged else {
+            for blk in blocks.iter().rev() {
+                assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
+            }
             assert_eq!(head_of(&bc), (9, blocks[5].view().hash()));
             assert_eq!(bc.active_snake_chain_window(), Ok((4, 9)));
             assert_eq!(status_of(&bc, &b4), None, "released with b3's forks");
@@ -2140,21 +2169,40 @@ fn fr23_tail_advances_wait_for_the_commit() {
             assert_same_projection(&bc, &fresh, "committed");
             // Story 6.4 AC9 3c: the deferred advances' decrements.
             assert_active_set_matches(&bc, "committed with advances");
-        } else {
-            assert_eq!(head_of(&bc), (4, b4.view().hash()), "restored");
-            assert_eq!(bc.active_snake_chain_window(), Ok((0, 4)));
-            assert_eq!(
-                status_of(&bc, &blocks[4]),
-                None,
-                "the forged header: deleted"
-            );
-            assert_eq!(status_of(&bc, &blocks[5]), None, "with its descendant");
-            assert_eq!(status_of(&bc, &blocks[3]), Some(BlockStatus::Connected));
-            assert_eq!(status_of(&bc, &blocks[2]), Some(BlockStatus::Connected));
-            assert_same_projection(&bc, &replica, "restored after the advances");
-            // Story 6.4 AC9 3c: the unwound virtual advances.
-            assert_active_set_matches(&bc, "restored after the advances");
+            continue;
+        };
+        for blk in &blocks {
+            bc.tier1_admit(&blk.view(), &blk.view().hash())
+                .expect("admitted");
         }
+        let tip = slot(&bc, &blocks[5]);
+        assert_eq!(bc.switch_toward(tip), SwitchOutcome::Deleted);
+        assert_eq!(head_of(&bc), (4, b4.view().hash()), "restored");
+        assert_eq!(bc.active_snake_chain_window(), Ok((0, 4)));
+        let rest = (bad - 4) as usize;
+        for (i, blk) in blocks.iter().enumerate() {
+            assert_eq!(
+                status_of(&bc, blk),
+                (i < rest).then_some(BlockStatus::Connected),
+                "bad #{bad}: #{}",
+                i + 4
+            );
+        }
+        assert_same_projection(&bc, &replica, "restored after the advances");
+        // Story 6.4 AC9 3c: the unwound virtual advances.
+        assert_active_set_matches(&bc, "restored after the advances");
+
+        let last = &blocks[rest - 1];
+        bc.compare_and_switch([Some(slot(&bc, last)), None]);
+        assert_eq!(head_of(&bc), (bad - 1, last.view().hash()), "the rest");
+        let (mut fresh, _, _) = w6_node_one_prefix();
+        for blk in &blocks[..rest] {
+            assert_eq!(
+                receive(&mut fresh, blk),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+        }
+        assert_same_projection(&bc, &fresh, "the rest committed");
     }
 }
 
@@ -2344,20 +2392,24 @@ fn fr23_admission_order_does_not_change_the_outcome() {
 /// The fault is transient, so the re-entry reaches `Ready` again in the
 /// same call, and its comparison leaves the node equal to one fed the
 /// same blocks without the offender, whichever tip FR2 picked. The new
-/// branch is an honest fork (Story 6.12, FR70): node #1's `x3` beside node
-/// #0's `a3`.
+/// branch is an honest fork (Story 6.12, FR70): node #0's `x3` beside node
+/// #1's `a3` ([`tie_fork`]); `x3` alone loses to `a3` on size, so the retry
+/// (DEC-574) adds no walk and `x3`'s last read is the restore's.
 #[test]
 fn fr23_restore_failure_on_the_new_branch_reenters_collecting() {
-    let blocks = |a2: &Block| {
-        let x3 = alt(3, a2.view().hash(), 1, 1, 1, 70, false);
-        let x4 = resign(&alt(4, x3.view().hash(), 0, 1, 0, 71, false), 0, 9, 1);
-        (x3, x4)
+    let (a2, a3, x3, _) = tie_fork(70);
+    let x4 = valued_by(4, x3.view().hash(), 2000, 71, 1, NODE_ONE_KEY);
+    let ready_on_a3 = || {
+        let (mut bc, _) = failing_genesis(16);
+        for blk in [&a2, &a3] {
+            assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
+        }
+        bc
     };
     // Count `x3`'s reads on a replica, then fail its last one: the
     // restore's undo.
     let reads = {
-        let (mut replica, _, a2, _) = failing_zero_tip_chain();
-        let (x3, x4) = blocks(&a2);
+        let mut replica = ready_on_a3();
         assert_eq!(
             receive(&mut replica, &x4),
             ReceiveBlockOutcome::AcceptedSilently
@@ -2368,11 +2420,14 @@ fn fr23_restore_failure_on_the_new_branch_reenters_collecting() {
             receive(&mut replica, &x3),
             ReceiveBlockOutcome::AcceptedSilently
         );
-        assert_eq!(head_of(&replica).0, 3, "the replica restored fully");
+        assert_eq!(
+            head_of(&replica),
+            (3, a3.view().hash()),
+            "the replica restored fully"
+        );
         replica.storage.attempts.get()
     };
-    let (mut bc, _, a2, a3) = failing_zero_tip_chain();
-    let (x3, x4) = blocks(&a2);
+    let mut bc = ready_on_a3();
     assert_eq!(receive(&mut bc, &x4), ReceiveBlockOutcome::AcceptedSilently);
     bc.storage.failing_slot = bc.blocks.next_free_index().expect("a free slot");
     bc.storage.reads_left.set(reads - 1);
@@ -2457,4 +2512,254 @@ fn a_side_blocks_input_signature_is_verified_at_the_switch_replay() {
         );
         assert_same_projection(&bc, &replica, "restored after a bad input signature");
     }
+}
+
+// -- Story 9.7: the retry after a failed switch (DEC-193, DEC-574, DEC-575) --
+
+/// AC1.2, AC1.4, AC3.3 (DEC-574) — several heads wait for one parent, `g3`:
+/// one or two forged ones that rank first, and the honest `g4`. Each forged
+/// head costs one attempt and is deleted, then `g4` becomes the head in the
+/// same call, in every arrival order.
+#[test]
+fn a_failed_switch_goes_on_to_the_next_ranked_head() {
+    for forged_values in [&[2000u32][..], &[2000, 3000][..]] {
+        let (_, _, _, g3, g4) = tie_fork_chain(90);
+        let forged: std::vec::Vec<Block> = forged_values
+            .iter()
+            .map(|&value| valued_by(4, g3.view().hash(), value, 95, 1, NODE_ONE_KEY))
+            .collect();
+        assert!(forged.iter().all(|x4| v(x4) > v(&g4)), "they rank first");
+        for honest_first in [true, false] {
+            let (mut bc, _, _, _, _) = tie_fork_chain(90);
+            let mut order: std::vec::Vec<&Block> = forged.iter().collect();
+            order.insert(if honest_first { 0 } else { forged.len() }, &g4);
+            order.push(&g3);
+            for blk in order {
+                assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
+            }
+            assert_eq!(head_of(&bc), (4, g4.view().hash()));
+            assert!(forged.iter().all(|x4| attempted(&bc, x4)));
+            let (mut fresh, _, _, _, _) = tie_fork_chain(90);
+            for blk in [&g3, &g4] {
+                assert_eq!(
+                    receive(&mut fresh, blk),
+                    ReceiveBlockOutcome::AcceptedSilently
+                );
+            }
+            assert_same_projection(&bc, &fresh, "as without the forged heads");
+        }
+    }
+}
+
+/// AC1.3, AC2 (DEC-574) — `x3` is valid and outranks the head, `x4` on it is
+/// forged. Whichever arrives first, the node ends on `x3`, equal to one that
+/// never saw `x4`.
+#[test]
+fn the_failed_branchs_valid_rest_is_taken_in_either_order() {
+    let (_, _, a2, _) = zero_tip_chain();
+    let x3 = alt(3, a2.view().hash(), 1, 1, 1, 80, false);
+    let x4 = resign(&alt(4, x3.view().hash(), 0, 1, 0, 81, false), 0, 5000, 1);
+    let (mut fresh, _, _, _) = zero_tip_chain();
+    assert_eq!(
+        receive(&mut fresh, &x3),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    for order in [[&x3, &x4], [&x4, &x3]] {
+        let (mut bc, _, _, _) = zero_tip_chain();
+        for blk in order {
+            let _ = receive(&mut bc, blk);
+        }
+        assert_eq!(head_of(&bc), (3, x3.view().hash()));
+        assert_eq!(status_of(&bc, &x4), None);
+        assert_same_projection(&bc, &fresh, "as without x4");
+    }
+}
+
+/// AC1.3 — the retry looks at every side head, but only at admissible ones:
+/// on a matured chain `s104` outranks by value and ends below `S_head`. The
+/// forged `f105` is attempted and deleted; `s104` is left alone — its own
+/// forged value (`s103`'s 999) would be refused and deleted if tried.
+#[test]
+fn an_inadmissible_head_is_not_attempted_by_the_retry() {
+    let (mut bc, [_, _, b102, _, b104, b105]) = valued_w6();
+    let s103 = valued_by(103, b102.view().hash(), 999, 6, 7, key_of(7));
+    let s104 = valued(104, s103.view().hash(), 1, 7);
+    let f105 = valued_by(105, b104.view().hash(), 500, 8, 7, key_of(7));
+    for blk in [&s103, &s104, &f105] {
+        assert_eq!(
+            bc.receive_block(blk.view(), 0).0,
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    let slot_of = |blk: &Block| bc.blocks.find(blk.view().sequence(), &blk.view().hash());
+    assert_eq!(slot_of(&f105), None, "attempted and deleted");
+    assert!(slot_of(&s103).is_some(), "not attempted");
+    let s4 = slot_of(&s104).expect("not attempted");
+    assert_eq!(
+        bc.blocks.get(bc.active_chain_head_idx).map(|e| *e.hash()),
+        Some(b105.view().hash())
+    );
+    assert!(
+        bc.chain_heads.branch_value_of(s4) > Some(bc.active_branch_value),
+        "it would win on value"
+    );
+}
+
+/// AC3.1 (DEC-575) — after a local failure no other head is tried in the
+/// call: `x3` connects `p4` and the lighter `q4`; the switch to `p4` cannot
+/// read it, so the head stays, nothing is deleted, and `q4` waits for its own
+/// next trigger, which takes it although `p4` stays unreadable.
+#[test]
+fn a_local_failure_ends_the_calls_comparison() {
+    let (_, _, a2, z3) = zero_tip_chain();
+    let x3 = alt(3, a2.view().hash(), 1, 1, 1, 82, false);
+    let on_x3 = |out| alt(4, x3.view().hash(), 0, 1, out, 83, false);
+    let (p4, q4) = (on_x3(3), on_x3(1));
+    assert!(tip_rank(&p4).outranks(&tip_rank(&q4)), "p4 is the larger");
+    let (mut bc, _, _, _) = failing_zero_tip_chain();
+    for blk in [&p4, &q4] {
+        assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
+    }
+    // `p4`'s first read is its valuation; from the switch on it fails.
+    bc.storage.failing_slot = slot(&bc, &p4);
+    bc.storage.reads_left.set(1);
+    assert_eq!(receive(&mut bc, &x3), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(bc.storage.attempts.get(), 2, "valued, then the switch");
+    assert_eq!(head_of(&bc), (3, z3.view().hash()), "kept, q4 not tried");
+    for blk in [&x3, &p4, &q4] {
+        assert_eq!(status_of(&bc, blk), Some(BlockStatus::Connected));
+    }
+    let q5 = alt(5, q4.view().hash(), 1, 1, 0, 84, false);
+    assert_eq!(receive(&mut bc, &q5), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&bc), (5, q5.view().hash()));
+}
+
+/// AC4.1 — a mesh join and a restart over a store that holds the forged `f4`
+/// beside the honest, lighter `g4`: whichever tip FR2 picks first, the node
+/// ends on `g4` with `f4` deleted, and again after a restart that finds
+/// `f4`'s bytes in their freed slot.
+#[test]
+fn the_ready_entry_and_the_restart_retry() {
+    let (_, b0, b1) = ready_genesis(16);
+    let (a2, d3, g3, g4) = tie_fork(100);
+    let f4 = valued_by(4, g3.view().hash(), 5000, 105, 1, NODE_ONE_KEY);
+    let mut mesh = new_unconfigured_test_chain();
+    for blk in [&f4, &g4, &g3, &d3, &a2, &b1, &b0] {
+        assert_eq!(
+            receive(&mut mesh, blk),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+    }
+    assert!(mesh.is_ready());
+    assert_eq!(head_of(&mesh), (4, g4.view().hash()));
+    assert!(attempted(&mesh, &f4));
+    let mut restarted = restart(mesh);
+    let _ = restarted.initialize_from_storage(0);
+    assert!(restarted.is_ready());
+    assert_eq!(head_of(&restarted), (4, g4.view().hash()));
+    assert!(attempted(&restarted, &f4));
+}
+
+/// AC3.2, AC7.4 (deferred-work 674) — one read fault at every point of a
+/// switch whose walk judges approval evidence ([`evidence_fork`]: `d6`, `e7`
+/// against the head `n6`). Wherever `d6`'s read fails, the call ends Ready
+/// with the re-entry consumed, on `n6` (kept) or on `e7`, equal to a node
+/// without the fault. At some point the evidence check cannot restore the
+/// vote engine: the walk ends as a local failure, yet the node re-enters and
+/// ends on `e7` in the same call.
+#[test]
+fn a_read_fault_in_a_switch_over_evidence_leaves_a_sound_node() {
+    roomy(|| {
+        let (_, blocks, n6, d6, e7) = evidence_fork();
+        let run = |fault: Option<u32>| {
+            let mut bc = local_node(3, failing_long_storage(3));
+            for blk in [&blocks[1], &blocks[0]]
+                .into_iter()
+                .chain(&blocks[2..])
+                .chain([&n6, &d6])
+            {
+                assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
+            }
+            assert_eq!(head_of(&bc), (6, n6.view().hash()));
+            bc.storage.failing_slot = slot(&bc, &d6);
+            bc.storage.reads_left.set(fault.unwrap_or(u32::MAX));
+            bc.storage.failures_left.set(1);
+            assert_eq!(receive(&mut bc, &e7), ReceiveBlockOutcome::AcceptedSilently);
+            bc
+        };
+        let clean = run(None);
+        assert_eq!(head_of(&clean), (7, e7.view().hash()));
+        let kept = {
+            let mut bc = local_node(3, failing_long_storage(3));
+            for blk in [&blocks[1], &blocks[0]]
+                .into_iter()
+                .chain(&blocks[2..])
+                .chain([&n6])
+            {
+                assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
+            }
+            bc
+        };
+        let (mut stayed, mut reentered) = (0, 0);
+        for reads in 0..clean.storage.attempts.get() {
+            let bc = run(Some(reads));
+            assert_eq!(bc.storage.failures_left.get(), 0, "fault {reads} fired");
+            assert!(bc.is_ready() && !bc.reentry_due, "fault {reads}");
+            if head_of(&bc) == (6, n6.view().hash()) {
+                stayed += 1;
+                assert_same_projection(&bc, &kept, "kept");
+            } else {
+                assert_eq!(head_of(&bc), (7, e7.view().hash()), "fault {reads}");
+                reentered += 1;
+                assert_eq!(engine_votes(&bc), engine_votes(&clean), "fault {reads}");
+            }
+        }
+        assert!(stayed > 0, "a plain local failure keeps the head");
+        assert!(reentered > 0, "a failed restore re-enters collecting");
+    });
+}
+
+/// AC6 (FR58, FR63) — one sequence with a fork inside the switch bound, a
+/// block whose parent lies below it and a stale one ends, replayed, in the
+/// same state. The bound itself is `the_admission_rule_follows_bound_and_retention`'s
+/// and `ready_intake_refuses_blocks_outside_the_switch_bound`'s.
+#[test]
+fn a_replayed_sequence_around_the_bound_ends_equal() {
+    let run = || {
+        let (mut bc, [b100, _, _, _, b104, b105]) = valued_w6();
+        let b106 = real_on(&bc, &w6_config_anchor_block(106, b105.view().hash()), 0, 1);
+        extend_active_head(&mut bc, &b106, 0);
+        let inside = valued_by(105, b104.view().hash(), 500, 8, 7, key_of(7));
+        let below = valued_by(101, b100.view().hash(), 9000, 9, 7, key_of(7));
+        let stale = valued(90, [9; 32], 9000, 10);
+        let outcomes: std::vec::Vec<_> = [&inside, &below, &stale]
+            .iter()
+            .map(|blk| bc.receive_block(blk.view(), 0).0)
+            .collect();
+        assert_eq!(outcomes[0], ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(
+            bc.blocks.get(bc.active_chain_head_idx).map(|e| *e.hash()),
+            Some(b106.view().hash())
+        );
+        assert!(
+            bc.blocks.find(101, &below.view().hash()).is_none(),
+            "outside the bound: never a candidate"
+        );
+        assert!(bc.blocks.find(90, &stale.view().hash()).is_none());
+        let votes: std::vec::Vec<u32> = (0..10)
+            .map(|n| bc.vote_engine.accumulated_vote_of(n))
+            .collect();
+        let held: std::vec::Vec<_> = (0..16)
+            .map(|idx| bc.blocks.get(idx).map(|e| (*e.hash(), e.status() as u8)))
+            .collect();
+        (
+            std::format!("{outcomes:?}"),
+            bc.active_chain_head_idx,
+            bc.active_branch_value,
+            bc.active_snake_chain_window(),
+            votes,
+            held,
+        )
+    };
+    assert_eq!(run(), run());
 }

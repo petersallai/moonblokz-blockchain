@@ -105,12 +105,16 @@ impl<
 
     /// FR22 (Story 6.2 D1, DEC-152): the head an FR23 switch should go to,
     /// if any. `candidates` are the heads this admission valued — the block
-    /// judged at intake and the side-branch driver's best; anything no longer
-    /// a valued Connected head (the active extension, a Stored block, a block
-    /// an orphan merged away, a fork the tail advance released) drops out.
-    /// The higher-ranked admissible one wins iff it outranks the active
-    /// branch. RAM only; with no candidate, nothing is read.
-    pub(super) fn switch_target(&self, candidates: [Option<u32>; 2]) -> Option<u32> {
+    /// judged at intake and the side-branch driver's best — or, after a failed
+    /// switch, every side head (DEC-574). Anything no longer a valued Connected
+    /// head (the active extension, a Stored block, a block an orphan merged
+    /// away, a fork the tail advance released) drops out. The highest-ranked
+    /// admissible one wins iff it outranks the active branch. RAM only; with no
+    /// candidate, nothing is read.
+    pub(super) fn switch_target(
+        &self,
+        candidates: impl IntoIterator<Item = Option<u32>>,
+    ) -> Option<u32> {
         let mut best = None;
         for head in candidates.into_iter().flatten() {
             self.consider(&mut best, head);
@@ -165,18 +169,12 @@ impl<
     /// every ready-state rule assumes, so the node re-enters collecting
     /// (DEC-205); a re-entry that reaches `Ready` again runs the restart's one
     /// comparison, and a second restore failure re-enters without a further
-    /// one (the next FR22 trigger compares). At most two switches per call.
+    /// one (the next FR22 trigger compares). Each comparison has its own retry
+    /// ([`Self::switch_with_retry`]); at most two switches complete per call.
     pub(super) fn compare_and_switch(&mut self, candidates: [Option<u32>; 2]) {
         let mut candidates = candidates;
         for comparisons_left in [true, false] {
-            let Some(head) = self.switch_target(candidates) else {
-                return;
-            };
-            // Story 6.7 AC8: an evidence check on the walk whose projection
-            // could not restore the engine asks for the same re-entry.
-            if !matches!(self.switch_toward(head), SwitchOutcome::RestoreFailed)
-                && !self.reentry_due
-            {
+            if !self.switch_with_retry(candidates) {
                 return;
             }
             let Some(driver_best) = self.reenter_collecting() else {
@@ -187,6 +185,36 @@ impl<
             }
             candidates = [None, driver_best];
         }
+    }
+
+    /// The switch toward the best of `candidates` and, while a switch fails on
+    /// evidence, toward the best of all side heads (DEC-193 as amended by
+    /// DEC-574): the heads the admission did not name matter too, first of all
+    /// the failed branch's valid rest, whose entry the deletion moved to its
+    /// new tip. Each round deletes at least one block, which bounds the loop.
+    /// A local failure or a refused switch deletes nothing, so the same head
+    /// would come first again: it ends the call's comparison (DEC-575).
+    /// Returns whether the node must re-enter collecting: the restore failed,
+    /// or an evidence check on the walk could not restore the vote engine
+    /// (Story 6.7 AC8) — before any further walk.
+    fn switch_with_retry(&mut self, candidates: [Option<u32>; 2]) -> bool {
+        let mut target = self.switch_target(candidates);
+        for _ in 0..MAX_BLOCKS {
+            let Some(head) = target else {
+                break;
+            };
+            let outcome = self.switch_toward(head);
+            if matches!(outcome, SwitchOutcome::RestoreFailed) || self.reentry_due {
+                return true;
+            }
+            if !matches!(outcome, SwitchOutcome::Deleted) {
+                break;
+            }
+            target = self.switch_target(
+                (0..MAX_BRANCH_COUNT).map(|slot| self.chain_heads.connected_head_at(slot)),
+            );
+        }
+        false
     }
 
     /// DEC-205: `Ready → Collecting` over the retained tree, then the

@@ -60,6 +60,13 @@ mod tests {
         // at 6.
         assert!(switch_admitted(7, 6, 4, 9, 4, 2));
         assert!(!switch_admitted(6, 6, 4, 9, 4, 2));
+        // A window-anchored chain (W = 6, H = 3, anchor a = root = 97): the
+        // lowest ancestor is a + W − 1 = 102, above every block of
+        // `[a, a + H)`, so no walk undoes an evidence block whose run opened
+        // below the anchor (`run_before`). At a + W − 2 the bound alone would
+        // admit it.
+        assert!(switch_admitted(102, 99, 97, 104, 6, 3));
+        assert!(!switch_admitted(101, 99, 97, 104, 6, 3));
         // An ancestor below the tail is refused by the tail conjunct alone
         // (only reachable at H = W, which acceptance refuses: DEC-207).
         assert!(!switch_admitted(5, 6, 2, 9, 4, 4));

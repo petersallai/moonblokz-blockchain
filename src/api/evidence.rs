@@ -28,6 +28,10 @@ pub(super) fn run_after(run: u32, block: &BlockView<'_>) -> u32 {
 /// The exact inverse of [`run_after`] for the committed `block` being undone:
 /// no run starts inside an open run, so undoing a run-opening block leaves no
 /// run; an evidence block names the run it closed, which undoing it reopens.
+/// That run is retained: an evidence block at `E < a + H` may close a run opened
+/// below a window-anchored chain's anchor `a`, but it is never undone, because
+/// `switch_admitted` keeps the common ancestor at `a + W − 1 ≥ a + H` or above
+/// (`H < W`, DEC-207).
 pub(super) fn run_before(run: u32, block: &BlockView<'_>) -> u32 {
     if opens_run(block) {
         NO_OPEN_RUN
