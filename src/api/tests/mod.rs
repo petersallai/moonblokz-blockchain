@@ -50,6 +50,7 @@ mod fixtures;
 mod forward;
 mod genesis;
 mod grace;
+mod head_mark;
 mod intake;
 mod joiner;
 mod late_hold;
@@ -307,6 +308,14 @@ impl StorageTrait for CorruptSlotsStorage {
         }
     }
 
+    fn mark_block(&mut self, _idx: u32) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    fn is_marked(&self, _idx: u32) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
     fn capacity(&self) -> u32 {
         8
     }
@@ -351,6 +360,14 @@ impl StorageTrait for BlockWriteFailsStorage {
         _out: &mut [u8; MAX_BLOCK_SIZE],
     ) -> Result<bool, StorageError> {
         Err(StorageError::BlockAbsent)
+    }
+
+    fn mark_block(&mut self, _idx: u32) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    fn is_marked(&self, _idx: u32) -> Result<bool, StorageError> {
+        Ok(false)
     }
 
     fn capacity(&self) -> u32 {

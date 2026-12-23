@@ -119,13 +119,54 @@ impl<
     /// fill pass (DEC-488). Returns the call's
     /// [`NextCall`]; `creation` and `release_refused` are what the tick's own
     /// attempts leave (every other root passes `Creation::Open`, `false`).
+    ///
+    /// First a slot the call found corrupt is released (DEC-584), so all of
+    /// this settles on the state the node keeps; last the active head is marked
+    /// (DEC-582). What the tick's attempts left no longer holds after a release:
+    /// the lost block may have refused them. A release that leaves the node
+    /// outside Ready with an FR2 pick asks for the next tick at once, which
+    /// re-enters (DEC-587): with only its head lost, no parent is missing, and
+    /// nothing else would call.
     pub(super) fn settle_call(
         &mut self,
         mut before: CallStart,
         now: u64,
+        mut creation: Creation,
+        mut release_refused: bool,
+        mut scan: Option<TwinScan>,
+    ) -> NextCall {
+        let mut released = false;
+        loop {
+            // The memo of a twin scan stays true: no release makes a fact due.
+            if self.release_corrupt_slot() {
+                released = true;
+                creation = Creation::Open;
+                release_refused = false;
+            }
+            let next = self.settle(&mut before, now, creation, release_refused, &mut scan);
+            let pick = released && !self.is_ready() && self.evaluate_stopping_condition().is_some();
+            // The release, the settling and the evaluation read blocks too and
+            // can note the next slot. Each round frees one.
+            if self.corrupt_slot.get() == NONE_REF {
+                self.mark_active_head();
+                self.reentry_due |= pick;
+                return if self.reentry_due {
+                    NextCall::At(now)
+                } else {
+                    next
+                };
+            }
+        }
+    }
+
+    /// One pass of [`Self::settle_call`]: idempotent.
+    fn settle(
+        &mut self,
+        before: &mut CallStart,
+        now: u64,
         creation: Creation,
         release_refused: bool,
-        mut scan: Option<TwinScan>,
+        scan: &mut Option<TwinScan>,
     ) -> NextCall {
         let changed = self.head_mark() != before.head;
         if changed || self.t_accept == T_ACCEPT_UNSET {
@@ -135,9 +176,9 @@ impl<
             self.next_obligation = self.obligation_for_next_block();
         }
         let fill = self.settle_replenishment(now);
-        self.settle_grace(&mut before, now, fill, &mut scan);
+        self.settle_grace(before, now, fill, scan);
         let below = fill.is_some_and(|(_, reaches)| !reaches);
-        self.next_call(now, creation, release_refused, below, &mut scan)
+        self.next_call(now, creation, release_refused, below, scan)
     }
 
     /// The one `NextCall` rule (AC1): the earliest of the armed terms; `Idle`

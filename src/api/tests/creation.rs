@@ -94,6 +94,7 @@ pub(super) fn tick<S: StorageTrait, const SN: u32, const MB: usize>(
     now: u64,
 ) -> (Option<Block>, NextCall) {
     let (outcome, next) = bc.on_tick(now);
+    assert_head_marked(bc);
     let block = match outcome {
         TickOutcome::SendCreatedBlock(created) => {
             let mut buf = [0u8; MAX_BLOCK_SIZE];
@@ -385,6 +386,30 @@ fn the_outcome_resolves_to_the_created_bytes() {
         hash: [7; 32],
     };
     assert!(bc.stored_block(&stale, &mut buf).is_none(), "another hash");
+}
+
+/// Story 9.9 — a creation refused by a corrupt slot is due again when the slot
+/// is released: the returned call names its instant.
+#[test]
+fn a_refusal_does_not_outlive_the_corrupt_slot() {
+    let mut bc = creator(1);
+    submit(&mut bc, pay(10, F, 1).as_bytes());
+    receive(&mut bc, &node_transfer_block(9, 3, 8, 7));
+    let side = (0..TEST_MAX_BLOCKS as u32)
+        .find(|idx| bc.blocks.get(*idx).is_some_and(|b| b.sequence() == 9))
+        .expect("held");
+    for (corrupt, due) in [(NONE_REF, None), (side, Some(INTERVAL))] {
+        bc.corrupt_slot.set(corrupt);
+        let before = bc.begin_call(0);
+        // The fragment's parent is asked for only once the block is there.
+        let next = bc.settle_call(before, 0, Creation::Refused, false, None);
+        assert!(bc.is_ready());
+        if corrupt == NONE_REF {
+            assert_ne!(at(next), Some(INTERVAL));
+        } else {
+            assert_eq!(at(next), due);
+        }
+    }
 }
 
 // --- AC3: the greedy fill -------------------------------------------------------------
@@ -927,6 +952,7 @@ fn a_stored_own_child_blocks_a_second_child() {
     let storage = FaultyStorage {
         inner: local_storage(0),
         failing_read_slot: NONE_REF,
+        corrupt: false,
         fail_saves: false,
     };
     let mut bc = local_node(0, storage);

@@ -1583,6 +1583,7 @@ fn iii_does_not_wait_for_the_watermark() {
     let storage = FaultyStorage {
         inner: local_storage(2),
         failing_read_slot: NONE_REF,
+        corrupt: false,
         fail_saves: false,
     };
     let (g, mut r, blocks) = support_chain_on(2, storage, 16, |_| {});

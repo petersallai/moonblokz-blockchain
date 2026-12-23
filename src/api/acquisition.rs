@@ -2,6 +2,7 @@
 //! (Stories 5.2, 5.3, 5.5).
 
 use super::forward::binding_reason;
+use super::head_mark::MarkedTop;
 use super::*;
 
 impl<
@@ -81,11 +82,23 @@ impl<
     ///    lowest tip hash (big-endian): trees share no base, so their values do
     ///    not compare.
     ///
+    /// The durable head marks bind both steps (DEC-467, DEC-485): with a marked
+    /// top at `W − 1` or above, a candidate is not lower than it and does not
+    /// fork below the block `H` under it. FR2 then does not leave a chain on
+    /// which the node may have reported a block as final, as long as that chain
+    /// is whole down to there: above a released slot only the height binds
+    /// (DEC-588).
+    ///
     /// A tree holding one candidate is never valued, so a single-candidate
-    /// evaluation reads no block bytes. Never inlined: the candidate flags
-    /// then live only in this frame, not in the caller's during the FR3 pass.
-    #[inline(never)]
+    /// evaluation reads no block bytes. The candidate flags live only in the
+    /// frame of [`Self::pick_under`], not in the caller's during the FR3 pass.
     pub(crate) fn evaluate_stopping_condition(&self) -> Option<u32> {
+        self.pick_under(self.marked_top().as_ref())
+    }
+
+    /// [`Self::evaluate_stopping_condition`] under a marked top the caller has.
+    #[inline(never)]
+    pub(super) fn pick_under(&self, marked: Option<&MarkedTop>) -> Option<u32> {
         // The length a window-anchored segment needs, once for the whole
         // evaluation: the window and the horizon below it (DEC-177). With no
         // configuration held the active-length condition is not evaluated.
@@ -97,7 +110,9 @@ impl<
             .map(|(w, h)| w + h);
         let mut candidates = self.tips();
         for (idx, candidate) in candidates.iter_mut().enumerate() {
-            *candidate = *candidate && self.is_acquisition_candidate(idx as u32, required);
+            *candidate = *candidate
+                && marked.is_none_or(|top| self.may_follow(idx as u32, top))
+                && self.is_acquisition_candidate(idx as u32, required);
         }
         // Step 1: one candidate stays per tree. FR21's order is total, so the
         // order of the comparisons does not matter while every block can be
@@ -158,7 +173,7 @@ impl<
     /// The highest block both `a` and `b` descend from (or are), `None` when
     /// they lie in different trees. Each parent is one sequence lower, so the
     /// higher side steps down until the two meet. RAM only.
-    fn shared_ancestor(&self, mut a: u32, mut b: u32) -> Option<u32> {
+    pub(super) fn shared_ancestor(&self, mut a: u32, mut b: u32) -> Option<u32> {
         for _ in 0..2 * MAX_BLOCKS {
             if a == b {
                 return Some(a);
@@ -176,7 +191,7 @@ impl<
     /// `true` iff `a` wins over `b` under the FR21 order, both valued above
     /// their common ancestor. A local read failure counts that part 0: the FR3
     /// pass could not reconstruct it either.
-    fn outranks_above(&self, a: u32, b: u32, ancestor: u32) -> bool {
+    pub(super) fn outranks_above(&self, a: u32, b: u32, ancestor: u32) -> bool {
         let rank = |tip: u32| {
             self.blocks.get(tip).map(|entry| Rank {
                 value: self.segment_value(tip, ancestor).unwrap_or(0),
@@ -236,6 +251,9 @@ impl<
             matches!(self.lifecycle_phase, LifecyclePhase::Collecting),
             "acquisition must be entered from Collecting"
         );
+        // This is the evaluation a release asked for (DEC-587); a Ready entry
+        // below can ask for another re-entry.
+        self.reentry_due = false;
         // At most **three** full-chain passes per call, from two
         // independent single-use tokens, neither ever replenished inside the
         // loop: `retries_left` covers the Story-5.5 `Invalid` recovery
@@ -636,14 +654,27 @@ impl<
     /// re-derive: it walks the shared chain in place by exact per-block
     /// inverses (Story 6.3, DEC-168), and ready state has no
     /// full-reconstruction path (DEC-159).
-    // Its own frame: the 2.6 KB delete-set never merges with the pass's
-    // buffers into the acquisition loop's frame (stack budget, DEC-136).
-    #[inline(never)]
+    ///
+    /// **Last, the durable head marks** (DEC-469, DEC-583): when the deletion took
+    /// a marked block, the node's own marked chain is invalid and every mark
+    /// goes; otherwise they stay and FR2 picks again under them. In a frame of
+    /// its own, after the delete-set's is gone.
     pub(crate) fn recover_from_failed_pass(
         &mut self,
         err: ProcessingError,
         candidate_tip_idx: u32,
     ) {
+        if self.roll_back_failed_pass(err, candidate_tip_idx) {
+            self.clear_marks();
+        }
+    }
+
+    /// [`Self::recover_from_failed_pass`] without the marks; returns whether a
+    /// marked block was deleted.
+    // Its own frame: the 2.6 KB delete-set never merges with the pass's
+    // buffers into the acquisition loop's frame (stack budget, DEC-136).
+    #[inline(never)]
+    fn roll_back_failed_pass(&mut self, err: ProcessingError, candidate_tip_idx: u32) -> bool {
         // Entry contract: the only caller today is the `Processing` seam, and
         // step 5's reversion target assumes it. A future reuse (Story 5.10, Epic
         // 6) entering from another phase would be silently downgraded to
@@ -815,6 +846,7 @@ impl<
 
         // Step 6 — revert. The caller re-evaluates FR2 (see step 6 in the doc).
         self.set_lifecycle_phase(LifecyclePhase::Collecting);
+        self.any_marked(&delete_set[..deleted_count])
     }
 
     /// FR3 processing-pass forward state reconstruction (Story 5.3).

@@ -231,8 +231,14 @@ impl<
     /// rebuilt from the tree ([`Self::leave_ready`]). The FR8 lock is
     /// irrevocable and stays. Returns the side-branch driver's best when the
     /// spine reached `Ready`.
+    ///
+    /// After the release of a corrupt slot the node is in Collecting already
+    /// (DEC-587), and only the spine runs.
     pub(super) fn reenter_collecting(&mut self) -> Option<Option<u32>> {
-        self.leave_ready();
+        if self.is_ready() {
+            self.leave_ready();
+        }
+        self.reentry_due = false;
         if self.chain_config.active_configuration().is_some() {
             self.drive_dominant_chain_acquisition();
         }

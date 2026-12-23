@@ -772,7 +772,7 @@ impl<
     /// lies below its segment, DEC-210; everything else passes 0). One header
     /// read, along the block's own ancestry (a switch replay's active chain is
     /// mid-walk). `Err` when that ancestor is not held or not readable — a
-    /// local fault; an `IntegrityFailure` stays apart at the read (DEC-320).
+    /// local fault.
     ///
     /// The switch undo and the rewind pass 0: they never reach a block below
     /// `a + H` (the switch bound keeps `A ≥ a + H`, DEC-211; a rewind's blocks
@@ -847,17 +847,15 @@ impl<
         hold_exit: Option<u32>,
     ) -> VoteRun {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
-        let exit = match hold_exit.map(|slot| self.read_retained(slot, &mut buf)) {
+        let exit = match hold_exit.map(|slot| self.view_retained(slot, &mut buf)) {
             None => None,
-            Some(Ok((Some(exit), _))) => Some(exit),
-            // An `IntegrityFailure` is matched apart (DEC-320), a local fault
-            // like the rest until O-026's release path exists.
-            Some(Err(StorageError::IntegrityFailure)) => return VoteRun::Unread,
-            Some(Ok((None, _)) | Err(_)) => return VoteRun::Unread,
+            Some(Some(exit)) => Some(exit),
+            Some(None) => return VoteRun::Unread,
         };
         let drop = fact::credit_drop::<_, MAX_BLOCKS, MAX_NODES, AVAILABLE_UTXO_BYTES>(
             &self.blocks,
             &self.storage,
+            &self.corrupt_slot,
             self.verification_horizon(),
             idx,
         );
@@ -883,17 +881,13 @@ impl<
 
     /// The creator in the header of the retained block at `idx`, by one read
     /// into its own buffer (DEC-136). `Err` on a failed read or bytes that no
-    /// longer parse; an `IntegrityFailure` is matched apart (DEC-320), though
-    /// it stays a local fault until O-026's release path exists.
+    /// longer parse.
     #[inline(never)]
     fn creator_of_retained(&self, idx: u32) -> Result<u32, ()> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
-        match self.read_retained(idx, &mut buf) {
-            Ok((Some(view), _)) => Ok(view.creator()),
-            Ok((None, _)) => Err(()),
-            Err(StorageError::IntegrityFailure) => Err(()),
-            Err(_) => Err(()),
-        }
+        self.view_retained(idx, &mut buf)
+            .map(|view| view.creator())
+            .ok_or(())
     }
 
     /// Applies one transaction of the block at `idx` (whose parent is

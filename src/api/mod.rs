@@ -88,6 +88,7 @@ mod fact;
 mod forward;
 mod genesis;
 mod grace;
+mod head_mark;
 mod mempool_drive;
 mod outcomes;
 mod pacing;
@@ -888,8 +889,14 @@ pub struct Blockchain<
     // Story 6.7 AC5 / AC8: a vote projection inside the per-block step could
     // not restore the engine (6.3's `RestoreFailed`, DEC-205). The step gives
     // no verdict; the root re-enters collecting at the end of its call, never
-    // from inside the step or a switch. 1 B.
+    // from inside the step or a switch. A release that leaves an FR2 pick
+    // outside Ready sets it too, for the next tick (DEC-587). 1 B.
     reentry_due: bool,
+    // DEC-320 / DEC-584 (Story 9.9): the slot whose integrity check a read
+    // found failed, or `NONE_REF`; the root releases its block at the end of
+    // the call. A `Cell`, as reads take `&self`; one noted by a query waits for
+    // the next state-changing call. 4 B.
+    corrupt_slot: core::cell::Cell<u32>,
     // FR15 (Story 7.5, DEC-371): FR32 step (3) ran in this call, so the root
     // re-judges every Deferred mempool entry once, before support and FR13.
     // Set by `expire_mempool`, cleared by a re-entry to collecting. 1 B.
@@ -1020,15 +1027,14 @@ impl<
 
     /// [`Self::view_retained`] keeping the storage error and the slot's
     /// signatures-accepted flag (DEC-420): `Err` on a failed read, `Ok((None,
-    /// _))` on bytes that no longer parse. For a read site that must keep
-    /// `IntegrityFailure` apart from other errors (DEC-320), and for the FR3
-    /// pass, the one reader of the flag (DEC-428).
+    /// _))` on bytes that no longer parse. For the FR3 pass, the one reader of
+    /// the flag (DEC-428).
     fn read_retained<'b>(
         &self,
         idx: u32,
         buf: &'b mut [u8; MAX_BLOCK_SIZE],
     ) -> Result<(Option<BlockView<'b>>, bool), StorageError> {
-        let signatures_accepted = self.storage.read_block_into(idx, buf)?;
+        let signatures_accepted = self.read_slot(idx, buf)?;
         let n = match self.blocks.get(idx).map(|entry| entry.len() as usize) {
             Some(len) if len > 0 && len <= MAX_BLOCK_SIZE => len,
             _ => MAX_BLOCK_SIZE,

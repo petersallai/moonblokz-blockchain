@@ -28,7 +28,8 @@ struct Arriving<'a> {
 enum Resort {
     /// The phase's order, own blocks exempt (DEC-522, DEC-554, DEC-563).
     Ordinary,
-    /// Outside Ready: a branch with an own block, whole (DEC-563).
+    /// A branch with an own block, whole: outside Ready (DEC-563), and in
+    /// Ready for a rebuild (DEC-590).
     OwnBranch,
     /// Ready, block table: the tip of a branch that waits for the arriving
     /// block (DEC-560).
@@ -112,18 +113,13 @@ impl<
         if !slot && !entry {
             return Ok(Eviction::None);
         }
-        // Outside Ready FR2's pick stays (DEC-559).
-        let pick = if self.is_ready() {
-            NONE_REF
-        } else {
-            self.evaluate_stopping_condition().unwrap_or(NONE_REF)
-        };
+        let kept = self.kept_branches();
         let arriving = Arriving {
             hash,
             sequence,
             parent: parent.unwrap_or(NONE_REF),
         };
-        if entry && let Some(victim) = self.victim(Need::Entry, Some(arriving), pick) {
+        if entry && let Some(victim) = self.victim(Need::Entry, Some(arriving), kept) {
             return Ok(if slot {
                 Eviction::BeforeSlot(victim)
             } else {
@@ -131,7 +127,7 @@ impl<
             });
         }
         if slot
-            && let Some(victim) = self.victim(Need::Slot, Some(arriving), pick)
+            && let Some(victim) = self.victim(Need::Slot, Some(arriving), kept)
             && (!entry || self.frees_entry(victim.keep, arriving.parent))
         {
             return Ok(Eviction::BeforeSlot(victim));
@@ -142,19 +138,24 @@ impl<
     /// Builds `chain_heads` from the block table, for the restart (FR59) and
     /// the re-entry to Collecting (DEC-205). The counts come first: an
     /// eviction stops at a block another branch needs. While there are more
-    /// tips than entries, one branch goes, never the one FR2 picks over all of
-    /// them (DEC-559), own branches last (DEC-563).
+    /// tips than entries, one branch goes, never one of
+    /// [`Self::kept_branches`], own branches last (DEC-563). Outside Ready the
+    /// blocks the head marks exclude go before all that (DEC-467).
     pub(super) fn rebuild_chain_heads(&mut self) {
+        if !self.is_ready() {
+            self.drop_blocks_the_marks_exclude();
+        }
         ChainHeadsTable::<MAX_BRANCH_COUNT>::recompute_head_ref_counts(&mut self.blocks);
         let mut tips = self.tips();
-        // Of three tips one is neither the active head (block #0) nor the pick.
-        const { assert!(MAX_BRANCH_COUNT >= 2) };
+        // Of four tips one is neither the active head (block #0) nor kept.
+        const { assert!(MAX_BRANCH_COUNT >= 3) };
         while count(&tips) > MAX_BRANCH_COUNT {
             // Again after each eviction: one can change the tentative
             // configuration, and `W` and `H` with it (DEC-567).
-            let pick = self.evaluate_stopping_condition().unwrap_or(NONE_REF);
-            // There is a victim; the guard only ends the loop.
-            let Some(victim) = self.victim(Need::Entry, None, pick) else {
+            let kept = self.kept_branches();
+            // There is a victim, an own branch as the last resort (DEC-563,
+            // DEC-590); the guard only ends the loop.
+            let Some(victim) = self.victim(Need::Entry, None, kept) else {
                 break;
             };
             self.evict(victim);
@@ -182,12 +183,15 @@ impl<
     }
 
     /// The branch that goes for `need`, or `None`. The active chain never
-    /// does, nor `pick`.
+    /// does, nor a branch with a block of `kept`.
     #[inline(never)]
-    fn victim(&self, need: Need, arriving: Option<Arriving<'_>>, pick: u32) -> Option<Victim> {
+    fn victim(&self, need: Need, arriving: Option<Arriving<'_>>, kept: [u32; 2]) -> Option<Victim> {
         let extends = arriving
             .is_some_and(|b| b.parent != NONE_REF && b.parent == self.active_chain_head_idx);
         let resorts: &[Resort] = match (self.is_ready(), need) {
+            // Only a rebuild has no arriving block; in Ready, after a corrupt
+            // slot was released (DEC-590).
+            (true, Need::Entry) if arriving.is_none() => &[Resort::Ordinary, Resort::OwnBranch],
             (true, Need::Entry) => &[Resort::Ordinary],
             (true, Need::Slot) if extends => {
                 &[Resort::Ordinary, Resort::WaitingTip, Resort::OwnYields]
@@ -200,7 +204,7 @@ impl<
         };
         resorts
             .iter()
-            .find_map(|resort| self.victim_by(*resort, need, arriving, pick))
+            .find_map(|resort| self.victim_by(*resort, need, arriving, kept))
     }
 
     /// The first branch in the resort's order that may go. Blocks are read
@@ -210,13 +214,11 @@ impl<
         resort: Resort,
         need: Need,
         arriving: Option<Arriving<'_>>,
-        pick: u32,
+        kept: [u32; 2],
     ) -> Option<Victim> {
         let mut tips = self.tips();
-        for kept in [self.active_chain_head_idx, pick] {
-            if let Some(tip) = tips.get_mut(kept as usize) {
-                *tip = false;
-            }
+        if let Some(tip) = tips.get_mut(self.active_chain_head_idx as usize) {
+            *tip = false;
         }
         // At most one round per tip.
         for _ in 0..MAX_BLOCKS {
@@ -231,7 +233,7 @@ impl<
                 }
             }
             let tip = first?.tip;
-            if let Some(keep) = self.first_kept(resort, need, tip, arriving) {
+            if let Some(keep) = self.first_kept(resort, need, tip, arriving, kept) {
                 return Some(Victim { tip, keep });
             }
             tips[tip as usize] = false;
@@ -342,6 +344,7 @@ impl<
         need: Need,
         tip: u32,
         arriving: Option<Arriving<'_>>,
+        kept: [u32; 2],
     ) -> Option<u32> {
         let parent = arriving.map_or(NONE_REF, |b| b.parent);
         let own_stay = matches!(resort, Resort::Ordinary | Resort::WaitingTip);
@@ -357,6 +360,9 @@ impl<
             };
             if entry.is_on_active_chain() || entry.head_ref_count() > 1 {
                 break;
+            }
+            if kept.contains(&cur) {
+                return None;
             }
             if cur == parent {
                 match need {
@@ -421,14 +427,12 @@ impl<
             .filter(|_| self.blocks.head_ref_count(keep) == Some(1))
             .and_then(|_| self.chain_heads.branch_value_of(tip))
             .and_then(|value| Some(value.saturating_sub(self.segment_value(tip, keep)?)));
-        let mut lost_configuration = false;
         let mut cur = tip;
         while cur != keep {
             let Some(parent) = self.blocks.get(cur).map(|entry| entry.parent_ref()) else {
                 break;
             };
             self.blocks.delete(cur);
-            lost_configuration |= cur == self.tentative_config_block_idx;
             cur = parent;
         }
         self.chain_heads
@@ -447,9 +451,15 @@ impl<
             }
             self.chain_heads.set_branch_value(keep, value.unwrap_or(0));
         }
-        // Only outside Ready, where the vote engine is empty: loading another
-        // configuration parameterizes it.
-        if lost_configuration {
+        self.reload_lost_configuration();
+    }
+
+    /// Loads the tentative configuration again from another block if the one it
+    /// came from was just deleted (DEC-567). Only outside Ready, where the vote
+    /// engine is empty: loading another configuration parameterizes it.
+    pub(super) fn reload_lost_configuration(&mut self) {
+        let source = self.tentative_config_block_idx;
+        if source != NONE_REF && self.blocks.get(source).is_none() {
             self.tentative_config_block_idx = NONE_REF;
             self.chain_config.discard_tentative();
             self.reestablish_tentative_chain_config();

@@ -1076,6 +1076,14 @@ impl<const N: usize> StorageTrait for FailingReadStorage<N> {
         self.inner.read_block_into(idx, out)
     }
 
+    fn mark_block(&mut self, idx: u32) -> Result<(), StorageError> {
+        self.inner.mark_block(idx)
+    }
+
+    fn is_marked(&self, idx: u32) -> Result<bool, StorageError> {
+        self.inner.is_marked(idx)
+    }
+
     fn capacity(&self) -> u32 {
         self.inner.capacity()
     }
@@ -1233,7 +1241,32 @@ pub(super) fn receive<
     block: &Block,
 ) -> ReceiveBlockOutcome {
     let now = unpaced_now(bc);
-    bc.receive_block(block.view(), now).0
+    let outcome = bc.receive_block(block.view(), now).0;
+    assert_head_marked(bc);
+    outcome
+}
+
+/// AC2.1 of Story 9.9: a call that ends in Ready leaves the active head's slot
+/// marked, whatever moved the head.
+#[allow(clippy::type_complexity)]
+pub(super) fn assert_head_marked<
+    C: CryptoTrait,
+    S: StorageTrait,
+    Cfg: ChainConfigTrait,
+    const N: usize,
+    const L: u32,
+    const B: usize,
+    const H: usize,
+    const U: usize,
+    const MB: usize,
+    const ME: usize,
+>(
+    bc: &Blockchain<C, S, Cfg, N, L, B, H, U, MB, ME>,
+) {
+    assert!(
+        !bc.is_ready() || matches!(bc.storage.is_marked(bc.active_chain_head_idx), Ok(true)),
+        "the head is not marked"
+    );
 }
 
 /// The fixtures' clock (Story 8.4): the active head's FR9 release instant
@@ -1514,6 +1547,8 @@ pub(super) fn step_reason_obligated<S: StorageTrait>(
 pub(super) struct FaultyStorage<B: StorageTrait = MemoryBackend<{ 8 * MAX_BLOCK_SIZE + 8000 }>> {
     pub(super) inner: B,
     pub(super) failing_read_slot: u32,
+    /// The failing slot fails its integrity check, not the read.
+    pub(super) corrupt: bool,
     pub(super) fail_saves: bool,
 }
 
@@ -1531,6 +1566,10 @@ impl<B: StorageTrait> StorageTrait for FaultyStorage<B> {
         if self.fail_saves {
             return Err(StorageError::BackendIo { code: 7 });
         }
+        // Written again, a corrupt slot is good.
+        if self.corrupt && idx == self.failing_read_slot {
+            self.failing_read_slot = NONE_REF;
+        }
         self.inner.save_block(idx, block, flag)
     }
 
@@ -1540,9 +1579,21 @@ impl<B: StorageTrait> StorageTrait for FaultyStorage<B> {
         out: &mut [u8; MAX_BLOCK_SIZE],
     ) -> Result<bool, StorageError> {
         if idx == self.failing_read_slot {
-            return Err(StorageError::BackendIo { code: 9 });
+            return Err(if self.corrupt {
+                StorageError::IntegrityFailure
+            } else {
+                StorageError::BackendIo { code: 9 }
+            });
         }
         self.inner.read_block_into(idx, out)
+    }
+
+    fn mark_block(&mut self, idx: u32) -> Result<(), StorageError> {
+        self.inner.mark_block(idx)
+    }
+
+    fn is_marked(&self, idx: u32) -> Result<bool, StorageError> {
+        self.inner.is_marked(idx)
     }
 
     fn capacity(&self) -> u32 {
@@ -1593,6 +1644,7 @@ pub(super) fn faulty_utxo_genesis_with(
     let storage = FaultyStorage {
         inner,
         failing_read_slot: NONE_REF,
+        corrupt: false,
         fail_saves: false,
     };
     let mut slot = core::mem::MaybeUninit::<Chain16<UtxoStorage>>::uninit();
@@ -2069,6 +2121,7 @@ pub(super) fn faulty_genesis(w: u32) -> (Chain16<FaultyStorage>, Block) {
     let storage = FaultyStorage {
         inner: initialized_storage([1u8; PRIVATE_KEY_SIZE]),
         failing_read_slot: NONE_REF,
+        corrupt: false,
         fail_saves: false,
     };
     let mut slot = core::mem::MaybeUninit::<Chain16<FaultyStorage>>::uninit();
@@ -3484,6 +3537,14 @@ impl StorageTrait for ListedFaults {
             }
         }
         self.inner.read_block_into(idx, out)
+    }
+
+    fn mark_block(&mut self, idx: u32) -> Result<(), StorageError> {
+        self.inner.mark_block(idx)
+    }
+
+    fn is_marked(&self, idx: u32) -> Result<bool, StorageError> {
+        self.inner.is_marked(idx)
     }
 
     fn capacity(&self) -> u32 {
