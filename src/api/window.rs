@@ -150,15 +150,12 @@ impl<
     }
 
     /// The read half of [`Self::tail_judgement`]: one read of the block at
-    /// `idx` through [`Self::read_retained`], into its own buffer (DEC-136):
+    /// `idx` through [`Self::view_retained`], into its own buffer (DEC-136):
     /// whether an available output exceeds `fee` (DEC-330; `false` without a
     /// fee), the available amounts' sum (DEC-384) and, with a fee and a
     /// `carry`, whether the carry-forward is the owed one (FR51 (iii)–(v),
     /// DEC-520; `true` otherwise) — all from the one read. A failed read or bytes
-    /// that no longer parse are local. An `IntegrityFailure` is matched apart
-    /// from other read errors, because a slot that fails its own hash is
-    /// permanently unusable and is DEC-320's to release and re-fetch (Epic 9);
-    /// until then both are local failures.
+    /// that no longer parse are local.
     #[inline(never)]
     fn scan_dropping_block(
         &self,
@@ -167,11 +164,7 @@ impl<
         carry: Option<&ComplexTransactionView>,
     ) -> Result<(bool, u128, bool), TailUnreadable> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
-        let view = match self.read_retained(idx, &mut buf) {
-            Ok((view, _)) => view.ok_or(TailUnreadable)?,
-            Err(StorageError::IntegrityFailure) => return Err(TailUnreadable),
-            Err(_) => return Err(TailUnreadable),
-        };
+        let view = self.view_retained(idx, &mut buf).ok_or(TailUnreadable)?;
         let available = |bit| self.blocks.utxo_available(idx, bit) == Some(true);
         let above = match fee {
             Some(fee) => carries_output_above(&view, available, fee).ok_or(TailUnreadable)?,

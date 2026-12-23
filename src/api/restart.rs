@@ -279,7 +279,7 @@ impl<
     /// Upper bound for a durable scan: the storage's slot capacity, never past
     /// the in-memory table (`blocks[i] <-> storage_index = i` is 1:1, so a slot
     /// the table cannot address could not have been written by this node).
-    fn durable_scan_limit(&self) -> u32 {
+    pub(super) fn durable_scan_limit(&self) -> u32 {
         let capacity = self.storage.capacity();
         let table = MAX_BLOCKS as u32;
         if capacity < table { capacity } else { table }
@@ -391,7 +391,7 @@ impl<
             if self.blocks.get(idx).is_none() {
                 continue;
             }
-            if self.storage.read_block_into(idx, &mut buf).is_err() {
+            if self.read_slot(idx, &mut buf).is_err() {
                 continue;
             }
             let Some(view) = Self::exact_view(&buf) else {
@@ -504,7 +504,7 @@ impl<
     /// recovered exact length. `None` when the slot cannot be read or measured.
     fn previous_hash_of(&self, idx: u32) -> Option<[u8; 32]> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
-        self.storage.read_block_into(idx, &mut buf).ok()?;
+        self.read_slot(idx, &mut buf).ok()?;
         let view = Self::exact_view(&buf)?;
         <[u8; 32]>::try_from(view.previous_hash()).ok()
     }
@@ -540,7 +540,7 @@ impl<
             if !is_config {
                 continue;
             }
-            if self.storage.read_block_into(idx, &mut buf).is_err() {
+            if self.read_slot(idx, &mut buf).is_err() {
                 continue;
             }
             let Some(view) = Self::exact_view(&buf) else {

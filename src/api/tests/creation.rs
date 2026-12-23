@@ -94,6 +94,7 @@ pub(super) fn tick<S: StorageTrait, const SN: u32, const MB: usize>(
     now: u64,
 ) -> (Option<Block>, NextCall) {
     let (outcome, next) = bc.on_tick(now);
+    assert_head_marked(bc);
     let block = match outcome {
         TickOutcome::SendCreatedBlock(created) => {
             let mut buf = [0u8; MAX_BLOCK_SIZE];
@@ -927,6 +928,7 @@ fn a_stored_own_child_blocks_a_second_child() {
     let storage = FaultyStorage {
         inner: local_storage(0),
         failing_read_slot: NONE_REF,
+        corrupt: false,
         fail_saves: false,
     };
     let mut bc = local_node(0, storage);

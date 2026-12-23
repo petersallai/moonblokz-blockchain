@@ -119,6 +119,10 @@ impl<
     /// fill pass (DEC-488). Returns the call's
     /// [`NextCall`]; `creation` and `release_refused` are what the tick's own
     /// attempts leave (every other root passes `Creation::Open`, `false`).
+    ///
+    /// First a slot the call found corrupt is released (DEC-584), so all of
+    /// this settles on the state the node keeps; last the active head is marked
+    /// (DEC-582).
     pub(super) fn settle_call(
         &mut self,
         mut before: CallStart,
@@ -126,6 +130,28 @@ impl<
         creation: Creation,
         release_refused: bool,
         mut scan: Option<TwinScan>,
+    ) -> NextCall {
+        loop {
+            // The memo of a twin scan stays true: no release makes a fact due.
+            self.release_corrupt_slot();
+            let next = self.settle(&mut before, now, creation, release_refused, &mut scan);
+            // The release and the settling read blocks too and can note the
+            // next slot. Each round frees one.
+            if self.corrupt_slot.get() == NONE_REF {
+                self.mark_active_head();
+                return next;
+            }
+        }
+    }
+
+    /// One pass of [`Self::settle_call`]: idempotent.
+    fn settle(
+        &mut self,
+        before: &mut CallStart,
+        now: u64,
+        creation: Creation,
+        release_refused: bool,
+        scan: &mut Option<TwinScan>,
     ) -> NextCall {
         let changed = self.head_mark() != before.head;
         if changed || self.t_accept == T_ACCEPT_UNSET {
@@ -135,9 +161,9 @@ impl<
             self.next_obligation = self.obligation_for_next_block();
         }
         let fill = self.settle_replenishment(now);
-        self.settle_grace(&mut before, now, fill, &mut scan);
+        self.settle_grace(before, now, fill, scan);
         let below = fill.is_some_and(|(_, reaches)| !reaches);
-        self.next_call(now, creation, release_refused, below, &mut scan)
+        self.next_call(now, creation, release_refused, below, scan)
     }
 
     /// The one `NextCall` rule (AC1): the earliest of the armed terms; `Idle`

@@ -631,6 +631,7 @@ fn a_switch_in_the_releases_call_defers_the_creation() {
     let storage = FaultyStorage {
         inner: local_storage(1),
         failing_read_slot: NONE_REF,
+        corrupt: false,
         fail_saves: false,
     };
     let (mut g, mut l, blocks) = support_chain_on(1, storage, 16, |_| {});
@@ -682,6 +683,7 @@ fn a_release_that_ends_on_another_head_through_the_retry_is_not_relayed() {
     let storage = FaultyStorage {
         inner: local_storage(1),
         failing_read_slot: NONE_REF,
+        corrupt: false,
         fail_saves: false,
     };
     let (mut g, mut l, blocks) = support_chain_on(1, storage, 16, |_| {});

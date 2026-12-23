@@ -2,6 +2,7 @@
 //! step reads, and the block's Tier-3 check (I-43).
 
 use super::*;
+use core::cell::Cell;
 use moonblokz_chain_types::calculate_hash;
 
 /// What a check that may reach below a window-anchored pass's segment found.
@@ -39,11 +40,12 @@ pub(super) struct CreditDrop<'a, S, const MAX_BLOCKS: usize, const MAX_NODES: us
 {
     blocks: &'a BlockTable<MAX_BLOCKS, B>,
     storage: &'a S,
+    corrupt: &'a Cell<u32>,
     parent: u32,
     /// `H`, or 0 when no fact block lies in the range (the fast path: one
     /// walk at construction, then every answer is "no").
     h: u32,
-    fault: core::cell::Cell<bool>,
+    fault: Cell<bool>,
 }
 
 /// The [`CreditDrop`] of the held block at `idx` (its parent's range), the
@@ -57,11 +59,12 @@ pub(super) fn credit_drop<
 >(
     blocks: &'a BlockTable<MAX_BLOCKS, B>,
     storage: &'a S,
+    corrupt: &'a Cell<u32>,
     h: Option<u32>,
     idx: u32,
 ) -> CreditDrop<'a, S, MAX_BLOCKS, MAX_NODES, B> {
     let parent = blocks.get(idx).map_or(NONE_REF, |entry| entry.parent_ref());
-    CreditDrop::new(blocks, storage, parent, h)
+    CreditDrop::new(blocks, storage, corrupt, parent, h)
 }
 
 impl<'a, S: StorageTrait, const MAX_BLOCKS: usize, const MAX_NODES: usize, const B: usize>
@@ -73,6 +76,7 @@ impl<'a, S: StorageTrait, const MAX_BLOCKS: usize, const MAX_NODES: usize, const
     pub(super) fn new(
         blocks: &'a BlockTable<MAX_BLOCKS, B>,
         storage: &'a S,
+        corrupt: &'a Cell<u32>,
         parent: u32,
         h: Option<u32>,
     ) -> Self {
@@ -89,9 +93,10 @@ impl<'a, S: StorageTrait, const MAX_BLOCKS: usize, const MAX_NODES: usize, const
         Self {
             blocks,
             storage,
+            corrupt,
             parent,
             h: if any { h } else { 0 },
-            fault: core::cell::Cell::new(false),
+            fault: Cell::new(false),
         }
     }
 
@@ -106,7 +111,7 @@ impl<'a, S: StorageTrait, const MAX_BLOCKS: usize, const MAX_NODES: usize, const
                 if !ids_exceed_filter(MAX_NODES) {
                     return true;
                 }
-                match fact_creator(self.blocks, self.storage, cur) {
+                match fact_creator(self.blocks, self.storage, self.corrupt, cur) {
                     Some(c) if c == node => return true,
                     Some(_) => {}
                     None => {
@@ -145,6 +150,22 @@ impl<'a, S: StorageTrait, const MAX_BLOCKS: usize, const MAX_NODES: usize, const
     }
 }
 
+/// One read of slot `idx` that notes it in `corrupt` when its integrity check
+/// fails and none is noted yet (`Blockchain::read_slot`, for a reader that
+/// borrows the block table beside the vote engine).
+pub(super) fn read_noting<S: StorageTrait>(
+    storage: &S,
+    corrupt: &Cell<u32>,
+    idx: u32,
+    buf: &mut [u8; MAX_BLOCK_SIZE],
+) -> Result<bool, StorageError> {
+    let read = storage.read_block_into(idx, buf);
+    if matches!(read, Err(StorageError::IntegrityFailure)) && corrupt.get() == NONE_REF {
+        corrupt.set(idx);
+    }
+    read
+}
+
 /// The equivocator the held twin fact block at `idx` names, read from its
 /// proof; `None` on a failed read. Its own frame, reached only where node ids
 /// can exceed the filter.
@@ -152,10 +173,11 @@ impl<'a, S: StorageTrait, const MAX_BLOCKS: usize, const MAX_NODES: usize, const
 fn fact_creator<S: StorageTrait, const MAX_BLOCKS: usize, const B: usize>(
     blocks: &BlockTable<MAX_BLOCKS, B>,
     storage: &S,
+    corrupt: &Cell<u32>,
     idx: u32,
 ) -> Option<u32> {
     let mut buf = [0u8; MAX_BLOCK_SIZE];
-    storage.read_block_into(idx, &mut buf).ok()?;
+    read_noting(storage, corrupt, idx, &mut buf).ok()?;
     let n = match blocks.get(idx).map(|entry| entry.len() as usize) {
         Some(len) if len > 0 && len <= MAX_BLOCK_SIZE => len,
         _ => MAX_BLOCK_SIZE,

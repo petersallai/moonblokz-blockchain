@@ -939,6 +939,7 @@ fn a_block_that_is_not_stored_costs_no_entry() {
     let storage = FaultyStorage {
         inner: memory(),
         failing_read_slot: NONE_REF,
+        corrupt: false,
         fail_saves: false,
     };
     let (mut bc, c) = world_on(storage);

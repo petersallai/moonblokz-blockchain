@@ -260,6 +260,7 @@ impl<
             ApprovalAccumulator::init(field_slot(&raw mut (*p).approval));
             (&raw mut (*p).active_open_run).write(NO_OPEN_RUN);
             (&raw mut (*p).reentry_due).write(false);
+            (&raw mut (*p).corrupt_slot).write(core::cell::Cell::new(NONE_REF));
             (&raw mut (*p).reevaluation_due).write(false);
             Mempool::init(
                 field_slot(&raw mut (*p).mempool),
@@ -327,6 +328,7 @@ impl<
             approval: ApprovalAccumulator::new(),
             active_open_run: NO_OPEN_RUN,
             reentry_due: false,
+            corrupt_slot: core::cell::Cell::new(NONE_REF),
             reevaluation_due: false,
             mempool: {
                 // The crate's by-value constructors are its own tests'; its
@@ -603,6 +605,7 @@ impl<
         // genesis therefore writes the field directly rather than through the
         // guarded `set_lifecycle_phase`.
         self.lifecycle_phase = LifecyclePhase::Ready;
+        self.mark_active_head();
         Ok(())
     }
 

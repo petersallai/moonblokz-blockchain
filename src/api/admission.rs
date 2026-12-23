@@ -567,7 +567,7 @@ impl<
     /// cannot occur — it parsed at intake — and is reported as a failed save.
     /// `signatures_accepted` is the slot flag written with the block (DEC-420).
     #[inline(never)]
-    fn persist(
+    pub(super) fn persist(
         &mut self,
         idx: u32,
         block: &BlockView,
