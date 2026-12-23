@@ -100,7 +100,8 @@ impl<
             *candidate = *candidate && self.is_acquisition_candidate(idx as u32, required);
         }
         // Step 1: one candidate stays per tree. FR21's order is total, so the
-        // order of the comparisons does not matter.
+        // order of the comparisons does not matter while every block can be
+        // read; a read failure counts 0 only in the pairs that need the block.
         for a in 0..MAX_BLOCKS {
             for b in a + 1..MAX_BLOCKS {
                 if !candidates[a] {
@@ -648,7 +649,7 @@ impl<
     /// re-derive: it walks the shared chain in place by exact per-block
     /// inverses (Story 6.3, DEC-168), and ready state has no
     /// full-reconstruction path (DEC-159).
-    // Its own frame: the 2.4 KB delete-set never merges with the pass's
+    // Its own frame: the 2.6 KB delete-set never merges with the pass's
     // buffers into the acquisition loop's frame (stack budget, DEC-136).
     #[inline(never)]
     pub(crate) fn recover_from_failed_pass(

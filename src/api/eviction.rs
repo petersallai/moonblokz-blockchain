@@ -64,7 +64,7 @@ struct Candidate {
     sequence: u32,
     hash: [u8; 32],
     /// The class and the class's first key; the lower goes first. Ready: an
-    /// unconnected branch `(0, 2^32 − distance)`, a connected one `(1,
+    /// unconnected branch `(0, u32::MAX − distance)`, a connected one `(1,
     /// value)`; [`Resort::OwnYields`]: `(waits, fork)`; otherwise `(0, 0)`.
     key: (u8, u64),
 }
@@ -147,18 +147,18 @@ impl<
     pub(super) fn rebuild_chain_heads(&mut self) {
         ChainHeadsTable::<MAX_BRANCH_COUNT>::recompute_head_ref_counts(&mut self.blocks);
         let mut tips = self.tips();
-        if count(&tips) > MAX_BRANCH_COUNT {
+        // Of three tips one is neither the active head (block #0) nor the pick.
+        const { assert!(MAX_BRANCH_COUNT >= 2) };
+        while count(&tips) > MAX_BRANCH_COUNT {
+            // Again after each eviction: one can change the tentative
+            // configuration, and `W` and `H` with it (DEC-567).
             let pick = self.evaluate_stopping_condition().unwrap_or(NONE_REF);
-            while count(&tips) > MAX_BRANCH_COUNT {
-                // One of more than `MAX_BRANCH_COUNT` tips is not the pick and
-                // frees an entry, so there is a victim; without one the
-                // surplus tips stay without an entry.
-                let Some(victim) = self.victim(Need::Entry, None, pick) else {
-                    break;
-                };
-                self.evict(victim);
-                tips = self.tips();
-            }
+            // There is a victim; the guard only ends the loop.
+            let Some(victim) = self.victim(Need::Entry, None, pick) else {
+                break;
+            };
+            self.evict(victim);
+            tips = self.tips();
         }
         self.chain_heads.rebuild_from_blocks(&self.blocks, &tips);
         self.seed_missing_parent_hashes();
@@ -308,7 +308,8 @@ impl<
     /// unconnected branches the hash (DEC-188), for two connected ones FR57's
     /// tip sequence, tip creator, hash; elsewhere the tip sequence, the hash.
     /// The creators are read only when they decide; a failed read leaves the
-    /// hash to decide.
+    /// hash to decide, for this pair: among three tied branches the slot order
+    /// may then matter.
     fn goes_before(&self, resort: Resort, a: &Candidate, b: &Candidate) -> bool {
         if a.key != b.key {
             return a.key < b.key;
@@ -433,19 +434,18 @@ impl<
         self.chain_heads
             .on_blocks_deleted(&mut self.blocks, &[tip], keep);
         // A side branch lost its tip: its value follows, or, when that is
-        // unknown, the side-branch driver judges and values it again.
+        // unknown, the side-branch driver judges and values it again; until
+        // then it ranks as one never valued (DEC-570).
         if self.chain_heads.is_head(keep)
             && self
                 .blocks
                 .get(keep)
                 .is_some_and(|entry| !entry.is_on_active_chain())
         {
-            match value {
-                Some(value) => self.chain_heads.set_branch_value(keep, value),
-                None => {
-                    self.blocks.set_status(keep, BlockStatus::Stored);
-                }
+            if value.is_none() {
+                self.blocks.set_status(keep, BlockStatus::Stored);
             }
+            self.chain_heads.set_branch_value(keep, value.unwrap_or(0));
         }
         // Only outside Ready, where the vote engine is empty: loading another
         // configuration parameterizes it.

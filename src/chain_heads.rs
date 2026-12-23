@@ -302,14 +302,15 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
                 self.heads[slot].missing_parent_hash = [0; 32];
             }
             Anchor::Tail(tail_idx) => {
-                self.heads[slot].flags &= !FLAG_CONNECTED;
-                self.heads[slot].tail_or_connection_idx = tail_idx;
+                // Before this entry names the tail: it would find itself.
                 let hash = if tail_idx == anchor_block_idx {
                     *anchor_block_prev_hash
                 } else {
                     self.cached_missing_hash_for_tail(tail_idx)
                         .unwrap_or(self.heads[slot].missing_parent_hash)
                 };
+                self.heads[slot].flags &= !FLAG_CONNECTED;
+                self.heads[slot].tail_or_connection_idx = tail_idx;
                 self.heads[slot].missing_parent_hash = hash;
             }
         }
@@ -489,6 +490,7 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
     /// [`Self::select_parent_recovery`] already reads as "never requested, so
     /// immediately eligible". A restarted node's FR19 recovery schedule
     /// therefore **restarts**; it does not resume.
+    ///
     /// The caller has bounded the tips and computed the counts
     /// (`Blockchain::rebuild_chain_heads`); `tips` flags the slots that hold
     /// one.
@@ -545,7 +547,7 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
     ) {
         let Some(slot) = self.first_empty() else {
             // No caller reaches this: admission is refused or evicts first, and
-            // a rebuild bounds the tips. A tip without an entry would be
+            // a rebuild evicts until every tip has an entry. A tip without an entry would be
             // invisible to FR2, FR19 and FR22 (DEC-511: a runtime guard).
             return;
         };
@@ -1274,23 +1276,38 @@ mod tests {
         assert_eq!(blocks.head_ref_count(p), Some(2));
     }
 
-    /// The missing block's parent is itself the tip of a fragment: the two
-    /// branches become one, which waits for what the lower one waited for. The
-    /// hash survives the lower entry (as built before Story 9.6 the upper one
-    /// kept asking for the block that had just arrived).
+    /// The missing block's parent lies in a fragment, as its tip or below it:
+    /// the upper branch now waits for what the lower one waits for, whichever
+    /// entry stands first (as built before Story 9.6 it kept asking for the
+    /// block that had just arrived).
     #[test]
     fn a_reverse_arrival_that_joins_two_fragments_keeps_the_missing_parent() {
-        let mut blocks = empty_blocks::<8>();
-        let mut ch = empty_chain_heads::<2>();
-        let p = put(&mut blocks, 4, NONE_REF, 4);
-        ch.on_block_admitted(&mut blocks, p, None, hash_of(3));
-        let t = put(&mut blocks, 6, NONE_REF, 6);
-        ch.on_block_admitted(&mut blocks, t, None, hash_of(5));
-        let x = put(&mut blocks, 5, p, 5);
-        ch.on_block_admitted(&mut blocks, x, Some(p), hash_of(4));
-        assert_eq!(ch.count(), 1);
-        assert_eq!(entry_of(&ch, t), (t, p, hash_of(3)));
-        assert_eq!([p, x, t].map(|i| blocks.head_ref_count(i)), [Some(1); 3]);
+        for (upper_first, interior) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let mut blocks = empty_blocks::<8>();
+            let mut ch = empty_chain_heads::<2>();
+            let upper = |blocks: &mut _, ch: &mut ChainHeadsTable<2>| {
+                let t = put(blocks, 6, NONE_REF, 6);
+                ch.on_block_admitted(blocks, t, None, hash_of(5));
+                t
+            };
+            let early = upper_first.then(|| upper(&mut blocks, &mut ch));
+            let p = put(&mut blocks, 4, NONE_REF, 4);
+            ch.on_block_admitted(&mut blocks, p, None, hash_of(3));
+            if interior {
+                let fork = put(&mut blocks, 7, p, 5);
+                ch.on_block_admitted(&mut blocks, fork, Some(p), hash_of(4));
+            }
+            let t = early.unwrap_or_else(|| upper(&mut blocks, &mut ch));
+            let x = put(&mut blocks, 5, p, 5);
+            ch.on_block_admitted(&mut blocks, x, Some(p), hash_of(4));
+            assert_eq!(ch.count(), 1 + usize::from(interior));
+            assert_eq!(entry_of(&ch, t), (t, p, hash_of(3)));
+            assert_eq!(
+                [p, x, t].map(|i| blocks.head_ref_count(i)),
+                [Some(1 + u8::from(interior)), Some(1), Some(1)]
+            );
+        }
     }
 
     /// Two branches wait for the same block: both are linked onto it.

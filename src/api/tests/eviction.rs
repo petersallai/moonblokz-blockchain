@@ -123,7 +123,7 @@ fn orphan(seq: u32, creator: u32, salt: u64) -> Block {
 }
 
 /// The invariants after every step: each tip has one entry, each entry a tip;
-/// the reference counts equal a full recompute; the active head is held.
+/// the reference counts equal a full recompute; an active head is held.
 fn consistent<S: StorageTrait>(bc: &Small<S>) {
     let tips = bc.tips();
     for (idx, tip) in tips.iter().enumerate() {
@@ -136,10 +136,16 @@ fn consistent<S: StorageTrait>(bc: &Small<S>) {
     let mut recomputed = bc.blocks.clone();
     ChainHeadsTable::<HEADS>::recompute_head_ref_counts(&mut recomputed);
     assert!(recomputed == bc.blocks, "reference counts");
-    assert!(bc.blocks.get(bc.active_chain_head_idx).is_some());
-    // F8: in Ready a seed source is a block of the active chain.
-    if bc.is_ready() {
-        for source in (0..16).filter_map(|node| bc.node_info.seed_source_of(node)) {
+    let head = bc.active_chain_head_idx;
+    assert!(bc.blocks.get(head).is_some() || (head == NONE_REF && !bc.is_ready()));
+    // F8: in Ready a seed source is a block of the active chain, elsewhere
+    // there is none.
+    let sources = (0..16).filter_map(|node| bc.node_info.seed_source_of(node));
+    if !bc.is_ready() {
+        assert_eq!(sources.count(), 0);
+    } else {
+        assert!(sources.clone().any(|source| source != SEED_SOURCE_RELEASED));
+        for source in sources {
             assert!(
                 source == SEED_SOURCE_RELEASED
                     || bc
@@ -501,8 +507,8 @@ fn an_unreadable_block_counts_as_own() {
 /// A tie whose tip creators cannot both be read falls to the hash.
 #[test]
 fn an_unreadable_creator_leaves_the_tie_to_the_hash() {
-    let mut orders = [false; 2];
-    for salt in 0..12 {
+    let mut orders = [[false; 2]; 2];
+    for salt in 0..24 {
         let (mut bc, c) = world_on(failing());
         let two = side(4, hash(&c[3]), 50, 2, 10 + salt);
         let three = side(4, hash(&c[3]), 50, 3, 10 + salt);
@@ -510,7 +516,7 @@ fn an_unreadable_creator_leaves_the_tie_to_the_hash() {
             take(&mut bc, block);
         }
         // One failed read: the order's. The own check then reads it.
-        bc.storage.failing_slot = slot(&bc, &two);
+        bc.storage.failing_slot = slot(&bc, [&two, &three][salt as usize % 2]);
         bc.storage.failures_left.set(1);
         take(&mut bc, &side(4, hash(&c[3]), 900, 0, 8));
         let two_first = hash(&two) < hash(&three);
@@ -518,9 +524,28 @@ fn an_unreadable_creator_leaves_the_tie_to_the_hash() {
             (holds(&bc, &two), holds(&bc, &three)),
             (!two_first, two_first)
         );
-        orders[usize::from(two_first)] = true;
+        orders[salt as usize % 2][usize::from(two_first)] = true;
     }
-    assert_eq!(orders, [true; 2], "both cases occurred");
+    assert_eq!(orders, [[true; 2]; 2], "every case occurred");
+}
+
+/// A side branch nobody could judge yet ranks among the connected ones with
+/// the value its entry holds (DEC-570), not among the unconnected ones.
+#[test]
+fn an_unjudged_side_branch_ranks_with_its_entry() {
+    for (value, expected) in [(50, [true, false]), (30, [false, true])] {
+        let (mut bc, c) = world();
+        let judged = side(4, hash(&c[3]), 40, 0, 1);
+        let unjudged = side(4, hash(&c[3]), value, 0, 2);
+        for block in [&judged, &unjudged, &side(4, hash(&c[3]), 70, 0, 3)] {
+            take(&mut bc, block);
+        }
+        // As a read failure at its judgement leaves it.
+        let idx = slot(&bc, &unjudged);
+        bc.blocks.set_status(idx, BlockStatus::Stored);
+        take(&mut bc, &side(4, hash(&c[3]), 900, 0, 4));
+        assert_eq!([!holds(&bc, &judged), !holds(&bc, &unjudged)], expected);
+    }
 }
 
 /// In Ready an own block at or below `S_tail` is no longer exempt.
@@ -545,9 +570,10 @@ fn an_own_block_below_the_window_may_go() {
     }
 }
 
-/// No block is read while both tables have room. A decision reads a block off
-/// the active chain at most once per table that needs room (AC4.6), and a last
-/// resort does not read again what the ordinary choice refused.
+/// No block is read while both tables have room. Without a tie the own check
+/// reads a block off the active chain at most once per table that needs room
+/// (AC4.6), and a last resort does not read again what the ordinary choice
+/// refused. Each tie in value and tip sequence adds two creator reads.
 #[test]
 fn a_decision_reads_only_blocks_off_the_active_chain() {
     let (mut bc, c) = world_on(failing());
@@ -1009,6 +1035,7 @@ fn an_unvalued_tip_is_judged_again() {
     let status = |bc: &Small<_>| bc.blocks.get(tip).map(|e| e.status());
     assert_eq!(bc.storage.failures_left.get(), 0);
     assert_eq!(status(&bc), Some(BlockStatus::Stored));
+    assert_eq!(bc.chain_heads.branch_value_of(tip), Some(0));
     take(&mut bc, &new);
     assert_eq!(status(&bc), Some(BlockStatus::Connected));
     assert_eq!(bc.chain_heads.branch_value_of(tip), Some(6));
@@ -1102,6 +1129,55 @@ fn in_collecting_the_lowest_tip_goes_and_the_pick_stays() {
         take(&mut bc, &orphan(6, OWN, salt));
     }
     refused(&mut bc, &orphan(9, 0, 9));
+}
+
+/// Collecting, a full block table whose tips all wait for one block: nothing
+/// may go, so that block is refused (DEC-571), with a tentative configuration
+/// held or not. A block on one of the tips takes the other branch.
+#[test]
+fn in_collecting_the_awaited_block_may_be_refused() {
+    let missing = side(99, [0x55; 32], 0, 0, 77);
+    let config = chain_config_block_from(100, hash(&missing), &mut window_config_builder(W));
+    let plain = side(100, hash(&missing), 0, 0, 78);
+    for (first, held) in [(&config, true), (&plain, false)] {
+        let mut bc: Small<Memory> = local_node_cap(OWN, memory());
+        let trunk = run(101, hash(first), 0, &[0; 3], 1);
+        let one = run(104, hash(&trunk[2]), 0, &[0; 4], 20);
+        let two = run(104, hash(&trunk[2]), 0, &[0; 4], 40);
+        take(&mut bc, first);
+        for blocks in [&trunk, &one, &two] {
+            take_all(&mut bc, blocks);
+        }
+        assert_eq!(bc.blocks.len(), BLOCKS);
+        assert_eq!(bc.chain_config.tentative_content().is_some(), held);
+        assert_eq!(bc.evaluate_stopping_condition(), None);
+        refused(&mut bc, &missing);
+        if !held {
+            take(&mut bc, &side(108, hash(&one[3]), 0, 0, 60));
+            assert_eq!(kept(&bc, &two), [false; 4]);
+            take(&mut bc, &missing);
+        }
+    }
+}
+
+/// The slot eviction for a chain-config block takes the block that supplied the
+/// tentative configuration: the arriving one supplies it then, so it is looked
+/// at after the eviction (AC7.4, AC9.4).
+#[test]
+fn an_arriving_configuration_replaces_the_evicted_one() {
+    let config =
+        |seq: u32| chain_config_block_from(seq, [seq as u8; 32], &mut window_config_builder(W));
+    let mut bc: Small<Memory> = local_node_cap(OWN, memory());
+    let (first, other) = (config(100), config(103));
+    take(&mut bc, &first);
+    for (seq, count) in [(110, 4), (120, 4), (130, 3)] {
+        take_all(&mut bc, &run(seq, [seq as u8; 32], 0, &[0; 4][..count], 1));
+    }
+    assert_eq!(bc.blocks.len(), BLOCKS);
+    take(&mut bc, &other);
+    assert!(!holds(&bc, &first));
+    assert_eq!(bc.tentative_config_block_idx, slot(&bc, &other));
+    assert_eq!(bc.active_chain_length(), Some(W));
 }
 
 /// Collecting, a slot: first the foreign blocks above an own block, then an
@@ -1285,7 +1361,7 @@ fn a_rival_requested_backwards_connects_and_wins() {
             take(&mut g, block);
         }
         let mut blocks = std::vec::Vec::new();
-        for n in 0..5 {
+        for n in 0..6 {
             let (seq, prev) = head_of(&g);
             let block =
                 if g.next_obligation == Some(TailObligation::Utxo) || g.next_obligation.is_none() {
@@ -1303,19 +1379,35 @@ fn a_rival_requested_backwards_connects_and_wins() {
     let (mut bc, _) = world();
     let own = run(4, hash(&c[3]), 1, &[OWN; 3], 1);
     take_all(&mut bc, &own);
-    for block in rival[1..].iter().rev() {
+    for block in rival[1..5].iter().rev() {
         take(&mut bc, block);
     }
     assert_eq!(bc.blocks.len(), BLOCKS);
-    // The growing rival: an unrelated block takes the fragment's tip only.
+    // An unrelated block takes the fragment's tip only.
     {
         let (mut bc, _) = world();
         take_all(&mut bc, &own);
-        for block in rival[1..].iter().rev() {
+        for block in rival[1..5].iter().rev() {
             take(&mut bc, block);
         }
         take(&mut bc, &side(4, hash(&c[3]), 1, 0, 9));
-        assert_eq!(kept(&bc, &rival[1..]), [true, true, true, false]);
+        assert_eq!(kept(&bc, &rival[1..5]), [true, true, true, false]);
+    }
+    // The growing rival (`growingRivalTest`): its new tip, whose parent is not
+    // held, takes one block of the fragment; the recovery goes on.
+    {
+        let (mut bc, _) = world();
+        take_all(&mut bc, &run(3, hash(&c[2]), 1, &[OWN; 4], 1));
+        for block in rival[1..4].iter().rev() {
+            take(&mut bc, block);
+        }
+        assert_eq!(bc.blocks.len(), BLOCKS);
+        take(&mut bc, &rival[5]);
+        assert_eq!(kept(&bc, &rival), [false, true, true, false, false, true]);
+        take(&mut bc, &rival[0]);
+        assert_eq!(head_of(&bc), (6, hash(&rival[2])));
+        take_all(&mut bc, &rival[3..]);
+        assert_eq!(head_of(&bc), (9, hash(&rival[5])));
     }
     take(&mut bc, &rival[0]);
     assert_eq!(head_of(&bc), (7, hash(&rival[3])));
@@ -1406,4 +1498,49 @@ fn the_same_blocks_leave_the_same_tables() {
     }
     assert!(both_full > 50, "both tables were full {both_full} times");
     assert!(!owned.is_empty() && refusals < 350, "{refusals} refusals");
+}
+
+/// An eviction at the restart can replace the tentative configuration, and with
+/// it the length FR2 asks for: the pick is looked up again.
+#[test]
+fn a_restart_follows_the_pick_of_a_reloaded_configuration() {
+    let config = |seq: u32, w: u32| {
+        chain_config_block_from(
+            seq,
+            [seq as u8; 32],
+            &mut window_horizon_config_builder(w, H),
+        )
+    };
+    let (long, short) = (config(100, 2 * W), config(201, W));
+    // `W + H` blocks under the second configuration only.
+    let segment = run(202, hash(&short), 0, &[0; (W + H - 1) as usize], 1);
+    let orphans = [300, 301, 302, 303].map(|seq| orphan(seq, 0, u64::from(seq - 280)));
+    // A build that admits the longer window: `2·W + 2·H` slots.
+    let mut storage = MemoryBackend::<{ 18 * MAX_BLOCK_SIZE + 8000 }>::new();
+    storage
+        .init(
+            [key_of(OWN); PRIVATE_KEY_SIZE],
+            OWN,
+            [0u8; INIT_PARAMS_SIZE],
+        )
+        .ok()
+        .expect("the test backend initializes");
+    let mut bc: ChainCap<_, { 2 * W }, 18> = local_node_cap(OWN, storage);
+    let blocks = [&long, &short].into_iter().chain(&segment).chain(&orphans);
+    for (idx, block) in blocks.enumerate() {
+        bc.storage
+            .save_block(idx as u32, block, false)
+            .ok()
+            .expect("save");
+    }
+    bc.rebuild_block_tree_from_storage();
+    let held = |block: &Block| {
+        bc.blocks
+            .find(block.view().sequence(), &hash(block))
+            .is_some()
+    };
+    assert!(!held(&long));
+    assert_eq!(bc.active_chain_length(), Some(W));
+    assert!(held(&short) && segment.iter().all(held));
+    assert_eq!(orphans.each_ref().map(held), [false, true, true, true]);
 }
