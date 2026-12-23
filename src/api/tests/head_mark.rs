@@ -858,7 +858,7 @@ fn a_slot_can_turn_corrupt_at_any_read() {
     let mut met = 0;
     for arriving in [&a[6], &side] {
         for victim in a[..6].iter().chain(&r) {
-            for reads in 0.. {
+            for reads in 0..50 {
                 let (mut bc, _, _) = world();
                 let idx = slot_in(&bc.storage, victim);
                 bc.storage.fuse_corrupts = true;
@@ -951,18 +951,21 @@ fn a_pass_over_an_unreadable_dropped_slot_is_a_local_failure() {
     let dropped = slot_in(&storage, &a[0]);
     let before = marks(&storage);
     let mut failed = 0;
-    for reads in 1.. {
+    let mut ready = false;
+    for reads in 1..50 {
         storage.fuse.set((dropped, reads));
         let (bc, _) = restarted(storage);
         assert!(a.iter().all(|block| holds(&bc, block)), "{reads}");
         assert_eq!(marks(&bc.storage), before);
         assert!(bc.storage.saved.is_empty());
-        if bc.is_ready() {
+        ready = bc.is_ready();
+        if ready {
             break;
         }
         failed += 1;
         storage = bc.storage;
     }
+    assert!(ready, "once every read succeeds");
     // The tree's scan, the block's own step, the read as the dropped block.
     assert!(failed >= 2, "{failed}");
 }
