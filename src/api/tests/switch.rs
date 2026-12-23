@@ -2865,3 +2865,29 @@ fn no_comparison_while_a_re_entry_is_due() {
     bc.compare_and_switch([winner, None]);
     assert_eq!(head_of(&bc), (4, p4.view().hash()));
 }
+
+/// AC7.4 (deferred-work 674) — no continuation step runs while a re-entry is
+/// due: `a5` waits Stored on the head `a4` after a read fault; with the
+/// re-entry due the drive leaves it, and without it takes it (its
+/// child `a6` lifts FR9's pacing hold on it).
+#[test]
+fn no_continuation_while_a_re_entry_is_due() {
+    let (mut bc, _, _, a3) = failing_two_creator_chain();
+    let a4 = alt(4, a3.view().hash(), 0, 0, 1, 130, false);
+    let a5 = alt(5, a4.view().hash(), 1, 1, 0, 131, false);
+    let a6 = alt(6, a5.view().hash(), 0, 0, 1, 132, false);
+    for blk in [&a6, &a5] {
+        assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
+    }
+    bc.storage.failing_slot = slot(&bc, &a5);
+    bc.storage.failures_left.set(1);
+    assert_eq!(receive(&mut bc, &a4), ReceiveBlockOutcome::AcceptedSilently);
+    assert_eq!(head_of(&bc), (4, a4.view().hash()), "precondition");
+    assert_eq!(status_of(&bc, &a5), Some(BlockStatus::Stored));
+    bc.reentry_due = true;
+    bc.drive_forward_extension();
+    assert_eq!(head_of(&bc), (4, a4.view().hash()));
+    bc.reentry_due = false;
+    bc.drive_forward_extension();
+    assert_eq!(head_of(&bc), (5, a5.view().hash()));
+}
