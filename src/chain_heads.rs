@@ -392,8 +392,8 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
     ) -> bool {
         self.slot_of_head(head_idx).is_some_and(|slot| {
             let head = &self.heads[slot];
-            !head.is_connected()
-                && head.missing_parent_hash == *hash
+            // A connected entry names no hash: all zeros.
+            head.missing_parent_hash == *hash
                 && blocks
                     .get(head.tail_or_connection_idx)
                     .is_some_and(|tail| tail.sequence() == sequence + 1)

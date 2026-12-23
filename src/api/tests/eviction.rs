@@ -375,6 +375,23 @@ fn a_head_left_childless_takes_its_entry_back() {
     assert!(bc.chain_heads.is_head(bc.active_chain_head_idx));
 }
 
+/// The active head stays when its only child branch goes, also when another
+/// node made it.
+#[test]
+fn a_foreign_active_head_stays_under_its_evicted_child() {
+    let (mut bc, c) = world_as(3, memory());
+    let child = extension(&bc, 1);
+    hold(&mut bc, &child);
+    let own = [10, 20, 30].map(|salt| run(6, [salt as u8; 32], 0, &[3, 3], salt));
+    for blocks in &own {
+        take_all(&mut bc, blocks);
+    }
+    assert_eq!((bc.blocks.len(), bc.chain_heads.count()), (BLOCKS, HEADS));
+    take(&mut bc, &side(8, hash(&own[0][1]), 0, 3, 40));
+    assert!(!holds(&bc, &child));
+    assert_eq!(head_of(&bc), (4, hash(&c[4])));
+}
+
 // -- AC4: own blocks ---------------------------------------------------------
 
 /// A chain of side blocks on `prev`, one per creator, each worth `value`.
@@ -567,6 +584,18 @@ fn a_decision_reads_only_blocks_off_the_active_chain() {
     let (none, reads) = plan(&bc, &stray, &stray);
     assert!(none.is_err());
     assert_eq!(reads, 2, "the two own tips");
+
+    // A side branch as good as the active head: no tie is decided against it.
+    let (mut bc, c) = world_on(failing());
+    let twin = side(4, hash(&c[3]), active_value() as u32, 0, 30);
+    take(&mut bc, &twin);
+    take_all(&mut bc, &run(3, hash(&c[2]), 1, &[OWN; 3], 1));
+    take_all(&mut bc, &run(3, hash(&c[2]), 2, &[OWN; 3], 10));
+    let tie = bc.chain_heads.branch_value_of(slot(&bc, &twin));
+    assert_eq!(tie, Some(active_value()));
+    let (entry, reads) = plan(&bc, &stray, &stray);
+    assert!(matches!(entry, Ok(Eviction::BeforeSlot(_))));
+    assert_eq!(reads, 3, "two own tips and the twin");
 }
 
 // -- AC5: the arriving block's kin -------------------------------------------
@@ -1015,9 +1044,11 @@ fn an_evicted_tentative_configuration_is_replaced() {
         if second {
             assert_eq!(bc.active_chain_length(), Some(W));
             assert_eq!(bc.tentative_config_block_idx, slot(&bc, &other));
+            assert!(bc.vote_engine.grown(1).is_ok());
         } else {
             assert_eq!(bc.active_chain_length(), None);
             assert_eq!(bc.tentative_config_block_idx, NONE_REF);
+            assert!(bc.vote_engine.grown(1).is_err(), "no parameters");
         }
     }
 }
