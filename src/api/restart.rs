@@ -239,15 +239,14 @@ impl<
         // this call (the pool is empty after a restart, FR59).
         self.reevaluate_if_due();
 
+        // The settling can release a corrupt slot and leave Ready (DEC-584).
+        let next = self.settle_call(before, now, Creation::Open, false, None);
         let outcome = if self.is_ready() {
             InitOutcome::ResumedReady
         } else {
             InitOutcome::ResumedCollecting
         };
-        (
-            outcome,
-            self.settle_call(before, now, Creation::Open, false, None),
-        )
+        (outcome, next)
     }
 
     /// Parses `bytes` and trims it to the block's own structurally recovered

@@ -7,7 +7,12 @@
 //! are 6 and 3 here, so its chain `#0 #1 #2 #3` is `a[0] ..= a[5]` and its
 //! heavier, shorter rival `#4` is `r[1]`, two blocks above the fork; `disk` is
 //! every readable slot, `store` the block table, `marked` the marked slots,
-//! `mark` the end of a call, `reenter` an admission or `reenter_collecting`.
+//! `mark` the end of a call, `reenter` an admission or `reenter_collecting`,
+//! `finals` [`finals`]. Three scenarios differ: `everySlotTest` loses #0 too
+//! and ends on a joiner, where the model keeps #0; `passFailsTest` is
+//! [`the_old_head_survives_the_bound_on_the_tips`], in which the pick fails;
+//! `restoreFailTest` starts at the re-entry, the failing restore itself is
+//! tested in `switch.rs`.
 
 use super::switch::assert_same_projection;
 use super::*;
@@ -221,6 +226,31 @@ fn grown() -> (Node, Vec<Block>, [Block; 2]) {
     (bc, a, r)
 }
 
+/// The blocks the model counts as `final`: `H` deep on a matured chain.
+fn finals(bc: &Node) -> Vec<[u8; 32]> {
+    let head = head_of(bc).0;
+    if !bc.is_ready() || head < W6 - 1 {
+        return Vec::new();
+    }
+    (0..TEST_MAX_BLOCKS as u32)
+        .filter_map(|idx| bc.blocks.get(idx))
+        .filter(|entry| entry.is_on_active_chain() && entry.sequence() + 3 <= head)
+        .map(|entry| *entry.hash())
+        .collect()
+}
+
+/// `localFinality`: what was `final` is on the active chain still.
+fn stay_final(bc: &Node, before: &[[u8; 32]]) {
+    assert!(!before.is_empty());
+    for hash in before {
+        assert!((0..TEST_MAX_BLOCKS as u32).any(|idx| {
+            bc.blocks
+                .get(idx)
+                .is_some_and(|entry| entry.hash() == hash && entry.is_on_active_chain())
+        }));
+    }
+}
+
 fn holds(bc: &Node, block: &Block) -> bool {
     bc.blocks
         .find(block.view().sequence(), &hash(block))
@@ -334,6 +364,37 @@ fn a_tick_marks_the_head_and_retries_a_failed_mark() {
     assert!(matches!(bc.storage.is_marked(head), Ok(true)));
 }
 
+/// A block whose commit is refused after its save leaves its bytes in the freed
+/// slot, without a mark (AC2.2, DEC-582): here node #0 is one credit below an
+/// overflow of its votes, which only the vote step sees.
+#[test]
+fn a_block_refused_after_its_save_is_not_marked() {
+    let mut bc = node();
+    let a = active();
+    for block in &a[..5] {
+        take(&mut bc, block);
+    }
+    let big = u32::MAX - 1_500;
+    bc.vote_engine.set_accumulated_vote_for_test(0, big);
+    let refused = resign(
+        &tx_block(5, hash(&a[4]), 0, votes_for(5, 0, 1, 7)),
+        0,
+        vote_snapshot(big),
+        1,
+    );
+    let before = marks(&bc.storage);
+    assert_eq!(
+        receive(&mut bc, &refused),
+        ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
+    );
+    assert!(!holds(&bc, &refused));
+    assert_eq!(
+        marked(&bc.storage, core::slice::from_ref(&refused)),
+        [false]
+    );
+    assert_eq!(marks(&bc.storage), before);
+}
+
 // -- AC3: the rule at a restart -----------------------------------------------
 
 /// AR-030, first shape (the model's `shorterHeavierTest`): a heavier but
@@ -343,9 +404,11 @@ fn a_tick_marks_the_head_and_retries_a_failed_mark() {
 fn a_restart_keeps_the_head_against_a_heavier_shorter_branch() {
     let (bc, a, r) = world();
     let before = marks(&bc.storage);
+    let finals = finals(&bc);
     let (bc, outcome) = restarted(bc.storage);
     assert_eq!(outcome, InitOutcome::ResumedReady);
     assert_eq!(head_of(&bc), (5, hash(&a[5])));
+    stay_final(&bc, &finals);
     assert!(holds(&bc, &r[1]), "a side branch again");
     assert_eq!(marks(&bc.storage), before);
     // Without its marks the same store resumes on the rival: the condition.
@@ -372,8 +435,10 @@ fn clear(storage: &mut Slots) {
 #[test]
 fn a_restart_drops_a_branch_that_survived_in_freed_slots() {
     let (bc, a, r) = grown();
+    let finals = finals(&bc);
     let (bc, outcome) = restarted(bc.storage);
     assert_eq!(outcome, InitOutcome::ResumedReady);
+    stay_final(&bc, &finals);
     assert_eq!(head_of(&bc), (6, hash(&a[6])));
     assert!(!holds(&bc, &r[0]) && !holds(&bc, &r[1]));
     let mut storage = bc.storage;
@@ -453,10 +518,12 @@ fn a_crash_before_the_mark_resumes_on_the_new_head() {
     let now = unpaced_now(&mut bc);
     bc.receive_block(a6.view(), now);
     assert_eq!(head_of(&bc), (6, hash(&a6)));
+    let finals = finals(&bc);
     let mut storage = bc.storage;
     storage.fail_marks = false;
     assert_eq!(marked(&storage, core::slice::from_ref(&a6)), [false]);
     let (bc, _) = restarted(storage);
+    stay_final(&bc, &finals);
     assert_eq!(head_of(&bc), (6, hash(&a6)));
 }
 
@@ -466,11 +533,13 @@ fn a_crash_before_the_mark_resumes_on_the_new_head() {
 fn a_reentry_follows_the_marks() {
     let (mut bc, a, r) = world();
     let before = marks(&bc.storage);
+    let finals = finals(&bc);
     bc.reentry_due = true;
     let now = unpaced_now(&mut bc);
     bc.on_tick(now);
     settled(&bc);
     assert_eq!(head_of(&bc), (5, hash(&a[5])));
+    stay_final(&bc, &finals);
     assert!(holds(&bc, &r[1]));
     assert_eq!(marks(&bc.storage), before);
 }
@@ -480,9 +549,8 @@ fn a_reentry_follows_the_marks() {
 /// is not taken, one from inside it is.
 #[test]
 fn the_marks_bind_a_later_evaluation() {
-    let (bc, a, _) = grown();
-    let mut bc = bc;
-    let idx = slot_in(&bc.storage, &a[4]);
+    let (mut bc, a, _) = grown();
+    let idx = slot_in(&bc.storage, &a[2]);
     bc.storage.unreadable.push(idx);
     bc.leave_ready();
     assert!(!bc.is_ready());
@@ -495,14 +563,11 @@ fn the_marks_bind_a_later_evaluation() {
     let below = bc.blocks.find(6, &hash(&parent)).expect("held");
     assert!(!bc.may_follow(below, &top));
     let mut parent = Block::from_bytes(a[3].serialized_bytes()).ok().unwrap();
-    for _ in 4..=5 {
+    for seq in 4..=6 {
         parent = forged(&parent, 9);
         take(&mut bc, &parent);
-        let tip = bc
-            .blocks
-            .find(parent.view().sequence(), &hash(&parent))
-            .expect("held");
-        assert!(!bc.may_follow(tip, &top), "lower than the marked top");
+        let tip = bc.blocks.find(seq, &hash(&parent)).expect("held");
+        assert_eq!(bc.may_follow(tip, &top), seq == 6, "#{seq}");
     }
 }
 
@@ -526,6 +591,7 @@ fn the_old_head_survives_the_bound_on_the_tips() {
         take(&mut bc, block);
     }
     assert_eq!(head_of(&bc), (5, hash(&r5)), "switched at one height");
+    let finals = finals(&bc);
     let mut storage = bc.storage;
     assert_eq!(
         [
@@ -542,6 +608,7 @@ fn the_old_head_survives_the_bound_on_the_tips() {
     let (bc, outcome) = restarted(storage);
     assert_eq!(outcome, InitOutcome::ResumedReady);
     assert_eq!(head_of(&bc), (5, hash(&r5)));
+    stay_final(&bc, &finals);
     assert!(!holds(&bc, &bad) && !holds(&bc, &a[5]));
     assert_eq!(marks(&bc.storage), before);
 }
@@ -555,8 +622,53 @@ fn rival_head(a: &[Block], r: &[Block; 2]) -> Block {
     real_on(&bc, &alt(5, hash(&r[1]), 0, 1, 0, 9, false), 0, 1)
 }
 
+/// The same without a common ancestor (DEC-588): each branch is valued down to
+/// its gap, so the old head stays the better one here.
+#[test]
+fn a_gap_leaves_the_comparison_to_what_is_held() {
+    let mut bc = node();
+    let a = active();
+    let r = rival(&a);
+    let r5 = rival_head(&a, &r);
+    for block in a.iter().chain(&r).chain([&r5]) {
+        take(&mut bc, block);
+    }
+    assert_eq!(head_of(&bc), (5, hash(&r5)));
+    corrupt(&mut bc, &r[0]);
+    meet(&mut bc, &r[0]);
+    assert!(!bc.is_ready());
+    let [old, abandoned] = [&r5, &a[5]].map(|b| bc.blocks.find(5, &hash(b)).expect("held"));
+    assert_eq!(bc.shared_ancestor(old, abandoned), None);
+    assert!(abandoned < old, "the first marked one is the other");
+    assert_eq!(bc.kept_branches(), [abandoned, old]);
+}
+
 /// The same at an arrival in Collecting: an orphan that needs an entry takes
-/// neither the marked head's branch nor FR2's pick.
+/// neither the marked head's branch nor FR2's pick, here two branches.
+#[test]
+fn an_arrival_leaves_the_pick_and_the_marked_branch() {
+    let mut bc = node();
+    let a = active();
+    for block in &a {
+        take(&mut bc, block);
+    }
+    // A heavier invalid sibling of the marked #5 is FR2's pick, under a fault
+    // that keeps the node from running the pass to its end.
+    let idx = slot_in(&bc.storage, &a[2]);
+    bc.storage.unreadable.push(idx);
+    bc.leave_ready();
+    let pick = forged(&a[4], 9000);
+    take(&mut bc, &pick);
+    let kept = bc.kept_branches();
+    assert_eq!(kept[0], bc.blocks.find(5, &hash(&pick)).expect("held"));
+    assert_eq!(kept[1], bc.blocks.find(5, &hash(&a[5])).expect("held"));
+    for salt in [1, 2, 3, 4, 5] {
+        receive(&mut bc, &orphan(3, salt));
+        assert!(holds(&bc, &a[5]) && holds(&bc, &pick), "{salt}");
+    }
+}
+
+/// With a single branch both are one.
 #[test]
 fn an_arrival_in_collecting_leaves_the_marked_branch() {
     let (mut bc, a, r) = world();
@@ -596,16 +708,16 @@ fn a_failed_pass_over_an_unmarked_block_keeps_the_marks() {
 
 /// A store whose own marked head fails its pass: every mark goes, the freed
 /// slot's too, and the node acquires like a joiner — here the heavier rival.
-fn condemned() -> (Slots, [Block; 2], u32) {
+fn condemned() -> (Slots, [Block; 2]) {
     let (mut bc, a, r) = world();
     let idx = put(&mut bc.storage, &forged(&a[4], 9000));
     bc.storage.mark_block(idx).ok().expect("marked");
-    (bc.storage, r, idx)
+    (bc.storage, r)
 }
 
 #[test]
 fn a_failed_pass_over_a_marked_block_rewrites_the_marks() {
-    let (storage, r, _) = condemned();
+    let (storage, r) = condemned();
     let before = marks(&storage);
     let blocks = slots_of(&storage);
     assert!(blocks.iter().flatten().any(|(_, accepted)| *accepted));
@@ -622,7 +734,7 @@ fn a_failed_pass_over_a_marked_block_rewrites_the_marks() {
 fn a_crash_between_the_rewrites_leaves_no_higher_mark() {
     let rewrites = marks(&condemned().0).len() as u32;
     for done in 0..=rewrites {
-        let (mut storage, _, _) = condemned();
+        let (mut storage, _) = condemned();
         storage.saves_left = done;
         storage.fail_marks = true;
         let (bc, _) = restarted(storage);
@@ -637,6 +749,25 @@ fn a_crash_between_the_rewrites_leaves_no_higher_mark() {
             assert!(held.view().sequence() <= head, "{done}: slot {idx}");
         }
     }
+}
+
+/// A slot that cannot be written keeps its mark, and the node goes on to Ready
+/// (DEC-589): the valid #5 under the marks left, not the rival. A corrupt slot
+/// met by the rewrite is noted.
+#[test]
+fn a_mark_that_cannot_be_rewritten_stays() {
+    let (mut storage, _) = condemned();
+    let before = marks(&storage);
+    storage.saves_left = 0;
+    let (bc, outcome) = restarted(storage);
+    assert_eq!(outcome, InitOutcome::ResumedReady);
+    assert_eq!(head_of(&bc), (5, hash(&active()[5])));
+    assert!(before.iter().all(|idx| marks(&bc.storage).contains(idx)));
+
+    let (mut bc, a, _) = world();
+    corrupt(&mut bc, &a[4]);
+    bc.clear_marks();
+    assert_eq!(bc.corrupt_slot.get(), slot_in(&bc.storage, &a[4]));
 }
 
 /// A read that fails for the node's own reasons ends the pass without touching
@@ -699,15 +830,35 @@ fn a_lost_inner_slot_waits_for_its_block() {
 
 /// `headSlotTest`: the head's mark goes with its slot. Here the marked top is
 /// then below `W − 1`, so the heavier rival wins; one block higher the rule
-/// still binds, and the node waits on the marked block below.
+/// still binds. No parent is missing and no block arrives: the call that
+/// releases the slot asks for the next tick itself, which re-enters (DEC-587).
 #[test]
 fn a_lost_head_slot_lowers_the_marked_top() {
     let (mut bc, a, r) = world();
     corrupt(&mut bc, &a[5]);
-    meet(&mut bc, &a[5]);
-    assert!(!bc.is_ready());
-    take(&mut bc, &orphan(9, 1));
+    lost_head_resumes(&mut bc, &a[5]);
     assert_eq!(head_of(&bc), (4, hash(&r[1])));
+
+    let (mut bc, a, _) = grown();
+    corrupt(&mut bc, &a[6]);
+    lost_head_resumes(&mut bc, &a[6]);
+    assert_eq!(head_of(&bc), (5, hash(&a[5])));
+
+    // The block itself comes first: one pass, not one more by the re-entry.
+    let (mut bc, a, _) = grown();
+    corrupt(&mut bc, &a[6]);
+    meet(&mut bc, &a[6]);
+    let exits = counted(&READY_EXITS);
+    take(&mut bc, &a[6]);
+    assert_eq!(head_of(&bc), (6, hash(&a[6])));
+    assert_eq!(counted(&READY_EXITS), exits);
+    assert!(!bc.reentry_due);
+
+    // Nothing to resume on: no call is asked for.
+    let (mut bc, a, _) = world();
+    corrupt(&mut bc, &a[3]);
+    meet(&mut bc, &a[3]);
+    assert!(!bc.is_ready() && !bc.reentry_due);
 
     let (mut bc, a, _) = grown();
     corrupt(&mut bc, &a[6]);
@@ -715,6 +866,26 @@ fn a_lost_head_slot_lowers_the_marked_top() {
     assert!(!bc.is_ready());
     let (bc, _) = restarted(bc.storage);
     assert_eq!(head_of(&bc), (5, hash(&a[5])), "not the rival on disk");
+}
+
+/// The head's slot is read, then two ticks: the first releases it and calls
+/// back at once, whatever call comes between; the second is Ready.
+fn lost_head_resumes(bc: &mut Node, head: &Block) {
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    let _ = bc.view_retained(slot_in(&bc.storage, head), &mut buf);
+    let now = unpaced_now(bc);
+    let (_, next) = bc.on_tick(now);
+    assert!(!bc.is_ready());
+    assert!(matches!(next, NextCall::At(at) if at == now));
+    let tx = transfer_tx(3, 0, 5);
+    let (_, next) = bc.receive_transaction(
+        TransactionView::from_bytes(tx.as_bytes()).expect("a transaction"),
+        now,
+    );
+    assert!(matches!(next, NextCall::At(at) if at == now));
+    bc.on_tick(now);
+    assert!(bc.is_ready() && !bc.reentry_due);
+    settled(bc);
 }
 
 /// `everySlotTest`: any number of slots, one after the other; what comes back
@@ -731,8 +902,8 @@ fn a_node_that_lost_every_slot_joins_again() {
         if holds(&bc, block) {
             meet(&mut bc, block);
         }
-        assert!(!bc.is_ready());
     }
+    assert!(!bc.is_ready());
     assert_eq!(bc.blocks.len(), 0);
     assert_eq!(bc.active_chain_head_idx, NONE_REF);
     for block in &all {
@@ -797,14 +968,25 @@ fn a_pass_that_meets_a_corrupt_slot_releases_it() {
     assert_eq!(head_of(&bc), (5, hash(&a[5])));
 }
 
-/// A block that carries unspent outputs and the state above them come back
-/// with the node (AC5.6).
+/// A block that carries unspent outputs comes back with them and with the
+/// state above it: one of its two outputs is spent there (AC5.6).
 #[test]
 fn a_lost_utxo_block_comes_back_with_its_outputs() {
-    let (mut bc, mint) = faulty_utxo_genesis();
+    let spent = || {
+        let (mut bc, mint) = faulty_utxo_genesis();
+        let spend = utxo_tx(5, &[(4, 0, 60 + CX_FEE)], None, &[Err((1, 60))]);
+        let b5 = by_top(&bc, &complex_tx_block(5, hash(&mint), 0, 0, &[&spend]));
+        assert_eq!(receive(&mut bc, &b5), ReceiveBlockOutcome::AcceptedSilently);
+        (bc, mint)
+    };
+    let (mut bc, mint) = spent();
     let idx = bc.blocks.find(4, &hash(&mint)).unwrap();
-    assert_eq!(bc.blocks.has_available_utxo(idx), Some(true));
-    let (fresh, _) = faulty_utxo_genesis();
+    let available = |bc: &Chain16<UtxoStorage>| {
+        let idx = bc.blocks.find(4, &hash(&mint)).expect("held");
+        [0, 1].map(|bit| bc.blocks.utxo_available(idx, bit))
+    };
+    assert_eq!(available(&bc), [Some(false), Some(true)]);
+    let (fresh, _) = spent();
     bc.storage.failing_read_slot = idx;
     bc.storage.corrupt = true;
     let mut buf = [0u8; MAX_BLOCK_SIZE];
@@ -819,6 +1001,7 @@ fn a_lost_utxo_block_comes_back_with_its_outputs() {
         ReceiveBlockOutcome::AcceptedSilently
     );
     assert!(bc.is_ready());
+    assert_eq!(available(&bc), [Some(false), Some(true)]);
     assert_same_projection(&bc, &fresh, "the mint is back");
 }
 
@@ -855,8 +1038,10 @@ fn a_slot_met_during_a_release_goes_in_the_same_call() {
 fn a_slot_can_turn_corrupt_at_any_read() {
     let (_, a, r) = grown();
     let side = alt(5, hash(&r[1]), 0, 1, 0, 9, false);
+    // The last one switches: the walk back and the replay read blocks too.
+    let r5 = rival_head(&a, &r);
     let mut met = 0;
-    for arriving in [&a[6], &side] {
+    for arriving in [&a[6], &side, &r5] {
         for victim in a[..6].iter().chain(&r) {
             for reads in 0..50 {
                 let (mut bc, _, _) = world();
@@ -866,7 +1051,11 @@ fn a_slot_can_turn_corrupt_at_any_read() {
                 receive(&mut bc, arriving);
                 settled(&bc);
                 if !bc.storage.fused.get() {
-                    assert!(holds(&bc, victim) || !holds(&bc, &r[0]));
+                    let reclaimed = !holds(&bc, &r[0]) && !holds(&bc, &r[1]);
+                    assert!(
+                        holds(&bc, victim)
+                            || reclaimed && r.iter().any(|b| hash(b) == hash(victim))
+                    );
                     break;
                 }
                 met += 1;
@@ -875,6 +1064,25 @@ fn a_slot_can_turn_corrupt_at_any_read() {
         }
     }
     assert!(met >= 6, "{met}");
+}
+
+/// FR59 says Ready only when the node is: block #1 turns corrupt after the pass,
+/// at a read of the lock's cleanup or of the settling, and the release leaves
+/// Ready in the same call.
+#[test]
+fn a_restart_answers_for_the_state_it_leaves() {
+    let mut left = 0;
+    // An earlier read fails the pass itself.
+    for reads in 8..12 {
+        let (mut bc, a, _) = world();
+        let idx = slot_in(&bc.storage, &a[1]);
+        bc.storage.fuse_corrupts = true;
+        bc.storage.fuse.set((idx, reads));
+        let (bc, outcome) = restarted(bc.storage);
+        assert_eq!(outcome == InitOutcome::ResumedReady, bc.is_ready());
+        left += usize::from(!bc.is_ready());
+    }
+    assert!(left > 0);
 }
 
 /// The block of a joiner's tentative configuration is corrupt: another one
@@ -900,6 +1108,12 @@ fn a_joiner_loses_its_configuration_or_its_anchor() {
             bc.tentative_config_block_idx,
             second.map_or(NONE_REF, |block| slot_in(&bc.storage, block))
         );
+        // Without a configuration a re-entry asked for earlier evaluates
+        // nothing, and asks for no further call.
+        bc.reentry_due = true;
+        let now = unpaced_now(&mut bc);
+        bc.on_tick(now);
+        assert!(!bc.reentry_due);
     }
     let mut bc = node();
     take(&mut bc, &a[0]);

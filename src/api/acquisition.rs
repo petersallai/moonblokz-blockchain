@@ -2,6 +2,7 @@
 //! (Stories 5.2, 5.3, 5.5).
 
 use super::forward::binding_reason;
+use super::head_mark::MarkedTop;
 use super::*;
 
 impl<
@@ -83,14 +84,21 @@ impl<
     ///
     /// The durable head marks bind both steps (DEC-467, DEC-485): with a marked
     /// top at `W − 1` or above, a candidate is not lower than it and does not
-    /// fork below the block `H` under it. FR2 then never leaves a chain on which
-    /// the node may have reported a block as final.
+    /// fork below the block `H` under it. FR2 then does not leave a chain on
+    /// which the node may have reported a block as final, as long as that chain
+    /// is whole down to there: above a released slot only the height binds
+    /// (DEC-588).
     ///
     /// A tree holding one candidate is never valued, so a single-candidate
-    /// evaluation reads no block bytes. Never inlined: the candidate flags
-    /// then live only in this frame, not in the caller's during the FR3 pass.
-    #[inline(never)]
+    /// evaluation reads no block bytes. The candidate flags live only in the
+    /// frame of [`Self::pick_under`], not in the caller's during the FR3 pass.
     pub(crate) fn evaluate_stopping_condition(&self) -> Option<u32> {
+        self.pick_under(self.marked_top().as_ref())
+    }
+
+    /// [`Self::evaluate_stopping_condition`] under a marked top the caller has.
+    #[inline(never)]
+    pub(super) fn pick_under(&self, marked: Option<&MarkedTop>) -> Option<u32> {
         // The length a window-anchored segment needs, once for the whole
         // evaluation: the window and the horizon below it (DEC-177). With no
         // configuration held the active-length condition is not evaluated.
@@ -101,12 +109,9 @@ impl<
             .zip(self.verification_horizon())
             .map(|(w, h)| w + h);
         let mut candidates = self.tips();
-        let marked = self.marked_top();
         for (idx, candidate) in candidates.iter_mut().enumerate() {
             *candidate = *candidate
-                && marked
-                    .as_ref()
-                    .is_none_or(|top| self.may_follow(idx as u32, top))
+                && marked.is_none_or(|top| self.may_follow(idx as u32, top))
                 && self.is_acquisition_candidate(idx as u32, required);
         }
         // Step 1: one candidate stays per tree. FR21's order is total, so the
@@ -246,6 +251,9 @@ impl<
             matches!(self.lifecycle_phase, LifecyclePhase::Collecting),
             "acquisition must be entered from Collecting"
         );
+        // This is the evaluation a release asked for (DEC-587); a Ready entry
+        // below can ask for another re-entry.
+        self.reentry_due = false;
         // At most **three** full-chain passes per call, from two
         // independent single-use tokens, neither ever replenished inside the
         // loop: `retries_left` covers the Story-5.5 `Invalid` recovery

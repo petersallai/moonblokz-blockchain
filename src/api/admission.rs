@@ -388,6 +388,11 @@ impl<
             self.run_obligation = None;
             self.run_obligation_tip = NONE_REF;
         }
+        // The same for the slot noted as corrupt (DEC-584): this call can have
+        // read, evicted and refilled it, and its new block is good.
+        if idx == self.corrupt_slot.get() {
+            self.corrupt_slot.set(NONE_REF);
+        }
 
         // Story 6.0 AC3 (D2): in Ready, a direct extension of the active head
         // is judged now, against the head's derived state — its verdict is

@@ -28,7 +28,8 @@ struct Arriving<'a> {
 enum Resort {
     /// The phase's order, own blocks exempt (DEC-522, DEC-554, DEC-563).
     Ordinary,
-    /// Outside Ready: a branch with an own block, whole (DEC-563).
+    /// A branch with an own block, whole: outside Ready (DEC-563), and in
+    /// Ready for a rebuild (DEC-590).
     OwnBranch,
     /// Ready, block table: the tip of a branch that waits for the arriving
     /// block (DEC-560).
@@ -152,7 +153,8 @@ impl<
             // Again after each eviction: one can change the tentative
             // configuration, and `W` and `H` with it (DEC-567).
             let kept = self.kept_branches();
-            // There is a victim; the guard only ends the loop.
+            // There is a victim, an own branch as the last resort (DEC-563,
+            // DEC-590); the guard only ends the loop.
             let Some(victim) = self.victim(Need::Entry, None, kept) else {
                 break;
             };
@@ -187,6 +189,9 @@ impl<
         let extends = arriving
             .is_some_and(|b| b.parent != NONE_REF && b.parent == self.active_chain_head_idx);
         let resorts: &[Resort] = match (self.is_ready(), need) {
+            // Only a rebuild has no arriving block; in Ready, after a corrupt
+            // slot was released (DEC-590).
+            (true, Need::Entry) if arriving.is_none() => &[Resort::Ordinary, Resort::OwnBranch],
             (true, Need::Entry) => &[Resort::Ordinary],
             (true, Need::Slot) if extends => {
                 &[Resort::Ordinary, Resort::WaitingTip, Resort::OwnYields]

@@ -1566,6 +1566,10 @@ impl<B: StorageTrait> StorageTrait for FaultyStorage<B> {
         if self.fail_saves {
             return Err(StorageError::BackendIo { code: 7 });
         }
+        // Written again, a corrupt slot is good.
+        if self.corrupt && idx == self.failing_read_slot {
+            self.failing_read_slot = NONE_REF;
+        }
         self.inner.save_block(idx, block, flag)
     }
 

@@ -1545,3 +1545,93 @@ fn a_restart_follows_the_pick_of_a_reloaded_configuration() {
     assert!(held(&short) && segment.iter().all(held));
     assert_eq!(orphans.each_ref().map(held), [false, true, true, true]);
 }
+
+// -- Story 9.9: evictions beside a corrupt slot ------------------------------
+
+fn faulty(local: u32) -> FaultyStorage<Memory> {
+    FaultyStorage {
+        inner: memory_as(local),
+        failing_read_slot: NONE_REF,
+        corrupt: false,
+        fail_saves: false,
+    }
+}
+
+/// Reading a victim's block notes its slot as corrupt, the eviction frees it,
+/// and the arriving block takes it: the good block stays, and with it Ready.
+#[test]
+fn a_refilled_slot_is_not_released() {
+    let (mut bc, c) = world_on(faulty(OWN));
+    let x = side(3, hash(&c[2]), 1, 0, 1);
+    take(&mut bc, &x);
+    take_all(&mut bc, &run(4, hash(&c[3]), 1, &[OWN; 3], 10));
+    take_all(&mut bc, &run(4, hash(&c[3]), 1, &[OWN; 3], 20));
+    assert_eq!(bc.blocks.len(), BLOCKS);
+    let next = extension(&bc, 22);
+    let taken = slot(&bc, &x);
+    bc.storage.corrupt = true;
+    bc.storage.failing_read_slot = taken;
+    take(&mut bc, &next);
+    assert_eq!(slot(&bc, &next), taken);
+    assert!(bc.is_ready());
+    assert_eq!(head_of(&bc), (5, hash(&next)));
+
+    // In Collecting too.
+    let mut bc: Small<FaultyStorage<Memory>> = local_node_cap(OWN, faulty(OWN));
+    let x = orphan(6, OWN, 1);
+    take(&mut bc, &x);
+    let low = run(20, [0xC1; 32], 0, &[OWN; 6], 30);
+    take_all(&mut bc, &low[..5]);
+    take_all(&mut bc, &run(30, [0xC2; 32], 0, &[OWN; 6], 50));
+    assert_eq!(bc.blocks.len(), BLOCKS);
+    let taken = slot(&bc, &x);
+    bc.storage.corrupt = true;
+    bc.storage.failing_read_slot = taken;
+    take(&mut bc, &low[5]);
+    assert_eq!(slot(&bc, &low[5]), taken);
+}
+
+/// Two held children, one corrupt: the tick's release refuses, the corrupt one
+/// goes, and the call asks for the other's release at once.
+#[test]
+fn a_refusal_ends_with_the_slot_that_caused_it() {
+    let (mut bc, _) = world_on(faulty(OWN));
+    let [lost, good] = [1, 2].map(|salt| extension(&bc, salt));
+    hold(&mut bc, &lost);
+    hold(&mut bc, &good);
+    bc.storage.corrupt = true;
+    bc.storage.failing_read_slot = slot(&bc, &lost);
+    let now = unpaced_now(&mut bc);
+    let (_, next) = bc.on_tick(now);
+    assert!(!holds(&bc, &lost) && holds(&bc, &good));
+    assert!(matches!(next, NextCall::At(at) if at <= now));
+    let (outcome, _) = bc.on_tick(now);
+    assert!(matches!(outcome, TickOutcome::RelayReleasedBlock(_)));
+    assert_eq!(head_of(&bc), (5, hash(&good)));
+}
+
+/// A release in Ready splits a branch, and one tip more than entries is left
+/// with own branches alone: the last resort of a restart applies (DEC-590), so
+/// every tip keeps an entry and the active head stays.
+#[test]
+fn a_release_among_own_branches_evicts_one() {
+    let (mut bc, c) = world_on(faulty(OWN));
+    let split = run(3, hash(&c[2]), 1, &[OWN; 3], 1);
+    take_all(&mut bc, &split);
+    for salt in [10, 11] {
+        take(&mut bc, &side(4, hash(&c[3]), 1, OWN, salt));
+    }
+    assert_eq!(bc.chain_heads.count(), HEADS);
+    let lost = slot(&bc, &split[1]);
+    bc.storage.corrupt = true;
+    bc.storage.failing_read_slot = lost;
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    assert!(bc.view_retained(lost, &mut buf).is_none());
+    let now = unpaced_now(&mut bc);
+    bc.on_tick(now);
+    consistent(&bc);
+    assert!(bc.is_ready());
+    assert_eq!(head_of(&bc), (4, hash(&c[4])));
+    assert_eq!(bc.chain_heads.count(), HEADS);
+    assert!(!holds(&bc, &split[1]));
+}

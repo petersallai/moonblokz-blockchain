@@ -122,24 +122,39 @@ impl<
     ///
     /// First a slot the call found corrupt is released (DEC-584), so all of
     /// this settles on the state the node keeps; last the active head is marked
-    /// (DEC-582).
+    /// (DEC-582). What the tick's attempts left no longer holds after a release:
+    /// the lost block may have refused them. A release that leaves the node
+    /// outside Ready with an FR2 pick asks for the next tick at once, which
+    /// re-enters (DEC-587): with only its head lost, no parent is missing, and
+    /// nothing else would call.
     pub(super) fn settle_call(
         &mut self,
         mut before: CallStart,
         now: u64,
-        creation: Creation,
-        release_refused: bool,
+        mut creation: Creation,
+        mut release_refused: bool,
         mut scan: Option<TwinScan>,
     ) -> NextCall {
+        let mut released = false;
         loop {
             // The memo of a twin scan stays true: no release makes a fact due.
-            self.release_corrupt_slot();
+            if self.release_corrupt_slot() {
+                released = true;
+                creation = Creation::Open;
+                release_refused = false;
+            }
             let next = self.settle(&mut before, now, creation, release_refused, &mut scan);
-            // The release and the settling read blocks too and can note the
-            // next slot. Each round frees one.
+            let pick = released && !self.is_ready() && self.evaluate_stopping_condition().is_some();
+            // The release, the settling and the evaluation read blocks too and
+            // can note the next slot. Each round frees one.
             if self.corrupt_slot.get() == NONE_REF {
                 self.mark_active_head();
-                return next;
+                self.reentry_due |= pick;
+                return if self.reentry_due {
+                    NextCall::At(now)
+                } else {
+                    next
+                };
             }
         }
     }

@@ -1,4 +1,4 @@
-//! Durable head marks (Story 9.9): every active head's slot is marked, a node
+//! Durable head marks (Story 9.9): the head each call ends on is marked, a node
 //! that comes back resumes on its marked chain (FR59, FR2), and a slot whose
 //! integrity check fails is released (DEC-320, DEC-584). The rules follow the
 //! formal model (`moonblokz-model`, `blocktree.qnt`: `restartTree`,
@@ -146,14 +146,17 @@ impl<
     /// The blocks whose branches no eviction takes outside Ready: FR2's pick,
     /// and beside it the FR21-best block at the marked top, the old head, so
     /// that a pick that fails its pass does not cost the node its own chain
-    /// (DEC-559, DEC-586).
+    /// (DEC-559, DEC-586). The part of the marked chain below a released slot is
+    /// a branch like any other (DEC-588).
     pub(super) fn kept_branches(&self) -> [u32; 2] {
         if self.is_ready() {
             return [NONE_REF; 2];
         }
-        let marked = self.marked_top().and_then(|top| {
+        let top = self.marked_top();
+        let marked = top.as_ref().and_then(|top| {
             self.marked_at(top.sequence).reduce(|best, idx| {
-                // Without a common ancestor each is valued down to its gap.
+                // Without a common ancestor each is valued down to its gap
+                // (DEC-588).
                 let ancestor = self.shared_ancestor(best, idx).unwrap_or(NONE_REF);
                 if self.outranks_above(idx, best, ancestor) {
                     idx
@@ -163,7 +166,7 @@ impl<
             })
         });
         [
-            self.evaluate_stopping_condition().unwrap_or(NONE_REF),
+            self.pick_under(top.as_ref()).unwrap_or(NONE_REF),
             marked.unwrap_or(NONE_REF),
         ]
     }
@@ -176,7 +179,7 @@ impl<
     /// Rewrites every marked slot without its mark (DEC-469, DEC-583), freed
     /// ones included, whose blocks a restart brings back: the marked chain
     /// itself failed its pass, and the node acquires like a joiner. A slot that
-    /// cannot be read or written keeps its mark. After a crash or such a
+    /// cannot be read or written keeps its mark (DEC-589). After a crash or such a
     /// failure the marks left bind a restart as any marks do; a condemned block
     /// that returns with one fails again and brings the node back here.
     #[inline(never)]
@@ -184,7 +187,7 @@ impl<
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         for idx in 0..self.durable_scan_limit() {
             if self.is_marked(idx)
-                && let Ok(flag) = self.storage.read_block_into(idx, &mut buf)
+                && let Ok(flag) = self.read_slot(idx, &mut buf)
                 && let Ok(view) = BlockView::from_bytes(&buf)
             {
                 let _ = self.persist(idx, &view, flag);
@@ -206,18 +209,18 @@ impl<
     /// Releases the block of the slot noted as corrupt, to be fetched again
     /// (FR19; DEC-320, DEC-584). It runs at the end of a call, never inside a
     /// walk. A hole in the active chain sends the node to Collecting, where the
-    /// marks left bind FR2 and the next admission runs it. The rebuild's own
-    /// reads may note another slot: the caller comes back.
+    /// marks left bind FR2. The rebuild's own reads may note another slot: the
+    /// caller comes back. Returns whether a block was released.
     ///
     /// The one deletion that leaves children behind. The indices of the block
     /// kept elsewhere: the children's `parent_ref`, `chain_heads`, the anchor
     /// of a collecting node and the tentative configuration, all renewed here;
     /// the active head and the tail, reset with the active chain; and
     /// `run_obligation_tip`, which the slot's next admission clears.
-    pub(super) fn release_corrupt_slot(&mut self) {
+    pub(super) fn release_corrupt_slot(&mut self) -> bool {
         let idx = self.corrupt_slot.replace(NONE_REF);
         let Some(active) = self.blocks.get(idx).map(BlockEntry::is_on_active_chain) else {
-            return;
+            return false;
         };
         self.blocks.delete(idx);
         for child in 0..MAX_BLOCKS as u32 {
@@ -232,7 +235,7 @@ impl<
         self.reload_lost_configuration();
         if self.is_ready() && active {
             self.leave_ready();
-            return;
+            return true;
         }
         if self.active_chain_head_idx == idx {
             self.active_chain_head_idx = NONE_REF;
@@ -249,5 +252,6 @@ impl<
             }
         }
         self.rebuild_chain_heads();
+        true
     }
 }

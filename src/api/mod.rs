@@ -889,7 +889,8 @@ pub struct Blockchain<
     // Story 6.7 AC5 / AC8: a vote projection inside the per-block step could
     // not restore the engine (6.3's `RestoreFailed`, DEC-205). The step gives
     // no verdict; the root re-enters collecting at the end of its call, never
-    // from inside the step or a switch. 1 B.
+    // from inside the step or a switch. A release that leaves an FR2 pick
+    // outside Ready sets it too, for the next tick (DEC-587). 1 B.
     reentry_due: bool,
     // DEC-320 / DEC-584 (Story 9.9): the slot whose integrity check a read
     // found failed, or `NONE_REF`; the root releases its block at the end of

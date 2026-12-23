@@ -388,6 +388,30 @@ fn the_outcome_resolves_to_the_created_bytes() {
     assert!(bc.stored_block(&stale, &mut buf).is_none(), "another hash");
 }
 
+/// Story 9.9 — a creation refused by a corrupt slot is due again when the slot
+/// is released: the returned call names its instant.
+#[test]
+fn a_refusal_does_not_outlive_the_corrupt_slot() {
+    let mut bc = creator(1);
+    submit(&mut bc, pay(10, F, 1).as_bytes());
+    receive(&mut bc, &node_transfer_block(9, 3, 8, 7));
+    let side = (0..TEST_MAX_BLOCKS as u32)
+        .find(|idx| bc.blocks.get(*idx).is_some_and(|b| b.sequence() == 9))
+        .expect("held");
+    for (corrupt, due) in [(NONE_REF, None), (side, Some(INTERVAL))] {
+        bc.corrupt_slot.set(corrupt);
+        let before = bc.begin_call(0);
+        // The fragment's parent is asked for only once the block is there.
+        let next = bc.settle_call(before, 0, Creation::Refused, false, None);
+        assert!(bc.is_ready());
+        if corrupt == NONE_REF {
+            assert_ne!(at(next), Some(INTERVAL));
+        } else {
+            assert_eq!(at(next), due);
+        }
+    }
+}
+
 // --- AC3: the greedy fill -------------------------------------------------------------
 
 /// A registration of `new_node_id` (key from `pk_byte`) by `initializer`,
