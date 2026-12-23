@@ -528,8 +528,9 @@ fn an_own_block_below_the_window_may_go() {
     }
 }
 
-/// No block is read while both tables have room; a decision reads each block
-/// off the active chain at most once (AC4.6: 7 of 12 here).
+/// No block is read while both tables have room. A decision reads a block off
+/// the active chain at most once per table that needs room (AC4.6), and a last
+/// resort does not read again what the ordinary choice refused.
 #[test]
 fn a_decision_reads_only_blocks_off_the_active_chain() {
     let (mut bc, c) = world_on(failing());
@@ -558,6 +559,14 @@ fn a_decision_reads_only_blocks_off_the_active_chain() {
     let (slot_only, reads) = plan(&bc, &extension(&bc, 1), &c[4]);
     assert!(matches!(slot_only, Ok(Eviction::BeforeSlot(_))));
     assert_eq!(reads, 3);
+
+    let (mut bc, c) = world_on(failing());
+    take_all(&mut bc, &run(3, hash(&c[2]), 9, &[0, OWN, 0, OWN], 1));
+    take_all(&mut bc, &run(4, hash(&c[3]), 1, &[OWN; 3], 10));
+    let stray = orphan(9, 0, 21);
+    let (none, reads) = plan(&bc, &stray, &stray);
+    assert!(none.is_err());
+    assert_eq!(reads, 2, "the two own tips");
 }
 
 // -- AC5: the arriving block's kin -------------------------------------------
