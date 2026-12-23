@@ -2,14 +2,14 @@
 //!
 //! Owns the `ChainHeadsTable { heads: [ChainHeadEntry; MAX_BRANCH_COUNT] }`
 //! (~2.8 KB at the default `MAX_BRANCH_COUNT = 40`) — the tip set of the
-//! bounded block-tree, with per-head parent-recovery scheduling and the
-//! bounded-eviction deletion path.
+//! bounded block-tree, with per-head parent-recovery scheduling. The table
+//! holds the mechanics only: which branch goes when it or the block table is
+//! full is `api/eviction.rs`'s decision (FR57, Story 9.6), because it reads
+//! block headers.
 //!
-//! Story 4.4 scope (Epic 4): the tip table + **driven** mutation events
-//! (i) new-block admission and (ii) tail-pointing parent admission, the FR19/FR46
-//! parent-recovery scheduler (deterministic selection + tie-breaks), and the
-//! FR19 bounded eviction (the block-tree's first authorized deletion path).
-//! Event (iv) FR5 deletion is driven by [`ChainHeadsTable::on_blocks_deleted`]
+//! Mutation events: (i) new-block admission and (ii) tail-pointing parent
+//! admission, both in [`ChainHeadsTable::on_block_admitted`]; event (iv), every
+//! deletion, in [`ChainHeadsTable::on_blocks_deleted`]
 //! (Story 5.5, the FR5 atomic recovery). Event (v), the snake-chain tail
 //! advance (Story 9.1), deletes nothing: the FR58 reclamation (Story 6.14,
 //! DEC-208) has already deleted, through event (iv), every branch forked below
@@ -29,21 +29,11 @@
 //! heads (PRD FR19's ratified wording), NOT the number of heads in `b`'s subtree
 //! and NOT a path-count of the heads whose ancestry passes through `b`
 //! (`g ← a ← {a2, a3}` leaves `g` at 1, not 2: only one child-edge of `g` leads
-//! toward heads). Under the branch-count model the eviction walk decrements the
-//! evicted head's branch and stops at the first block still shared by another
-//! branch — exactly FR19's "stop at count > 0." Maintenance:
-//!
-//! - **new isolated tip / extend**: the new block gets `head_ref_count = 1`; the
-//!   parent (on extend) is unchanged — the same single branch continues.
-//! - **fork** (parent already in the tree, not a head): the new block gets 1 and
-//!   the **fork-point parent gains +1** (a genuinely new branch now passes
-//!   through it). *This +1 is required for eviction safety* — FR19's literal
-//!   "the fork-point block and its ancestors retain their existing ref-counts"
-//!   is eviction-unsafe as written (evicting one fork arm would delete the
-//!   shared fork-point); the ancestors *above* the fork-point correctly retain.
-//! - **event (ii) connect**: the junction block that gains the reconnected
-//!   child gets +1.
-//! - **eviction**: decrement along the evicted branch, delete at 0, stop at > 0.
+//! toward heads). Under the branch-count model the eviction walk stops at the
+//! first block still shared by another branch — exactly FR19's "stop at
+//! count > 0." The counts are a function of the tree alone, so they are never
+//! maintained step by step: every admission, deletion and rebuild ends in
+//! [`ChainHeadsTable::recompute_head_ref_counts`].
 //!
 //! This reconciliation of FR19's per-event wording to its own eviction rule was
 //! **ratified 2026-07-12**: PRD FR19 + the `moonblokz-info` KB (prd / algorithm)
@@ -68,7 +58,7 @@ const FLAG_CONNECTED: u8 = 0b0000_0001;
 /// time, a `Blockchain` field (Story 8.3, DEC-444).
 ///
 /// Empty-slot sentinel: `head_idx == u32::MAX` ([`NONE_REF`]).
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq))]
 pub(crate) struct ChainHeadEntry {
     /// Index into `blocks` of the head (tip) block. `head_sequence` /
     /// `head_block_id` (the FR63 tie-break keys) are read from `blocks[head_idx]`
@@ -123,7 +113,7 @@ impl ChainHeadEntry {
 /// FR19 bounded tip table over a fixed-capacity `MAX_BRANCH_COUNT` array
 /// (architecture §6.3). `chain_heads_max_capacity == MAX_BRANCH_COUNT`.
 #[allow(dead_code)] // methods are consumed by the `api` wiring; tests exercise each directly.
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq))]
 pub(crate) struct ChainHeadsTable<const MAX_BRANCH_COUNT: usize> {
     heads: [ChainHeadEntry; MAX_BRANCH_COUNT],
 }
@@ -195,15 +185,6 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
         }
     }
 
-    /// Empties every entry in place, for a rebuild over a retained tree:
-    /// a chain switch whose restore failed re-enters collecting (FR23,
-    /// DEC-205) and rebuilds the table the way the FR59 restart does.
-    pub(crate) fn clear(&mut self) {
-        for head in self.heads.iter_mut() {
-            *head = ChainHeadEntry::new_empty();
-        }
-    }
-
     /// Number of occupied tip entries.
     pub(crate) fn count(&self) -> usize {
         self.heads.iter().filter(|h| !h.is_empty()).count()
@@ -221,13 +202,16 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
             .any(|h| !h.is_empty() && !h.is_connected())
     }
 
-    /// Iterate `(head_idx, earliest_idx)` for every occupied tip. `earliest_idx`
-    /// is the segment's earliest block — the cached `tail_or_connection_idx`: the
-    /// tail-point for a Stored head, or the connection-point for a Connected head
-    /// (which, while collecting, is the bootstrap-anchored genesis). Consumed by
-    /// the FR2 dominant-chain acquisition evaluator (`Blockchain::evaluate_stopping_condition`,
-    /// Story 5.2), which reads the tip/earliest sequences from `blocks` to qualify
-    /// and select candidates — no ancestry re-walk needed.
+    /// `(missing_parent_hash, last_request_timestamp)` of the entry of
+    /// `head_idx`.
+    #[cfg(test)]
+    pub(crate) fn recovery_of(&self, head_idx: u32) -> Option<([u8; 32], u64)> {
+        let head = &self.heads[self.slot_of_head(head_idx)?];
+        Some((head.missing_parent_hash, head.last_request_timestamp))
+    }
+
+    /// `(head_idx, tail_or_connection_idx)` of every entry.
+    #[cfg(test)]
     pub(crate) fn occupied_heads(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         self.heads
             .iter()
@@ -391,49 +375,103 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
 
     // -- FR19 mutation events (i) + (ii): block admission ---------------------
 
+    /// `true` iff an entry names `head_idx` as its head.
+    pub(crate) fn is_head(&self, head_idx: u32) -> bool {
+        self.slot_of_head(head_idx).is_some()
+    }
+
+    /// `true` iff the entry of `head_idx` waits for the block `hash` at
+    /// `sequence`: its ancestry ends at a block one sequence higher whose
+    /// missing parent is that block (DEC-555). Forks above that tail wait too.
+    pub(crate) fn waits_for<const MAX_BLOCKS: usize, const B: usize>(
+        &self,
+        blocks: &BlockTable<MAX_BLOCKS, B>,
+        head_idx: u32,
+        hash: &[u8; 32],
+        sequence: u32,
+    ) -> bool {
+        self.slot_of_head(head_idx).is_some_and(|slot| {
+            let head = &self.heads[slot];
+            !head.is_connected()
+                && head.missing_parent_hash == *hash
+                && blocks
+                    .get(head.tail_or_connection_idx)
+                    .is_some_and(|tail| tail.sequence() == sequence + 1)
+        })
+    }
+
+    /// Whether a block with this parent, `hash` and `sequence` needs an entry
+    /// the full table cannot give: its parent is no head whose entry it would
+    /// take over, and no branch waits for it (a reverse arrival adds no tip,
+    /// DEC-565).
+    pub(crate) fn needs_entry<const MAX_BLOCKS: usize, const B: usize>(
+        &self,
+        blocks: &BlockTable<MAX_BLOCKS, B>,
+        parent: Option<u32>,
+        hash: &[u8; 32],
+        sequence: u32,
+    ) -> bool {
+        self.count() >= MAX_BRANCH_COUNT
+            && !parent.is_some_and(|p| self.is_head(p))
+            && !self
+                .heads
+                .iter()
+                .any(|h| !h.is_empty() && self.waits_for(blocks, h.head_idx, hash, sequence))
+    }
+
     /// Update the tip table for a just-admitted block (already inserted at
-    /// `Stored` in `blocks`).
+    /// `Stored` in `blocks`): events (i) and (ii) in one.
     ///
     /// `new_idx` is the block's index in `blocks`; `parent` is `Some(idx)` if its
     /// `previous_hash` resolved in the tree, else `None`; `prev_hash` is its
-    /// `previous_hash` (in hand — no storage read); `active_head_idx` is the
-    /// global `active_chain_head_idx` (`NONE_REF` = none).
+    /// `previous_hash` (in hand — no storage read).
+    ///
+    /// The branches that waited for the block are linked onto it first (event
+    /// (ii)), so a reverse arrival is never a tip and asks for no entry of its
+    /// own (DEC-565). Otherwise the block is a tip: it takes over its parent's
+    /// entry (extend) or gets a new one (fork, new Stored head). The caller has
+    /// made room for that entry (`Blockchain::plan_eviction`).
     pub(crate) fn on_block_admitted<const MAX_BLOCKS: usize, const B: usize>(
         &mut self,
         blocks: &mut BlockTable<MAX_BLOCKS, B>,
         new_idx: u32,
         parent: Option<u32>,
         prev_hash: [u8; 32],
-        active_head_idx: u32,
     ) {
-        // The new block is a fresh tip → its own branch contributes 1.
-        blocks.adjust_head_ref_count(new_idx, 1);
+        let Some((hash, sequence)) = blocks.get(new_idx).map(|e| (*e.hash(), e.sequence())) else {
+            return;
+        };
+        let parent_slot = parent.and_then(|p| self.slot_of_head(p));
 
-        match parent {
-            Some(parent_idx) => {
-                if let Some(slot) = self.slot_of_head(parent_idx) {
-                    // Event (i) EXTEND — parent was a head; advance it. The single
-                    // branch continues, so the parent's ref-count is unchanged.
-                    self.heads[slot].head_idx = new_idx;
-                    self.recompute_caches(slot, blocks, new_idx, &prev_hash);
-                } else {
-                    // Event (i) FORK — parent is interior; a new branch now passes
-                    // through it → fork-point +1 (eviction safety). New head entry.
-                    blocks.adjust_head_ref_count(parent_idx, 1);
-                    self.insert_head(blocks, new_idx, &prev_hash, active_head_idx);
-                }
+        // Event (ii). Every entry that waited for the block is recomputed, also
+        // one that shares an already linked tail: none stays behind asking for
+        // a block now in the tree. The parent's own entry is still there, so
+        // the hash it waits for is copied when the tail moves below it.
+        let mut waited = false;
+        for slot in 0..MAX_BRANCH_COUNT {
+            if !self.waits_for(blocks, self.heads[slot].head_idx, &hash, sequence) {
+                continue;
             }
-            None => {
-                // Event (i) NEW STORED HEAD — parent unresolved. Head == tail-point;
-                // `last_request_timestamp = 0` so the next tick schedules the first
-                // parent-recovery request.
-                self.insert_head(blocks, new_idx, &prev_hash, active_head_idx);
+            waited = true;
+            let tail = self.heads[slot].tail_or_connection_idx;
+            if blocks.get(tail).is_some_and(|t| t.parent_ref() == NONE_REF) {
+                blocks.resolve_parent_ref(tail, new_idx);
             }
+            self.recompute_caches(slot, blocks, new_idx, &prev_hash);
         }
 
-        // Event (ii): does the just-admitted block resolve any *other* Stored
-        // head's missing tail-point parent?
-        self.resolve_pending_tails(blocks, new_idx, &prev_hash);
+        // Event (i).
+        match (parent_slot, waited) {
+            // The parent is a tip no longer, and neither is the block.
+            (Some(slot), true) => self.heads[slot] = ChainHeadEntry::new_empty(),
+            (Some(slot), false) => {
+                self.heads[slot].head_idx = new_idx;
+                self.recompute_caches(slot, blocks, new_idx, &prev_hash);
+            }
+            (None, true) => {}
+            (None, false) => self.insert_head(blocks, new_idx, new_idx, &prev_hash),
+        }
+        Self::recompute_head_ref_counts(blocks);
     }
 
     /// FR59 — builds the whole table from an already-populated block-tree, as
@@ -442,67 +480,30 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
     /// The incremental [`Self::on_block_admitted`] path cannot serve here: it
     /// assumes live arrival (its merge/fork accounting is written around one
     /// block appearing at a time), so replaying it over durable slots would
-    /// make the result depend on slot order. This builds from the finished graph instead — every block that is
-    /// no retained block's parent is a tip (FR19's defining invariant) — and
-    /// then recomputes `head_ref_count` from the tree's edges, which is the same
-    /// full recompute the FR5 deletion follow-up already relies on.
+    /// make the result depend on slot order. This builds from the finished graph
+    /// instead: every block that is no retained block's parent is a tip (FR19's
+    /// defining invariant).
     ///
     /// **One quantity cannot be recovered and is not faked:**
     /// `last_request_timestamp` is `0`, which
     /// [`Self::select_parent_recovery`] already reads as "never requested, so
     /// immediately eligible". A restarted node's FR19 recovery schedule
     /// therefore **restarts**; it does not resume.
+    /// The caller has bounded the tips and computed the counts
+    /// (`Blockchain::rebuild_chain_heads`); `tips` flags the slots that hold
+    /// one.
     pub(crate) fn rebuild_from_blocks<const MAX_BLOCKS: usize, const B: usize>(
         &mut self,
-        blocks: &mut BlockTable<MAX_BLOCKS, B>,
-        active_head_idx: u32,
+        blocks: &BlockTable<MAX_BLOCKS, B>,
+        tips: &[bool; MAX_BLOCKS],
     ) {
-        debug_assert!(self.count() == 0, "rebuild expects an empty table");
-        // Before the loop: an eviction in it stops at a block another branch
-        // needs, which only the counts tell (Story 9.8 F1).
-        Self::recompute_head_ref_counts(blocks);
-
-        for idx in 0..MAX_BLOCKS {
-            let idx = idx as u32;
-            if blocks.get(idx).is_none() {
-                continue;
-            }
-            // A tip is a block no retained block names as its parent.
-            let has_child = (0..MAX_BLOCKS).any(|child| {
-                blocks
-                    .get(child as u32)
-                    .is_some_and(|entry| entry.parent_ref() == idx)
-            });
-            if has_child {
-                continue;
-            }
-
-            if self.count() >= MAX_BRANCH_COUNT {
-                // More tips than the build allows branches. Evict by the same
-                // FR19 rule the incremental path uses (lowest head sequence,
-                // then lowest hash) rather than dropping whichever tips happen
-                // to sit at the highest slot indices — the retained set must be
-                // policy-selected, not index-biased.
-                self.evict_one(blocks, active_head_idx);
-            }
-            let Some(slot) = self.first_empty() else {
-                // Unreachable unless every entry is the active head and so
-                // cannot be evicted; the surplus tip is then simply untracked,
-                // exactly as `insert_head` leaves it (bounded resources, FR20).
-                break;
-            };
-            self.heads[slot] = ChainHeadEntry {
-                head_idx: idx,
-                tail_or_connection_idx: idx,
-                missing_parent_hash: [0; 32],
-                last_request_timestamp: 0,
-                branch_value: 0,
-                flags: 0,
-            };
-            // No just-admitted block anchors this recompute, so the tail-point's
-            // `previous_hash` is resolved the same way the FR5 follow-up resolves
-            // it: from a sibling head's cache, else from the entry's own value.
-            self.recompute_caches(slot, blocks, NONE_REF, &[0u8; 32]);
+        for head in self.heads.iter_mut() {
+            *head = ChainHeadEntry::new_empty();
+        }
+        for (idx, _) in tips.iter().enumerate().filter(|(_, tip)| **tip) {
+            // No just-admitted block anchors this entry, so its missing parent
+            // comes from storage afterwards (`seed_missing_parent_hashes`).
+            self.insert_head(blocks, idx as u32, NONE_REF, &[0u8; 32]);
         }
     }
 
@@ -533,196 +534,27 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
         }
     }
 
+    /// Adds an entry for the tip `head_idx`; `anchor_idx` and `anchor_prev_hash`
+    /// as in [`Self::recompute_caches`].
     fn insert_head<const MAX_BLOCKS: usize, const B: usize>(
         &mut self,
-        blocks: &mut BlockTable<MAX_BLOCKS, B>,
+        blocks: &BlockTable<MAX_BLOCKS, B>,
         head_idx: u32,
-        prev_hash: &[u8; 32],
-        active_head_idx: u32,
+        anchor_idx: u32,
+        anchor_prev_hash: &[u8; 32],
     ) {
-        if self.count() >= MAX_BRANCH_COUNT {
-            self.evict_one(blocks, active_head_idx);
-        }
         let Some(slot) = self.first_empty() else {
-            // Only reachable if every entry is the active head (cannot evict) —
-            // then the new tip is simply not tracked (bounded resources, FR20).
+            // No caller reaches this: admission is refused or evicts first, and
+            // a rebuild bounds the tips. A tip without an entry would be
+            // invisible to FR2, FR19 and FR22 (DEC-511: a runtime guard).
             return;
         };
         self.heads[slot] = ChainHeadEntry {
             head_idx,
             tail_or_connection_idx: head_idx,
-            missing_parent_hash: [0; 32],
-            last_request_timestamp: 0,
-            branch_value: 0,
-            flags: 0,
+            ..ChainHeadEntry::new_empty()
         };
-        self.recompute_caches(slot, blocks, head_idx, prev_hash);
-    }
-
-    /// Event (ii): the just-admitted block `x_idx` may be the missing parent a
-    /// Stored head `H` has been waiting for. For each such head, link its
-    /// tail-point `T` to X and recompute `H`'s caches (Stored→Connected when the
-    /// branch now reaches the active chain, else a deeper tail-point).
-    ///
-    /// **Reverse-arrival merge (the parent-recovery common case — child `T`
-    /// arrived before parent `X`).** When X was admitted, event (i) already made
-    /// X a tip (`head_idx == x_idx` in some slot). Attaching `T` as X's child
-    /// makes X interior, so:
-    /// - the **first** tail to attach to X *merges*: X's own head entry is
-    ///   removed (X is no longer a tip; `H`'s head is the surviving tip) and X's
-    ///   ref-count is **unchanged** (its single tip attachment becomes its single
-    ///   child attachment — the branch-count out-degree is still 1);
-    /// - a **subsequent** tail attaching to X (a fork *below* X) genuinely adds a
-    ///   new child branch, so X's ref-count is bumped +1 (fork-point semantics).
-    ///
-    /// Getting this wrong would leave a stale head pointing at an interior block
-    /// and double-count X (breaking eviction). See the module's branch-count note.
-    ///
-    /// **Two phases** so that *several heads sharing one tail-point* `T` (a fork
-    /// *above* `T`) are all handled: phase 1 resolves each distinct unresolved
-    /// tail that names X as parent (exactly once per tail) and does the X
-    /// merge/fork accounting; phase 2 recomputes **every** Stored head that was
-    /// waiting for X — including the shared-tail siblings that phase 1's
-    /// resolve-once left with an already-linked tail — so none is stranded as a
-    /// zombie still emitting recovery requests for a block now in the tree.
-    fn resolve_pending_tails<const MAX_BLOCKS: usize, const B: usize>(
-        &mut self,
-        blocks: &mut BlockTable<MAX_BLOCKS, B>,
-        x_idx: u32,
-        x_prev_hash: &[u8; 32],
-    ) {
-        let Some(x_entry) = blocks.get(x_idx) else {
-            return;
-        };
-        let x_hash = *x_entry.hash();
-        let x_seq = x_entry.sequence();
-
-        // Phase 1 — resolve each *distinct* unresolved tail that names X as its
-        // parent (a tail with `parent_ref == NONE_REF`, sequence `x_seq + 1`, and
-        // a head whose cached `missing_parent_hash == x_hash`). A tail shared by
-        // several heads is resolved on the first head that reaches it; the shared
-        // siblings then fail the `parent_ref == NONE_REF` test and are handled in
-        // phase 2.
-        for slot in 0..MAX_BRANCH_COUNT {
-            let (is_empty, is_conn, tail_idx, mph) = {
-                let h = &self.heads[slot];
-                (
-                    h.is_empty(),
-                    h.is_connected(),
-                    h.tail_or_connection_idx,
-                    h.missing_parent_hash,
-                )
-            };
-            if is_empty || is_conn || tail_idx == x_idx || mph != x_hash {
-                continue;
-            }
-            let unresolved_child = blocks
-                .get(tail_idx)
-                .is_some_and(|t| t.parent_ref() == NONE_REF && t.sequence() == x_seq + 1);
-            if !unresolved_child {
-                continue;
-            }
-            blocks.resolve_parent_ref(tail_idx, x_idx);
-            // Merge vs. fork-below-X accounting (see the doc above): the first
-            // child attaching to X merges away X's transient own-head (ref-count
-            // unchanged); each further distinct child is a genuine fork at X (+1).
-            if let Some(x_own_slot) = self.slot_of_head(x_idx) {
-                self.heads[x_own_slot] = ChainHeadEntry::new_empty();
-            } else {
-                blocks.adjust_head_ref_count(x_idx, 1);
-            }
-        }
-
-        // Phase 2 — recompute every Stored head that was waiting for X. After
-        // phase 1 each such head's tail resolves through X, so `recompute_caches`
-        // migrates it to the new (deeper) tail-point or reclassifies it Connected.
-        for slot in 0..MAX_BRANCH_COUNT {
-            let (is_empty, is_conn, mph) = {
-                let h = &self.heads[slot];
-                (h.is_empty(), h.is_connected(), h.missing_parent_hash)
-            };
-            if is_empty || is_conn || mph != x_hash {
-                continue;
-            }
-            self.recompute_caches(slot, blocks, x_idx, x_prev_hash);
-        }
-    }
-
-    // -- FR19 bounded eviction ------------------------------------------------
-
-    /// Evict the non-active head with the smallest `head_sequence` (tie →
-    /// smallest `head_block_id` big-endian, FR63). Back-walk decrementing
-    /// `head_ref_count`; a block reaching 0 is deleted from the tree (its durable
-    /// slot released for reuse), a block staying > 0 is shared and terminates the
-    /// walk. Removes the entry.
-    fn evict_one<const MAX_BLOCKS: usize, const B: usize>(
-        &mut self,
-        blocks: &mut BlockTable<MAX_BLOCKS, B>,
-        active_head_idx: u32,
-    ) {
-        let Some(victim_slot) = self.select_eviction_victim(blocks, active_head_idx) else {
-            return;
-        };
-        let mut current = self.heads[victim_slot].head_idx;
-        for _ in 0..MAX_BLOCKS {
-            let (parent, on_active) = match blocks.get(current) {
-                Some(entry) => (entry.parent_ref(), entry.is_on_active_chain()),
-                None => break,
-            };
-            if on_active {
-                // The active chain (and, contiguously, everything below it) is
-                // **never** deleted by eviction — even when this head's branch
-                // telescopes an active block's ref-count to 0. Drop this head's
-                // edge but keep the block and stop the walk. This is the robust
-                // guard: victim exclusion only protects the exact `active_head_idx`,
-                // but a Connected head that *extends* the active root leaves the
-                // root without a matching head entry (its head advanced), so the
-                // root must be protected structurally here, not by exclusion alone.
-                blocks.adjust_head_ref_count(current, -1);
-                break;
-            }
-            match blocks.adjust_head_ref_count(current, -1) {
-                Some(0) => {
-                    blocks.delete(current); // releases storage_index == current
-                }
-                _ => break, // shared with another branch — stop
-            }
-            if parent == NONE_REF {
-                break;
-            }
-            current = parent;
-        }
-        self.heads[victim_slot] = ChainHeadEntry::new_empty();
-    }
-
-    /// FR19 eviction victim selection: smallest `head_sequence` among non-active
-    /// heads, tie broken by smallest `head_block_id` (big-endian). Pure `&self`.
-    fn select_eviction_victim<const MAX_BLOCKS: usize, const B: usize>(
-        &self,
-        blocks: &BlockTable<MAX_BLOCKS, B>,
-        active_head_idx: u32,
-    ) -> Option<usize> {
-        let mut best: Option<(usize, u32, [u8; 32])> = None;
-        for (slot, head) in self.heads.iter().enumerate() {
-            if head.is_empty() || head.head_idx == active_head_idx {
-                continue;
-            }
-            let Some(entry) = blocks.get(head.head_idx) else {
-                continue;
-            };
-            let seq = entry.sequence();
-            let hash = *entry.hash();
-            let take = match &best {
-                None => true,
-                Some((_, best_seq, best_hash)) => {
-                    seq < *best_seq || (seq == *best_seq && hash < *best_hash)
-                }
-            };
-            if take {
-                best = Some((slot, seq, hash));
-            }
-        }
-        best.map(|(slot, _, _)| slot)
+        self.recompute_caches(slot, blocks, anchor_idx, anchor_prev_hash);
     }
 
     // -- FR19 / FR46 parent-recovery scheduler --------------------------------
@@ -851,7 +683,8 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
     // -- FR19 mutation event (iv): block deletion (Story 5.5) -----------------
 
     /// FR19 mutation event (iv) — the tip-table follow-up to an authorized
-    /// deletion of `deleted` (the FR5 recovery's subtree, Story 5.5). Called
+    /// deletion of `deleted` (a subtree, Story 5.5, or an evicted branch, of
+    /// which naming its tip is enough, Story 9.6). Called
     /// **after** the blocks have been freed from `blocks`, so every walk here
     /// sees the post-deletion tree:
     ///
@@ -893,11 +726,8 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
     /// `deleted` is a whole subtree ([`BlockTable::mark_subtree`]), a subtree
     /// always has at least one leaf, a leaf is by definition a tip, and FR19
     /// indexes **every** tip — so at least one removed entry is available for the
-    /// loop below to reuse. The one path that could leave a tip untracked is
-    /// [`Self::insert_head`]'s capacity early-return, which needs *every* slot to
-    /// hold the active head, i.e. `MAX_BRANCH_COUNT == 1`; and eviction cannot
-    /// strand one either, since [`Self::evict_one`] drops the victim's own tip
-    /// block to a zero ref-count and deletes it.
+    /// loop below to reuse. An eviction deletes one branch from its tip down
+    /// (`Blockchain::evict`), so the tip's entry is the one retargeted.
     ///
     /// **This retarget is an addition to the Story-4.4 event-(iv) specification**
     /// (which lists only remove / recompute / demote); without it FR5's
@@ -910,7 +740,8 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
     /// transition is unreachable **by construction**: an FR5 delete-set is
     /// closed under the child relation ([`BlockTable::mark_subtree`]), so a
     /// survivor's ancestry can never contain a deleted block and no survivor's
-    /// anchor can move. (FR23's chain switch cannot demote either: it walks back
+    /// anchor can move; an evicted branch ends at a block no other branch
+    /// needs, so the same holds. (FR23's chain switch cannot demote either: it walks back
     /// to a common ancestor that stays on the active chain, and
     /// [`Self::locate_anchor`] stops at the **first** flagged block. The
     /// horizon release cannot either: the FR58 reclamation deletes, through
@@ -990,13 +821,8 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
     /// `head_ref_count[b]` is the module's branch-count (see the module doc):
     /// the number of distinct head-bearing branches leaving `b` — i.e. `b`'s
     /// **out-degree** in the block tree, with a tip (out-degree 0) counting 1
-    /// for its own branch. That is exactly what the event-(i) maintenance
-    /// builds: a new block gets 1, an *extend* leaves the parent at 1 (one
-    /// child edge replaces its former tip edge), a *fork* raises the fork-point
-    /// to 2 while "the ancestors above the fork-point retain their existing
-    /// ref-counts" — and it is exactly what the eviction walk needs, since a
-    /// block is exclusive to the branch being evicted iff removing that child
-    /// edge drops its count to 0.
+    /// for its own branch. That is exactly what the eviction walk needs: a
+    /// block is exclusive to the branch being evicted iff its count is 1.
     ///
     /// **Deliberate deviation from the story's literal recipe** ("walk each
     /// surviving head to its anchor incrementing the blocks it passes"): that
@@ -1004,28 +830,13 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
     /// with two forks stacked above one block (`g ← a ← {a2, a3}`) it would
     /// leave `g` at 2 where the maintained invariant is 1 — and an inflated
     /// count below a fork point terminates a later eviction walk early, leaking
-    /// blocks that are in fact exclusive to the evicted branch. The out-degree
-    /// recompute below is still a full recompute from the surviving tree (so it
-    /// keeps the shared-fork-point immunity the decision was made for) while
-    /// reproducing the invariant; `recompute_matches_incremental_maintenance`
-    /// pins that equality against the event-(i) maintenance itself.
-    ///
-    /// **Scope of that equality:** it holds over trees built by admission
-    /// (events (i)/(ii)). It is *not* universal — `evict_one`'s active-chain
-    /// guard decrements and then breaks, so an eviction can telescope an active
-    /// block's maintained count to 0 while the block is still a legitimate tip.
-    /// The recompute then reports 1 (the FR19 tip floor), i.e. it **repairs**
-    /// the maintained value rather than reproducing it. That is safe in both
-    /// directions — the eviction walk tests `is_on_active_chain` *before* the
-    /// count, so a 0 on an active block never authorized a deletion — but the
-    /// recompute must not be described as bit-for-bit equal in general.
-    /// `recompute_repairs_eviction_telescoped_count` pins the actual relation.
+    /// blocks that are in fact exclusive to the evicted branch.
     ///
     /// Three bounded linear passes over the table (no nested walk): zero, count
     /// child edges, then floor tips at 1. Takes no `&self`: the counts are a
     /// function of the block-tree's edges alone, so the tip table is
     /// deliberately not consulted.
-    fn recompute_head_ref_counts<const MAX_BLOCKS: usize, const B: usize>(
+    pub(crate) fn recompute_head_ref_counts<const MAX_BLOCKS: usize, const B: usize>(
         blocks: &mut BlockTable<MAX_BLOCKS, B>,
     ) {
         for idx in 0..MAX_BLOCKS {
@@ -1119,7 +930,7 @@ mod tests {
         let mut blocks = empty_blocks::<8>();
         let mut ch = empty_chain_heads::<4>();
         let b = put(&mut blocks, 5, NONE_REF, 5);
-        ch.on_block_admitted(&mut blocks, b, None, hash_of(9), NONE_REF);
+        ch.on_block_admitted(&mut blocks, b, None, hash_of(9));
         assert_eq!(ch.count(), 1);
         assert!(ch.has_stored_head());
         assert!(ch.head_at(0).is_stored());
@@ -1134,9 +945,9 @@ mod tests {
         let mut blocks = empty_blocks::<8>();
         let mut ch = empty_chain_heads::<4>();
         let a = put(&mut blocks, 1, NONE_REF, 5);
-        ch.on_block_admitted(&mut blocks, a, None, hash_of(9), NONE_REF);
+        ch.on_block_admitted(&mut blocks, a, None, hash_of(9));
         let b = put(&mut blocks, 2, a, 6);
-        ch.on_block_admitted(&mut blocks, b, Some(a), hash_of(1), NONE_REF);
+        ch.on_block_admitted(&mut blocks, b, Some(a), hash_of(1));
         assert_eq!(ch.count(), 1, "extend does not create a new head");
         assert_eq!(ch.head_at(0).head_idx, b);
         assert_eq!(
@@ -1160,12 +971,12 @@ mod tests {
         let mut ch = empty_chain_heads::<4>();
         // Orphan A (seq 5) whose parent (hash 9) is missing → Stored head, tail = A.
         let a = put(&mut blocks, 1, NONE_REF, 5);
-        ch.on_block_admitted(&mut blocks, a, None, hash_of(9), NONE_REF);
+        ch.on_block_admitted(&mut blocks, a, None, hash_of(9));
         // Extend with B (seq 6, parent = A). Head advances A→B; the branch is still
         // Stored (tail-point A's parent is still missing), so `recompute_caches`
         // takes the Tail arm with tail_idx = A != new_idx = B.
         let b = put(&mut blocks, 2, a, 6);
-        ch.on_block_admitted(&mut blocks, b, Some(a), hash_of(1), NONE_REF);
+        ch.on_block_admitted(&mut blocks, b, Some(a), hash_of(1));
         assert!(ch.head_at(0).is_stored(), "extended branch stays Stored");
         assert_eq!(
             ch.head_at(0).tail_or_connection_idx,
@@ -1185,11 +996,11 @@ mod tests {
         let mut blocks = empty_blocks::<8>();
         let mut ch = empty_chain_heads::<4>();
         let a = put(&mut blocks, 1, NONE_REF, 5);
-        ch.on_block_admitted(&mut blocks, a, None, hash_of(9), NONE_REF);
+        ch.on_block_admitted(&mut blocks, a, None, hash_of(9));
         let b = put(&mut blocks, 2, a, 6);
-        ch.on_block_admitted(&mut blocks, b, Some(a), hash_of(1), NONE_REF);
+        ch.on_block_admitted(&mut blocks, b, Some(a), hash_of(1));
         let bp = put(&mut blocks, 3, a, 6);
-        ch.on_block_admitted(&mut blocks, bp, Some(a), hash_of(1), NONE_REF);
+        ch.on_block_admitted(&mut blocks, bp, Some(a), hash_of(1));
         assert_eq!(ch.count(), 2, "fork creates a second head");
         assert_eq!(
             blocks.head_ref_count(a),
@@ -1201,88 +1012,13 @@ mod tests {
     }
 
     #[test]
-    fn eviction_deletes_exclusive_blocks_and_protects_shared() {
-        let mut blocks = empty_blocks::<8>();
-        let mut ch = empty_chain_heads::<4>();
-        let a = put(&mut blocks, 1, NONE_REF, 5);
-        ch.on_block_admitted(&mut blocks, a, None, hash_of(9), NONE_REF);
-        let b = put(&mut blocks, 2, a, 6);
-        ch.on_block_admitted(&mut blocks, b, Some(a), hash_of(1), NONE_REF);
-        let bp = put(&mut blocks, 3, a, 6);
-        ch.on_block_admitted(&mut blocks, bp, Some(a), hash_of(1), NONE_REF);
-        // Evict the smaller-hash fork head (B hash 2 < B' hash 3, same seq 6).
-        ch.evict_one(&mut blocks, NONE_REF);
-        assert_eq!(ch.count(), 1);
-        assert!(blocks.get(b).is_none(), "exclusive block B deleted");
-        assert!(blocks.get(a).is_some(), "shared fork-point A protected");
-        assert_eq!(
-            blocks.head_ref_count(a),
-            Some(1),
-            "A decremented to B'-only"
-        );
-        assert!(blocks.get(bp).is_some(), "surviving head B' intact");
-    }
-
-    #[test]
-    fn eviction_full_branch_when_unshared() {
-        let mut blocks = empty_blocks::<8>();
-        let mut ch = empty_chain_heads::<4>();
-        let a = put(&mut blocks, 1, NONE_REF, 5);
-        ch.on_block_admitted(&mut blocks, a, None, hash_of(9), NONE_REF);
-        let b = put(&mut blocks, 2, a, 6);
-        ch.on_block_admitted(&mut blocks, b, Some(a), hash_of(1), NONE_REF);
-        ch.evict_one(&mut blocks, NONE_REF);
-        assert_eq!(ch.count(), 0);
-        assert!(blocks.get(a).is_none());
-        assert!(blocks.get(b).is_none(), "whole unshared branch deleted");
-    }
-
-    /// Story 9.6 AC1 (Story 9.8 F1) — a rebuild over more tips than the table
-    /// holds keeps every ancestor another branch still needs: the counts exist
-    /// before the first eviction. `g ← a ← {x, y, b ← c}`, two entries.
-    #[test]
-    fn a_rebuild_over_more_tips_than_entries_keeps_shared_ancestors() {
-        let mut blocks = empty_blocks::<8>();
-        let mut ch = empty_chain_heads::<2>();
-        let g = put(&mut blocks, 1, NONE_REF, 5);
-        let a = put(&mut blocks, 2, g, 6);
-        let x = put(&mut blocks, 3, a, 7);
-        let y = put(&mut blocks, 4, a, 7);
-        let b = put(&mut blocks, 5, a, 7);
-        let c = put(&mut blocks, 6, b, 8);
-        ch.rebuild_from_blocks(&mut blocks, NONE_REF);
-        assert_eq!(ch.count(), 2);
-        assert!(blocks.get(x).is_none(), "the lowest tip goes");
-        for kept in [g, a, y, b, c] {
-            assert!(blocks.get(kept).is_some(), "block {kept} is still needed");
-        }
-        assert_eq!(blocks.head_ref_count(a), Some(2));
-    }
-
-    #[test]
-    fn eviction_never_evicts_active_head() {
-        let mut blocks = empty_blocks::<8>();
-        let mut ch = empty_chain_heads::<4>();
-        let a = put(&mut blocks, 1, NONE_REF, 5);
-        ch.on_block_admitted(&mut blocks, a, None, hash_of(9), NONE_REF);
-        let b = put(&mut blocks, 2, NONE_REF, 4);
-        ch.on_block_admitted(&mut blocks, b, None, hash_of(8), NONE_REF);
-        ch.evict_one(&mut blocks, a); // A's head marked active → excluded
-        assert!(blocks.get(a).is_some(), "active head never evicted");
-        assert!(
-            blocks.get(b).is_none(),
-            "non-active smaller-seq head evicted"
-        );
-    }
-
-    #[test]
     fn scheduler_selects_most_overdue_then_tie_breaks() {
         let mut blocks = empty_blocks::<8>();
         let mut ch = empty_chain_heads::<4>();
         let lo = put(&mut blocks, 20, NONE_REF, 5);
-        ch.on_block_admitted(&mut blocks, lo, None, hash_of(20), NONE_REF);
+        ch.on_block_admitted(&mut blocks, lo, None, hash_of(20));
         let hi = put(&mut blocks, 30, NONE_REF, 9);
-        ch.on_block_admitted(&mut blocks, hi, None, hash_of(30), NONE_REF);
+        ch.on_block_admitted(&mut blocks, hi, None, hash_of(30));
         let (slot, req) = ch
             .select_parent_recovery(&blocks, 1_000_000, 100)
             .expect("an eligible head");
@@ -1300,7 +1036,7 @@ mod tests {
         let mut blocks = empty_blocks::<8>();
         let mut ch = empty_chain_heads::<4>();
         let h = put(&mut blocks, 20, NONE_REF, 5);
-        ch.on_block_admitted(&mut blocks, h, None, hash_of(20), NONE_REF);
+        ch.on_block_admitted(&mut blocks, h, None, hash_of(20));
         let (slot, _) = ch.select_parent_recovery(&blocks, 1_000, 500).unwrap();
         ch.mark_requested(slot, 1_000);
         assert!(
@@ -1322,7 +1058,7 @@ mod tests {
         let mut blocks = empty_blocks::<8>();
         let mut ch = empty_chain_heads::<4>();
         let h = put(&mut blocks, 20, NONE_REF, 5);
-        ch.on_block_admitted(&mut blocks, h, None, hash_of(20), NONE_REF);
+        ch.on_block_admitted(&mut blocks, h, None, hash_of(20));
         assert!(
             ch.select_parent_recovery(&blocks, 5, 120_000).is_some(),
             "lrt == 0 is eligible even at now (5) << per_head_retry (120000)"
@@ -1349,7 +1085,7 @@ mod tests {
         let mut e = BlockEntry::new(hash_of(1), NONE_REF, 0);
         e.set_on_active_chain(true);
         let g = blocks.insert(e).unwrap();
-        ch.on_block_admitted(&mut blocks, g, None, [0; 32], g);
+        ch.on_block_admitted(&mut blocks, g, None, [0; 32]);
         assert!(
             ch.head_at(0).is_connected(),
             "genesis/active head is Connected"
@@ -1366,13 +1102,13 @@ mod tests {
         let mut blocks = empty_blocks::<8>();
         let mut ch = empty_chain_heads::<4>();
         let t = put(&mut blocks, 6, NONE_REF, 6);
-        ch.on_block_admitted(&mut blocks, t, None, hash_of(5), NONE_REF);
+        ch.on_block_admitted(&mut blocks, t, None, hash_of(5));
         assert_eq!(ch.head_at(0).tail_or_connection_idx, t);
         // X arrives: hash 5 (== H.missing_parent_hash), seq 5 (== tail.seq - 1),
         // its own parent (hash 4) still missing. Reverse arrival (child before
         // parent) → X merges into H's branch, X's transient own-head is dropped.
         let x = put(&mut blocks, 5, NONE_REF, 5);
-        ch.on_block_admitted(&mut blocks, x, None, hash_of(4), NONE_REF);
+        ch.on_block_admitted(&mut blocks, x, None, hash_of(4));
         assert_eq!(
             ch.count(),
             1,
@@ -1386,71 +1122,20 @@ mod tests {
         assert_eq!(blocks.get(t).unwrap().parent_ref(), x, "tail linked to X");
         // Branch-count: X has exactly one child (T) — out-degree 1, not 2.
         assert_eq!(blocks.head_ref_count(x), Some(1));
-        // And the merged branch is evictable cleanly: evicting H deletes T then X.
-        ch.evict_one(&mut blocks, NONE_REF);
-        assert_eq!(ch.count(), 0);
-        assert!(blocks.get(t).is_none());
-        assert!(
-            blocks.get(x).is_none(),
-            "no leaked block after merge + eviction"
-        );
-    }
-
-    #[test]
-    fn eviction_never_deletes_active_chain_root_after_extend() {
-        // Review Finding A: genesis G is the active root; extending it advances
-        // the head (head_idx G→B) while `active_chain_head_idx` stays G, so no
-        // head entry matches the exact active-head exclusion. Eviction must still
-        // never delete an `is_on_active_chain` block — the walk stops at it.
-        let mut blocks = empty_blocks::<8>();
-        let mut ch = empty_chain_heads::<4>();
-        let mut ge = BlockEntry::new(hash_of(1), NONE_REF, 0);
-        ge.set_on_active_chain(true);
-        let g = blocks.insert(ge).unwrap();
-        ch.on_block_admitted(&mut blocks, g, None, [0; 32], g);
-        // Extend the active root: head advances G→B; active_chain_head_idx stays G.
-        let b = put(&mut blocks, 2, g, 1);
-        ch.on_block_admitted(&mut blocks, b, Some(g), hash_of(1), g);
-        assert_eq!(ch.count(), 1);
-        assert_eq!(
-            ch.head_at(0).head_idx,
-            b,
-            "head advanced off the active root"
-        );
-        // Fill to capacity with higher-sequence orphan heads (seq 5,6,7).
-        for (byte, seq) in [(20u8, 5u32), (30, 6), (40, 7)] {
-            let o = put(&mut blocks, byte, NONE_REF, seq);
-            ch.on_block_admitted(&mut blocks, o, None, hash_of(byte), g);
-        }
-        assert_eq!(ch.count(), 4);
-        // One more orphan head forces eviction; the smallest-seq victim is B
-        // (seq 1), whose back-walk reaches G. G must survive.
-        let extra = put(&mut blocks, 50, NONE_REF, 9);
-        ch.on_block_admitted(&mut blocks, extra, None, hash_of(50), g);
-        assert!(
-            blocks.get(g).is_some(),
-            "genesis / active root is never evicted"
-        );
-        assert!(
-            blocks.get(b).is_none(),
-            "the Connected extension B was the victim"
-        );
-        assert_eq!(ch.count(), 4, "capacity held");
     }
 
     /// Story 6.0 AC7 — once the extension is the active head, refreshing its
-    /// entry anchors it on itself, and the exact-match exclusion protects it
-    /// from eviction again.
+    /// entry anchors it on itself.
     #[test]
-    fn refreshed_active_head_is_never_the_eviction_victim() {
+    fn a_refreshed_active_head_anchors_on_itself() {
         let mut blocks = empty_blocks::<8>();
         let mut ch = empty_chain_heads::<4>();
         let mut ge = BlockEntry::new(hash_of(1), NONE_REF, 0);
         ge.set_on_active_chain(true);
         let g = blocks.insert(ge).unwrap();
-        ch.on_block_admitted(&mut blocks, g, None, [0; 32], g);
+        ch.on_block_admitted(&mut blocks, g, None, [0; 32]);
         let b = put(&mut blocks, 2, g, 1);
-        ch.on_block_admitted(&mut blocks, b, Some(g), hash_of(1), g);
+        ch.on_block_admitted(&mut blocks, b, Some(g), hash_of(1));
         assert_eq!(
             ch.head_at(0).tail_or_connection_idx,
             g,
@@ -1459,16 +1144,6 @@ mod tests {
         blocks.set_on_active_chain(b, true);
         ch.refresh_head(&blocks, b);
         assert_eq!(ch.head_at(0).tail_or_connection_idx, b);
-        for (byte, seq) in [(20u8, 5u32), (30, 6), (40, 7)] {
-            let o = put(&mut blocks, byte, NONE_REF, seq);
-            ch.on_block_admitted(&mut blocks, o, None, hash_of(byte), b);
-        }
-        // B has the smallest sequence, but it is the active head.
-        let extra = put(&mut blocks, 50, NONE_REF, 9);
-        ch.on_block_admitted(&mut blocks, extra, None, hash_of(50), b);
-        assert!(blocks.get(b).is_some(), "the active head survives");
-        assert!(ch.occupied_heads().any(|(h, _)| h == b));
-        assert_eq!(ch.count(), 4, "capacity held");
     }
 
     #[test]
@@ -1479,15 +1154,15 @@ mod tests {
         let mut blocks = empty_blocks::<8>();
         let mut ch = empty_chain_heads::<4>();
         let t = put(&mut blocks, 6, NONE_REF, 5);
-        ch.on_block_admitted(&mut blocks, t, None, hash_of(4), NONE_REF);
+        ch.on_block_admitted(&mut blocks, t, None, hash_of(4));
         let u = put(&mut blocks, 7, t, 6); // extend T
-        ch.on_block_admitted(&mut blocks, u, Some(t), hash_of(6), NONE_REF);
+        ch.on_block_admitted(&mut blocks, u, Some(t), hash_of(6));
         let v = put(&mut blocks, 8, t, 6); // fork at T
-        ch.on_block_admitted(&mut blocks, v, Some(t), hash_of(6), NONE_REF);
+        ch.on_block_admitted(&mut blocks, v, Some(t), hash_of(6));
         assert_eq!(ch.count(), 2, "two heads U and V share tail T");
         // Admit X = T's missing parent (hash 4, seq 4).
         let x = put(&mut blocks, 4, NONE_REF, 4);
-        ch.on_block_admitted(&mut blocks, x, None, hash_of(3), NONE_REF);
+        ch.on_block_admitted(&mut blocks, x, None, hash_of(3));
         // Neither head is a zombie: none still points its missing-parent cache at
         // X's hash; both migrated to X's own missing parent (hash 3).
         for slot in 0..4 {
@@ -1519,21 +1194,17 @@ mod tests {
 
     #[test]
     fn event_ii_connects_to_active_chain() {
-        // Active genesis G (seq 0). Stored head H = T (seq 1, waiting for G).
+        // Stored head H = T (seq 1, waiting for G); the active genesis G (seq 0)
+        // arrives after it.
         let mut blocks = empty_blocks::<8>();
         let mut ch = empty_chain_heads::<4>();
+        let t = put(&mut blocks, 6, NONE_REF, 1);
+        ch.on_block_admitted(&mut blocks, t, None, hash_of(7));
+        assert!(ch.head_at(0).is_stored());
         let mut ge = BlockEntry::new(hash_of(7), NONE_REF, 0);
         ge.set_on_active_chain(true);
         let g = blocks.insert(ge).unwrap();
-        ch.on_block_admitted(&mut blocks, g, None, [0; 32], g);
-        let t = put(&mut blocks, 6, NONE_REF, 1);
-        ch.on_block_admitted(&mut blocks, t, None, hash_of(7), NONE_REF);
-        assert!(ch.head_at(1).is_stored());
-        // G was already admitted; now re-admit its relationship by resolving T's
-        // parent to G directly (simulate G arriving after T). Since G is already
-        // present, drive event (ii) via a fresh admission whose hash matches.
-        // Here T's missing parent hash == G.hash (7): resolve directly.
-        ch.resolve_pending_tails(&mut blocks, g, &[0; 32]);
+        ch.on_block_admitted(&mut blocks, g, None, [0; 32]);
         // H's branch now reaches the active chain → Connected.
         let h_slot = (0..4).find(|&s| ch.head_at(s).head_idx == t).unwrap();
         assert!(
@@ -1546,6 +1217,97 @@ mod tests {
             "connection-point is the active block"
         );
         assert!(!ch.has_stored_head());
+    }
+
+    // --- Story 9.6 AC8: a reverse arrival adds no tip (DEC-565) -------------
+
+    /// `(head, tail, missing parent)` of the entry of `head`.
+    fn entry_of<const N: usize>(ch: &ChainHeadsTable<N>, head: u32) -> (u32, u32, [u8; 32]) {
+        let slot = ch.slot_of_head(head).expect("the tip has an entry");
+        let entry = ch.head_at(slot);
+        (
+            entry.head_idx,
+            entry.tail_or_connection_idx,
+            entry.missing_parent_hash,
+        )
+    }
+
+    /// The missing block arrives into a full table with its own parent missing,
+    /// interior, or a head: no entry is needed and no other head changes.
+    #[test]
+    fn a_reverse_arrival_needs_no_entry_in_a_full_table() {
+        // Parent missing: T waits for X, O fills the table.
+        let mut blocks = empty_blocks::<8>();
+        let mut ch = empty_chain_heads::<2>();
+        let t = put(&mut blocks, 6, NONE_REF, 6);
+        ch.on_block_admitted(&mut blocks, t, None, hash_of(5));
+        let o = put(&mut blocks, 9, NONE_REF, 3);
+        ch.on_block_admitted(&mut blocks, o, None, hash_of(8));
+        assert!(!ch.needs_entry(&blocks, None, &hash_of(5), 5));
+        assert!(
+            ch.needs_entry(&blocks, None, &hash_of(5), 4),
+            "a block at another sequence is not the missing one"
+        );
+        assert!(ch.needs_entry(&blocks, None, &hash_of(7), 5));
+        let x = put(&mut blocks, 5, NONE_REF, 5);
+        ch.on_block_admitted(&mut blocks, x, None, hash_of(4));
+        assert_eq!(ch.count(), 2);
+        assert_eq!(entry_of(&ch, t), (t, x, hash_of(4)));
+        assert_eq!(entry_of(&ch, o), (o, o, hash_of(8)));
+        assert_eq!([x, t].map(|i| blocks.head_ref_count(i)), [Some(1); 2]);
+
+        // Parent interior: P ← Q, and T waits for X, a second child of P.
+        let mut blocks = empty_blocks::<8>();
+        let mut ch = empty_chain_heads::<2>();
+        let p = put(&mut blocks, 4, NONE_REF, 4);
+        ch.on_block_admitted(&mut blocks, p, None, hash_of(3));
+        let q = put(&mut blocks, 9, p, 5);
+        ch.on_block_admitted(&mut blocks, q, Some(p), hash_of(4));
+        let t = put(&mut blocks, 6, NONE_REF, 6);
+        ch.on_block_admitted(&mut blocks, t, None, hash_of(5));
+        assert!(!ch.needs_entry(&blocks, Some(p), &hash_of(5), 5));
+        let x = put(&mut blocks, 5, p, 5);
+        ch.on_block_admitted(&mut blocks, x, Some(p), hash_of(4));
+        assert_eq!(ch.count(), 2);
+        assert_eq!(entry_of(&ch, t), (t, p, hash_of(3)));
+        assert_eq!(entry_of(&ch, q), (q, p, hash_of(3)));
+        assert_eq!(blocks.head_ref_count(p), Some(2));
+    }
+
+    /// The missing block's parent is itself the tip of a fragment: the two
+    /// branches become one, which waits for what the lower one waited for. The
+    /// hash survives the lower entry (as built before Story 9.6 the upper one
+    /// kept asking for the block that had just arrived).
+    #[test]
+    fn a_reverse_arrival_that_joins_two_fragments_keeps_the_missing_parent() {
+        let mut blocks = empty_blocks::<8>();
+        let mut ch = empty_chain_heads::<2>();
+        let p = put(&mut blocks, 4, NONE_REF, 4);
+        ch.on_block_admitted(&mut blocks, p, None, hash_of(3));
+        let t = put(&mut blocks, 6, NONE_REF, 6);
+        ch.on_block_admitted(&mut blocks, t, None, hash_of(5));
+        let x = put(&mut blocks, 5, p, 5);
+        ch.on_block_admitted(&mut blocks, x, Some(p), hash_of(4));
+        assert_eq!(ch.count(), 1);
+        assert_eq!(entry_of(&ch, t), (t, p, hash_of(3)));
+        assert_eq!([p, x, t].map(|i| blocks.head_ref_count(i)), [Some(1); 3]);
+    }
+
+    /// Two branches wait for the same block: both are linked onto it.
+    #[test]
+    fn a_reverse_arrival_links_every_branch_that_waited() {
+        let mut blocks = empty_blocks::<8>();
+        let mut ch = empty_chain_heads::<2>();
+        let t = put(&mut blocks, 6, NONE_REF, 6);
+        ch.on_block_admitted(&mut blocks, t, None, hash_of(5));
+        let u = put(&mut blocks, 7, NONE_REF, 6);
+        ch.on_block_admitted(&mut blocks, u, None, hash_of(5));
+        let x = put(&mut blocks, 5, NONE_REF, 5);
+        ch.on_block_admitted(&mut blocks, x, None, hash_of(4));
+        assert_eq!(ch.count(), 2);
+        assert_eq!(entry_of(&ch, t), (t, x, hash_of(4)));
+        assert_eq!(entry_of(&ch, u), (u, x, hash_of(4)));
+        assert_eq!(blocks.head_ref_count(x), Some(2));
     }
 
     // --- Story 5.5: FR19 mutation event (iv) — block deletion ---------------
@@ -1570,11 +1332,11 @@ mod tests {
         let mut ch = empty_chain_heads::<4>();
         // A (orphan) ← B, and a fork A ← C.
         let a = put(&mut blocks, 1, NONE_REF, 5);
-        ch.on_block_admitted(&mut blocks, a, None, hash_of(9), NONE_REF);
+        ch.on_block_admitted(&mut blocks, a, None, hash_of(9));
         let b = put(&mut blocks, 2, a, 6);
-        ch.on_block_admitted(&mut blocks, b, Some(a), hash_of(1), NONE_REF);
+        ch.on_block_admitted(&mut blocks, b, Some(a), hash_of(1));
         let c = put(&mut blocks, 3, a, 6);
-        ch.on_block_admitted(&mut blocks, c, Some(a), hash_of(1), NONE_REF);
+        ch.on_block_admitted(&mut blocks, c, Some(a), hash_of(1));
         assert_eq!(ch.count(), 2);
         assert_eq!(blocks.head_ref_count(a), Some(2), "A forks to B and C");
         // Give B a recovery schedule so "untouched" is observable through the
@@ -1618,80 +1380,28 @@ mod tests {
         assert_eq!(blocks.head_ref_count(b), Some(1));
     }
 
-    /// (c) The `head_ref_count` recompute reproduces the event-(i) incremental
-    /// maintenance **exactly**, including the case the recompute exists for —
-    /// two heads sharing a fork point. Runs the recompute over a tree with no
-    /// deletion at all and asserts every count is unchanged: the recompute is
-    /// the invariant, not a second approximation of it. Covers a stacked fork
-    /// (`g ← a ← {a2, a3}`), where a "branches passing through b" recompute
-    /// would wrongly inflate `g` to 2.
+    /// (c) A block's count is its out-degree, a tip counting 1: with a stacked
+    /// fork (`g ← a ← {a2, a3}`) `g` counts its own children only, not the
+    /// branches that pass through it.
     #[test]
-    fn recompute_matches_incremental_maintenance() {
+    fn admission_counts_child_edges() {
         let mut blocks = empty_blocks::<8>();
         let mut ch = empty_chain_heads::<4>();
         let g = put(&mut blocks, 1, NONE_REF, 5);
-        ch.on_block_admitted(&mut blocks, g, None, hash_of(9), NONE_REF);
+        ch.on_block_admitted(&mut blocks, g, None, hash_of(9));
         let a = put(&mut blocks, 2, g, 6);
-        ch.on_block_admitted(&mut blocks, a, Some(g), hash_of(1), NONE_REF);
+        ch.on_block_admitted(&mut blocks, a, Some(g), hash_of(1));
         let a2 = put(&mut blocks, 3, a, 7);
-        ch.on_block_admitted(&mut blocks, a2, Some(a), hash_of(2), NONE_REF);
+        ch.on_block_admitted(&mut blocks, a2, Some(a), hash_of(2));
         let a3 = put(&mut blocks, 4, a, 7);
-        ch.on_block_admitted(&mut blocks, a3, Some(a), hash_of(2), NONE_REF);
+        ch.on_block_admitted(&mut blocks, a3, Some(a), hash_of(2));
         let g2 = put(&mut blocks, 5, g, 6);
-        ch.on_block_admitted(&mut blocks, g2, Some(g), hash_of(1), NONE_REF);
-        let before: [Option<u8>; 5] = [g, a, a2, a3, g2].map(|i| blocks.head_ref_count(i));
+        ch.on_block_admitted(&mut blocks, g2, Some(g), hash_of(1));
+        let counts: [Option<u8>; 5] = [g, a, a2, a3, g2].map(|i| blocks.head_ref_count(i));
         assert_eq!(
-            before,
+            counts,
             [Some(2), Some(2), Some(1), Some(1), Some(1)],
-            "maintained counts: g forks to a and g2; a forks to a2 and a3"
-        );
-
-        ChainHeadsTable::<4>::recompute_head_ref_counts(&mut blocks);
-
-        assert_eq!(
-            [g, a, a2, a3, g2].map(|i| blocks.head_ref_count(i)),
-            before,
-            "recompute reproduces the maintained FR19 branch-count exactly"
-        );
-    }
-
-    /// (c) The bound on the equality above: over an **eviction**-produced tree
-    /// the recompute does not reproduce the maintained count, it repairs it.
-    /// `evict_one`'s active-chain guard decrements and then breaks, so an
-    /// active block can be left at 0 while it is still a legitimate (here:
-    /// childless) tip; the recompute restores the FR19 tip floor of 1. Pinned
-    /// so the "recompute == maintenance" claim is never read as universal —
-    /// it holds for admission-built trees only.
-    #[test]
-    fn recompute_repairs_eviction_telescoped_count() {
-        let mut blocks = empty_blocks::<8>();
-        let mut ch = empty_chain_heads::<4>();
-        // Active genesis G, extended by B — the extend leaves G at 1.
-        let mut ge = BlockEntry::new(hash_of(7), NONE_REF, 0);
-        ge.set_on_active_chain(true);
-        let g = blocks.insert(ge).unwrap();
-        ch.on_block_admitted(&mut blocks, g, None, [0; 32], g);
-        let b = put(&mut blocks, 6, g, 1);
-        ch.on_block_admitted(&mut blocks, b, Some(g), hash_of(7), g);
-        assert_eq!(blocks.head_ref_count(g), Some(1), "extend leaves G at 1");
-
-        // Evicting the (non-active) head B walks B → G: B drops to 0 and is
-        // deleted, then the active-chain guard decrements G and stops.
-        ch.evict_one(&mut blocks, g);
-        assert!(blocks.get(b).is_none(), "the evicted head is deleted");
-        assert_eq!(
-            blocks.head_ref_count(g),
-            Some(0),
-            "the guard telescoped the surviving active tip to 0"
-        );
-
-        ChainHeadsTable::<4>::recompute_head_ref_counts(&mut blocks);
-
-        assert_eq!(
-            blocks.head_ref_count(g),
-            Some(1),
-            "the recompute repairs it to the FR19 tip floor — it does not \
-             reproduce the maintained 0"
+            "g forks to a and g2; a forks to a2 and a3"
         );
     }
 
@@ -1706,15 +1416,15 @@ mod tests {
         // R ← keep, and R ← d1 ← {d2, d3}: the deleted heads d2/d3 share the
         // fork point d1, which is itself inside the deleted subtree.
         let r = put(&mut blocks, 1, NONE_REF, 5);
-        ch.on_block_admitted(&mut blocks, r, None, hash_of(9), NONE_REF);
+        ch.on_block_admitted(&mut blocks, r, None, hash_of(9));
         let keep = put(&mut blocks, 2, r, 6);
-        ch.on_block_admitted(&mut blocks, keep, Some(r), hash_of(1), NONE_REF);
+        ch.on_block_admitted(&mut blocks, keep, Some(r), hash_of(1));
         let d1 = put(&mut blocks, 3, r, 6);
-        ch.on_block_admitted(&mut blocks, d1, Some(r), hash_of(1), NONE_REF);
+        ch.on_block_admitted(&mut blocks, d1, Some(r), hash_of(1));
         let d2 = put(&mut blocks, 4, d1, 7);
-        ch.on_block_admitted(&mut blocks, d2, Some(d1), hash_of(3), NONE_REF);
+        ch.on_block_admitted(&mut blocks, d2, Some(d1), hash_of(3));
         let d3 = put(&mut blocks, 5, d1, 7);
-        ch.on_block_admitted(&mut blocks, d3, Some(d1), hash_of(3), NONE_REF);
+        ch.on_block_admitted(&mut blocks, d3, Some(d1), hash_of(3));
         assert_eq!(blocks.head_ref_count(r), Some(2));
         assert_eq!(blocks.head_ref_count(d1), Some(2));
         assert_eq!(ch.count(), 3, "heads: keep, d2, d3");
@@ -1744,11 +1454,11 @@ mod tests {
         let mut ch = empty_chain_heads::<4>();
         // Stored branch T(orphan, waiting for hash 9) ← U ← V (head V).
         let t = put(&mut blocks, 1, NONE_REF, 5);
-        ch.on_block_admitted(&mut blocks, t, None, hash_of(9), NONE_REF);
+        ch.on_block_admitted(&mut blocks, t, None, hash_of(9));
         let u = put(&mut blocks, 2, t, 6);
-        ch.on_block_admitted(&mut blocks, u, Some(t), hash_of(1), NONE_REF);
+        ch.on_block_admitted(&mut blocks, u, Some(t), hash_of(1));
         let v = put(&mut blocks, 3, u, 7);
-        ch.on_block_admitted(&mut blocks, v, Some(u), hash_of(2), NONE_REF);
+        ch.on_block_admitted(&mut blocks, v, Some(u), hash_of(2));
         let slot = (0..4).find(|&s| ch.head_at(s).head_idx == v).unwrap();
         ch.mark_requested(slot, 7_000);
 
@@ -1793,11 +1503,11 @@ mod tests {
         let mut blocks = empty_blocks::<8>();
         let mut ch = empty_chain_heads::<4>();
         let r = put(&mut blocks, 1, NONE_REF, 5);
-        ch.on_block_admitted(&mut blocks, r, None, hash_of(9), NONE_REF);
+        ch.on_block_admitted(&mut blocks, r, None, hash_of(9));
         let keep = put(&mut blocks, 2, r, 6);
-        ch.on_block_admitted(&mut blocks, keep, Some(r), hash_of(1), NONE_REF);
+        ch.on_block_admitted(&mut blocks, keep, Some(r), hash_of(1));
         let gone = put(&mut blocks, 3, r, 6);
-        ch.on_block_admitted(&mut blocks, gone, Some(r), hash_of(1), NONE_REF);
+        ch.on_block_admitted(&mut blocks, gone, Some(r), hash_of(1));
 
         blocks.delete(gone);
         ch.on_blocks_deleted(&mut blocks, &[gone], r);

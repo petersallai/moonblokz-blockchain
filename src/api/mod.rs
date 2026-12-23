@@ -82,6 +82,7 @@ use creation::Creation;
 pub use schedule::REPLENISHMENT_SNAPSHOT_MAX;
 use schedule::T_ACCEPT_UNSET;
 mod duplicate;
+mod eviction;
 mod evidence;
 mod fact;
 mod forward;
@@ -138,8 +139,8 @@ pub(crate) enum SnakeChainWindowError {
 pub(crate) enum AdmitError {
     /// FR16 exact evidence of invalidity — the block is not stored.
     Rejected(Tier1Failure),
-    /// The bounded block-tree is at capacity (`MAX_BLOCKS`); no eviction path
-    /// exists until Story 4.4 (FR19 chain_heads-eviction).
+    /// The block table or `chain_heads` is full and no branch may be evicted
+    /// for this block (FR57, DEC-522).
     TableFull,
     /// A Ready-state direct extension of the active head failed its Tier 2 /
     /// Tier 3 checks or the FR48 binding (Story 6.0 D2), or a block whose
@@ -684,7 +685,7 @@ enum ConfigPreload {
 ///   concrete implementation.
 ///
 /// Defaults (architecture §5): `MAX_NODES = 1000`,
-/// `SNAKE_CHAIN_LENGTH_MAX = 504`, `MAX_BLOCKS = 604` (DEC-551),
+/// `SNAKE_CHAIN_LENGTH_MAX = 504`, `MAX_BLOCKS = 654` (DEC-560),
 /// `MAX_BRANCH_COUNT = 40`, `AVAILABLE_UTXO_BYTES = 4` (DEC-318: the
 /// available-UTXO bitfield in bytes, 32 outputs per block).
 ///
@@ -1064,8 +1065,8 @@ impl<
     /// Returns the number of blocks deleted.
     fn delete_subtree_with_followup(&mut self, target: u32) -> usize {
         // Collect before deleting, so every ancestry walk runs against the
-        // pre-deletion tree. Stack: `[u32; MAX_BLOCKS]` is 2.4 KB at the default
-        // `MAX_BLOCKS = 604`. Every caller runs outside `run_processing_pass` —
+        // pre-deletion tree. Stack: `[u32; MAX_BLOCKS]` is 2.6 KB at the default
+        // `MAX_BLOCKS = 654`. Every caller runs outside `run_processing_pass` —
         // the `receive_block` seam, the post-promotion FR8 cleanups, and the
         // snake-chain release step (reached from the promotion, from genesis and,
         // from Story 6.0, from the head extension) — so its equally-sized

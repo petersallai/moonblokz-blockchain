@@ -503,6 +503,51 @@ fn fr2_selection_is_order_independent() {
     );
 }
 
+/// Story 9.6 AC11 (DEC-569) — the pick over the block tree's tips is the FR21
+/// winner whatever slots the blocks took, children before their parents
+/// included; three branches tie in value here, so a comparison above the
+/// wrong ancestor would show.
+#[test]
+fn fr2_pick_does_not_depend_on_the_slot_order() {
+    let g = genesis_zero_block(1_007);
+    let cfg = chain_config_anchor_block(1, g.view().hash());
+    let on = |parent: &Block, seq: u32, salt: u32, value: u32| {
+        revalue(&salted_linked_block(seq, parent.view().hash(), salt), value)
+    };
+    let a = on(&cfg, 2, 3, 5);
+    let a_tip = on(&a, 3, 3, 3);
+    let b = on(&cfg, 2, 4, 4);
+    let b_tip = on(&b, 3, 4, 4);
+    let c_tip = on(&cfg, 2, 5, 8);
+    let tips = [&a_tip, &b_tip, &c_tip];
+    let best = tips
+        .into_iter()
+        .max_by_key(|tip| {
+            let view = tip.view();
+            (view.len(), core::cmp::Reverse(view.hash()))
+        })
+        .expect("three tips");
+    let blocks = [&a, &a_tip, &b, &b_tip, &c_tip];
+    for rotation in 0..5 {
+        for swap in 0..5 {
+            let mut order = blocks;
+            order.rotate_left(rotation);
+            order.swap(0, swap);
+            let mut bc = new_test_chain();
+            for block in [&g, &cfg].into_iter().chain(order) {
+                bc.tier1_admit(&block.view(), &block.view().hash())
+                    .expect("admitted");
+            }
+            let pick = bc.evaluate_stopping_condition().expect("a candidate");
+            assert_eq!(
+                bc.blocks.get(pick).map(|tip| *tip.hash()),
+                Some(best.view().hash()),
+                "rotation {rotation}, swap {swap}"
+            );
+        }
+    }
+}
+
 /// AC6 — the bootstrap-anchored genesis does not pre-empt selection: a longer
 /// non-genesis active-length branch at a higher tip sequence is chosen over
 /// the anchored genesis's short branch (the evaluator never reads

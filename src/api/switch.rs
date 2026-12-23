@@ -236,11 +236,8 @@ impl<
                 break; // the single-genesis guard admits at most one block #0
             }
         }
-        self.chain_heads.clear();
-        self.chain_heads
-            .rebuild_from_blocks(&mut self.blocks, self.active_chain_head_idx);
-        self.seed_missing_parent_hashes();
         self.set_lifecycle_phase(LifecyclePhase::Collecting);
+        self.rebuild_chain_heads();
         if self.chain_config.active_configuration().is_some() {
             self.drive_dominant_chain_acquisition();
         }

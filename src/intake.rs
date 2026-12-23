@@ -228,8 +228,8 @@ where
             None,
         ),
         // Operational (capacity/persistence) refusal — NOT an FR10 validity
-        // classification. `TableFull` becomes unreachable once Story 4.4
-        // `chain_heads` eviction lands.
+        // classification. `TableFull`: both tables bound the tree and no branch
+        // may go for this block (FR57).
         Err(AdmitError::TableFull) | Err(AdmitError::StorageSaveFailed) => (
             ReceiveBlockOutcome::Rejected(RejectReason::Unstorable),
             None,
@@ -651,10 +651,8 @@ mod tests {
         // The `Unstorable` arm maps the operational refusals
         // `AdmitError::{TableFull, StorageSaveFailed}` — a valid block that could
         // not be persisted/retained, distinct from an `InvalidEvidence` validity
-        // verdict. Story 4.4 `chain_heads` eviction makes the `TableFull` path
-        // effectively unreachable (a full block-table is relieved by evicting the
-        // smallest non-active head), so this exercises the surviving
-        // `StorageSaveFailed → Unstorable` path directly with a zero-capacity
+        // verdict. The `TableFull` path is covered by `api/tests/eviction.rs`;
+        // this exercises `StorageSaveFailed → Unstorable` with a zero-capacity
         // storage seam: the very first admission fails to persist and must
         // classify `Unstorable`, not `InvalidEvidence` (the block is valid).
         let c = crypto();
