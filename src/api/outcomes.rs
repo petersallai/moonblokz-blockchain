@@ -331,10 +331,10 @@ pub enum RejectReason {
     /// tree, not advanced through FR9.
     InvalidEvidence,
     /// Operational refusal — the block could not be persisted or retained
-    /// (`AdmitError::TableFull` before Story 4.4 eviction, or a storage-save
-    /// failure). This is **not** an FR10 block-validity classification: the
-    /// block may be perfectly valid but could not be stored. `TableFull`
-    /// becomes unreachable once Story 4.4 `chain_heads` eviction lands.
+    /// (`AdmitError::TableFull`: a table is full and no branch may be evicted
+    /// for the block, FR57; or a storage-save failure). This is **not** an FR10
+    /// block-validity classification: the block may be perfectly valid but
+    /// could not be stored.
     ///
     /// No retry state is kept (DEC-463): the block leaves no state behind,
     /// and the call's `NextCall` is computed as at any root (`settle_call`).

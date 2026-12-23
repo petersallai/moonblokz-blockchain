@@ -116,7 +116,7 @@ fn w6_ready_on_segment_at(base: u32, last: u32) -> (W6Chain, [[u8; 32]; 8]) {
 }
 
 /// [`w6_ready_on_segment_at`] as the local node `local`.
-fn w6_ready_on_segment_as(local: u32, base: u32, last: u32) -> (W6Chain, [[u8; 32]; 8]) {
+pub(super) fn w6_ready_on_segment_as(local: u32, base: u32, last: u32) -> (W6Chain, [[u8; 32]; 8]) {
     let mut bc = new_w6_chain_as(local);
     let mut hashes = [[0u8; 32]; 8];
     let below = w6_below_under(base);

@@ -141,7 +141,7 @@ impl<
     /// **only** constructor.
     ///
     /// `Self` is large (dominated by `blocks: BlockTable<MAX_BLOCKS, …>`,
-    /// e.g. 31.4 KB at the default `MAX_BLOCKS = 604`) — large enough that no
+    /// e.g. 34.0 KB at the default `MAX_BLOCKS = 654`) — large enough that no
     /// construction technique *inside* a function that returns `Self` by
     /// value can avoid needing a full `size_of::<Self>()`-sized stack
     /// allocation somewhere (measured across several approaches: a
@@ -557,9 +557,8 @@ impl<
         entry_0.set_payload(&blocks.block_zero.view());
         self.blocks.insert_at(0, entry_0);
         self.active_chain_head_idx = 0;
-        let active_head = self.active_chain_head_idx;
         self.chain_heads
-            .on_block_admitted(&mut self.blocks, 0, None, [0u8; 32], active_head);
+            .on_block_admitted(&mut self.blocks, 0, None, [0u8; 32]);
 
         // Block #1 — chain-config, chained to Block #0; becomes the active tip.
         self.storage
@@ -588,14 +587,8 @@ impl<
         entry_1.set_payload(&blocks.block_one.view());
         self.blocks.insert_at(1, entry_1);
         self.active_chain_head_idx = 1;
-        let active_head = self.active_chain_head_idx;
-        self.chain_heads.on_block_admitted(
-            &mut self.blocks,
-            1,
-            Some(0),
-            block_1_prev_hash,
-            active_head,
-        );
+        self.chain_heads
+            .on_block_admitted(&mut self.blocks, 1, Some(0), block_1_prev_hash);
         self.establish_snake_chain_window();
         // The window value stays 0 (Story 6.1 D5): block #1, the only block
         // the window `(#0, #1]` can hold, is built above with

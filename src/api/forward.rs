@@ -398,7 +398,7 @@ impl<
                 return;
             };
             // The child's read copy lives in its own frame, gone before any
-            // deletion or tail advance, whose delete-set buffer (2.4 KB) must
+            // deletion or tail advance, whose delete-set buffer (2.6 KB) must
             // not share the stack with it (D4, DEC-136).
             match self.apply_stored_child(child, self.snake_chain_tail_idx) {
                 ChildStep::Applied {

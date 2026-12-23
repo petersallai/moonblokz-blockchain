@@ -201,26 +201,12 @@ impl<
             );
         }
 
-        // Step 4 — FR8 tentative re-establishment.
-        //
-        // A node that shut down before the durable lock held its configuration
-        // only tentatively, and the tentative is not persisted. Nothing in the
-        // rebuild path re-loads it, because the rebuild deliberately does not go
-        // through `tier1_admit_at`. Without this the restarted node would hold no
-        // configuration at all, the FR2 gate would refuse, and it could not
-        // converge until some *new* chain-config block happened to arrive —
-        // while a fresh node fed the same blocks would adopt one immediately.
-        // That gap would break the FR59 equivalence the whole story is about.
-        if self.chain_config.active_configuration().is_none() {
-            self.reestablish_tentative_chain_config();
-        }
-
-        // Step 5 — the identical acquisition spine a fresh join runs.
+        // Step 4 — the identical acquisition spine a fresh join runs.
         if self.chain_config.active_configuration().is_some() {
             self.drive_dominant_chain_acquisition();
         }
 
-        // Step 6 — the FR8 lock-time cleanups, for a lock that was *restored*
+        // Step 5 — the FR8 lock-time cleanups, for a lock that was *restored*
         // rather than newly taken (review decision, 2026-09-21).
         //
         // Both cleanups sit behind `if !is_durable_locked()` in the spine, so a
@@ -329,7 +315,7 @@ impl<
     /// what is readable. This is safe because every deletion driver is
     /// deterministic and re-fires — the FR3/FR6 pass re-condemns an invalid
     /// block on the candidate chain, and [`Self::initialize_from_storage`]'s
-    /// step 6 re-runs the FR8 lock-time cleanups over everything off it — so the
+    /// step 5 re-runs the FR8 lock-time cleanups over everything off it — so the
     /// node still converges. What is **not** claimed is that the rebuilt tree
     /// equals the pre-shutdown tree.
     pub(super) fn rebuild_block_tree_from_storage(&mut self) -> RebuildStats {
@@ -441,11 +427,24 @@ impl<
             }
         }
 
-        // Pass 4 — heads and branch bookkeeping from the finished graph.
-        self.chain_heads
-            .rebuild_from_blocks(&mut self.blocks, self.active_chain_head_idx);
+        // Pass 4 — FR8 tentative re-establishment.
+        //
+        // A node that shut down before the durable lock held its configuration
+        // only tentatively, and the tentative is not persisted. Nothing in the
+        // rebuild path re-loads it, because the rebuild deliberately does not go
+        // through `tier1_admit_at`. Without this the restarted node would hold no
+        // configuration at all, the FR2 gate would refuse, and it could not
+        // converge until some *new* chain-config block happened to arrive —
+        // while a fresh node fed the same blocks would adopt one immediately.
+        // That gap would break the FR59 equivalence the whole story is about.
+        // Before the heads: FR2's pick, which bounding them keeps, needs `W`
+        // and `H` (Story 9.6).
+        if self.chain_config.active_configuration().is_none() {
+            self.reestablish_tentative_chain_config();
+        }
 
-        // Pass 5 — seed each Stored head's missing-parent cache.
+        // Pass 5 — heads and branch bookkeeping from the finished graph, and
+        // each Stored head's missing-parent cache.
         //
         // This is the one `chain_heads` cache field a rebuild cannot derive from
         // the tree: `BlockEntry` holds a block's own hash and its parent *index*,
@@ -453,7 +452,7 @@ impl<
         // all-zero sentinel and `select_parent_recovery` emits FR19 requests for
         // a hash that can never resolve — for the lifetime of the node. The
         // crate warns about exactly that state twice already.
-        self.seed_missing_parent_hashes();
+        self.rebuild_chain_heads();
 
         RebuildStats { admitted, unusable }
     }
@@ -494,8 +493,9 @@ impl<
             }
         }
         if unlinked {
-            // The event-(iv) follow-up with nothing deleted: caches and the
-            // FR19 `head_ref_count`s re-derived from the repaired tree.
+            // The event-(iv) follow-up with nothing deleted: caches
+            // re-derived from the repaired tree. The counts stand: the missing
+            // parents hold none.
             self.chain_heads
                 .on_blocks_deleted(&mut self.blocks, &[], NONE_REF);
             self.seed_missing_parent_hashes();
@@ -528,7 +528,8 @@ impl<
     /// for the property that is actually required, since Story 5.9 already
     /// recorded that convergence on the same end state, not identity of the
     /// intermediate tentative, is what FR8 can guarantee across orderings.
-    fn reestablish_tentative_chain_config(&mut self) {
+    #[inline(never)]
+    pub(super) fn reestablish_tentative_chain_config(&mut self) {
         let limit = self.durable_scan_limit();
         // One read buffer for the whole scan; a successful read overwrites
         // all of it (`read_block_into`), and a failed one is skipped.

@@ -58,19 +58,20 @@ impl<
     /// differs from the candidate's own; the adopt retry in
     /// [`Self::drive_dominant_chain_acquisition`] already resolves that mismatch.
     ///
-    /// The earliest block is the head's cached `tail_or_connection_idx` (the
-    /// tail for a Stored head; the connection-point for a head Connected to the
-    /// bootstrap-anchored genesis — which while collecting is the genesis,
-    /// `sequence 0`), so no ancestry re-walk is needed; continuity implies
-    /// consecutive sequences, so segment length is exact sequence arithmetic.
+    /// The candidates are the tips of the block tree, not only those
+    /// `chain_heads` holds, so the pick is known before an eviction or a
+    /// restart bounds that table (DEC-559, DEC-569). A segment's earliest block
+    /// is where the walk down from its tip ends; continuity implies consecutive
+    /// sequences, so its length is exact sequence arithmetic.
     ///
     /// Selection (DEC-464), in two steps, each a total order, so the pick does
     /// not depend on the local admission order:
     ///
     /// 1. Candidates sharing their earliest block lie in one tree and share
     ///    their ancestry below their fork. They compete by the FR21 order: the
-    ///    sum of the FR21 per-block values above the shared earliest block (the
-    ///    header claims, as FR21 counts a side branch before its Tier 3), then
+    ///    sum of the FR21 per-block values (the header claims, as FR21 counts a
+    ///    side branch before its Tier 3), which is equal up to the common
+    ///    ancestor of two candidates and so is compared above it, then
     ///    the larger tip size, then the lowest tip hash. Ready would rank them
     ///    so, and it could not undo a longer but lighter pick: FR58 bounds the
     ///    switch from it and its Ready entry reclaims every branch forked `H`
@@ -81,7 +82,7 @@ impl<
     ///    not compare.
     ///
     /// A tree holding one candidate is never valued, so a single-candidate
-    /// evaluation reads no block bytes. Never inlined: the candidate arrays
+    /// evaluation reads no block bytes. Never inlined: the candidate flags
     /// then live only in this frame, not in the caller's during the FR3 pass.
     #[inline(never)]
     pub(crate) fn evaluate_stopping_condition(&self) -> Option<u32> {
@@ -94,102 +95,105 @@ impl<
             .active_chain_length()
             .zip(self.verification_horizon())
             .map(|(w, h)| w + h);
-        // The qualifying candidates, `(head_idx, earliest_idx)`: at most one
-        // per `chain_heads` entry.
-        let mut found = [(NONE_REF, NONE_REF); MAX_BRANCH_COUNT];
-        let mut count = 0;
-        for (head_idx, earliest_idx) in self.chain_heads.occupied_heads() {
-            let (Some(tip), Some(earliest)) =
-                (self.blocks.get(head_idx), self.blocks.get(earliest_idx))
-            else {
-                // A head always resolves in the tree; skip defensively, never panic.
-                continue;
-            };
-            let tip_seq = tip.sequence();
-            let earliest_seq = earliest.sequence();
-            // Invariant: the head's earliest block (tail-point, or connection-point
-            // — in collecting the only on-active-chain block is the bootstrap
-            // genesis, seq 0) is never above the tip. Surfaces tree/cache
-            // corruption in debug; the saturating math fails safe in release.
-            debug_assert!(earliest_seq <= tip_seq, "chain-head earliest above tip");
-            let genesis_anchored = earliest_seq == 0;
-            // Continuity ⇒ consecutive sequences (a resolved parent link keys on
-            // `child_sequence - 1`, so a continuous segment has no gaps), making the
-            // length exact. `saturating_add(1)` keeps the reserved `u32::MAX`
-            // sequence sentinel (rejected at intake per FR53) from ever overflowing.
-            let segment_len = tip_seq.saturating_sub(earliest_seq).saturating_add(1);
-            let active_length = required.is_some_and(|len| segment_len >= len);
-            if !(genesis_anchored || active_length) {
-                continue;
-            }
-            // A segment that names no configuration is not yet a candidate
-            // (Story 5.13): the FR8 final check would refuse it, and the FR5
-            // recovery would then delete its head — a valid block, since no
-            // single block is at fault. A later admission re-evaluates.
-            //
-            // Cost: the walk reads only the in-RAM block table (cached
-            // `payload_type` bits and `parent_ref`), never storage. It runs for
-            // every segment that passes the length test — so while segments
-            // wait for their configuration, each of them is walked on every
-            // evaluation: at most `MAX_BRANCH_COUNT × MAX_BLOCKS` entry reads
-            // per admission.
-            if self.scan_candidate_chain_config(head_idx, NONE_REF).0 == NONE_REF {
-                continue;
-            }
-            let Some(slot) = found.get_mut(count) else {
-                break;
-            };
-            *slot = (head_idx, earliest_idx);
-            count += 1;
+        let mut candidates = self.tips();
+        for (idx, candidate) in candidates.iter_mut().enumerate() {
+            *candidate = *candidate && self.is_acquisition_candidate(idx as u32, required);
         }
-        let found = &found[..count];
-        // Step 1's values: only a tree holding another candidate is valued.
-        let mut values = [0u64; MAX_BRANCH_COUNT];
-        for (value, &(head_idx, earliest_idx)) in values.iter_mut().zip(found) {
-            if found
-                .iter()
-                .filter(|&&(_, other)| other == earliest_idx)
-                .count()
-                > 1
-            {
-                *value = self.segment_value(head_idx, earliest_idx);
+        // Step 1: one candidate stays per tree. FR21's order is total, so the
+        // order of the comparisons does not matter while every block can be
+        // read; a read failure counts 0 only in the pairs that need the block.
+        for a in 0..MAX_BLOCKS {
+            for b in a + 1..MAX_BLOCKS {
+                if !candidates[a] {
+                    break;
+                }
+                if candidates[b]
+                    && let Some(ancestor) = self.shared_ancestor(a as u32, b as u32)
+                {
+                    let loser = if self.outranks_above(b as u32, a as u32, ancestor) {
+                        a
+                    } else {
+                        b
+                    };
+                    candidates[loser] = false;
+                }
             }
         }
-        let rank = |i: usize| {
-            self.blocks.get(found[i].0).map(|tip| Rank {
-                value: values[i],
-                len: tip.len(),
-                hash: *tip.hash(),
-            })
-        };
-        // Step 2 over the winners of step 1: `(head_idx, tip_sequence,
-        // tip_hash)` of the best so far.
-        let mut best: Option<(u32, u32, [u8; 32])> = None;
-        for (i, &(head_idx, earliest_idx)) in found.iter().enumerate() {
-            let (Some(own), Some(tip)) = (rank(i), self.blocks.get(head_idx)) else {
-                continue;
-            };
-            let outranked = found.iter().enumerate().any(|(j, &(_, other))| {
-                j != i && other == earliest_idx && rank(j).is_some_and(|r| r.outranks(&own))
-            });
-            let tip_seq = tip.sequence();
-            if !outranked
-                && best.is_none_or(|(_, best_seq, best_hash)| {
-                    tip_seq > best_seq || (tip_seq == best_seq && own.hash < best_hash)
-                })
-            {
-                best = Some((head_idx, tip_seq, own.hash));
-            }
-        }
-        best.map(|(head_idx, _, _)| head_idx)
+        // Step 2: the highest tip, then the lowest hash.
+        (0..MAX_BLOCKS as u32)
+            .filter(|idx| candidates[*idx as usize])
+            .filter_map(|idx| self.blocks.get(idx).map(|tip| (idx, tip)))
+            .min_by_key(|(_, tip)| (core::cmp::Reverse(tip.sequence()), *tip.hash()))
+            .map(|(idx, _)| idx)
     }
 
-    /// DEC-464: the FR21 value of `head`'s segment above its earliest block
-    /// `earliest` — the header claims, read one block at a time. A local read
-    /// failure counts the segment 0: the FR3 pass could not reconstruct it
-    /// either. The read copy lives only in this frame (DEC-136).
+    /// Whether the segment of `tip` meets FR2: it reaches block #0 or holds
+    /// `required` blocks, and names a chain configuration. RAM only.
+    ///
+    /// A segment that names no configuration is not yet a candidate (Story
+    /// 5.13): the FR8 final check would refuse it, and the FR5 recovery would
+    /// then delete its head — a valid block, since no single block is at
+    /// fault. A later admission re-evaluates.
+    fn is_acquisition_candidate(&self, tip: u32, required: Option<u32>) -> bool {
+        let Some(tip_seq) = self.blocks.get(tip).map(|entry| entry.sequence()) else {
+            return false;
+        };
+        let mut earliest_seq = tip_seq;
+        let mut cur = tip;
+        for _ in 0..MAX_BLOCKS {
+            let Some(entry) = self.blocks.get(cur) else {
+                break;
+            };
+            earliest_seq = entry.sequence();
+            cur = entry.parent_ref();
+        }
+        // `saturating_add(1)` keeps the reserved `u32::MAX` sequence sentinel
+        // (rejected at intake per FR53) from ever overflowing.
+        let segment_len = tip_seq.saturating_sub(earliest_seq).saturating_add(1);
+        (earliest_seq == 0 || required.is_some_and(|len| segment_len >= len))
+            && self.scan_candidate_chain_config(tip, NONE_REF).0 != NONE_REF
+    }
+
+    /// The highest block both `a` and `b` descend from (or are), `None` when
+    /// they lie in different trees. Each parent is one sequence lower, so the
+    /// higher side steps down until the two meet. RAM only.
+    fn shared_ancestor(&self, mut a: u32, mut b: u32) -> Option<u32> {
+        for _ in 0..2 * MAX_BLOCKS {
+            if a == b {
+                return Some(a);
+            }
+            let (entry_a, entry_b) = (self.blocks.get(a)?, self.blocks.get(b)?);
+            if entry_a.sequence() >= entry_b.sequence() {
+                a = entry_a.parent_ref();
+            } else {
+                b = entry_b.parent_ref();
+            }
+        }
+        None
+    }
+
+    /// `true` iff `a` wins over `b` under the FR21 order, both valued above
+    /// their common ancestor. A local read failure counts that part 0: the FR3
+    /// pass could not reconstruct it either.
+    fn outranks_above(&self, a: u32, b: u32, ancestor: u32) -> bool {
+        let rank = |tip: u32| {
+            self.blocks.get(tip).map(|entry| Rank {
+                value: self.segment_value(tip, ancestor).unwrap_or(0),
+                len: entry.len(),
+                hash: *entry.hash(),
+            })
+        };
+        match (rank(a), rank(b)) {
+            (Some(a), Some(b)) => a.outranks(&b),
+            _ => false,
+        }
+    }
+
+    /// The FR21 value of the blocks from `head` down to, not including,
+    /// `below`: the header claims, read one block at a time; `None` when one
+    /// cannot be read. The read copy lives only in this frame (DEC-136).
     #[inline(never)]
-    fn segment_value(&self, head: u32, earliest: u32) -> u64 {
+    pub(super) fn segment_value(&self, head: u32, below: u32) -> Option<u64> {
         // At most `MAX_BLOCKS` values, each at most `value_cap`: plain `u64`
         // additions cannot overflow (as in `walk_side_branch`).
         const { assert!((MAX_BLOCKS as u128) * (value_cap::<MAX_NODES>() as u128) <= u64::MAX as u128) };
@@ -197,19 +201,14 @@ impl<
         let mut value = 0u64;
         let mut cur = head;
         for _ in 0..MAX_BLOCKS {
-            if cur == earliest {
-                return value;
+            if cur == below {
+                return Some(value);
             }
-            let Some(parent) = self.blocks.get(cur).map(|entry| entry.parent_ref()) else {
-                return 0;
-            };
-            let Some(view) = self.view_retained(cur, &mut buf) else {
-                return 0;
-            };
-            value += block_value::<MAX_NODES>(&view);
+            let parent = self.blocks.get(cur)?.parent_ref();
+            value += block_value::<MAX_NODES>(&self.view_retained(cur, &mut buf)?);
             cur = parent;
         }
-        0
+        None
     }
 
     /// The FR2→FR3→FR6→FR4 acquisition spine: while a candidate segment
@@ -582,9 +581,8 @@ impl<
     /// by construction — the delete-set comes from
     /// [`BlockTable::mark_subtree`], which examines at most `MAX_BLOCKS` slots
     /// and walks each one's ancestry under a `MAX_BLOCKS` step bound. That is a
-    /// `MAX_BLOCKS²` worst case — on the order of 365 000 `BlockTable::get`
-    /// hops at the production `MAX_BLOCKS = 604`, an order of magnitude above
-    /// the ~24 k hops the `head_ref_count` recompute costs. Bounded and
+    /// `MAX_BLOCKS²` worst case — on the order of 428 000 `BlockTable::get`
+    /// hops at the production `MAX_BLOCKS = 654`. Bounded and
     /// allocation-free, but it is the dominant per-recovery cost, and recovery
     /// is a rare path by design. Because `blocks[i] ⟷ storage_index = i`,
     /// freeing the slot *is* the durable deletion (the bytes are overwritten by
@@ -619,7 +617,7 @@ impl<
     /// ([`ChainHeadsTable::on_blocks_deleted`]) — which removes the deleted
     /// heads' entries, retargets one of them to the target's now-childless
     /// parent so the shortened branch stays selectable, recomputes the
-    /// survivors' caches and restores the FR19 `head_ref_count`s. It runs after
+    /// survivors' caches and steps the parent's FR19 `head_ref_count`. It runs after
     /// step 4 so the recompute sees the final marking, not a transient mix.
     ///
     /// **Step 6 — phase reversion.** `Processing→Collecting` (a legal edge) is
@@ -651,7 +649,7 @@ impl<
     /// re-derive: it walks the shared chain in place by exact per-block
     /// inverses (Story 6.3, DEC-168), and ready state has no
     /// full-reconstruction path (DEC-159).
-    // Its own frame: the 2.4 KB delete-set never merges with the pass's
+    // Its own frame: the 2.6 KB delete-set never merges with the pass's
     // buffers into the acquisition loop's frame (stack budget, DEC-136).
     #[inline(never)]
     pub(crate) fn recover_from_failed_pass(
@@ -698,7 +696,7 @@ impl<
         // empty/out-of-range slot yields an empty set: the rollback and the
         // phase reversion still happen, nothing is deleted, nothing panics.
         //
-        // Stack: `[u32; MAX_BLOCKS]` is 2.4 KB at the default `MAX_BLOCKS = 604`
+        // Stack: `[u32; MAX_BLOCKS]` is 2.6 KB at the default `MAX_BLOCKS = 654`
         // on the Core 1 blockchain-task stack (DEC-137, sized per scheme). It does not coexist with
         // `run_processing_pass`'s equally-sized `marked` buffer — that is a local
         // of *that* function, whose frame is already released at this seam. This

@@ -1,7 +1,7 @@
 //! `blocks.rs` — FR18.
 //!
-//! Owns the bounded `BlockTable<MAX_BLOCKS, AVAILABLE_UTXO_BYTES>` (31.4 KB at
-//! the default `MAX_BLOCKS = 604` and the production 4-byte bitfield, DEC-318) — every retained block with its ancestry metadata,
+//! Owns the bounded `BlockTable<MAX_BLOCKS, AVAILABLE_UTXO_BYTES>` (34.0 KB at
+//! the default `MAX_BLOCKS = 654` and the production 4-byte bitfield, DEC-318) — every retained block with its ancestry metadata,
 //! the single authoritative `(sequence, block_hash)` duplicate-detection
 //! index, and the co-located ADR-016 available-UTXO bitfields.
 //!
@@ -9,7 +9,7 @@
 //! detection, ancestry recovery, and bounded full-retention. The FR9 status
 //! enum and transition map are Story 4.2's deliverable: `flags` reserves the
 //! bits (see below) but this module does not interpret or validate status
-//! transitions. `chain_heads.rs` (Story 4.4) owns tip-tracking and eviction
+//! transitions. `chain_heads.rs` (Story 4.4) owns tip-tracking, `api/eviction.rs` eviction
 //! (no arrival timestamps: see the note below); `BlockTable::insert` never
 //! evicts or overwrites a
 //! non-empty slot — a full table is a terminal [`BlockTableError::Full`].
@@ -34,11 +34,11 @@
 //! only ever resolved (`NONE_REF → idx`) or, since Story 9.1's snake-chain
 //! tail release, unlinked (`idx → NONE_REF`) — never re-pointed to another
 //! block (`set_parent_ref`).
-//! `BlockTable`'s first deletion path lands in Story 4.4 alongside
-//! `chain_heads.rs`'s eviction (FR19 chain_heads-eviction).
+//! Deletion is `BlockTable::delete`: the FR5 recovery, the FR58 reclamation and
+//! release, and the FR57 eviction.
 //!
 //! **No per-block arrival timestamp.** A `u64` per `BlockEntry` would cost
-//! +7.2 KB at `MAX_BLOCKS = 604`. FR18 keeps only the active head's local
+//! +7.8 KB at `MAX_BLOCKS = 654`. FR18 keeps only the active head's local
 //! acceptance time, one `Blockchain` field (Story 8.3, DEC-444; the
 //! head-scoped stamp Story 4.4 put in `ChainHeadEntry` was never read and is
 //! gone).
@@ -131,7 +131,7 @@ const FLAG_SIGNATURES_ACCEPTED: u8 = 0b0100_0000;
 /// — as a value, `Blockchain::UTXO_BITFIELD_WIDTH`, which is both the capacity
 /// stated to the configuration module and the Tier-1 cap on a block's UTXO
 /// outputs before the durable lock (Story 6.11).
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq))]
 pub(crate) struct BlockEntry<const AVAILABLE_UTXO_BYTES: usize> {
     hash: [u8; 32],
     parent_ref: u32,
@@ -317,7 +317,7 @@ impl<const AVAILABLE_UTXO_BYTES: usize> BlockEntry<AVAILABLE_UTXO_BYTES> {
     }
 
     /// Stamps the FR19 `head_ref_count` onto a `BlockEntry` value **before** it
-    /// is inserted (event (i) — a new block's initial count, typically 1).
+    /// is inserted (a new block has no stored child: 0).
     /// In-place adjustment of an already-inserted block goes through
     /// [`BlockTable::adjust_head_ref_count`].
     pub(crate) fn set_head_ref_count(&mut self, count: u8) {
@@ -388,8 +388,8 @@ impl<const AVAILABLE_UTXO_BYTES: usize> BlockEntry<AVAILABLE_UTXO_BYTES> {
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BlockTableError {
-    /// No empty slot remains. Capacity-pressure eviction (FR19
-    /// chain_heads-eviction) is Story 4.4's concern, not this table's.
+    /// No empty slot remains. Capacity-pressure eviction (FR57)
+    /// is `api/eviction.rs`'s concern, not this table's.
     Full,
     /// `entry.sequence == NONE_REF` (`u32::MAX`) — the same sentinel value
     /// [`BlockEntry::is_empty_slot`] uses to mean "this slot is empty".
@@ -411,7 +411,7 @@ pub(crate) enum BlockTableError {
 /// array. `blocks[i] ⟷ storage_index = i` — no separate `storage_index`
 /// field (architecture §6.2).
 #[allow(dead_code)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq))]
 pub(crate) struct BlockTable<const MAX_BLOCKS: usize, const AVAILABLE_UTXO_BYTES: usize> {
     blocks: [BlockEntry<AVAILABLE_UTXO_BYTES>; MAX_BLOCKS],
 }
@@ -426,8 +426,8 @@ impl<const MAX_BLOCKS: usize, const AVAILABLE_UTXO_BYTES: usize>
     /// Constructs the empty table in place, inside caller-provided storage,
     /// and hands back a `&mut` to it: each `BlockEntry` is written directly
     /// to its final address, one at a time, so no value the size of the
-    /// whole `[BlockEntry; MAX_BLOCKS]` array (31.4 KB at the default
-    /// `MAX_BLOCKS = 604` and 4-byte bitfields) ever exists anywhere in this function — and, as a
+    /// whole `[BlockEntry; MAX_BLOCKS]` array (34.0 KB at the default
+    /// `MAX_BLOCKS = 654` and 4-byte bitfields) ever exists anywhere in this function — and, as a
     /// side effect, no whole-table constant exists for the compiler to bake
     /// into flash either. This is the table's only constructor.
     ///
@@ -478,7 +478,7 @@ impl<const MAX_BLOCKS: usize, const AVAILABLE_UTXO_BYTES: usize>
     }
 
     /// FR11 single authoritative duplicate-detection index: a bounded
-    /// linear scan over `blocks`. `MAX_BLOCKS` is small (604 default) and
+    /// linear scan over `blocks`. `MAX_BLOCKS` is small (654 default) and
     /// no_std/no-alloc rules out a `HashMap`; this mirrors the O(N) lookup
     /// pattern already used by `moonblokz-vote`'s `top_creator`/
     /// `creator_at_rank` and `moonblokz-mempool`'s `get_by_hash`/
@@ -657,7 +657,7 @@ impl<const MAX_BLOCKS: usize, const AVAILABLE_UTXO_BYTES: usize>
     }
 
     /// FR19 structural `head_ref_count` mutation on an **already-inserted**
-    /// block (event (ii) back-walk increment; eviction back-walk decrement).
+    /// block (one child edge more or fewer, DEC-573).
     /// Returns the new count, or `None` for an empty/out-of-bounds slot.
     ///
     /// **This is a deliberate, narrow exception to this module's "no in-place
@@ -862,11 +862,9 @@ impl<const MAX_BLOCKS: usize, const AVAILABLE_UTXO_BYTES: usize>
     /// counterpart of the relative [`Self::adjust_head_ref_count`]. Returns
     /// `false` for an empty/out-of-bounds slot.
     ///
-    /// Exists for the FR5 recovery's `head_ref_count` **recompute** (Story 5.5):
-    /// after a subtree deletion the surviving counts are re-derived from the
-    /// post-deletion tree rather than unwound incrementally, which needs an
-    /// absolute write (zero, then re-derive). Same structural-not-identity
-    /// rationale as `adjust_head_ref_count`.
+    /// Zeroes the counts before a rebuild counts them
+    /// (`ChainHeadsTable::recompute_head_ref_counts`). Same
+    /// structural-not-identity rationale as `adjust_head_ref_count`.
     pub(crate) fn set_head_ref_count(&mut self, idx: u32, count: u8) -> bool {
         match self.blocks.get_mut(idx as usize) {
             Some(entry) if !entry.is_empty_slot() => {
@@ -947,16 +945,13 @@ impl<const MAX_BLOCKS: usize, const AVAILABLE_UTXO_BYTES: usize>
         count
     }
 
-    /// FR19 eviction: free the slot at `idx` (reset to the empty-slot sentinel),
-    /// returning whether an occupied block was removed. This is the block-tree's
-    /// **first** deletion path (Story 4.1 deferred it here) — an authorized
-    /// removal complementing FR16/FR17 (the FR5 recovery is the second driver,
-    /// Story 5.5; FR57 capacity pressure comes with Epic 9). Because
+    /// Free the slot at `idx` (reset to the empty-slot sentinel),
+    /// returning whether an occupied block was removed. Every authorized
+    /// deletion ends here (FR5, FR16/FR17, FR57, FR58). Because
     /// `blocks[i] ⟷ storage_index = i`, freeing the slot releases `storage_index
     /// = idx` for reuse; the durable bytes are overwritten by the next
     /// `save_block(idx, …)` (no eager flash erase — `StorageTrait` exposes no
-    /// delete, and lazy overwrite-on-reuse is the sane embedded pattern; see the
-    /// Story 4.4 "Eviction walk" Dev Note).
+    /// delete, and lazy overwrite-on-reuse is the sane embedded pattern).
     pub(crate) fn delete(&mut self, idx: u32) -> bool {
         match self.blocks.get_mut(idx as usize) {
             Some(entry) if !entry.is_empty_slot() => {

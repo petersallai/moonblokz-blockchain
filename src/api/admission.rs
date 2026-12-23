@@ -1,6 +1,7 @@
 //! FR9 Tier 1 admission and `receive_block`, the block-intake entry point
 //! (Stories 4.2, 4.4).
 
+use super::eviction::Eviction;
 use super::grace::GraceCheck;
 use super::pacing::HeldVotes;
 use super::*;
@@ -289,6 +290,14 @@ impl<
             Source::Inbound { pace_now } => (pace_now, false),
             Source::Own => (None, true),
         };
+        // Room first (FR57, Story 9.6). A refused block changes nothing. An
+        // eviction for a slot runs now, before the slot is taken and before the
+        // tentative configuration is looked at, which it can discard; one only
+        // for a `chain_heads` entry waits until the block is judged and saved.
+        let eviction = self.plan_eviction(hash, block.sequence(), parent)?;
+        if let Eviction::BeforeSlot(victim) = eviction {
+            self.evict(victim);
+        }
         // Peek the slot; the entry and the durable write both land there
         // (`persist` reconstructs the owned `Block` the storage seam takes).
         let idx = self.blocks.next_free_index().ok_or(AdmitError::TableFull)?;
@@ -515,6 +524,10 @@ impl<
             self.tentative_config_block_idx = idx;
         }
 
+        if let Eviction::BeforeEntry(victim) = eviction {
+            self.evict(victim);
+        }
+
         // A Connected parent that is a head is extended (FR21 (i)): its value
         // is read before event (i) moves its entry onto this block.
         let parent_value = match parent {
@@ -531,9 +544,8 @@ impl<
         };
 
         // FR19 chain_heads mutation events (i) + (ii).
-        let active_head = self.active_chain_head_idx;
         self.chain_heads
-            .on_block_admitted(&mut self.blocks, idx, parent, prev_hash, active_head);
+            .on_block_admitted(&mut self.blocks, idx, parent, prev_hash);
 
         if let Some(advance) = promote {
             self.promote_head_extension(
