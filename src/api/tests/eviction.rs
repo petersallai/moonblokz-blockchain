@@ -587,7 +587,11 @@ fn a_decision_reads_only_blocks_off_the_active_chain() {
 
     // A side branch as good as the active head: no tie is decided against it.
     let (mut bc, c) = world_on(failing());
-    let twin = side(4, hash(&c[3]), active_value() as u32, 0, 30);
+    // One that loses the tie for the head, too.
+    let twin = (30..)
+        .map(|salt| side(4, hash(&c[3]), active_value() as u32, 0, salt))
+        .find(|twin| hash(twin) > hash(&c[4]))
+        .expect("a higher hash");
     take(&mut bc, &twin);
     take_all(&mut bc, &run(3, hash(&c[2]), 1, &[OWN; 3], 1));
     take_all(&mut bc, &run(3, hash(&c[2]), 2, &[OWN; 3], 10));
