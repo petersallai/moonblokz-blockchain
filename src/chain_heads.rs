@@ -547,8 +547,9 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
     ) {
         let Some(slot) = self.first_empty() else {
             // No caller reaches this: admission is refused or evicts first, and
-            // a rebuild evicts until every tip has an entry. A tip without an entry would be
-            // invisible to FR2, FR19 and FR22 (DEC-511: a runtime guard).
+            // a rebuild evicts until every tip has an entry. A tip without an
+            // entry would be invisible to FR2, FR19 and FR22 (DEC-511: a runtime
+            // guard).
             return;
         };
         self.heads[slot] = ChainHeadEntry {
