@@ -176,7 +176,7 @@ impl<
         for comparisons_left in [true, false] {
             // A Ready entry whose recount failed left the currency total stale
             // (DEC-390), and a program may read it: no walk before the root
-            // re-enters, or it could condemn a valid block.
+            // re-enters, or it could condemn a valid block (DEC-579).
             if self.reentry_due || !self.switch_with_retry(candidates) {
                 return;
             }
@@ -228,9 +228,23 @@ impl<
     /// `W + H` (DEC-177). The derived state is discarded as the FR5 recovery
     /// discards it, the marking and statuses go back to collecting's (every
     /// block Stored, block #0 the root if retained), and `chain_heads` is
-    /// rebuilt from the tree. The FR8 lock is irrevocable and stays. Returns
-    /// the side-branch driver's best when the spine reached `Ready`.
+    /// rebuilt from the tree ([`Self::leave_ready`]). The FR8 lock is
+    /// irrevocable and stays. Returns the side-branch driver's best when the
+    /// spine reached `Ready`.
     pub(super) fn reenter_collecting(&mut self) -> Option<Option<u32>> {
+        self.leave_ready();
+        if self.chain_config.active_configuration().is_some() {
+            self.drive_dominant_chain_acquisition();
+        }
+        // Story 6.1 AC3: side branches are valued after the Ready entry.
+        self.is_ready().then(|| self.connect_side_branches())
+    }
+
+    /// `Ready → Collecting` alone, without a new acquisition: the first half
+    /// of [`Self::reenter_collecting`].
+    pub(super) fn leave_ready(&mut self) {
+        #[cfg(test)]
+        crate::approval::test_seams::count(&crate::approval::test_seams::READY_EXITS);
         // Story 6.6 AC4: the accumulator is Ready-state work.
         self.approval.clear();
         // Story 8.5: the grace schedule too, as at a not-Ready end, so a
@@ -269,11 +283,6 @@ impl<
         }
         self.set_lifecycle_phase(LifecyclePhase::Collecting);
         self.rebuild_chain_heads();
-        if self.chain_config.active_configuration().is_some() {
-            self.drive_dominant_chain_acquisition();
-        }
-        // Story 6.1 AC3: side branches are valued after the Ready entry.
-        self.is_ready().then(|| self.connect_side_branches())
     }
 
     /// The FR23 chain switch toward `head` (FR22; Story 6.3, DEC-166..171,
@@ -297,6 +306,8 @@ impl<
     /// the old head, the new head and the common ancestor, and the walk's
     /// step counts. Deferred — see deferred-work.md.
     pub(super) fn switch_toward(&mut self, head: u32) -> SwitchOutcome {
+        #[cfg(test)]
+        crate::approval::test_seams::count(&crate::approval::test_seams::SWITCH_ATTEMPTS);
         let Some(ancestor) = self.common_ancestor(head) else {
             return SwitchOutcome::NotAdmitted;
         };

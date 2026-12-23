@@ -689,10 +689,7 @@ impl<
         // Story 6.7 AC8: an evidence check whose vote projection could not
         // restore the engine (a transient read fault) left it unusable; the
         // re-entry runs here, at the root, after the step and any switch.
-        if self.reentry_due {
-            self.reentry_due = false;
-            self.reenter_after_failed_restore();
-        }
+        self.reenter_if_due();
         // Story 7.5 D1 (DEC-371): FR15 once per call, at the root, when FR32
         // step (3) ran in it — after every extension, switch and restore, on
         // the state the node now holds.

@@ -3432,6 +3432,73 @@ pub(super) fn failing_long_storage(local: u32) -> FailingLongStorage {
     }
 }
 
+/// A [`LongStorage`] whose reads of one slot fail at the listed numbers,
+/// counted from [`Self::arm`] on.
+pub(super) struct ListedFaults {
+    pub(super) inner: LongStorage,
+    slot: u32,
+    faults: std::vec::Vec<u32>,
+    pub(super) reads: core::cell::Cell<u32>,
+}
+
+pub(super) fn listed_faults(inner: LongStorage) -> ListedFaults {
+    ListedFaults {
+        inner,
+        slot: NONE_REF,
+        faults: std::vec::Vec::new(),
+        reads: core::cell::Cell::new(0),
+    }
+}
+
+impl ListedFaults {
+    pub(super) fn arm(&mut self, slot: u32, faults: &[u32]) {
+        self.slot = slot;
+        self.faults = faults.to_vec();
+        self.reads.set(0);
+    }
+}
+
+impl StorageTrait for ListedFaults {
+    fn init(
+        &mut self,
+        private_key: [u8; PRIVATE_KEY_SIZE],
+        own_node_id: u32,
+        init_params: [u8; INIT_PARAMS_SIZE],
+    ) -> Result<(), StorageError> {
+        self.inner.init(private_key, own_node_id, init_params)
+    }
+
+    fn save_block(&mut self, idx: u32, block: &Block, flag: bool) -> Result<(), StorageError> {
+        self.inner.save_block(idx, block, flag)
+    }
+
+    fn read_block_into(
+        &self,
+        idx: u32,
+        out: &mut [u8; MAX_BLOCK_SIZE],
+    ) -> Result<bool, StorageError> {
+        if idx == self.slot {
+            let read = self.reads.replace(self.reads.get() + 1);
+            if self.faults.contains(&read) {
+                return Err(StorageError::BackendIo { code: 9 });
+            }
+        }
+        self.inner.read_block_into(idx, out)
+    }
+
+    fn capacity(&self) -> u32 {
+        self.inner.capacity()
+    }
+
+    fn set_chain_configuration(&mut self, block: &Block) -> Result<(), StorageError> {
+        self.inner.set_chain_configuration(block)
+    }
+
+    fn load_control_data(&mut self) -> Result<ControlPlaneData, StorageError> {
+        self.inner.load_control_data()
+    }
+}
+
 /// Node `c`'s override-form run block at `seq` on `prev` replaying the
 /// chain-config block the position drops (a byte-equal
 /// [`chain_config_anchor_block`], DEC-512).

@@ -2981,6 +2981,23 @@ fn the_pass_refuses_a_badly_signed_evidence_before_its_aggregate() {
         assert_eq!(receive(&mut l, &e), ReceiveBlockOutcome::AcceptedSilently);
         assert_eq!(head_of(&l), (CONFIG_RUN_P + 4, e.view().hash()));
         assert_eq!(counted(&AGGREGATE_VERIFICATIONS) - verified, 1);
+
+        // The control: the same pass over the honest evidence judges it.
+        let mut l = local_node(3, long_storage(3));
+        let verified = counted(&AGGREGATE_VERIFICATIONS);
+        for block in blocks[1..].iter().chain(&replays).chain([&e, &d]) {
+            assert_eq!(
+                receive(&mut l, block),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+        }
+        assert!(l.is_ready());
+        assert_eq!(head_of(&l), (CONFIG_RUN_P + 4, e.view().hash()));
+        assert_eq!(
+            counted(&AGGREGATE_VERIFICATIONS) - verified,
+            1,
+            "in the pass"
+        );
     });
 }
 
@@ -3006,24 +3023,28 @@ fn a_read_fault_under_a_continued_evidence_leaves_a_sound_node() {
             l.storage.failing_slot = l.blocks.next_free_index().expect("a free slot");
             l.storage.reads_left.set(fault);
             l.storage.failures_left.set(1);
+            let exits = counted(&READY_EXITS);
             assert_eq!(receive(&mut l, r), ReceiveBlockOutcome::AcceptedSilently);
-            l
+            (l, counted(&READY_EXITS) - exits)
         };
-        let clean = run(u32::MAX);
+        let (clean, _) = run(u32::MAX);
         assert_eq!(head_of(&clean), (CONFIG_RUN_P + 4, e.view().hash()));
         let (mut stored, mut on_e) = (0, 0);
         for fault in 0..clean.storage.attempts.get() {
-            let l = run(fault);
+            let (l, exits) = run(fault);
             assert_eq!(l.storage.failures_left.get(), 0, "fault {fault} fired");
             assert!(l.is_ready() && !l.reentry_due, "fault {fault}");
             let status = entry_of(&l, &e).expect("not deleted").0;
             if head_of(&l) == (CONFIG_RUN_P + 3, r.view().hash()) {
                 stored += 1;
                 assert_eq!(status, BlockStatus::Stored, "fault {fault}");
+                assert_eq!(exits, 0, "fault {fault}");
             } else {
                 assert_eq!(head_of(&l), (CONFIG_RUN_P + 4, e.view().hash()));
                 on_e += 1;
-                assert_eq!(engine_votes(&l), engine_votes(&clean), "fault {fault}");
+                assert_eq!(exits, 1, "fault {fault}: one re-entry");
+                super::switch::assert_same_projection(&l, &clean, "as without the fault");
+                assert_eq!(l.circulating_currency, clean.circulating_currency);
             }
             assert_active_set_matches(&l, "after the fault");
         }
@@ -3069,5 +3090,74 @@ fn a_pass_that_ends_in_a_read_fault_waits_for_the_next_admission() {
             assert_eq!(head_of(&l), (CONFIG_RUN_P - 1, top.view().hash()));
         }
         assert!(waited > 0, "the pass's own read is among the faults");
+    });
+}
+
+/// DEC-579 (amends DEC-390) — a Ready entry's currency recount meets a read
+/// fault, and so does the recount of the re-entry in the same call: the node
+/// ends in Collecting with nothing deleted, not Ready on a stale total, and
+/// the next admission makes it Ready on the right one. One fault alone is
+/// cured in the call. At a join and at a restart.
+#[test]
+fn a_second_failed_recount_ends_the_call_in_collecting() {
+    roomy(|| {
+        let (_, blocks, d, replays, e) = config_run_evidence(4);
+        let joined = |faults: &[u32]| {
+            let mut l = local_node(3, listed_faults(long_storage(3)));
+            for block in blocks[1..].iter().chain(&replays) {
+                assert_eq!(
+                    receive(&mut l, block),
+                    ReceiveBlockOutcome::AcceptedSilently
+                );
+            }
+            // `d` is in the window, so the recount reads it.
+            let at = l.blocks.next_free_index().expect("a free slot");
+            l.storage.arm(at, faults);
+            let _ = receive(&mut l, &d);
+            l
+        };
+        let restarted = |faults: &[u32]| {
+            let ready = joined(&[]);
+            let at = slot(&ready, &d);
+            let mut l = local_node(3, listed_faults(ready.storage.inner));
+            l.storage.arm(at, faults);
+            let _ = l.initialize_from_storage(0);
+            l
+        };
+        let check = |what: &str, run: &dyn Fn(&[u32]) -> Chain16<ListedFaults>| {
+            let exits_of = |faults: &[u32]| {
+                let before = counted(&READY_EXITS);
+                let l = run(faults);
+                (counted(&READY_EXITS) - before, l)
+            };
+            let (exits, clean) = exits_of(&[]);
+            assert_eq!(exits, 0, "{what}");
+            // The recount is the entry's last reading: search from the end.
+            let first = (0..clean.storage.reads.get())
+                .rev()
+                .find(|&i| exits_of(&[i]).0 == 1)
+                .expect("a read of the first recount");
+            let (_, once) = exits_of(&[first]);
+            assert!(once.is_ready() && !once.reentry_due, "{what}: cured");
+            assert_eq!(once.circulating_currency, clean.circulating_currency);
+            let (exits, mut twice) = (first + 1..once.storage.reads.get())
+                .rev()
+                .map(|j| exits_of(&[first, j]))
+                .find(|(exits, l)| *exits == 2 || l.reentry_due)
+                .expect("a read of the second recount");
+            assert_eq!(exits, 2, "{what}");
+            assert!(!twice.is_ready() && !twice.reentry_due, "{what}");
+            assert_eq!(twice.blocks.len(), clean.blocks.len(), "{what}: kept");
+            twice.storage.arm(NONE_REF, &[]);
+            let mut clean = clean;
+            for l in [&mut twice, &mut clean] {
+                assert_eq!(receive(l, &e), ReceiveBlockOutcome::AcceptedSilently);
+                assert!(l.is_ready(), "{what}");
+            }
+            super::switch::assert_same_projection(&twice, &clean, what);
+            assert_eq!(twice.circulating_currency, clean.circulating_currency);
+        };
+        check("join", &joined);
+        check("restart", &restarted);
     });
 }

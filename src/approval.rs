@@ -816,6 +816,12 @@ pub(crate) mod test_seams {
         /// 9.5: DEC-549's run opener, DEC-550's support candidates; none
         /// where the RAM pre-filter fails).
         pub(crate) static CARRY_FORWARD_READS: Cell<u32> = const { Cell::new(0) };
+        /// FR22 switch attempts (`switch_toward`) on this test thread (Story
+        /// 9.7 AC3: each failed one deletes at least one block).
+        pub(crate) static SWITCH_ATTEMPTS: Cell<u32> = const { Cell::new(0) };
+        /// Returns from Ready to Collecting (`leave_ready`) on this test
+        /// thread (Story 9.7 AC7).
+        pub(crate) static READY_EXITS: Cell<u32> = const { Cell::new(0) };
     }
 
     /// The evidence payload room under this thread's cap.

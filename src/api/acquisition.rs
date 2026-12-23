@@ -721,9 +721,9 @@ impl<
         // effect refuses rather than computing on a value nobody chose. Two
         // clears on a rare path, in exchange for never deriving from a retracted
         // configuration.
-        if self.tentative_config_block_idx != NONE_REF
-            && delete_set[..deleted_count].contains(&self.tentative_config_block_idx)
-        {
+        let lost_configuration = self.tentative_config_block_idx != NONE_REF
+            && delete_set[..deleted_count].contains(&self.tentative_config_block_idx);
+        if lost_configuration {
             self.tentative_config_block_idx = NONE_REF;
             self.chain_config.discard_tentative();
             self.reset_vote_engine();
@@ -802,6 +802,15 @@ impl<
         // so the next FR2 evaluation sees a tree it can walk.
         if repair_index {
             self.unlink_dangling_parents();
+        }
+
+        // Step 5c — another retained chain-config block takes the lost
+        // one's place (DEC-578), as after an eviction (DEC-567): the evidence
+        // is against the deleted blocks, and a stored block is a duplicate
+        // that never loads again, so the node would wait for one it does not
+        // hold yet, beside a valid candidate.
+        if lost_configuration {
+            self.reestablish_tentative_chain_config();
         }
 
         // Step 6 — revert. The caller re-evaluates FR2 (see step 6 in the doc).
