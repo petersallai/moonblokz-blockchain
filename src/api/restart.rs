@@ -493,8 +493,9 @@ impl<
             }
         }
         if unlinked {
-            // The event-(iv) follow-up with nothing deleted: caches and the
-            // FR19 `head_ref_count`s re-derived from the repaired tree.
+            // The event-(iv) follow-up with nothing deleted: caches
+            // re-derived from the repaired tree. The counts stand: the missing
+            // parents hold none.
             self.chain_heads
                 .on_blocks_deleted(&mut self.blocks, &[], NONE_REF);
             self.seed_missing_parent_hashes();

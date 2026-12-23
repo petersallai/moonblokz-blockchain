@@ -617,7 +617,7 @@ impl<
     /// ([`ChainHeadsTable::on_blocks_deleted`]) — which removes the deleted
     /// heads' entries, retargets one of them to the target's now-childless
     /// parent so the shortened branch stays selectable, recomputes the
-    /// survivors' caches and restores the FR19 `head_ref_count`s. It runs after
+    /// survivors' caches and steps the parent's FR19 `head_ref_count`. It runs after
     /// step 4 so the recompute sees the final marking, not a transient mix.
     ///
     /// **Step 6 — phase reversion.** `Processing→Collecting` (a legal edge) is

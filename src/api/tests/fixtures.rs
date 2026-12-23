@@ -3075,6 +3075,7 @@ pub(super) fn plant_child<S: StorageTrait>(
         entry.set_signature_verified();
     }
     let idx = bc.blocks.insert(entry).expect("a free slot");
+    bc.blocks.adjust_head_ref_count(parent, 1);
     if stored {
         bc.storage.save_block(idx, block, false).ok().expect("save");
     }

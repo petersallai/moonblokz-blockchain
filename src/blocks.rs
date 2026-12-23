@@ -317,7 +317,7 @@ impl<const AVAILABLE_UTXO_BYTES: usize> BlockEntry<AVAILABLE_UTXO_BYTES> {
     }
 
     /// Stamps the FR19 `head_ref_count` onto a `BlockEntry` value **before** it
-    /// is inserted (event (i) — a new block's initial count, typically 1).
+    /// is inserted (a new block has no stored child: 0).
     /// In-place adjustment of an already-inserted block goes through
     /// [`BlockTable::adjust_head_ref_count`].
     pub(crate) fn set_head_ref_count(&mut self, count: u8) {
@@ -657,7 +657,7 @@ impl<const MAX_BLOCKS: usize, const AVAILABLE_UTXO_BYTES: usize>
     }
 
     /// FR19 structural `head_ref_count` mutation on an **already-inserted**
-    /// block (the recompute counts a block's child edges with it).
+    /// block (one child edge more or fewer, DEC-573).
     /// Returns the new count, or `None` for an empty/out-of-bounds slot.
     ///
     /// **This is a deliberate, narrow exception to this module's "no in-place
@@ -862,11 +862,9 @@ impl<const MAX_BLOCKS: usize, const AVAILABLE_UTXO_BYTES: usize>
     /// counterpart of the relative [`Self::adjust_head_ref_count`]. Returns
     /// `false` for an empty/out-of-bounds slot.
     ///
-    /// Exists for the FR5 recovery's `head_ref_count` **recompute** (Story 5.5):
-    /// after a subtree deletion the surviving counts are re-derived from the
-    /// post-deletion tree rather than unwound incrementally, which needs an
-    /// absolute write (zero, then re-derive). Same structural-not-identity
-    /// rationale as `adjust_head_ref_count`.
+    /// Zeroes the counts before a rebuild counts them
+    /// (`ChainHeadsTable::recompute_head_ref_counts`). Same
+    /// structural-not-identity rationale as `adjust_head_ref_count`.
     pub(crate) fn set_head_ref_count(&mut self, idx: u32, count: u8) -> bool {
         match self.blocks.get_mut(idx as usize) {
             Some(entry) if !entry.is_empty_slot() => {

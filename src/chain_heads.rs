@@ -19,25 +19,22 @@
 //! `branch_value` (FR21) is a side head's value, valid iff the head block is
 //! Connected; the active branch's value lives on `Blockchain` (Story 6.1 D3).
 //!
-//! ## head_ref_count is a branch-count, not a path-count (KEY DECISION)
+//! ## head_ref_count is the number of stored children
 //!
-//! FR19's safety-critical eviction rule — "walking back from the evicted head
-//! …for each block visited, `head_ref_count` is decremented by 1; …if the
-//! resulting count remains > 0 …the walk terminates" — is only correct if
-//! `head_ref_count[b]` is the number of **distinct child-edges of `b` that lead
-//! toward a head** — a tip counts its own edge — i.e. `b`'s out-degree toward
-//! heads (PRD FR19's ratified wording), NOT the number of heads in `b`'s subtree
-//! and NOT a path-count of the heads whose ancestry passes through `b`
-//! (`g ← a ← {a2, a3}` leaves `g` at 1, not 2: only one child-edge of `g` leads
-//! toward heads). Under the branch-count model the eviction walk stops at the
-//! first block still shared by another branch — exactly FR19's "stop at
-//! count > 0." The counts are a function of the tree alone, so they are never
-//! maintained step by step: every admission, deletion and rebuild ends in
-//! [`ChainHeadsTable::recompute_head_ref_counts`].
+//! FR19's eviction walk may delete a block only if no other branch needs it.
+//! `head_ref_count[b]` is therefore the number of stored blocks that name `b`
+//! as their parent, 0 for a tip (`g ← a ← {a2, a3}` leaves `g` at 1, not 2);
+//! the walk stops at a count above 1.
+//!
+//! The count is stored and stepped, one edge at a time (DEC-573):
+//! [`ChainHeadsTable::on_block_admitted`] adds the edges a block brings,
+//! [`ChainHeadsTable::on_blocks_deleted`] takes the one edge a child-closed
+//! deletion cuts. Only a rebuild counts the whole tree
+//! ([`ChainHeadsTable::recompute_head_ref_counts`]).
 //!
 //! This reconciliation of FR19's per-event wording to its own eviction rule was
 //! **ratified 2026-07-12**: PRD FR19 + the `moonblokz-info` KB (prd / algorithm)
-//! were corrected to define `head_ref_count` as this branch-count and to
+//! were corrected to count child edges instead of heads and to
 //! increment the fork-point on a fork (the original "fork-point … retain"
 //! wording was eviction-unsafe). This module is the reference implementation.
 
@@ -449,6 +446,9 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
         // a block now in the tree. The parent's own entry is still there, so
         // the hash it waits for is copied when the tail moves below it.
         let mut waited = false;
+        if let Some(parent) = parent {
+            blocks.adjust_head_ref_count(parent, 1);
+        }
         for slot in 0..MAX_BRANCH_COUNT {
             if !self.waits_for(blocks, self.heads[slot].head_idx, &hash, sequence) {
                 continue;
@@ -457,6 +457,7 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
             let tail = self.heads[slot].tail_or_connection_idx;
             if blocks.get(tail).is_some_and(|t| t.parent_ref() == NONE_REF) {
                 blocks.resolve_parent_ref(tail, new_idx);
+                blocks.adjust_head_ref_count(new_idx, 1);
             }
             self.recompute_caches(slot, blocks, new_idx, &prev_hash);
         }
@@ -472,7 +473,6 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
             (None, true) => {}
             (None, false) => self.insert_head(blocks, new_idx, new_idx, &prev_hash),
         }
-        Self::recompute_head_ref_counts(blocks);
     }
 
     /// FR59 — builds the whole table from an already-populated block-tree, as
@@ -700,8 +700,8 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
     ///   entry, which names a different block afterwards and so genuinely needs
     ///   a fresh tail/connection point; for every other survivor it is a no-op
     ///   (see the note at the end);
-    /// - (c) `head_ref_count` is **recomputed** for every surviving block
-    ///   (see [`Self::recompute_head_ref_counts`]).
+    /// - (c) `reattach_idx` loses one child: a deletion is closed under the child
+    ///   relation, so this is the only edge between it and the surviving tree.
     ///
     /// No `now` and no PRNG — the whole event is a pure function of the
     /// post-deletion tree plus `deleted` (FR63/NFR5/NFR18 determinism), and it
@@ -761,10 +761,8 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
         reattach_idx: u32,
     ) {
         // Ordering contract: every decision below — the childless-tip scan,
-        // `recompute_caches`, `recompute_head_ref_counts` — reads the
-        // *post-deletion* tree. Called before the slots are freed it would
-        // silently produce inflated ref-counts and suppress the retarget, with
-        // no error anywhere. Free in release.
+        // `recompute_caches` — reads the *post-deletion* tree. Called before the
+        // slots are freed it would silently suppress the retarget. Free in release.
         debug_assert!(
             deleted.iter().all(|idx| blocks.get(*idx).is_none()),
             "on_blocks_deleted runs after the blocks have been freed"
@@ -811,34 +809,15 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
             self.recompute_caches(slot, blocks, NONE_REF, &[0u8; 32]);
         }
 
-        // (c) Restore the FR19 structural ref-counts.
-        Self::recompute_head_ref_counts(blocks);
+        // (c) The one edge the deletion cut. An eviction for an entry runs
+        // while the arriving block is stored but not linked yet
+        // (`Blockchain::admit_resolved`): its own edge is added afterwards.
+        blocks.adjust_head_ref_count(reattach_idx, -1);
     }
 
-    /// Recompute every surviving block's FR19 `head_ref_count` from the
-    /// post-deletion tree (Story 5.5, ratified: recompute — not incremental
-    /// unwinding — because several branches can vanish at once and heads may
-    /// share fork points *inside* the deleted subtree, which per-branch `-1`
-    /// unwinding gets subtly wrong).
-    ///
-    /// `head_ref_count[b]` is the module's branch-count (see the module doc):
-    /// the number of distinct head-bearing branches leaving `b` — i.e. `b`'s
-    /// **out-degree** in the block tree, with a tip (out-degree 0) counting 1
-    /// for its own branch. That is exactly what the eviction walk needs: a
-    /// block is exclusive to the branch being evicted iff its count is 1.
-    ///
-    /// **Deliberate deviation from the story's literal recipe** ("walk each
-    /// surviving head to its anchor incrementing the blocks it passes"): that
-    /// counts *branches passing through* `b` rather than `b`'s out-degree, so
-    /// with two forks stacked above one block (`g ← a ← {a2, a3}`) it would
-    /// leave `g` at 2 where the maintained invariant is 1 — and an inflated
-    /// count below a fork point terminates a later eviction walk early, leaking
-    /// blocks that are in fact exclusive to the evicted branch.
-    ///
-    /// Three bounded linear passes over the table (no nested walk): zero, count
-    /// child edges, then floor tips at 1. Takes no `&self`: the counts are a
-    /// function of the block-tree's edges alone, so the tip table is
-    /// deliberately not consulted.
+    /// Counts every block's stored children from the parent links: the restart
+    /// and the re-entry to Collecting, which link the tree without the events.
+    /// Two passes over the table.
     pub(crate) fn recompute_head_ref_counts<const MAX_BLOCKS: usize, const B: usize>(
         blocks: &mut BlockTable<MAX_BLOCKS, B>,
     ) {
@@ -852,11 +831,6 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
             };
             if parent != NONE_REF {
                 blocks.adjust_head_ref_count(parent, 1);
-            }
-        }
-        for idx in 0..MAX_BLOCKS {
-            if blocks.head_ref_count(idx as u32) == Some(0) {
-                blocks.set_head_ref_count(idx as u32, 1);
             }
         }
     }
@@ -940,7 +914,7 @@ mod tests {
         assert_eq!(ch.head_at(0).tail_or_connection_idx, b);
         assert_eq!(ch.head_at(0).missing_parent_hash, hash_of(9));
         assert_eq!(ch.head_at(0).last_request_timestamp, 0);
-        assert_eq!(blocks.head_ref_count(b), Some(1));
+        assert_eq!(blocks.head_ref_count(b), Some(0));
     }
 
     #[test]
@@ -958,7 +932,7 @@ mod tests {
             Some(1),
             "extend leaves parent unchanged"
         );
-        assert_eq!(blocks.head_ref_count(b), Some(1));
+        assert_eq!(blocks.head_ref_count(b), Some(0));
     }
 
     // Regression guard for the Copilot-Autofix corruption of `recompute_caches`
@@ -1010,8 +984,8 @@ mod tests {
             Some(2),
             "fork-point gains a branch (+1) for eviction safety"
         );
-        assert_eq!(blocks.head_ref_count(b), Some(1));
-        assert_eq!(blocks.head_ref_count(bp), Some(1));
+        assert_eq!(blocks.head_ref_count(b), Some(0));
+        assert_eq!(blocks.head_ref_count(bp), Some(0));
     }
 
     #[test]
@@ -1257,7 +1231,7 @@ mod tests {
         assert_eq!(ch.count(), 2);
         assert_eq!(entry_of(&ch, t), (t, x, hash_of(4)));
         assert_eq!(entry_of(&ch, o), (o, o, hash_of(8)));
-        assert_eq!([x, t].map(|i| blocks.head_ref_count(i)), [Some(1); 2]);
+        assert_eq!([x, t].map(|i| blocks.head_ref_count(i)), [Some(1), Some(0)]);
 
         // Parent interior: P ← Q, and T waits for X, a second child of P.
         let mut blocks = empty_blocks::<8>();
@@ -1306,7 +1280,7 @@ mod tests {
             assert_eq!(entry_of(&ch, t), (t, p, hash_of(3)));
             assert_eq!(
                 [p, x, t].map(|i| blocks.head_ref_count(i)),
-                [Some(1 + u8::from(interior)), Some(1), Some(1)]
+                [Some(1 + u8::from(interior)), Some(1), Some(0)]
             );
         }
     }
@@ -1395,10 +1369,10 @@ mod tests {
             Some(1),
             "A is back to a single branch after the fork arm is gone"
         );
-        assert_eq!(blocks.head_ref_count(b), Some(1));
+        assert_eq!(blocks.head_ref_count(b), Some(0));
     }
 
-    /// (c) A block's count is its out-degree, a tip counting 1: with a stacked
+    /// (c) A block's count is that of its stored children: with a stacked
     /// fork (`g ← a ← {a2, a3}`) `g` counts its own children only, not the
     /// branches that pass through it.
     #[test]
@@ -1418,14 +1392,13 @@ mod tests {
         let counts: [Option<u8>; 5] = [g, a, a2, a3, g2].map(|i| blocks.head_ref_count(i));
         assert_eq!(
             counts,
-            [Some(2), Some(2), Some(1), Some(1), Some(1)],
+            [Some(2), Some(2), Some(0), Some(0), Some(0)],
             "g forks to a and g2; a forks to a2 and a3"
         );
     }
 
-    /// (c) After a subtree deletion the recompute agrees with what the
-    /// incremental maintenance would have produced for the surviving shape,
-    /// even when the two deleted heads shared a fork point *inside* the deleted
+    /// (c) A subtree deletion takes one child from the block it hung on, also
+    /// when the two deleted heads shared a fork point *inside* the deleted
     /// subtree — the case per-branch `-1` unwinding gets wrong.
     #[test]
     fn event_iv_recomputes_shared_fork_point_inside_deleted_subtree() {
@@ -1459,7 +1432,7 @@ mod tests {
             Some(1),
             "R loses exactly the one branch that passed through d1 — not two"
         );
-        assert_eq!(blocks.head_ref_count(keep), Some(1));
+        assert_eq!(blocks.head_ref_count(keep), Some(0));
     }
 
     /// (a, retarget) Deleting a branch's tip leaves its parent a childless tip:
@@ -1506,7 +1479,7 @@ mod tests {
             7_000,
             "the same branch keeps its FR19 recovery schedule"
         );
-        assert_eq!(blocks.head_ref_count(u), Some(1), "U is now a tip");
+        assert_eq!(blocks.head_ref_count(u), Some(0), "U is now a tip");
         assert_eq!(blocks.head_ref_count(t), Some(1));
         // The scheduler still targets the branch's missing parent.
         let (_, req) = ch.select_parent_recovery(&blocks, 1_000_000, 1).unwrap();
