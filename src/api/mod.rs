@@ -317,15 +317,11 @@ pub(crate) enum ValidationReason {
     /// is engaged, otherwise the tentatively-loaded one (Story 5.9).
     ChainConfigMismatch,
     /// FR8/AC3: the candidate segment carries **no** chain-config block in scope.
-    /// Not evidence against any single block — a segment that names no
-    /// configuration cannot satisfy FR6 chain-config compliance at all — so the
-    /// FR5 deletion target is the candidate head, the same fallback the
-    /// no-`block_idx` variants take.
-    ///
-    /// Unreachable from the acquisition loop since Story 5.13: FR2 no longer
-    /// selects a segment that names no configuration, so no valid head is
-    /// deleted for it. It remains the pass's own guard for callers that hand it
-    /// a tip directly.
+    /// Names the tip, which is invalid in a segment of `W` blocks or more: FR49
+    /// puts a chain-config block into every window. Unreachable from the
+    /// acquisition loop since Story 5.13: FR2 no longer selects a segment that
+    /// names no configuration. It remains the pass's own guard for callers that
+    /// hand it a tip directly.
     MissingChainConfigBlock,
     /// A balance block after the earliest carries a `max_node_id` that diverges
     /// from the forward-tracked watermark at its sequence (FR3/FR6).
@@ -372,9 +368,9 @@ pub(crate) enum ValidationReason {
     /// strictly ascending by (seed sequence, `node_id`).
     BalanceNotCanonical,
     /// FR50 coverage (DEC-518, Story 9.3): a window-anchored segment leaves a
-    /// registered node unseeded at `a + W`. No single block is the offender
-    /// (it lies in `[a, a + W − 1]`), so FR5's fallback deletes the
-    /// candidate head, as for [`Self::MissingChainConfigBlock`].
+    /// registered node unseeded at `a + W`. The first offender is unknown; the
+    /// block at `a + W − 1`, the lowest one certainly invalid, is named
+    /// (DEC-577).
     SegmentUncovered,
     /// FR16 / FR27 (Story 6.7 AC4 rule 1): a block above an open deviation run
     /// whose creator is not the deviation's creator.
@@ -555,8 +551,9 @@ enum ChildStep {
     Local,
 }
 
-/// What an FR23 chain switch did (Story 6.3 AC6). Story 9.7's retry over an
-/// admission's next-ranked heads (DEC-193) reads it.
+/// What an FR23 chain switch did (Story 6.3 AC6). `switch_with_retry` reads
+/// it: only `Deleted` is followed by another switch in the call (DEC-574,
+/// DEC-575).
 #[cfg_attr(test, derive(Debug, PartialEq))]
 enum SwitchOutcome {
     /// The new branch is active.

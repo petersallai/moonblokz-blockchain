@@ -792,10 +792,24 @@ impl<
 
     /// D4's failed restore, 6.3's `RestoreFailed`: re-enter collecting
     /// (DEC-205) and, when the re-entry reaches Ready again, run the restart's
-    /// FR22 comparison, as [`Self::compare_and_switch`] does.
+    /// FR22 comparison, as [`Self::compare_and_switch`] does. If this
+    /// re-entry asks for another one (its currency recount met a read fault
+    /// too, DEC-390), the node goes back to Collecting and tries again at the
+    /// next admission (DEC-579): no call ends Ready on a stale total.
     pub(super) fn reenter_after_failed_restore(&mut self) {
         if let Some(driver_best) = self.reenter_collecting() {
             self.compare_and_switch([None, driver_best]);
+        }
+        if self.reentry_due {
+            self.leave_ready();
+        }
+    }
+
+    /// The end of every root that can enter `Ready` (DEC-390): runs the
+    /// re-entry the call asked for, if any.
+    pub(super) fn reenter_if_due(&mut self) {
+        if self.reentry_due {
+            self.reenter_after_failed_restore();
         }
     }
 

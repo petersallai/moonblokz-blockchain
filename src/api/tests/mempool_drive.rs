@@ -6,8 +6,7 @@ use super::super::duplicate::same_key;
 use super::super::mempool_drive::expired;
 use super::intake::transfer_by;
 use super::switch::{
-    full_w6_genesis_with_node_one, seeding_balance_block, w6_node_one_deviation,
-    w6_node_one_prefix, zero_tip_chain,
+    full_w6_genesis_with_node_one, seeding_balance_block, w6_node_one_deviation, w6_node_one_prefix,
 };
 use super::*;
 
@@ -349,14 +348,29 @@ fn a_re_add_skips_a_key_the_pool_already_holds() {
     assert_eq!(bc.mempool.entry_count(), 2);
 }
 
-/// The blocks of the failed switch below: node #1's `x3` on `a2`, node #0's
-/// `x4` with a forged vote header, and node #1's `x5` on it.
-fn failed_switch_blocks(a2: &Block) -> (Block, Block, Block) {
-    let x3 = alt(3, a2.view().hash(), 1, 1, 1, 50, false);
+/// A chain whose tip `z3`, node #1's, holds one transfer of node #0 (own),
+/// and the blocks of the failed switch below: node #1's twin `x3` of `z3`
+/// with a transfer of its own, node #0's `x4` with a forged vote header, and
+/// node #1's `x5` on it. `x3` alone ranks below `z3` (one value, no larger, a
+/// higher hash on a tie), so the restored chain stays the head (DEC-574).
+fn failed_switch_world() -> (TestChain, Block, [Block; 3]) {
+    let (mut bc, _, b1) = ready_genesis(16);
+    let a2 = alt(2, b1.view().hash(), 0, 0, 1, 7, true);
+    assert_eq!(receive(&mut bc, &a2), ReceiveBlockOutcome::AcceptedSilently);
+    let z3 = by_top(
+        &bc,
+        &tx_block(3, a2.view().hash(), 0, votes_by(3, 0, 1, 1, 8)),
+    );
+    assert_eq!(z3.view().creator(), 1);
+    assert_eq!(receive(&mut bc, &z3), ReceiveBlockOutcome::AcceptedSilently);
+    let x3 = (50..114)
+        .map(|salt| alt(3, a2.view().hash(), 1, 1, 1, salt, false))
+        .find(|x3| !tip_rank(x3).outranks(&tip_rank(&z3)))
+        .expect("a lower-ranked twin within 64 salts");
     let x4_honest = alt(4, x3.view().hash(), 0, 1, 1, 51, false);
     let x4 = resign(&x4_honest, 0, x4_honest.view().consumed_votes() + 7, 1);
     let x5 = alt(5, x4.view().hash(), 1, 1, 0, 52, false);
-    (x3, x4, x5)
+    (bc, z3, [x3, x4, x5])
 }
 
 /// A full pool of node #1's transfers (not own for node #0), the first
@@ -394,8 +408,7 @@ fn txs_of(block: &Block) -> std::vec::Vec<std::vec::Vec<u8>> {
 /// switch.
 #[test]
 fn a_restore_runs_through_the_step_pair_without_a_journal() {
-    let (mut bc, _, a2, z3) = zero_tip_chain();
-    let (x3, x4, x5) = failed_switch_blocks(&a2);
+    let (mut bc, z3, [x3, x4, x5]) = failed_switch_world();
     let fillers = fill_pool(&mut bc, TEST_MEMPOOL_ENTRIES / 2);
     for blk in [&x5, &x4, &x3] {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
@@ -443,8 +456,7 @@ fn a_restore_runs_through_the_step_pair_without_a_journal() {
 /// transfers of one size, so `z3`'s re-add takes exactly one filler.
 #[test]
 fn a_restore_readd_never_displaces_an_ordinary_entry() {
-    let (mut bc, _, a2, z3) = zero_tip_chain();
-    let (x3, x4, x5) = failed_switch_blocks(&a2);
+    let (mut bc, z3, [x3, x4, x5]) = failed_switch_world();
     let fillers = fill_pool(&mut bc, 0);
     let held = |bc: &TestChain| {
         fillers
@@ -889,8 +901,7 @@ fn the_drive_is_deterministic() {
     assert_eq!(run(), run());
 
     let restore = || {
-        let (mut bc, _, a2, _) = zero_tip_chain();
-        let (x3, x4, x5) = failed_switch_blocks(&a2);
+        let (mut bc, _, [x3, x4, x5]) = failed_switch_world();
         // Deferred fillers, so `x3`'s non-own re-add draws (DEC-383).
         let _ = fill_pool(&mut bc, TEST_MEMPOOL_ENTRIES / 2);
         for blk in [&x5, &x4, &x3] {

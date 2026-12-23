@@ -87,7 +87,7 @@ fn an_honest_fork_switches() {
 /// and connected without a comparison (`tier1_admit` judges and values a
 /// side block but compares nothing). FR21 ranks `x` first, so the switch
 /// toward it runs, and its replay's I-09 check refuses the forged value and
-/// deletes it; the head stays. The next comparison switches to `a3`.
+/// deletes it; the same call then switches to `a3` (DEC-574).
 #[test]
 fn a_forged_value_twin_is_attempted_and_deleted_on_the_replay() {
     let (_, b0, b1) = ready_genesis(16);
@@ -116,8 +116,6 @@ fn a_forged_value_twin_is_attempted_and_deleted_on_the_replay() {
     );
     bc.compare_and_switch([Some(xi), Some(a3i)]);
     assert!(attempted(&bc, &x), "attempted and deleted on the replay");
-    assert_eq!(head_of(&bc), (3, d3.view().hash()), "the head stayed");
-    bc.compare_and_switch([Some(a3i), None]);
     assert_eq!(head_of(&bc), (3, a3.view().hash()), "the next-ranked won");
 }
 

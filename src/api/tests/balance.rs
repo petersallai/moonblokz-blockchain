@@ -264,6 +264,51 @@ fn replay_is_the_canonical_prefix() {
     assert_eq!(head_of(&g), (drop_at, replay.view().hash()), "admitted");
 }
 
+/// DEC-580 (amends DEC-553) — no `W` consecutive blocks of a valid chain miss
+/// a node's seed source, also where the balance replay cannot list every
+/// node. Node `K_max`, registered at `r`, is left out of #16's replay and
+/// listed again only at `r + W`, where its registration drops. A joiner at
+/// every anchor around `r`, which holds the registration up to `a = r` and
+/// that replay from `a = r + 1`, is Ready on the chain's block; none is
+/// refused as uncovered.
+#[test]
+fn every_window_around_a_cut_registration_is_covered() {
+    roomy(|| {
+        let (mut g, mut blocks, seeds) = cut_world();
+        let r = seeds[cut_k_max()];
+        while head_of(&g).0 < r + 1 + TEST_W + TEST_H {
+            let block = top_extension(&g, 1, u64::from(head_of(&g).0));
+            assert_eq!(
+                receive(&mut g, &block),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+            blocks.push(block);
+        }
+        let node = cut_k_max() as u32;
+        let lists = |s: u32| {
+            blocks[s as usize]
+                .balances()
+                .is_some_and(|payload| payload.iter().any(|info| info.owner() == node))
+        };
+        assert!((r..r + TEST_W).all(|s| !lists(s)), "only the registration");
+        assert!(lists(r + TEST_W), "the replay at its drop");
+        for a in [r - 1, r, r + 1, r + 2] {
+            let segment = &blocks[a as usize..(a + TEST_W + TEST_H) as usize];
+            let mut l = local_node(5, long_storage(5));
+            let (lowest, above) = segment.split_first().expect("a segment");
+            for block in above.iter().chain([lowest]) {
+                assert_eq!(
+                    receive(&mut l, block),
+                    ReceiveBlockOutcome::AcceptedSilently
+                );
+            }
+            assert!(l.is_ready(), "a = {a}");
+            let tip = segment.last().expect("a tip").view();
+            assert_eq!(head_of(&l), (tip.sequence(), tip.hash()), "a = {a}");
+        }
+    });
+}
+
 /// AC1 — FR36's pre-sign check: a replay whose reward would overflow the
 /// creator's balance is not built (`Creation::Refused`); the node's state
 /// is untouched.
@@ -798,10 +843,10 @@ fn w6_floor_parent() -> [u8; 32] {
 /// on a window-anchored join. The covered floor (every node `0..=9`) joins
 /// Ready, every registered node seeded. A floor omitting node #5, and a
 /// segment with no balance block at all (the watermark 0: node #0 is never
-/// seeded), are refused at `a + W`: the pass condemns the candidate head
-/// #107 — not the omitting #102 (the offender in `[a, a + W − 1]` cannot be
-/// named) — and is not retried within the drive (`SegmentUncovered` is no
-/// local fault), so the node stays Collecting with #102..=#106 held.
+/// seeded), are refused at `a + W`: the pass names #102 = `a + W − 1`, the
+/// lowest block that is certainly invalid (DEC-577), whichever block of
+/// `[a, a + W − 1]` is the offender. It goes with everything above it, and
+/// the node stays Collecting with #97..=#101 held, too short for FR2.
 #[test]
 fn coverage_at_a_plus_w_refuses_an_uncovered_segment() {
     roomy(coverage_refuses_an_uncovered_segment);
@@ -824,17 +869,106 @@ fn coverage_refuses_an_uncovered_segment() {
     ] {
         let (bc, hashes) = w6_join_with_floor(floor);
         assert!(!bc.is_ready(), "{what}: refused");
-        assert!(
-            bc.blocks.find(107, &hashes[10]).is_none(),
-            "{what}: the head goes"
-        );
-        for seq in 102..=106u32 {
-            assert!(
+        for seq in 97..=107u32 {
+            assert_eq!(
                 bc.blocks.find(seq, &hashes[(seq - 97) as usize]).is_some(),
-                "{what}: #{seq} kept"
+                seq < 102,
+                "{what}: #{seq}"
             );
         }
+        assert_eq!(bc.evaluate_stopping_condition(), None, "{what}");
     }
+}
+
+/// AC5.2 (DEC-577) — FR2 picks the uncovered branch, worth more, over the
+/// covered fork at #102. The pass deletes it from #102 up, and the same
+/// drive goes on to the fork and reaches Ready on it.
+#[test]
+fn after_an_uncovered_branch_the_drive_takes_the_covered_fork() {
+    roomy(uncovered_then_covered);
+}
+
+fn uncovered_then_covered() {
+    let prev = w6_floor_parent();
+    let every: std::vec::Vec<u32> = (0..=9).collect();
+    let omitting: std::vec::Vec<u32> = (0..=9).filter(|&n| n != 5).collect();
+    let mut bad = w6_segment_with_floor(w6_floor(prev, &omitting));
+    // Fourteen slots: the branch ends at #106, the fork at #105.
+    bad.truncate(9);
+    let above = w6_config_anchor_block(106, bad[8].view().hash());
+    bad.push(revalue(&above, 500));
+    let covered = w6_segment_with_floor(w6_floor(prev, &every));
+    let fork = &covered[5..9];
+    assert_eq!(fork[0].view().sequence(), 102);
+    let mut bc = new_w6_chain_as(5);
+    for block in bad.iter().chain(fork) {
+        bc.tier1_admit(&block.view(), &block.view().hash())
+            .expect("admitted");
+    }
+    let held = |bc: &W6Chain, block: &Block| {
+        bc.blocks
+            .find(block.view().sequence(), &block.view().hash())
+            .is_some()
+    };
+    assert_eq!(
+        bc.evaluate_stopping_condition(),
+        bc.blocks.find(106, &bad[9].view().hash()),
+        "precondition: FR2 picks the uncovered branch"
+    );
+    bc.drive_dominant_chain_acquisition();
+    assert!(bc.is_ready(), "Ready in the same drive");
+    let head = bc.active_chain_head_idx;
+    assert_eq!(
+        bc.blocks.get(head).map(|entry| *entry.hash()),
+        Some(fork[3].view().hash())
+    );
+    assert!(bad[..5].iter().all(|block| held(&bc, block)), "shared");
+    assert!(bad[5..].iter().all(|block| !held(&bc, block)), "deleted");
+}
+
+/// DEC-578 — the same two branches fetched downwards by a joiner without a
+/// configuration: the chain-config block #106 supplies it, and the coverage
+/// deletion takes that block. The retained #100 gives it back, and the call
+/// goes on to the covered fork.
+#[test]
+fn a_joiner_that_loses_its_configuration_takes_the_retained_one() {
+    roomy(|| {
+        let prev = w6_floor_parent();
+        let every: std::vec::Vec<u32> = (0..=9).collect();
+        let omitting: std::vec::Vec<u32> = (0..=9).filter(|&n| n != 5).collect();
+        let mut bad = w6_segment_with_floor(w6_floor(prev, &omitting));
+        bad.truncate(9);
+        let above = w6_config_anchor_block(106, bad[8].view().hash());
+        bad.push(revalue(&above, 500));
+        let covered = w6_segment_with_floor(w6_floor(prev, &every));
+        let fork = &covered[5..9];
+        let mut bc = new_unconfigured_w6_chain();
+        for block in bad[5..]
+            .iter()
+            .rev()
+            .chain(fork.iter().rev())
+            .chain(bad[1..5].iter().rev())
+        {
+            bc.tier1_admit(&block.view(), &block.view().hash())
+                .expect("admitted");
+        }
+        let find = |bc: &W6Chain, block: &Block| {
+            bc.blocks
+                .find(block.view().sequence(), &block.view().hash())
+        };
+        assert_eq!(
+            Some(bc.tentative_config_block_idx),
+            find(&bc, &bad[9]),
+            "precondition: #106 supplied the configuration"
+        );
+        let _ = bc.receive_block(bad[0].view(), 0);
+        assert_eq!(find(&bc, &bad[9]), None, "deleted");
+        assert!(bc.is_ready(), "Ready in the same call");
+        assert_eq!(
+            bc.blocks.get(bc.active_chain_head_idx).map(|e| *e.hash()),
+            Some(fork[3].view().hash())
+        );
+    });
 }
 
 /// AC3 — in a window-anchored FR3 pass (here under a durable lock, a

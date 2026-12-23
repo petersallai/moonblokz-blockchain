@@ -72,10 +72,7 @@ impl<
             }
             _ => Err(Creation::Open),
         };
-        if self.reentry_due {
-            self.reentry_due = false;
-            self.reenter_after_failed_restore();
-        }
+        self.reenter_if_due();
         self.reevaluate_if_due();
         let release_refused = matches!(release, Release::Refused);
         let (outcome, creation) = match (release, created) {

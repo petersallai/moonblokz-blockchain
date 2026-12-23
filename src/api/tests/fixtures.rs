@@ -3432,6 +3432,73 @@ pub(super) fn failing_long_storage(local: u32) -> FailingLongStorage {
     }
 }
 
+/// A [`LongStorage`] whose reads of one slot fail at the listed numbers,
+/// counted from [`Self::arm`] on.
+pub(super) struct ListedFaults {
+    pub(super) inner: LongStorage,
+    slot: u32,
+    faults: std::vec::Vec<u32>,
+    pub(super) reads: core::cell::Cell<u32>,
+}
+
+pub(super) fn listed_faults(inner: LongStorage) -> ListedFaults {
+    ListedFaults {
+        inner,
+        slot: NONE_REF,
+        faults: std::vec::Vec::new(),
+        reads: core::cell::Cell::new(0),
+    }
+}
+
+impl ListedFaults {
+    pub(super) fn arm(&mut self, slot: u32, faults: &[u32]) {
+        self.slot = slot;
+        self.faults = faults.to_vec();
+        self.reads.set(0);
+    }
+}
+
+impl StorageTrait for ListedFaults {
+    fn init(
+        &mut self,
+        private_key: [u8; PRIVATE_KEY_SIZE],
+        own_node_id: u32,
+        init_params: [u8; INIT_PARAMS_SIZE],
+    ) -> Result<(), StorageError> {
+        self.inner.init(private_key, own_node_id, init_params)
+    }
+
+    fn save_block(&mut self, idx: u32, block: &Block, flag: bool) -> Result<(), StorageError> {
+        self.inner.save_block(idx, block, flag)
+    }
+
+    fn read_block_into(
+        &self,
+        idx: u32,
+        out: &mut [u8; MAX_BLOCK_SIZE],
+    ) -> Result<bool, StorageError> {
+        if idx == self.slot {
+            let read = self.reads.replace(self.reads.get() + 1);
+            if self.faults.contains(&read) {
+                return Err(StorageError::BackendIo { code: 9 });
+            }
+        }
+        self.inner.read_block_into(idx, out)
+    }
+
+    fn capacity(&self) -> u32 {
+        self.inner.capacity()
+    }
+
+    fn set_chain_configuration(&mut self, block: &Block) -> Result<(), StorageError> {
+        self.inner.set_chain_configuration(block)
+    }
+
+    fn load_control_data(&mut self) -> Result<ControlPlaneData, StorageError> {
+        self.inner.load_control_data()
+    }
+}
+
 /// Node `c`'s override-form run block at `seq` on `prev` replaying the
 /// chain-config block the position drops (a byte-equal
 /// [`chain_config_anchor_block`], DEC-512).
@@ -3490,9 +3557,24 @@ pub(super) fn config_run_evidence_paid(
     std::vec::Vec<Block>,
     Block,
 ) {
+    config_run_evidence_voting(proposer, paid, turn_targets)
+}
+
+/// [`config_run_evidence_paid`] on [`config_run_chain_voting`].
+pub(super) fn config_run_evidence_voting(
+    proposer: u32,
+    paid: bool,
+    targets: fn(u32) -> std::vec::Vec<u32>,
+) -> (
+    Chain16<LongStorage>,
+    std::vec::Vec<Block>,
+    Block,
+    std::vec::Vec<Block>,
+    Block,
+) {
     let top = 1 + (CONFIG_RUN_P - 1) % 4;
     let (g, mut l, blocks) =
-        config_run_chain_paid(proposer, long_storage(proposer), top, TEST_H, paid);
+        config_run_chain_voting(proposer, long_storage(proposer), top, TEST_H, paid, targets);
     let parent = &blocks[22];
     let template = tx_block(
         CONFIG_RUN_P,
@@ -3630,6 +3712,25 @@ pub(super) fn config_run_chain_paid<S: StorageTrait>(
     h: u32,
     paid: bool,
 ) -> (Chain16<LongStorage>, Chain16<S>, std::vec::Vec<Block>) {
+    config_run_chain_voting(local, storage, top, h, paid, turn_targets)
+}
+
+/// [`config_run_chain_paid`]'s vote targets: nodes #1..=#4 in turn.
+pub(super) fn turn_targets(seq: u32) -> std::vec::Vec<u32> {
+    std::vec![1 + seq % 4]
+}
+
+/// [`config_run_chain_paid`] whose filler at `seq` votes once for each of
+/// `targets(seq)` (#22 for `top`), which decides the creators above it
+/// (Story 9.7's N27 test).
+pub(super) fn config_run_chain_voting<S: StorageTrait>(
+    local: u32,
+    storage: S,
+    top: u32,
+    h: u32,
+    paid: bool,
+    targets: fn(u32) -> std::vec::Vec<u32>,
+) -> (Chain16<LongStorage>, Chain16<S>, std::vec::Vec<Block>) {
     let (mut g, mut l, prefix) =
         support_chain_paid(long_storage(0), local, storage, run_config(h, paid), paid);
     let mut blocks: std::vec::Vec<Block> = prefix.into_iter().collect();
@@ -3640,17 +3741,16 @@ pub(super) fn config_run_chain_paid<S: StorageTrait>(
             8..=10 | 17 => chain_config_block_mined(seq, prev, &mut run_config(h, paid), mined),
             16 => canonical_balance_mined(&g, seq, prev, mined),
             _ => {
-                let target = if seq == CONFIG_RUN_P - 1 {
-                    top
+                let targets = if seq == CONFIG_RUN_P - 1 {
+                    std::vec![top]
                 } else {
-                    1 + seq % 4
+                    targets(seq)
                 };
-                tx_block(
-                    seq,
-                    prev,
-                    mined,
-                    votes_to(seq, target, 1, 1000 + u64::from(seq)),
-                )
+                tx_block(seq, prev, mined, |b| {
+                    for (salt, target) in (1u64..).zip(targets) {
+                        votes_to(seq, target, 1, 1000 * salt + u64::from(seq))(b);
+                    }
+                })
             }
         };
         let block = by_top(&g, &template);

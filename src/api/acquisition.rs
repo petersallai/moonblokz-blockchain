@@ -132,8 +132,9 @@ impl<
     ///
     /// A segment that names no configuration is not yet a candidate (Story
     /// 5.13): the FR8 final check would refuse it, and the FR5 recovery would
-    /// then delete its head — a valid block, since no single block is at
-    /// fault. A later admission re-evaluates.
+    /// then delete its head — a valid block when the segment is still shorter
+    /// than its own chain's `W` (block #0 alone, or a held configuration of
+    /// another chain). A later admission re-evaluates.
     fn is_acquisition_candidate(&self, tip: u32, required: Option<u32>) -> bool {
         let Some(tip_seq) = self.blocks.get(tip).map(|entry| entry.sequence()) else {
             return false;
@@ -458,29 +459,15 @@ impl<
                     // sit at the tip, and a transient read may simply re-read
                     // clean), but the Project Lead ruled retry-on-`Invalid`-only:
                     // spend the second pass only where success is derivable.
-                    // `MissingChainConfigBlock` (AC3) is excluded: it is not
-                    // evidence against the deleted head, so the shortened
-                    // branch still carries no chain-config block and the retry
-                    // is structurally certain to fail — while eating a second
-                    // good block off the branch. The Story-5.5 argument for
-                    // retrying on `Invalid` ("the deletion removed the first
-                    // failing block, so the surviving prefix was already proved
-                    // valid") does not apply to a violation that no single
-                    // block commits. Since Story 5.13 FR2 never selects a
-                    // segment naming no configuration, so this exclusion is a
-                    // defensive guard, not a path the loop takes.
-                    // DEC-518's coverage failure likewise names no block: the
-                    // shortened segment keeps the gap, so a retry could only
-                    // eat a further good block.
-                    let retryable = matches!(
-                        &err,
-                        ProcessingError::Invalid { reason, .. }
-                            if !matches!(
-                                reason,
-                                ValidationReason::MissingChainConfigBlock
-                                    | ValidationReason::SegmentUncovered
-                            )
-                    );
+                    //
+                    // Two failures do not know the *first* offender, yet name a
+                    // block that is certainly invalid (DEC-577): a coverage gap
+                    // the block at `a + W − 1`, a segment without a chain-config
+                    // block its tip. The loop asks FR2 again before the next
+                    // pass, and FR2 selects neither rest — the first is `W − 1`
+                    // blocks long, the second names no configuration (Story
+                    // 5.13) — so the retry can only go to another candidate.
+                    let retryable = matches!(&err, ProcessingError::Invalid { .. });
                     self.recover_from_failed_pass(err, candidate_tip_idx);
                     // The FR2 gate above is evaluated once, on entry — but the
                     // recovery can retract the configuration underneath it
@@ -734,9 +721,9 @@ impl<
         // effect refuses rather than computing on a value nobody chose. Two
         // clears on a rare path, in exchange for never deriving from a retracted
         // configuration.
-        if self.tentative_config_block_idx != NONE_REF
-            && delete_set[..deleted_count].contains(&self.tentative_config_block_idx)
-        {
+        let lost_configuration = self.tentative_config_block_idx != NONE_REF
+            && delete_set[..deleted_count].contains(&self.tentative_config_block_idx);
+        if lost_configuration {
             self.tentative_config_block_idx = NONE_REF;
             self.chain_config.discard_tentative();
             self.reset_vote_engine();
@@ -815,6 +802,15 @@ impl<
         // so the next FR2 evaluation sees a tree it can walk.
         if repair_index {
             self.unlink_dangling_parents();
+        }
+
+        // Step 5c — another retained chain-config block takes the lost
+        // one's place (DEC-578), as after an eviction (DEC-567): the evidence
+        // is against the deleted blocks, and a stored block is a duplicate
+        // that never loads again, so the node would wait for one it does not
+        // hold yet, beside a valid candidate.
+        if lost_configuration {
+            self.reestablish_tentative_chain_config();
         }
 
         // Step 6 — revert. The caller re-evaluates FR2 (see step 6 in the doc).
@@ -1135,9 +1131,11 @@ impl<
             projection.run_obligated = (w.is_some() && projection.complete).then_some(false);
             // DEC-518: at `a + W` — this block drops the anchor `a` — every
             // registered node must be seeded by the segment's own replays and
-            // registrations; else the segment is invalid, and the offender in
-            // `[a, a + W − 1]` cannot be named: the candidate head goes (FR5's
-            // fallback). Window-anchored only (a genesis-anchored segment is
+            // registrations. On a valid chain every `W` consecutive blocks
+            // seed every node, so else `[a, a + W − 1]` holds an invalid block
+            // or descends from one: which one is unknown, but the block at
+            // `a + W − 1` is invalid with everything above it, and FR5 deletes
+            // it (DEC-577). Window-anchored only (a genesis-anchored segment is
             // covered inductively, C7); once per pass, O(`MAX_NODES`). With no
             // balance block in the segment the watermark is 0 and node #0 is
             // never seeded, so such a segment fails here too.
@@ -1146,7 +1144,7 @@ impl<
                 && !self.every_node_seeded()
             {
                 result = Err(ProcessingError::Invalid {
-                    block_idx: candidate_tip_idx,
+                    block_idx: marked[i + 1],
                     reason: ValidationReason::SegmentUncovered,
                 });
                 break;

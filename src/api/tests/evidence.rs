@@ -2875,3 +2875,289 @@ fn a_deviation_sum_with_no_rank_above_the_proposer_is_refused() {
     };
     assert!(k >= 1);
 }
+
+// -- Story 9.7: the residuals 667 (N27, N29b) and 674 --
+
+/// N27 (deferred-work 667) — the active-set correction on a switch walk
+/// reads the walk's own tail. Node #2 creates only #9 in `[7, 22]`, the window
+/// of `A'` at #23, and it is in node #5's subgroup. The active branch is node
+/// #0's deviation at #23 (tail #8); node #5's lighter run is a side branch,
+/// and its evidence at #27 lifts it above. When the walk judges the evidence,
+/// its virtual tail is #11: `[7, 10]` returns to the set, node #2 with it.
+/// From the physical tail only #7 would return, the subgroup would lose node
+/// #2, and the valid evidence would be deleted.
+#[test]
+fn a_switch_judges_evidence_against_its_virtual_tail() {
+    /// Node #2's votes stop once it created #9.
+    fn targets(seq: u32) -> std::vec::Vec<u32> {
+        match seq {
+            7 => std::vec![4, 2],
+            13.. => std::vec![1, 3, 4, 5],
+            _ => turn_targets(seq),
+        }
+    }
+    roomy(|| {
+        let (g, blocks, d_other, other_replays, e_other) =
+            config_run_evidence_voting(5, false, targets);
+        let by_two: std::vec::Vec<u32> = blocks[7..]
+            .iter()
+            .map(|b| b.view())
+            .filter(|b| b.creator() == 2)
+            .map(|b| b.sequence())
+            .collect();
+        assert_eq!(by_two, [9], "precondition: node #2 only at #9");
+        let content = tx_block(
+            CONFIG_RUN_P,
+            blocks[22].view().hash(),
+            0,
+            votes_by(CONFIG_RUN_P, 0, 5, 1, 1),
+        );
+        let d = deviation_on(&g, &content, 0);
+        assert!(v(&d_other) < v(&d), "precondition: lighter by value");
+        let mut l = peer_of(3, &blocks);
+        for block in core::iter::once(&d).chain([&d_other]).chain(&other_replays) {
+            assert_eq!(
+                receive(&mut l, block),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+        }
+        assert_eq!(head_of(&l), (CONFIG_RUN_P, d.view().hash()));
+        assert_eq!(l.physical_counter_tail(), CONFIG_RUN_P + 1 - TEST_W);
+        let verified = counted(&AGGREGATE_VERIFICATIONS);
+        assert_eq!(
+            receive(&mut l, &e_other),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        assert_eq!(head_of(&l), (CONFIG_RUN_P + 4, e_other.view().hash()));
+        assert_eq!(counted(&AGGREGATE_VERIFICATIONS) - verified, 1);
+        let mut alone = peer_of(3, &blocks);
+        for block in core::iter::once(&d_other)
+            .chain(&other_replays)
+            .chain([&e_other])
+        {
+            assert_eq!(
+                receive(&mut alone, block),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+        }
+        assert_eq!(head_of(&alone), head_of(&l));
+        assert_eq!(engine_votes(&l), engine_votes(&alone));
+        assert_active_set_matches(&l, "after the switch");
+    });
+}
+
+/// N29b (deferred-work 667) — a stored evidence block whose creator
+/// signature is bad, met by the FR3 pass: the step refuses it before the
+/// evidence check, so no aggregate is verified for it. The pass deletes it
+/// and the node is Ready on the block below; the honest evidence then costs
+/// one verification. (Node 4's: node #0's key is the FR69 anchor, so intake
+/// refuses its bad signature.) The segment is window-anchored at #1, and the
+/// evidence's window lies in it, so the pass would judge it.
+#[test]
+fn the_pass_refuses_a_badly_signed_evidence_before_its_aggregate() {
+    roomy(|| {
+        let (_, blocks, d, replays, e) = config_run_evidence(4);
+        let r = replays.last().expect("r");
+        let forged = {
+            let mut bytes = e.view().serialized_bytes().to_vec();
+            let signature = HEADER_SIZE - SIGNATURE_SIZE..HEADER_SIZE;
+            bytes[signature.clone()].copy_from_slice(&r.view().serialized_bytes()[signature]);
+            Block::from_bytes(&bytes).ok().expect("a block")
+        };
+        assert_ne!(forged.view().hash(), e.view().hash());
+        let mut l = local_node(3, long_storage(3));
+        let verified = counted(&AGGREGATE_VERIFICATIONS);
+        // `d` comes last: before it no segment holds `W + H` blocks.
+        for block in blocks[1..].iter().chain(&replays).chain([&forged, &d]) {
+            assert_eq!(
+                receive(&mut l, block),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+        }
+        assert!(l.is_ready());
+        assert_eq!(head_of(&l), (CONFIG_RUN_P + 3, r.view().hash()));
+        assert_eq!(entry_of(&l, &forged), None, "deleted by the pass");
+        assert_eq!(counted(&AGGREGATE_VERIFICATIONS), verified);
+        assert_eq!(receive(&mut l, &e), ReceiveBlockOutcome::AcceptedSilently);
+        assert_eq!(head_of(&l), (CONFIG_RUN_P + 4, e.view().hash()));
+        assert_eq!(counted(&AGGREGATE_VERIFICATIONS) - verified, 1);
+
+        // The control: the same pass over the honest evidence judges it.
+        let mut l = local_node(3, long_storage(3));
+        let verified = counted(&AGGREGATE_VERIFICATIONS);
+        for block in blocks[1..].iter().chain(&replays).chain([&e, &d]) {
+            assert_eq!(
+                receive(&mut l, block),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+        }
+        assert!(l.is_ready());
+        assert_eq!(head_of(&l), (CONFIG_RUN_P + 4, e.view().hash()));
+        assert_eq!(
+            counted(&AGGREGATE_VERIFICATIONS) - verified,
+            1,
+            "in the pass"
+        );
+    });
+}
+
+/// AC7.4 (deferred-work 674) — the continuation loop judges a stored
+/// evidence `e` once its parent `r` arrives. One read fault at every point
+/// of `r`: the call always ends Ready with the re-entry consumed and nothing
+/// deleted. Where the evidence check cannot restore the vote engine, no
+/// further step runs on it and the re-entry ends on `e`, as without a fault;
+/// a plain local failure leaves `e` Stored above `r`.
+#[test]
+fn a_read_fault_under_a_continued_evidence_leaves_a_sound_node() {
+    roomy(|| {
+        let (blocks, d, replays, e, _) = replay_evidence();
+        let (r, below) = replays.split_last().expect("r");
+        let run = |fault: u32| {
+            let mut l = peer_on(3, failing_long_storage(3), &blocks);
+            for block in core::iter::once(&d).chain(below).chain([&e]) {
+                assert_eq!(
+                    receive(&mut l, block),
+                    ReceiveBlockOutcome::AcceptedSilently
+                );
+            }
+            l.storage.failing_slot = l.blocks.next_free_index().expect("a free slot");
+            l.storage.reads_left.set(fault);
+            l.storage.failures_left.set(1);
+            let exits = counted(&READY_EXITS);
+            assert_eq!(receive(&mut l, r), ReceiveBlockOutcome::AcceptedSilently);
+            (l, counted(&READY_EXITS) - exits)
+        };
+        let (clean, _) = run(u32::MAX);
+        assert_eq!(head_of(&clean), (CONFIG_RUN_P + 4, e.view().hash()));
+        let (mut stored, mut on_e) = (0, 0);
+        for fault in 0..clean.storage.attempts.get() {
+            let (l, exits) = run(fault);
+            assert_eq!(l.storage.failures_left.get(), 0, "fault {fault} fired");
+            assert!(l.is_ready() && !l.reentry_due, "fault {fault}");
+            let status = entry_of(&l, &e).expect("not deleted").0;
+            if head_of(&l) == (CONFIG_RUN_P + 3, r.view().hash()) {
+                stored += 1;
+                assert_eq!(status, BlockStatus::Stored, "fault {fault}");
+                assert_eq!(exits, 0, "fault {fault}");
+            } else {
+                assert_eq!(head_of(&l), (CONFIG_RUN_P + 4, e.view().hash()));
+                on_e += 1;
+                assert_eq!(exits, 1, "fault {fault}: one re-entry");
+                super::switch::assert_same_projection(&l, &clean, "as without the fault");
+                assert_eq!(l.circulating_currency, clean.circulating_currency);
+            }
+            assert_active_set_matches(&l, "after the fault");
+        }
+        assert!(stored > 0 && on_e > 0, "both ends are reached");
+    });
+}
+
+/// FR5 (DEC-037, DEC-577) — the drive asks FR2 again only after evidence: a
+/// pass that ends in a read fault is not repeated in the call. It deletes
+/// nothing, and the next admission's pass makes the node Ready.
+#[test]
+fn a_pass_that_ends_in_a_read_fault_waits_for_the_next_admission() {
+    roomy(|| {
+        let (_, _, blocks) = config_run_chain(3);
+        let (top, held) = blocks.split_last().expect("blocks");
+        let run = |fault: u32| {
+            let mut l = local_node(3, failing_long_storage(3));
+            for block in &held[1..] {
+                assert_eq!(
+                    receive(&mut l, block),
+                    ReceiveBlockOutcome::AcceptedSilently
+                );
+            }
+            l.storage.failing_slot = l.blocks.find(7, &blocks[7].view().hash()).expect("#7");
+            l.storage.attempts.set(0);
+            l.storage.reads_left.set(fault);
+            l.storage.failures_left.set(1);
+            assert_eq!(
+                receive(&mut l, &blocks[0]),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+            l
+        };
+        let clean = run(u32::MAX);
+        assert!(clean.is_ready());
+        let mut waited = 0;
+        for fault in 0..clean.storage.attempts.get() {
+            let mut l = run(fault);
+            assert_eq!(l.blocks.len(), held.len(), "fault {fault}: all kept");
+            waited += u32::from(!l.is_ready());
+            assert_eq!(receive(&mut l, top), ReceiveBlockOutcome::AcceptedSilently);
+            assert!(l.is_ready(), "fault {fault}");
+            assert_eq!(head_of(&l), (CONFIG_RUN_P - 1, top.view().hash()));
+        }
+        assert!(waited > 0, "the pass's own read is among the faults");
+    });
+}
+
+/// DEC-579 (amends DEC-390) — a Ready entry's currency recount meets a read
+/// fault, and so does the recount of the re-entry in the same call: the node
+/// ends in Collecting with nothing deleted, not Ready on a stale total, and
+/// the next admission makes it Ready on the right one. One fault alone is
+/// cured in the call. At a join and at a restart.
+#[test]
+fn a_second_failed_recount_ends_the_call_in_collecting() {
+    roomy(|| {
+        let (_, blocks, d, replays, e) = config_run_evidence(4);
+        let joined = |faults: &[u32]| {
+            let mut l = local_node(3, listed_faults(long_storage(3)));
+            for block in blocks[1..].iter().chain(&replays) {
+                assert_eq!(
+                    receive(&mut l, block),
+                    ReceiveBlockOutcome::AcceptedSilently
+                );
+            }
+            // `d` is in the window, so the recount reads it.
+            let at = l.blocks.next_free_index().expect("a free slot");
+            l.storage.arm(at, faults);
+            let _ = receive(&mut l, &d);
+            l
+        };
+        let restarted = |faults: &[u32]| {
+            let ready = joined(&[]);
+            let at = slot(&ready, &d);
+            let mut l = local_node(3, listed_faults(ready.storage.inner));
+            l.storage.arm(at, faults);
+            let _ = l.initialize_from_storage(0);
+            l
+        };
+        let check = |what: &str, run: &dyn Fn(&[u32]) -> Chain16<ListedFaults>| {
+            let exits_of = |faults: &[u32]| {
+                let before = counted(&READY_EXITS);
+                let l = run(faults);
+                (counted(&READY_EXITS) - before, l)
+            };
+            let (exits, clean) = exits_of(&[]);
+            assert_eq!(exits, 0, "{what}");
+            // The recount is the entry's last reading: search from the end.
+            let first = (0..clean.storage.reads.get())
+                .rev()
+                .find(|&i| exits_of(&[i]).0 == 1)
+                .expect("a read of the first recount");
+            let (_, once) = exits_of(&[first]);
+            assert!(once.is_ready() && !once.reentry_due, "{what}: cured");
+            assert_eq!(once.circulating_currency, clean.circulating_currency);
+            let (exits, mut twice) = (first + 1..once.storage.reads.get())
+                .rev()
+                .map(|j| exits_of(&[first, j]))
+                .find(|(exits, l)| *exits == 2 || l.reentry_due)
+                .expect("a read of the second recount");
+            assert_eq!(exits, 2, "{what}");
+            assert!(!twice.is_ready() && !twice.reentry_due, "{what}");
+            assert_eq!(twice.blocks.len(), clean.blocks.len(), "{what}: kept");
+            twice.storage.arm(NONE_REF, &[]);
+            let mut clean = clean;
+            for l in [&mut twice, &mut clean] {
+                assert_eq!(receive(l, &e), ReceiveBlockOutcome::AcceptedSilently);
+                assert!(l.is_ready(), "{what}");
+            }
+            super::switch::assert_same_projection(&twice, &clean, what);
+            assert_eq!(twice.circulating_currency, clean.circulating_currency);
+        };
+        check("join", &joined);
+        check("restart", &restarted);
+    });
+}

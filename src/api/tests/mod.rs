@@ -27,7 +27,9 @@ use crate::approval::test_seams::{
 };
 use moonblokz_crypto::{AGGREGATED_SIGNATURE_CONSTANT_SIZE, AGGREGATED_SIGNATURE_VARIABLE_SIZE};
 
-use crate::approval::test_seams::{AGGREGATE_VERIFICATIONS, TX_SIGNATURE_VERIFICATIONS};
+use crate::approval::test_seams::{
+    AGGREGATE_VERIFICATIONS, READY_EXITS, SWITCH_ATTEMPTS, TX_SIGNATURE_VERIFICATIONS,
+};
 
 mod acquisition;
 mod admission;

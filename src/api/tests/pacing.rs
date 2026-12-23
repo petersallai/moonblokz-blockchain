@@ -673,6 +673,48 @@ fn a_switch_in_the_releases_call_defers_the_creation() {
     assert_eq!(view.previous_hash(), &q3.view().hash()[..], "on q3");
 }
 
+/// Story 9.7 AC4.2 — the same call with a failed switch in it: `f3`, forged
+/// and worth more, stands beside `q3` on `q2`. The release of `x` connects
+/// both; `f3` is attempted and deleted, the retry takes `q3`, and `x`, no
+/// longer the head, is not relayed.
+#[test]
+fn a_release_that_ends_on_another_head_through_the_retry_is_not_relayed() {
+    let storage = FaultyStorage {
+        inner: local_storage(1),
+        failing_read_slot: NONE_REF,
+        fail_saves: false,
+    };
+    let (mut g, mut l, blocks) = support_chain_on(1, storage, 16, |_| {});
+    clock(&mut l);
+    let x = deviation_after(&g, &blocks[5], 4, 61);
+    let q2 = top_credits(&g, &blocks[5], &[1], 71);
+    assert_eq!(receive(&mut g, &q2), ReceiveBlockOutcome::AcceptedSilently);
+    let q3 = top_credits(&g, &q2, &[1], 81);
+    let creator = q3.view().creator();
+    let f3 = valued_by(7, q2.view().hash(), 50_000, 91, creator, key_of(creator));
+    assert_eq!(l.receive_block(x.view(), T0 + 10).0, deferred(I - 10));
+    let _ = l.receive_block(q2.view(), T0 + 20);
+    l.storage.failing_read_slot = slot(&l, &q2);
+    let _ = l.receive_block(q3.view(), T0 + 30);
+    let _ = l.receive_block(f3.view(), T0 + 40);
+    l.storage.failing_read_slot = NONE_REF;
+    assert_eq!(status_of(&l, &q2), Some(BlockStatus::Stored));
+    assert_eq!(status_of(&l, &f3), Some(BlockStatus::Stored));
+    let before = counted(&SWITCH_ATTEMPTS);
+    let (outcome, _) = l.on_tick(T0 + I);
+    assert_eq!(counted(&SWITCH_ATTEMPTS) - before, 2, "`f3`, then `q3`");
+    assert_eq!(status_of(&l, &f3), None);
+    assert_eq!(head_of(&l), (7, q3.view().hash()));
+    assert_eq!(status_of(&l, &x), Some(BlockStatus::Connected));
+    assert!(
+        !matches!(
+            outcome,
+            TickOutcome::SendCreatedBlock(_) | TickOutcome::RelayReleasedBlock(_)
+        ),
+        "{outcome:?}"
+    );
+}
+
 /// AC3 (code review RD4) — the intake's whole step includes the FR37 vote
 /// step, run and undone: a held block's apply that refuses on its own
 /// content (an accumulated-vote overflow) is exact evidence — inverted,
