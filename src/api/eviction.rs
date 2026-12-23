@@ -447,10 +447,11 @@ impl<
                 }
             }
         }
+        // Only outside Ready, where the vote engine is empty: loading another
+        // configuration parameterizes it.
         if lost_configuration {
             self.tentative_config_block_idx = NONE_REF;
             self.chain_config.discard_tentative();
-            self.reset_vote_engine();
             self.reestablish_tentative_chain_config();
         }
     }

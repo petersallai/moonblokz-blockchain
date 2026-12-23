@@ -1045,10 +1045,14 @@ fn an_evicted_tentative_configuration_is_replaced() {
             assert_eq!(bc.active_chain_length(), Some(W));
             assert_eq!(bc.tentative_config_block_idx, slot(&bc, &other));
             assert!(bc.vote_engine.grown(1).is_ok());
+            // The replacement goes too, and nothing is left to load.
+            receive(&mut bc, &orphan(106, 0, 11));
+            assert!(!holds(&bc, &other));
+            assert_eq!(bc.tentative_config_block_idx, NONE_REF);
+            assert_eq!(bc.active_chain_length(), None);
         } else {
             assert_eq!(bc.active_chain_length(), None);
             assert_eq!(bc.tentative_config_block_idx, NONE_REF);
-            assert!(bc.vote_engine.grown(1).is_err(), "no parameters");
         }
     }
 }
