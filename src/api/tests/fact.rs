@@ -178,11 +178,14 @@ pub(super) type LongStorage = MemoryBackend<LONG_STORAGE_BYTES>;
 /// real vote, so the DEC-178 liveness credit, due from `s = H`, is in it.
 /// Returns the chain, `a2`, and the head's hash.
 pub(super) fn long_chain(last: u32) -> (Chain16<LongStorage>, Block, [u8; 32]) {
-    let mut storage = LongStorage::new();
-    storage
-        .init([1u8; PRIVATE_KEY_SIZE], 0, [0u8; INIT_PARAMS_SIZE])
-        .ok()
-        .expect("the test backend initializes");
+    long_chain_on(long_storage(0), last)
+}
+
+/// [`long_chain`] over `storage`, initialized for node #0.
+pub(super) fn long_chain_on<S: StorageTrait>(
+    storage: S,
+    last: u32,
+) -> (Chain16<S>, Block, [u8; 32]) {
     let mut bc = local_node(0, storage);
     let genesis = bc
         .process_genesis(CURRENCY, window_config_builder(16).content())
@@ -196,22 +199,28 @@ pub(super) fn long_chain(last: u32) -> (Chain16<LongStorage>, Block, [u8; 32]) {
             ReceiveBlockOutcome::AcceptedSilently
         );
     }
-    let mut prev = a3.view().hash();
-    for seq in 4..=last {
+    let prev = grow_long_chain(&mut bc, last);
+    (bc, a2, prev)
+}
+
+/// Extends a [`long_chain`] to `last` and returns the head's hash.
+pub(super) fn grow_long_chain<S: StorageTrait>(bc: &mut Chain16<S>, last: u32) -> [u8; 32] {
+    let (head, mut prev) = head_of(bc);
+    for seq in head + 1..=last {
         let creator = u32::from(seq % 2 == 1);
         let received = u32::from(seq != 4);
         let block = alt(seq, prev, creator, received, 1, 100 + u64::from(seq), false);
         let key = if creator == 0 { 1 } else { NODE_ONE_KEY };
-        let block = real_on(&bc, &block, creator, key);
+        let block = real_on(bc, &block, creator, key);
         assert_eq!(
-            receive(&mut bc, &block),
+            receive(bc, &block),
             ReceiveBlockOutcome::AcceptedSilently,
             "seq {seq}"
         );
         prev = block.view().hash();
     }
-    assert_eq!(head_of(&bc), (last, prev));
-    (bc, a2, prev)
+    assert_eq!(head_of(bc), (last, prev));
+    prev
 }
 
 // --- AC1 / AC2: Tier 1 and the cache ---------------------------------------

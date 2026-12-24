@@ -58,6 +58,7 @@ mod mempool_drive;
 mod pacing;
 mod proposer;
 mod quarter;
+mod query;
 mod redissemination;
 mod replay;
 mod restart;

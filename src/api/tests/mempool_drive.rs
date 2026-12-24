@@ -1235,6 +1235,30 @@ fn a_scan_fault_admission_is_rescanned() {
     );
 }
 
+/// DEC-609 — the FR15 rescan finds its transaction below a block it cannot
+/// read, and removes the entry; one it does not find stays pending.
+#[test]
+fn a_rescan_past_an_unreadable_block_removes_a_confirmed_entry() {
+    let (mut bc, mint) = faulty_utxo_genesis();
+    let included = one_transfer(10, 4, TEST_TRANSFER_FEE, 0, 1);
+    let b5 = transfers_block(&bc, 5, &mint, &[&included]);
+    assert!(accepted(&receive(&mut bc, &b5)));
+    let fresh = one_transfer(11, 4, TEST_TRANSFER_FEE, 0, 2);
+    bc.storage.failing_read_slot = slot(&bc, &b5);
+    for bytes in [included.as_bytes(), fresh.as_bytes()] {
+        assert_eq!(submit(&mut bc, bytes), O::Deferred);
+    }
+    let carrier = |seq: u32| transfer_by(0, 1, 1, u64::from(seq), seq - 1, TEST_TRANSFER_FEE, 1, 0);
+    let b6 = transfers_block(&bc, 6, &b5, &[&carrier(6)]);
+    assert!(accepted(&receive(&mut bc, &b6)));
+    assert!(scan_pending(&bc, included.as_bytes()));
+    bc.storage.failing_read_slot = slot(&bc, &b6);
+    let b7 = transfers_block(&bc, 7, &b6, &[&carrier(7)]);
+    assert!(accepted(&receive(&mut bc, &b7)));
+    assert!(!in_pool(&bc, included.as_bytes()), "found in #5");
+    assert!(scan_pending(&bc, fresh.as_bytes()) && is_deferred(&bc, fresh.as_bytes()));
+}
+
 /// DEC-374 — complex Deferred entries whose keys are known (a balance input;
 /// a UTXO input beside one — the vote target is checked under a balance
 /// input) are verified once, at intake; FR15 promotes them, when their vote

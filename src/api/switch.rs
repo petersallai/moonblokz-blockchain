@@ -129,8 +129,8 @@ impl<
     /// creator and `x`'s creator signature is valid (`y` is committed). `y`'s
     /// creator is seeded on the prefix both blocks share, so the key the check
     /// uses is the one every branch through the parent uses. The signature is
-    /// verified only when the creators match and bit 5 is unset; `&self`, so a
-    /// read-only query can use it (Story 10.1) and the caller marks the bit.
+    /// verified only when the creators match and bit 5 is unset; `&self`: the
+    /// caller marks the bit.
     /// No state is kept: the check reads both blocks each time, one after the
     /// other into its one read buffer (DEC-136).
     #[inline(never)]

@@ -251,8 +251,11 @@ impl<
             // is no protection at all for that; `continue` is.
             if entry.is_on_active_chain() {
                 debug_assert!(
-                    self.chain_config_block_matches_lock(idx),
-                    "AC3 proved every in-scope chain-config block matches the lock"
+                    !matches!(
+                        self.chain_config_block_content_verdict(idx),
+                        ConfigPreload::Differs
+                    ),
+                    "AC3 proved no in-scope chain-config block differs from the lock"
                 );
                 continue;
             }
@@ -296,23 +299,6 @@ impl<
             // under us, which is a storage fault, not chain evidence.
             None => ConfigPreload::Unreadable,
         }
-    }
-
-    /// `true` iff the block at `idx` carries chain-config content byte-identical
-    /// to the durable-locked configuration.
-    ///
-    /// A block that cannot be read back, or whose envelope does not frame, does
-    /// **not** match: it carries no content region to be identical to. Answering
-    /// `false` there is the safe direction — it deletes a block this node cannot
-    /// interpret, rather than retaining one it cannot check.
-    ///
-    /// Split out as a `&self` predicate so the comparison's borrow of
-    /// `chain_config` and `storage` ends before the caller mutates the block-tree.
-    fn chain_config_block_matches_lock(&self, idx: u32) -> bool {
-        matches!(
-            self.chain_config_block_content_verdict(idx),
-            ConfigPreload::Matches
-        )
     }
 
     /// The AC5 verdict for the block at `idx` against the durable-locked

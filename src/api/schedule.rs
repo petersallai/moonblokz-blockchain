@@ -120,7 +120,9 @@ impl<
     /// [`NextCall`]; `creation` and `release_refused` are what the tick's own
     /// attempts leave (every other root passes `Creation::Open`, `false`).
     ///
-    /// First a slot the call found corrupt is released (DEC-584), so all of
+    /// First one unverified twin is settled (DEC-608); while another waits,
+    /// the next call is due at once. A slot the call found corrupt is
+    /// released before the settling (DEC-584), so all of
     /// this settles on the state the node keeps; last the active head is marked
     /// (DEC-582). What the tick's attempts left no longer holds after a release:
     /// the lost block may have refused them. A release that leaves the node
@@ -136,6 +138,7 @@ impl<
         mut scan: Option<TwinScan>,
     ) -> NextCall {
         let mut released = false;
+        let twin_waits = self.settle_twin();
         loop {
             // The memo of a twin scan stays true: no release makes a fact due.
             if self.release_corrupt_slot() {
@@ -150,7 +153,7 @@ impl<
             if self.corrupt_slot.get() == NONE_REF {
                 self.mark_active_head();
                 self.reentry_due |= pick;
-                return if self.reentry_due {
+                return if self.reentry_due || twin_waits {
                     NextCall::At(now)
                 } else {
                     next

@@ -298,7 +298,8 @@ impl<
     /// (DEC-352); a balance-only one by the window scan; a UTXO-bearing one
     /// only when every UTXO input's available bit is 0 — an equivalent on the
     /// chain spent them all, so one set bit rules it out with no read
-    /// (DEC-353). `Err` on a failed read.
+    /// (DEC-353). `Err` when a block could not be read and no other carries it
+    /// (DEC-606).
     pub(super) fn already_confirmed(
         &self,
         tx: &TransactionView<'_>,
@@ -329,5 +330,6 @@ impl<
         }
         let floor = inclusion_floor(tx).max(self.window_floor(s));
         self.ancestry_carries(head, floor, &mut |included| same_key(included, tx))
+            .map(|at| at.is_some())
     }
 }

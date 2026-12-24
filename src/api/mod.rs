@@ -93,6 +93,7 @@ mod mempool_drive;
 mod outcomes;
 mod pacing;
 mod proposer;
+mod query;
 mod redissemination;
 mod replay;
 mod restart;

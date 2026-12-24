@@ -163,6 +163,12 @@ impl<
         // only ever verifies more. FR12 needs it: a deviating sibling must be
         // signature-verified to be endorsed, and a bad signature is exact
         // evidence here, before the write.
+        //
+        // DEC-598: a twin of an active block is verified too, wherever its
+        // creator's seed source lies. The creator was seeded on the shared
+        // prefix, or it could not have made the active block. The active block
+        // is read for it: a corrupt slot is noted and released at the end of
+        // the call (DEC-584). What intake cannot judge, DEC-608 settles later.
         let signature_verified = is_block_zero
             || (self.lifecycle_phase == LifecyclePhase::Ready
                 && self
@@ -176,6 +182,9 @@ impl<
                         let bound =
                             parent_on_chain.map_or(tail.sequence(), |seq| seq.max(tail.sequence()));
                         self.key_is_branch_independent(block.creator(), bound)
+                            || parent_on_chain.is_some_and(|seq| {
+                                self.active_creator_above(seq) == Some(block.creator())
+                            })
                     })
                 && match self.verify_block_creator_signature(block) {
                     Some(false) => {
@@ -227,6 +236,14 @@ impl<
             signature_verified,
             Source::Inbound { pace_now },
         )
+    }
+
+    /// The creator of the active block one above sequence `seq`; `None` above
+    /// the head or on a failed read.
+    fn active_creator_above(&self, seq: u32) -> Option<u32> {
+        let head = self.active_chain_head_idx;
+        let above = self.ancestor_at(head, seq.checked_add(1)?).ok()??;
+        self.header_at(above).map(|(creator, _)| creator)
     }
 
     /// The Tier 1 gate under the enforceable limits (FR9: a tentative
