@@ -474,6 +474,31 @@ fn the_blocks_own_and_replay_blocks() {
     assert!(Bound::of(&balance.view(), None).is_none(), "replay content");
 }
 
+/// DEC-376 — the node's own qualifying transaction goes before three others
+/// that qualify, whatever the seed (FR43 shares the loop but not this
+/// preference, DEC-603).
+#[test]
+fn an_own_candidate_goes_first() {
+    for seed in 0..6 {
+        let (mut bc, mint) = faulty_utxo_genesis_seeded(seed);
+        let mine = own(2 * F, 4, 1);
+        for tx in [
+            &one(2 * F, 4, 2),
+            &one(3 * F, 4, 3),
+            &mine,
+            &one(4 * F, 4, 4),
+        ] {
+            assert_eq!(submit(&mut bc, tx.as_bytes()), O::AcceptedToMempool);
+        }
+        let b5 = top_block_of(&bc, 5, mint.view().hash(), &[&own(F, 4, 9)]);
+        assert_eq!(
+            addendum(receive(&mut bc, &b5)),
+            Some(hash_of(mine.as_bytes())),
+            "seed {seed}"
+        );
+    }
+}
+
 /// DEC-382 — refused candidates are marked Deferred and the choice is drawn
 /// again: higher-paying registrations of a slot the block filled (the
 /// node's own, so own-first picks them first) neither silence FR13 nor

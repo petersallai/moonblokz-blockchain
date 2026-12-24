@@ -143,6 +143,9 @@ fn a_call_that_empties_the_content_schedules_a_request() {
         .expect("ID 20");
     let (mut bc, copies) = with_invalidated(builder);
     assert!(!bc.replenishment_below(), "precondition: filled");
+    // An instant kept through the excursion above the threshold, elapsed by
+    // now: the root's start cancels it, so a new jitter is drawn.
+    bc.replenishment_at = ID22;
     let now = 10 * ID22;
     let mut jitter = bc.replenishment_jitter.clone();
     let drawn = jitter.next_u64() % (ID22 + 1);
