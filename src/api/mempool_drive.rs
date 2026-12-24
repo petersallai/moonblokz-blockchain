@@ -193,8 +193,8 @@ impl<
     /// otherwise — never Rejected, never removed — with its verified bit
     /// joined (DEC-374). A scan-pending entry (DEC-373) is rescanned first: on
     /// the chain it is removed (FR32 step (2)'s removal, late: its block
-    /// committed before its admission), a further read fault leaves it as it
-    /// is. Slots stay stable throughout: a removal's compaction moves offsets,
+    /// committed before its admission), also past an unreadable block
+    /// (DEC-609); a read fault without a match leaves it as it is. Slots stay stable throughout: a removal's compaction moves offsets,
     /// not slots. No budget (DEC-375).
     #[inline(never)]
     fn reevaluate_deferred(&mut self) {

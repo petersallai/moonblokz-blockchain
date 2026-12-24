@@ -166,7 +166,9 @@ impl<
         //
         // DEC-598: a twin of an active block is verified too, wherever its
         // creator's seed source lies. The creator was seeded on the shared
-        // prefix, or it could not have made the active block.
+        // prefix, or it could not have made the active block. The active block
+        // is read for it: a corrupt slot is noted and released at the end of
+        // the call (DEC-584). What intake cannot judge, DEC-608 settles later.
         let signature_verified = is_block_zero
             || (self.lifecycle_phase == LifecyclePhase::Ready
                 && self

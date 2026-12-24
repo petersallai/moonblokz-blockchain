@@ -103,6 +103,56 @@ impl<
         due
     }
 
+    /// The active sequences a branch switch can still replace below the head
+    /// at `head`: less than `H` deep, #0 never.
+    pub(super) fn switchable(head: u32, h: u32) -> core::ops::RangeInclusive<u32> {
+        head.saturating_add(1).saturating_sub(h).max(1)..=head
+    }
+
+    /// DEC-608 — verifies one sibling of an active block by the same creator
+    /// that is held unverified: intake could not judge it, because its parent
+    /// came later, a switch made its sibling active, or the node was not
+    /// Ready. A twin is marked, a forgery deleted with its descendants (exact
+    /// evidence); one that cannot be read stays. Outside Ready the active
+    /// chain is block #0 at most, so nothing is due. RAM first, two block
+    /// reads per unverified sibling. Returns whether another candidate waits:
+    /// one signature a call, so forgeries cannot hold the node in one call.
+    #[inline(never)]
+    pub(super) fn settle_twin(&mut self) -> bool {
+        let head = self.active_chain_head_idx;
+        let (true, Some(h), Some(at_head)) = (
+            !self.reentry_due,
+            self.verification_horizon(),
+            self.blocks.get(head).map(|entry| entry.sequence()),
+        ) else {
+            return false;
+        };
+        let range = Self::switchable(at_head, h);
+        let waits = |bc: &Self, y| {
+            bc.twin_candidate(y, &range)
+                .filter(|entry| !entry.is_signature_verified())
+                .map(|entry| entry.sequence())
+        };
+        for y in 0..MAX_BLOCKS as u32 {
+            let Some(s) = waits(self, y) else {
+                continue;
+            };
+            let Ok(Some(x)) = self.ancestor_at(head, s) else {
+                continue;
+            };
+            match self.twin_of(y, x) {
+                Twin::Yes { .. } => {
+                    self.blocks.mark_signature_verified(y);
+                }
+                // FR64 (Epic 11 `LogSink`): the deletion event. Deferred.
+                Twin::Forged => self.delete_offender(y, None),
+                Twin::No | Twin::Unknown => continue,
+            }
+            return (y + 1..MAX_BLOCKS as u32).any(|y| waits(self, y).is_some());
+        }
+        false
+    }
+
     /// The entry at `y` when RAM alone allows it to be the twin of an active
     /// block at a sequence in `range`: off the active chain, on an active
     /// parent, a payload type 1..=5 (DEC-483). The creators decide it.
@@ -139,7 +189,7 @@ impl<
         #[cfg(test)]
         crate::approval::test_seams::count(&crate::approval::test_seams::TWIN_SCANS);
         let (h, w) = (self.verification_horizon()?, self.active_chain_length()?);
-        let range = f.saturating_sub(h).max(1)..=f.saturating_sub(1);
+        let range = Self::switchable(f.saturating_sub(1), h);
         let mut best: Option<(DueFact, bool)> = None;
         for y in 0..MAX_BLOCKS as u32 {
             let Some(entry) = self.twin_candidate(y, &range) else {

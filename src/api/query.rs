@@ -68,10 +68,10 @@ impl<
             });
         };
         let depth = head.saturating_sub(confirming);
-        let not_final_from = head.saturating_add(1).saturating_sub(h).max(1);
+        let switchable_from = *Self::switchable(head, h).start();
         Ok(TransactionState::Confirmed {
             depth,
-            is_disputed: self.has_verified_twin(not_final_from..=confirming)?,
+            is_disputed: self.has_verified_twin(switchable_from..=confirming)?,
             is_final: depth >= h && head.saturating_add(1) >= w,
         })
     }

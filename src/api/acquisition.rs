@@ -373,8 +373,7 @@ impl<
                         self.promote_candidate_active(candidate_tip_idx, window_value);
                     }
                     // Processing→Ready. The FR40-series ready-only surface
-                    // becomes live (its query bodies remain Epic 7/10
-                    // `todo!()` — reachable, but this story wires no caller).
+                    // becomes live.
                     self.set_lifecycle_phase(LifecyclePhase::Ready);
                     // Side branches retained while Collecting are connected by
                     // the caller, after every cleanup (Story 6.1 AC3).

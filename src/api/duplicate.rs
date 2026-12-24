@@ -139,8 +139,8 @@ impl<
     /// its key with another of the same block, or with a transaction of a
     /// block on its ancestry at or above the lowest inclusion floor among them
     /// and at or above `below` (a window-anchored pass's segment start; below
-    /// it is trusted history, DEC-129). `Err` on a failed read: local, never
-    /// evidence.
+    /// it is trusted history, DEC-129). `Err` when a block could not be read
+    /// and no other carries one (DEC-606): local, never evidence.
     pub(super) fn block_carries_duplicate(
         &self,
         view: &BlockView<'_>,

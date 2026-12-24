@@ -224,8 +224,8 @@ pub enum TransactionState {
     Confirmed {
         /// How many blocks stand above the confirming block.
         depth: u32,
-        /// The confirming block, or a block below it that is not yet final,
-        /// has a signed twin (FR70): the chain may still move to the other one.
+        /// The confirming block, or a block below it, less than `H` deep, has a
+        /// signed twin (FR70): the chain may still move to the other one.
         /// An approval of the block does not clear it.
         is_disputed: bool,
         /// The confirming block is at least `H` deep on a chain at least `W`

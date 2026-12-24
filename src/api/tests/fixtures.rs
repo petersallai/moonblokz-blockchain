@@ -3958,7 +3958,9 @@ fn stored_block<S: StorageTrait>(storage: &S, idx: u32, len: u32) -> Option<Bloc
 }
 
 /// What every state-changing call leaves (DEC-594): each stored block index
-/// names a held block of its kind, each tip has one entry and each entry a
+/// names a held block of its kind (`run_obligation_tip` may name a freed
+/// slot; a check of contents skips a slot that cannot be read), each tip has
+/// one entry and each entry a
 /// tip, and the reference counts equal a full recompute. The fields are
 /// architecture §6.4's list.
 pub(super) fn consistent<
@@ -3998,7 +4000,7 @@ pub(super) fn consistent<
     assert!(recomputed == bc.blocks, "reference counts");
 
     // `parent_ref`
-    for idx in 0..MB as u32 {
+    for idx in 0..B as u32 {
         let Some(entry) = held(idx).filter(|entry| entry.parent_ref() != NONE_REF) else {
             continue;
         };

@@ -9,7 +9,7 @@ use super::fact::*;
 use super::intake::transfer_by;
 use super::switch::{seeding_balance_block, w6_node_one_prefix};
 use super::*;
-use crate::approval::test_seams::{DUPLICATE_SCAN_READS, counted};
+use crate::approval::test_seams::{BLOCK_SIGNATURE_VERIFICATIONS, DUPLICATE_SCAN_READS, counted};
 use TransactionState::{InMempool, Unknown};
 use TxStateQueryError::{NotReady, Unreadable};
 use std::vec::Vec;
@@ -205,6 +205,24 @@ fn a_mempool_entry_answers_unless_its_scan_is_pending() {
     assert_eq!(ask(&bc, &on_chain), confirmed(2, false, false));
 }
 
+/// AC2.6 — the same bytes in two blocks (a carry-forward can repeat them): the
+/// higher block counts.
+#[test]
+fn the_higher_of_two_copies_counts() {
+    let (mut bc, _, prev) = long_chain(9);
+    let copied = tx_at(&bc, 6);
+    let ten = tx_block(10, prev, 0, |b| {
+        b.add_transaction_bytes(&copied).ok().expect("transaction");
+    });
+    assert_eq!(ask(&bc, &copied), confirmed(3, false, false));
+    let head = bc.active_chain_head_idx;
+    plant_child(&mut bc, &ten, head, true, true);
+    let idx = slot(&bc, &ten);
+    bc.blocks.set_on_active_chain(idx, true);
+    bc.active_chain_head_idx = idx;
+    assert_eq!(ask(&bc, &copied), confirmed(0, false, false));
+}
+
 /// AC2.4 — a block that cannot be read hides nothing below it; only without a
 /// match it leaves the answer open, and a block outside the walk never does.
 #[test]
@@ -383,6 +401,18 @@ type Faulty = FailingReadStorage<{ 14 * MAX_BLOCK_SIZE + 8000 }>;
 /// #6 seeds it again, so its key counts as branch-independent only from #6 up.
 /// The local node is #5. Returns the active chain #0..=#6 too.
 fn reseeded() -> (Chain16<Faulty>, Vec<Block>) {
+    reseeded_on(FailingReadStorage {
+        inner: w6_storage(),
+        failing_slot: NONE_REF,
+        reads_left: core::cell::Cell::new(0),
+        failures_left: core::cell::Cell::new(u32::MAX),
+        attempts: core::cell::Cell::new(0),
+        reads: core::cell::Cell::new(0),
+    })
+}
+
+/// [`reseeded`] over `storage`.
+fn reseeded_on<S: StorageTrait>(storage: S) -> (Chain16<S>, Vec<Block>) {
     let (mut g, _, b3) = w6_node_one_prefix();
     let tx =
         |seq, prev, creator, voter| tx_block(seq, prev, 0, votes_by(seq, voter, 0, 1, creator));
@@ -393,17 +423,7 @@ fn reseeded() -> (Chain16<Faulty>, Vec<Block>) {
     let b6 = seeding_balance_block(&g, 6, b5.view().hash());
     assert_eq!(receive(&mut g, &b6), ReceiveBlockOutcome::AcceptedSilently);
     let blocks: Vec<Block> = (0..=6).map(|seq| active_block(&g, seq)).collect();
-    let mut bc = local_node(
-        5,
-        FailingReadStorage {
-            inner: w6_storage(),
-            failing_slot: NONE_REF,
-            reads_left: core::cell::Cell::new(0),
-            failures_left: core::cell::Cell::new(u32::MAX),
-            attempts: core::cell::Cell::new(0),
-            reads: core::cell::Cell::new(0),
-        },
-    );
+    let mut bc = local_node(5, storage);
     for block in &blocks {
         assert_eq!(
             receive(&mut bc, block),
@@ -427,18 +447,24 @@ fn is_verified<S: StorageTrait>(bc: &Chain16<S>, block: &Block) -> bool {
     entry.is_signature_verified()
 }
 
-/// AC4.1, AC4.5 — a twin that arrives after its creator was seeded again is
-/// verified at intake: a genuine one is marked and disputes the block, a
-/// forged one is refused before anything is written.
+/// AC4.1, AC4.5 — a forged twin that arrives after its creator was seeded
+/// again is refused at intake, before anything is written.
 #[test]
-fn a_late_twin_is_verified_at_intake() {
+fn a_late_forged_twin_is_refused_before_the_write() {
     let (mut bc, blocks) = reseeded();
-    let free = bc.blocks.next_free_index();
+    let slots = slots_of(&bc.storage);
     assert_eq!(
         receive(&mut bc, &beside(&blocks, 4, 0x66)),
         ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
     );
-    assert_eq!(bc.blocks.next_free_index(), free, "nothing stored");
+    assert!(slots_of(&bc.storage) == slots, "nothing written");
+    assert_eq!(ask(&bc, &first_tx(&blocks[5])), confirmed(1, false, false));
+}
+
+/// AC4.1 — the genuine one is stored, marked, and disputes the block.
+#[test]
+fn a_late_twin_is_verified() {
+    let (mut bc, blocks) = reseeded();
     assert_eq!(ask(&bc, &first_tx(&blocks[5])), confirmed(1, false, false));
     let twin = beside(&blocks, 4, NODE_ONE_KEY);
     receive(&mut bc, &twin);
@@ -473,6 +499,23 @@ fn a_late_twin_of_an_unreadable_block_is_not_judged() {
     assert!(!is_verified(&bc, &twin));
 }
 
+/// AC4.3 — with the active block's slot corrupt nothing is judged either, and
+/// the call releases the slot it met (DEC-584): the node acquires again.
+#[test]
+fn a_late_twin_of_a_corrupt_block_releases_the_slot() {
+    let (mut bc, blocks) = reseeded_on(FaultyStorage {
+        inner: w6_storage(),
+        failing_read_slot: NONE_REF,
+        corrupt: true,
+        fail_saves: false,
+    });
+    bc.storage.failing_read_slot = slot(&bc, &blocks[4]);
+    receive(&mut bc, &beside(&blocks, 4, NODE_ONE_KEY));
+    assert_eq!(verified(&bc, &blocks[4]), None, "released");
+    assert!(!bc.is_ready());
+    consistent(&bc);
+}
+
 /// AC4.4 — a key DEC-214's bound covers costs no read of the active block.
 #[test]
 fn a_covered_key_costs_no_read() {
@@ -485,4 +528,182 @@ fn a_covered_key_costs_no_read() {
         ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
     );
     assert_eq!(bc.storage.attempts.get(), 0);
+}
+
+// --- DEC-608: the end of a call settles a twin intake could not judge ---------------------
+
+/// The key of the late sibling, and whether it is then held verified (`true`)
+/// or gone.
+const GENUINE_OR_FORGED: [(u8, Option<bool>); 2] = [(NODE_ONE_KEY, Some(true)), (0x66, None)];
+
+/// Node #1's sibling of `x`, #5 on the head of `at`, ranked below it.
+fn lighter_five(at: &Chain16<LongStorage>, x: &Block, key: u8) -> Block {
+    let prev = head_of(at).1;
+    lighter_twin(x, 500, |salt| {
+        real_on(at, &alt(5, prev, 1, 1, 1, salt, false), 1, key)
+    })
+}
+
+/// Both twins arrive before their parent; the tick that releases one settles
+/// the other.
+#[test]
+fn a_twin_pair_ahead_of_its_parent_is_settled() {
+    for (key, settled) in GENUINE_OR_FORGED {
+        let (at4, _, _) = long_chain(4);
+        let (a4, x) = (active_block(&at4, 4), active_block(&long_chain(5).0, 5));
+        let y = lighter_five(&at4, &x, key);
+        let (mut bc, _, _) = long_chain(3);
+        for block in [&x, &y] {
+            receive(&mut bc, block);
+            assert_eq!(verified(&bc, block), Some(false), "not judged yet");
+        }
+        receive(&mut bc, &a4);
+        assert_eq!(release_held(&mut bc), 1, "the pacing release (FR9)");
+        assert_eq!(head_of(&bc), (5, x.view().hash()));
+        assert_eq!(verified(&bc, &y), settled);
+        assert_eq!(
+            ask(&bc, &first_tx(&x)),
+            confirmed(0, settled.is_some(), false)
+        );
+        consistent(&bc);
+    }
+}
+
+/// Both twins arrive on a side branch, which a later block makes the active
+/// one.
+#[test]
+fn a_twin_pair_on_a_side_branch_is_settled_by_the_switch() {
+    for (key, settled) in GENUINE_OR_FORGED {
+        let (mut side, _, prev) = long_chain(3);
+        let (mut bc, _, _) = long_chain(5);
+        let (a4, a5) = (active_block(&bc, 4), active_block(&bc, 5));
+        let b4 = lighter_twin(&a4, 600, |salt| {
+            real_on(&side, &alt(4, prev, 0, 0, 1, salt, false), 0, 1)
+        });
+        receive(&mut side, &b4);
+        let x = lighter_five(&side, &a5, NODE_ONE_KEY);
+        let y = lighter_five(&side, &x, key);
+        for block in [&b4, &x, &y] {
+            receive(&mut bc, block);
+        }
+        assert_eq!(head_of(&bc), (5, a5.view().hash()), "still a side branch");
+        assert_eq!(verified(&bc, &x), Some(false), "not judged yet");
+        assert_eq!(verified(&bc, &y), Some(false), "not judged yet");
+        receive(&mut side, &x);
+        let six = alt(6, x.view().hash(), 0, 1, 1, 700, false);
+        let six = real_on(&side, &six, 0, 1);
+        receive(&mut bc, &six);
+        assert_eq!(head_of(&bc), (6, six.view().hash()), "switched");
+        assert_eq!(verified(&bc, &y), settled);
+        consistent(&bc);
+    }
+}
+
+/// A twin stored in Collecting, and one held across a restart.
+#[test]
+fn a_twin_from_before_ready_is_settled() {
+    for (key, settled) in GENUINE_OR_FORGED {
+        let (g, _, a2, a3) = two_creator_chain();
+        let y = lighter_twin(&a3, 40, |salt| {
+            let twin = alt(3, a2.view().hash(), 1, 1, 1, salt, false);
+            resign(&twin, 1, twin.view().consumed_votes(), key)
+        });
+        let (b0, b1) = (active_block(&g, 0), active_block(&g, 1));
+        let mut bc = new_unconfigured_test_chain();
+        for block in [&y, &a3, &a2, &b1, &b0] {
+            receive(&mut bc, block);
+        }
+        assert!(bc.is_ready());
+        assert_eq!(verified(&bc, &y), settled, "stored in Collecting");
+
+        let (mut bc, _, a2, _) = two_creator_chain();
+        let parent = slot(&bc, &a2);
+        plant_child(&mut bc, &y, parent, false, true);
+        let mut bc = restart(bc);
+        assert_eq!(bc.initialize_from_storage(0).0, InitOutcome::ResumedReady);
+        assert_eq!(verified(&bc, &y), settled, "held across a restart");
+        consistent(&bc);
+    }
+}
+
+/// Receives the head again, a call that changes nothing by itself: whether it
+/// asks for the next one at once, and the block signatures it verified.
+fn quiet_call<S: StorageTrait>(bc: &mut Chain16<S>, now: u64) -> (bool, u32) {
+    let head = active_block(bc, head_of(bc).0);
+    let before = counted(&BLOCK_SIGNATURE_VERIFICATIONS);
+    let (outcome, next) = bc.receive_block(head.view(), now);
+    assert_eq!(outcome, ReceiveBlockOutcome::DuplicateKnown);
+    let at_once = matches!(next, NextCall::At(at) if at <= now);
+    (at_once, counted(&BLOCK_SIGNATURE_VERIFICATIONS) - before)
+}
+
+/// One signature a call; while another twin waits, the next call is due at
+/// once. Node #1 makes #9, so the local node #0 has no fact block due.
+#[test]
+fn one_twin_is_settled_per_call() {
+    let (mut bc, _, _) = long_chain(8);
+    let y5 = plant_sibling(&mut bc, 5, 1, false);
+    let y7 = plant_sibling(&mut bc, 7, 1, false);
+    assert_eq!(quiet_call(&mut bc, 5), (true, 1));
+    assert_eq!(verified(&bc, &y5), Some(true));
+    assert_eq!(verified(&bc, &y7), Some(false));
+    assert_eq!(quiet_call(&mut bc, 5), (false, 1));
+    assert_eq!(verified(&bc, &y7), Some(true));
+    assert_eq!(quiet_call(&mut bc, 5).1, 0, "nothing is verified again");
+}
+
+/// What cannot be judged asks for no call: another creator's block, a twin
+/// that cannot be read, one `H` deep; and nothing is judged before a pending
+/// re-entry. Behind them a twin is still found.
+#[test]
+fn an_unjudged_sibling_asks_for_no_call() {
+    let mut bc = failing_chain(8);
+    let honest = plant_sibling(&mut bc, 5, 0, false);
+    let y6 = plant_sibling(&mut bc, 6, 0, false);
+    bc.storage.failing_slot = slot(&bc, &y6);
+    assert_eq!(quiet_call(&mut bc, 5), (false, 0));
+    let y7 = plant_sibling(&mut bc, 7, 1, false);
+    assert_eq!(quiet_call(&mut bc, 5), (false, 1));
+    assert_eq!(verified(&bc, &y7), Some(true));
+    assert_eq!(verified(&bc, &y6), Some(false));
+    assert_eq!(verified(&bc, &honest), Some(false));
+
+    bc.storage.failing_slot = NONE_REF;
+    bc.reentry_due = true;
+    assert!(!bc.settle_twin());
+    assert_eq!(verified(&bc, &y6), Some(false));
+    bc.reentry_due = false;
+    assert!(!bc.settle_twin());
+    assert_eq!(verified(&bc, &y6), Some(true));
+
+    let (mut bc, _, _) = long_chain(11);
+    let deep = plant_sibling(&mut bc, 3, 1, false);
+    let lowest = plant_sibling(&mut bc, 4, 0, false);
+    assert!(!bc.settle_twin());
+    assert_eq!(verified(&bc, &deep), Some(false));
+    assert_eq!(verified(&bc, &lowest), Some(true));
+}
+
+/// AC7 — two nodes fed one stream answer alike, and asking changes neither
+/// the answers nor what the next block does.
+#[test]
+fn the_answers_are_deterministic() {
+    let (mut asked, _, _) = long_chain(9);
+    let (mut silent, _, _) = long_chain(9);
+    for bc in [&mut asked, &mut silent] {
+        plant_sibling(bc, 7, 1, false);
+    }
+    let all = |bc: &Chain16<LongStorage>| -> Vec<Answer> {
+        let last = head_of(bc).0;
+        (2..=last).map(|seq| ask(bc, &tx_at(bc, seq))).collect()
+    };
+    assert_eq!(all(&asked), all(&asked));
+    for bc in [&mut asked, &mut silent] {
+        grow_long_chain(bc, 11);
+    }
+    assert_eq!(head_of(&asked), head_of(&silent));
+    let answers = all(&asked);
+    assert_eq!(answers, all(&silent));
+    assert_eq!(answers[9], confirmed(0, true, false));
+    assert_eq!(answers[4], confirmed(5, false, false));
 }
