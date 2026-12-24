@@ -2,8 +2,8 @@
 //!
 //! Each takes `&self`, returns no `NextCall` and answers only in Ready;
 //! `NotReady` is an error, apart from every "absent" answer (FR1). A slot that
-//! fails its integrity check during a query is noted and released by the next
-//! state-changing call (DEC-588).
+//! fails its integrity check or reads as empty during a query is noted and
+//! released by a later state-changing call (DEC-588, DEC-616).
 
 use super::duplicate::inclusion_floor;
 use super::*;

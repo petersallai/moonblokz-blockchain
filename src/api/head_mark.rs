@@ -1,7 +1,7 @@
 //! Durable head marks (Story 9.9): the head each call ends on is marked, a node
 //! that comes back resumes on its marked chain (FR59, FR2), and a slot whose
-//! integrity check fails is released (DEC-320, DEC-584). The rules follow the
-//! formal model (`moonblokz-model`, `blocktree.qnt`: `restartTree`,
+//! integrity check fails, or that reads as empty, is released (DEC-320,
+//! DEC-584, DEC-616). The rules follow the formal model (`moonblokz-model`, `blocktree.qnt`: `restartTree`,
 //! `restartPick`, `keptTips`, `corruptOf`).
 
 use super::*;
@@ -195,9 +195,10 @@ impl<
         }
     }
 
-    /// Reads slot `idx` and notes it when its integrity check fails: its block
-    /// is lost for good and is released at the end of the call (DEC-584). The
-    /// first one noted waits for its turn; another one is met again.
+    /// Reads slot `idx` and notes it when its integrity check fails or it reads
+    /// as empty: its block is lost for good and is released at the end of the
+    /// call (DEC-584, DEC-616). The first one noted waits for its turn; another
+    /// one is met again. A slot that holds no block has nothing to release.
     pub(super) fn read_slot(
         &self,
         idx: u32,

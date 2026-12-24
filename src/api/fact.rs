@@ -150,9 +150,12 @@ impl<'a, S: StorageTrait, const MAX_BLOCKS: usize, const MAX_NODES: usize, const
     }
 }
 
-/// One read of slot `idx` that notes it in `corrupt` when its integrity check
-/// fails and none is noted yet (`Blockchain::read_slot`, for a reader that
-/// borrows the block table beside the vote engine).
+/// One read of slot `idx` that notes it in `corrupt` when its content is lost
+/// and none is noted yet (`Blockchain::read_slot`, for a reader that borrows
+/// the block table beside the vote engine). Lost is a failed integrity check,
+/// or a slot that reads as empty: a flash page whose erase took and whose
+/// program did not, which the driver does not report (DEC-616). An I/O error
+/// can pass and notes nothing.
 pub(super) fn read_noting<S: StorageTrait>(
     storage: &S,
     corrupt: &Cell<u32>,
@@ -160,7 +163,11 @@ pub(super) fn read_noting<S: StorageTrait>(
     buf: &mut [u8; MAX_BLOCK_SIZE],
 ) -> Result<bool, StorageError> {
     let read = storage.read_block_into(idx, buf);
-    if matches!(read, Err(StorageError::IntegrityFailure)) && corrupt.get() == NONE_REF {
+    if matches!(
+        read,
+        Err(StorageError::IntegrityFailure | StorageError::BlockAbsent)
+    ) && corrupt.get() == NONE_REF
+    {
         corrupt.set(idx);
     }
     read

@@ -894,8 +894,8 @@ pub struct Blockchain<
     // from inside the step or a switch. A release that leaves an FR2 pick
     // outside Ready sets it too, for the next tick (DEC-587). 1 B.
     reentry_due: bool,
-    // DEC-320 / DEC-584 (Story 9.9): the slot whose integrity check a read
-    // found failed, or `NONE_REF`; the root releases its block at the end of
+    // DEC-320 / DEC-584 (Story 9.9): the slot a read found corrupt or empty
+    // (DEC-616), or `NONE_REF`; the root releases its block at the end of
     // the call. A `Cell`, as reads take `&self`; one noted by a query waits for
     // the next state-changing call. 4 B.
     corrupt_slot: core::cell::Cell<u32>,
