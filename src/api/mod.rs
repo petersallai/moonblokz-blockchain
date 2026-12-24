@@ -45,7 +45,7 @@ use crate::approval::{
     support_message_bytes,
 };
 use crate::available_utxo::{
-    carries_output_above, carry_forward_matches, unspent_sum, utxo_output_at,
+    carries_output_above, carry_forward_matches, unspent_sum, utxo_output_at, utxo_outputs,
 };
 use crate::blocks::{BlockEntry, BlockTable, NONE_REF};
 use crate::branch_value::{Rank, block_value, value_cap};
@@ -108,10 +108,11 @@ mod window;
 
 use evidence::{deviation_sum, is_late, late_room, run_after, run_before, run_rules, slot_rule};
 pub use outcomes::{
-    BalanceQueryError, BlockQueryError, CallResult, GenesisBlocks, GenesisRejectReason,
-    InitOutcome, LocalTransactionOutcome, NextCall, ParentRecoveryRequest, ReceiveBlockOutcome,
-    ReceiveSupportOutcome, ReceiveTransactionOutcome, RejectReason, RestartRejectReason,
-    StoredBlock, TickOutcome, TransactionState, TxStateQueryError,
+    AddressUtxo, BalanceQueryError, BlockQueryError, CallResult, GenesisBlocks,
+    GenesisRejectReason, InitOutcome, LocalTransactionOutcome, NextCall, NodeBalance,
+    ParentRecoveryRequest, ReceiveBlockOutcome, ReceiveSupportOutcome, ReceiveTransactionOutcome,
+    RejectReason, RestartRejectReason, StoredBlock, TickOutcome, TransactionState,
+    TxStateQueryError, UtxoQueryError,
 };
 use step::{VoteRun, currency_delta, fees_and_utxo_outputs, is_fr36_exempt, replay_reward};
 

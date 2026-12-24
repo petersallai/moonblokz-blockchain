@@ -119,15 +119,77 @@ impl<
         }
     }
 
-    /// FR41 node-balance query (Ready-state-only). `Err(BalanceQueryError::NotReady)`
-    /// while not `Ready`; the ready-state lookup (and the `UnknownNode` arm) is
-    /// **Epic 10**. A `Result`, not `Option`, so not-ready stays distinct from a
-    /// missing node and from a legitimate zero balance.
-    pub fn query_balance(&self, _node_id: u32) -> Result<u64, BalanceQueryError> {
+    /// FR41: the balance and the accumulated vote of `node_id` at the head of
+    /// the active chain, from RAM. A chain switch can still change both; for
+    /// the safety of one payment ask [`Self::query_transaction_state`]
+    /// (DEC-599).
+    pub fn query_balance(&self, node_id: u32) -> Result<NodeBalance, BalanceQueryError> {
         if !self.is_ready() {
             return Err(BalanceQueryError::NotReady);
         }
-        todo!("FR41 ready-state balance lookup — Epic 10")
+        if node_id > self.node_info.max_known_node_id() {
+            return Err(BalanceQueryError::UnknownNode);
+        }
+        Ok(NodeBalance {
+            balance: self.node_info.balance_of(node_id),
+            accumulated_vote: self.vote_engine.accumulated_vote_of(node_id),
+        })
+    }
+
+    /// FR41: calls `entry` once for each unspent output of the active chain
+    /// that pays `address`, from the head block down and by ascending
+    /// `output_index` inside a block (DEC-600). One storage read per block that
+    /// still holds an unspent output of anyone, at most a window.
+    ///
+    /// A `(block_sequence, output_index)` pair is valid only on the chain it
+    /// was read from: ask again after a chain switch or a carry-forward, which
+    /// moves the output to a new block and takes the custodian fee off it. The
+    /// mempool is not looked at, so an output that a waiting transaction spends
+    /// is still listed. An output `W − 1` blocks below the head is listed too,
+    /// although it can no longer be spent as it stands: the next block carries
+    /// it forward or, at most the fee, discards it (DEC-610).
+    ///
+    /// `entry` runs with this frame's block buffer on the stack.
+    pub fn query_address_utxos(
+        &self,
+        address: &[u8; PUBLIC_KEY_SIZE],
+        mut entry: impl FnMut(AddressUtxo),
+    ) -> Result<(), UtxoQueryError> {
+        let (tail, _) = self
+            .active_snake_chain_window()
+            .map_err(|_| UtxoQueryError::NotReady)?;
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        let mut unread = false;
+        let mut idx = self.active_chain_head_idx;
+        for _ in 0..MAX_BLOCKS {
+            let block = self.blocks.get(idx).ok_or(UtxoQueryError::Unreadable)?;
+            if self.blocks.has_available_utxo(idx) == Some(true) {
+                let view = self.view_retained(idx, &mut buf);
+                if let Some(outputs) = view.as_ref().and_then(utxo_outputs) {
+                    for (index, output) in outputs.enumerate() {
+                        if block.utxo_available(index) && output.address() == address {
+                            entry(AddressUtxo {
+                                block_sequence: block.sequence(),
+                                output_index: index as u16,
+                                amount: output.amount(),
+                            });
+                        }
+                    }
+                } else {
+                    unread = true;
+                }
+            }
+            // A horizon block below the tail keeps its bits (DEC-206).
+            if block.sequence() <= tail {
+                return if unread {
+                    Err(UtxoQueryError::Unreadable)
+                } else {
+                    Ok(())
+                };
+            }
+            idx = block.parent_ref();
+        }
+        Err(UtxoQueryError::Unreadable)
     }
 
     /// FR42 block-retrieval by hash (Ready-state-only). `Err(BlockQueryError::NotReady)`

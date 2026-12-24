@@ -1,13 +1,15 @@
-//! Tests of `api/query.rs` (Story 10.1, FR40), of the twin check intake makes
-//! for its disputed flag (DEC-598) and of the shared chain walk (DEC-606).
+//! Tests of `api/query.rs` (Story 10.1, FR40; Story 10.2, FR41), of the twin
+//! check intake makes for its disputed flag (DEC-598) and of the shared chain
+//! walk (DEC-606).
 //!
 //! Most run on [`long_chain`]: `W = 16`, `H = 8`, node #0 makes the even
 //! blocks and node #1 the odd ones, and the first transaction of block `s` is
 //! anchored at `s − 1`, so only the blocks from the head down to `s` are read.
 
+use super::carry_forward::{address, carry_tx, world};
 use super::fact::*;
 use super::intake::transfer_by;
-use super::switch::{seeding_balance_block, w6_node_one_prefix};
+use super::switch::{seeding_balance_block, w6_node_one_deviation, w6_node_one_prefix};
 use super::*;
 use crate::approval::test_seams::{BLOCK_SIGNATURE_VERIFICATIONS, DUPLICATE_SCAN_READS, counted};
 use TransactionState::{InMempool, Unknown};
@@ -706,4 +708,327 @@ fn the_answers_are_deterministic() {
     assert_eq!(answers, all(&silent));
     assert_eq!(answers[9], confirmed(0, true, false));
     assert_eq!(answers[4], confirmed(5, false, false));
+}
+
+// --- Story 10.2 (FR41): value state ---------------------------------------------------
+
+type Entry = (u32, u16, u64);
+
+/// The entries the address query delivers, in order, and how it ends.
+fn utxos<
+    C: CryptoTrait,
+    S: StorageTrait,
+    G: ChainConfigTrait,
+    const N: usize,
+    const L: u32,
+    const B: usize,
+    const H: usize,
+    const U: usize,
+    const MB: usize,
+    const ME: usize,
+>(
+    bc: &Blockchain<C, S, G, N, L, B, H, U, MB, ME>,
+    address: &[u8; PUBLIC_KEY_SIZE],
+) -> (Vec<Entry>, Result<(), UtxoQueryError>) {
+    let mut entries = Vec::new();
+    let end = bc.query_address_utxos(address, |utxo| {
+        entries.push((utxo.block_sequence, utxo.output_index, utxo.amount));
+    });
+    (entries, end)
+}
+
+fn other_address() -> [u8; PUBLIC_KEY_SIZE] {
+    *other_key().public_key().serialize()
+}
+
+/// Node #0's block at `seq` on the head with the complex transactions `txs`,
+/// which must vote for node #1 as the blocks of [`long_chain`] do.
+fn extend_with<S: StorageTrait>(bc: &mut Chain16<S>, seq: u32, txs: &[&ComplexTransaction]) {
+    let (head, prev) = head_of(bc);
+    assert_eq!(head + 1, seq);
+    let block = real_on(bc, &complex_tx_block(seq, prev, 0, 0, txs), 0, 1);
+    assert_eq!(receive(bc, &block), ReceiveBlockOutcome::AcceptedSilently);
+}
+
+/// A transaction of node #0 paying the outputs: a UTXO output to an address
+/// or, without one, a balance output to node #1.
+fn minting(seq: u32, outputs: &[(Option<[u8; PUBLIC_KEY_SIZE]>, u64)]) -> ComplexTransaction {
+    let mut tx = ComplexTransaction::new(1);
+    let paid: u64 = outputs.iter().map(|(_, amount)| amount).sum();
+    tx.add_balance_input(seq - 1, 0, paid + CX_FEE, 0, &[0u8; SIGNATURE_SIZE])
+        .ok()
+        .expect("an input");
+    for (address, amount) in outputs {
+        match address {
+            Some(address) => tx.add_utxo_output(address, *amount),
+            None => tx.add_balance_output(1, *amount),
+        }
+        .ok()
+        .expect("an output");
+    }
+    sign_inputs(
+        &mut tx,
+        &Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("key"),
+    );
+    tx
+}
+
+/// A [`long_chain`] to `last` whose blocks #4, #6 and #8 mint. #4 holds two
+/// transactions: the outputs 0 and 2 are [`address`]'s, 1 is
+/// [`other_address`]'s, and a balance output stands between them.
+fn minted_on<S: StorageTrait>(storage: S, last: u32) -> Chain16<S> {
+    let (mut bc, _, _) = long_chain_on(storage, 3);
+    let (own, other) = (Some(address()), Some(other_address()));
+    let first = minting(4, &[(own, 2_000), (None, 10), (other, 2_100)]);
+    let second = minting(4, &[(own, 2_200)]);
+    extend_with(&mut bc, 4, &[&first, &second]);
+    grow_long_chain(&mut bc, 5);
+    extend_with(&mut bc, 6, &[&minting(6, &[(own, 2_300)])]);
+    grow_long_chain(&mut bc, 7);
+    extend_with(&mut bc, 8, &[&minting(8, &[(own, 2_400), (own, 2_500)])]);
+    grow_long_chain(&mut bc, last);
+    bc
+}
+
+const AT_8: [Entry; 2] = [(8, 0, 2_400), (8, 1, 2_500)];
+const AT_6: [Entry; 1] = [(6, 0, 2_300)];
+const AT_4: [Entry; 2] = [(4, 0, 2_000), (4, 2, 2_200)];
+
+/// AC1.3 — neither query answers outside Ready, and no entry is delivered.
+#[test]
+fn value_state_is_answered_only_in_ready() {
+    let mut bc = minted_on(long_storage(0), 8);
+    assert!(bc.query_balance(0).is_ok());
+    for phase in [LifecyclePhase::Collecting, LifecyclePhase::Processing] {
+        bc.lifecycle_phase = phase;
+        assert_eq!(bc.query_balance(0), Err(BalanceQueryError::NotReady));
+        assert_eq!(
+            utxos(&bc, &address()),
+            (Vec::new(), Err(UtxoQueryError::NotReady))
+        );
+    }
+}
+
+/// AC2.1, AC2.2 — the balance and the vote of the node asked for; an id above
+/// the highest registered one is unknown.
+#[test]
+fn a_registered_node_has_a_balance_and_a_vote() {
+    let (bc, _, _) = w6_node_one_prefix();
+    // `b3` funded node #1.
+    let one = bc.query_balance(1).expect("registered");
+    assert_eq!(one.balance, NODE_ONE_FUNDS);
+    let zero = bc.query_balance(0).expect("registered");
+    assert_eq!(zero.balance, bc.node_info.balance_of(0));
+    assert_ne!(zero.balance, one.balance);
+    let votes = votes_of(&bc);
+    assert_ne!(votes[0], votes[1]);
+    assert_eq!([zero.accumulated_vote, one.accumulated_vote], votes[..2]);
+    for id in [2, 16, u32::MAX] {
+        assert_eq!(bc.query_balance(id), Err(BalanceQueryError::UnknownNode));
+    }
+}
+
+/// AC2.3 — a node that owns nothing is registered all the same.
+#[test]
+fn an_empty_account_is_not_an_unknown_node() {
+    let (mut bc, _, prev) = long_chain(5);
+    assert_eq!(bc.query_balance(2), Err(BalanceQueryError::UnknownNode));
+    let block = tx_block(6, prev, 0, |b| {
+        b.add_registration(&registration_tx(5, 0, 2, 0x32))
+            .ok()
+            .expect("fits");
+        votes_by(6, 0, 1, 1, 6)(b);
+    });
+    let block = real_on(&bc, &block, 0, 1);
+    assert_eq!(
+        receive(&mut bc, &block),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    assert_eq!(
+        bc.query_balance(2),
+        Ok(NodeBalance {
+            balance: 0,
+            accumulated_vote: 0
+        })
+    );
+}
+
+/// AC2.4, AC3.3 — node #1's #4, which pays node #1 and mints, beside node
+/// #0's: while it is a side branch neither answer shows it, once it is active
+/// both do.
+#[test]
+fn value_state_follows_the_active_branch() {
+    let (mut bc, b3, b4) = w6_node_one_deviation();
+    let (mut fresh, _, _) = w6_node_one_prefix();
+    let mint = minting(4, &[(Some(address()), 5_000), (None, 70)]);
+    let rival = complex_tx_block(4, b3.view().hash(), 0, 0, &[&mint]);
+    let rival = real_on(&fresh, &rival, 1, NODE_ONE_KEY);
+    let before = bc.query_balance(1).expect("registered");
+    assert_eq!(utxos(&bc, &address()), (Vec::new(), Ok(())));
+
+    assert_eq!(
+        receive(&mut bc, &rival),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    assert_eq!(head_of(&bc), (4, rival.view().hash()), "switched");
+    let after = bc.query_balance(1).expect("registered");
+    assert_ne!(after, before);
+    let listed = (std::vec![(4, 0, 5_000)], Ok(()));
+    assert_eq!(utxos(&bc, &address()), listed);
+
+    // The other order: the rival first, node #0's block a side branch.
+    for block in [&rival, &b4] {
+        assert_eq!(
+            receive(&mut fresh, block),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        assert_eq!(fresh.query_balance(1).as_ref(), Ok(&after));
+        assert_eq!(utxos(&fresh, &address()), listed);
+    }
+    assert!(status_of(&fresh, &b4).is_some(), "held beside the chain");
+}
+
+/// AC3.1, AC3.2 — every unspent output of the address and no other, from the
+/// head down, by its position among all UTXO outputs of its block; also from
+/// the head block itself.
+#[test]
+fn the_outputs_of_an_address_are_listed_from_the_head_down() {
+    for last in [8, 10] {
+        let bc = minted_on(long_storage(0), last);
+        let own = [&AT_8[..], &AT_6, &AT_4].concat();
+        assert_eq!(utxos(&bc, &address()), (own, Ok(())));
+        assert_eq!(
+            utxos(&bc, &other_address()),
+            (std::vec![(4, 1, 2_100)], Ok(()))
+        );
+    }
+}
+
+/// AC3.1, AC3.3 — an entry is the reference that spends it: the transaction
+/// is accepted, and once it is on the chain the output is gone.
+#[test]
+fn an_entry_can_be_spent_and_is_then_gone() {
+    let mut bc = minted_on(long_storage(0), 9);
+    let (block, index, amount) = AT_4[1];
+    let input = [(block, index, amount)];
+    let spend = utxo_tx_vote(1, 10, &input, None, &[Err((1, amount - CX_FEE))]);
+    let view = view_of(spend.as_bytes());
+    let now = unpaced_now(&mut bc);
+    assert_eq!(
+        bc.receive_transaction(view, now).0,
+        ReceiveTransactionOutcome::AcceptedToMempool
+    );
+    let all = [&AT_8[..], &AT_6, &AT_4].concat();
+    assert_eq!(utxos(&bc, &address()), (all, Ok(())), "still waiting");
+    extend_with(&mut bc, 10, &[&spend]);
+    let left = [&AT_8[..], &AT_6, &AT_4[..1]].concat();
+    assert_eq!(utxos(&bc, &address()), (left, Ok(())));
+}
+
+/// AC3.3–AC3.5 (DEC-206, DEC-610) — the outputs of the block at `S_tail` are
+/// listed, although the next block can no longer spend them; once it carried
+/// them forward they are listed there, less the fee, and not in the horizon
+/// block, whose bits stay set.
+#[test]
+fn an_output_leaving_the_window_is_listed_once() {
+    let carry = carry_tx(0, &[(address(), 4_999), (address(), 2_999)]);
+    let (mut bc, _, nine) = world(&[5_000, 3_000], None, &[&carry]);
+    assert_eq!(bc.active_snake_chain_window(), Ok((3, 8)));
+    let at_the_tail = std::vec![(3, 0, 5_000), (3, 1, 3_000)];
+    assert_eq!(utxos(&bc, &address()), (at_the_tail, Ok(())));
+    let spend = utxo_tx(9, &[(3, 0, 5_000)], None, &[Ok(5_000 - CX_FEE)]);
+    assert_eq!(
+        bc.receive_transaction(view_of(spend.as_bytes()), 0).0,
+        ReceiveTransactionOutcome::Rejected
+    );
+
+    assert_eq!(
+        receive(&mut bc, &nine),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    let mint = bc.ancestor_at(bc.active_chain_head_idx, 3).ok().flatten();
+    let mint = mint.expect("in the horizon");
+    assert_eq!(bc.blocks.has_available_utxo(mint), Some(true));
+    assert_eq!(
+        utxos(&bc, &address()),
+        (std::vec![(9, 0, 4_999), (9, 1, 2_999)], Ok(()))
+    );
+}
+
+/// AC3.6, AC4.1, AC4.2 — one read for each block with a set bit and none for
+/// another; an unreadable one is passed over and reported, and a fault in a
+/// block without a bit does not matter.
+#[test]
+fn an_unreadable_block_leaves_the_list_incomplete() {
+    let mut bc = minted_on(failing_long_storage(0), 9);
+    let all = [&AT_8[..], &AT_6, &AT_4].concat();
+    for (who, entries) in [
+        (address(), all.clone()),
+        ([7u8; PUBLIC_KEY_SIZE], Vec::new()),
+    ] {
+        let before = bc.storage.reads.get();
+        assert_eq!(utxos(&bc, &who), (entries, Ok(())));
+        assert_eq!(bc.storage.reads.get() - before, 3);
+    }
+    for (seq, entries) in [
+        (8, [&AT_6[..], &AT_4].concat()),
+        (6, [&AT_8[..], &AT_4].concat()),
+        (4, [&AT_8[..], &AT_6].concat()),
+    ] {
+        bc.storage.failing_slot = active_at(&bc, seq);
+        assert_eq!(
+            utxos(&bc, &address()),
+            (entries, Err(UtxoQueryError::Unreadable)),
+            "#{seq}"
+        );
+    }
+    bc.storage.failing_slot = active_at(&bc, 7);
+    assert_eq!(utxos(&bc, &address()), (all, Ok(())));
+}
+
+/// AC4.1, AC4.3 — the same with a failed integrity check: the query notes the
+/// slot and the next state-changing call releases it.
+#[test]
+fn a_corrupt_block_is_released_after_the_query() {
+    let storage = FaultyStorage {
+        inner: long_storage(0),
+        failing_read_slot: NONE_REF,
+        corrupt: true,
+        fail_saves: false,
+    };
+    let mut bc = minted_on(storage, 9);
+    let six = active_at(&bc, 6);
+    bc.storage.failing_read_slot = six;
+    let entries = [&AT_8[..], &AT_4].concat();
+    assert_eq!(
+        utxos(&bc, &address()),
+        (entries, Err(UtxoQueryError::Unreadable))
+    );
+    assert_eq!(bc.corrupt_slot.get(), six);
+    assert!(bc.blocks.get(six).is_some(), "not released by the query");
+    let now = unpaced_now(&mut bc);
+    bc.on_tick(now);
+    assert!(bc.blocks.get(six).is_none(), "released");
+    assert_eq!(
+        utxos(&bc, &address()),
+        (Vec::new(), Err(UtxoQueryError::NotReady))
+    );
+}
+
+/// AC7 — two nodes fed one stream answer alike, and asking changes neither
+/// the answers nor what the next block does.
+#[test]
+fn the_value_answers_are_deterministic() {
+    let mut asked = minted_on(long_storage(0), 8);
+    let mut silent = minted_on(long_storage(0), 8);
+    let all = |bc: &Chain16<LongStorage>| {
+        let balances = [0, 1, 2].map(|id| bc.query_balance(id));
+        (balances, utxos(bc, &address()))
+    };
+    assert_eq!(all(&asked), all(&asked));
+    for bc in [&mut asked, &mut silent] {
+        grow_long_chain(bc, 11);
+    }
+    assert_eq!(head_of(&asked), head_of(&silent));
+    assert_eq!(all(&asked), all(&silent));
 }

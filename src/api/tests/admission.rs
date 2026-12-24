@@ -306,6 +306,10 @@ fn initialize_from_storage_empty_starts_collecting() {
 fn collecting_gates_ready_only_queries() {
     let bc = new_test_chain();
     assert_eq!(bc.query_balance(1), Err(BalanceQueryError::NotReady));
+    assert_eq!(
+        bc.query_address_utxos(&[0u8; PUBLIC_KEY_SIZE], |_| panic!("no entry")),
+        Err(UtxoQueryError::NotReady)
+    );
     assert!(matches!(
         bc.query_block_by_hash(&[0u8; 32]),
         Err(BlockQueryError::NotReady)

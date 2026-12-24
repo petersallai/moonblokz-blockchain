@@ -211,14 +211,7 @@ impl<
         let view = view?;
         let mut carry = ComplexTransaction::new(0);
         let mut outputs = 0usize;
-        for (i, utxo) in view
-            .transactions()?
-            .iter()
-            .filter_map(|tx| tx.as_complex())
-            .flat_map(|cx| cx.outputs())
-            .filter_map(|output| output.as_utxo())
-            .enumerate()
-        {
+        for (i, utxo) in utxo_outputs(&view)?.enumerate() {
             if self.blocks.utxo_available(dropped, i) == Some(true) && utxo.amount() > fee {
                 carry
                     .add_utxo_output(utxo.address().try_into().ok()?, utxo.amount() - fee)
