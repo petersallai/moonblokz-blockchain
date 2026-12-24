@@ -31,22 +31,30 @@
 //! 9.5, DEC-520).
 
 use moonblokz_chain_types::{
-    BlockView, ComplexTransactionView, PAYLOAD_TYPE_TRANSACTION, UtxoOutputView,
+    BlockView, ComplexTransactionView, OutputIterator, PAYLOAD_TYPE_TRANSACTION, UtxoOutputView,
 };
 use moonblokz_crypto::PUBLIC_KEY_SIZE;
 
 /// `view`'s UTXO-output stream: an output's position in it is its
 /// `output_index` and its bit. `None` when the block has no transaction list.
+/// One step function, not an adapter chain, which compiles a loop of its own
+/// for each kind of consumer (1.6 KB more on the RP2040).
 pub(crate) fn utxo_outputs<'a>(
     view: &BlockView<'a>,
 ) -> Option<impl Iterator<Item = UtxoOutputView<'a>>> {
-    Some(
-        view.transactions()?
-            .iter()
-            .filter_map(|tx| tx.as_complex())
-            .flat_map(|cx| cx.outputs())
-            .filter_map(|output| output.as_utxo()),
-    )
+    let mut txs = view.transactions()?.iter();
+    let mut outputs = None::<OutputIterator<'a>>;
+    Some(core::iter::from_fn(move || {
+        loop {
+            if let Some(utxo) = outputs
+                .as_mut()
+                .and_then(|outputs| outputs.find_map(|output| output.as_utxo()))
+            {
+                return Some(utxo);
+            }
+            outputs = Some(txs.find_map(|tx| tx.as_complex())?.outputs());
+        }
+    }))
 }
 
 /// Returns the `output_index`-th output of `view`'s UTXO-output stream as
