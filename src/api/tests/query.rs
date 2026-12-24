@@ -1156,18 +1156,21 @@ fn the_window_and_the_horizon_are_served() {
     });
 }
 
-/// AC2.3, AC2.4 — a side block the node holds is not available by its hash,
-/// and its sequence names the active block.
+/// AC2.3 — a side block the node holds is not available by its hash, and it
+/// costs no read. Which of two blocks a sequence names is decided by the switch
+/// test below: here the active block lies in the lower slot.
 #[test]
 fn a_side_block_is_not_served() {
-    let (mut bc, _, _) = long_chain(9);
+    let mut bc = failing_chain(9);
     let active = bytes_of(&active_block(&bc, 8));
     let side = plant_sibling(&mut bc, 8, creator_at(8), true);
     assert!(status_of(&bc, &side).is_some(), "held");
+    let before = bc.storage.reads.get();
     assert_eq!(
         by_hash(&bc, &side.view().hash()),
         Err(BlockQueryError::NotAvailable)
     );
+    assert_eq!(bc.storage.reads.get(), before);
     assert_eq!(by_sequence(&bc, 8), Ok(active));
 }
 
@@ -1213,8 +1216,9 @@ fn the_blocks_keep_their_bytes_over_a_restart() {
     });
 }
 
-/// AC4.1, AC4.2 — a read error on the block asked for is its own answer; one
-/// on another block does not matter.
+/// AC1.4, AC4.1, AC4.2 — a read error on the block asked for is its own
+/// answer; one on another block does not matter. The slot is not noted as
+/// corrupt, and once the error has passed the block is served.
 #[test]
 fn a_block_that_cannot_be_read_is_unreadable() {
     let mut bc = failing_chain(9);
@@ -1227,6 +1231,9 @@ fn a_block_that_cannot_be_read_is_unreadable() {
     );
     assert_eq!(by_sequence(&bc, 7), Ok(bytes_of(&seven)));
     assert_eq!(by_hash(&bc, &seven.view().hash()), Ok(bytes_of(&seven)));
+    assert_eq!(bc.corrupt_slot.get(), NONE_REF);
+    bc.storage.failing_slot = NONE_REF;
+    assert_eq!(by_sequence(&bc, 6), Ok(bytes_of(&six)));
 }
 
 /// AC1.4, AC4.1, AC4.3 — the same with a failed integrity check: the query
@@ -1256,6 +1263,34 @@ fn a_corrupt_block_is_unreadable_until_it_is_released() {
     }
 }
 
+/// AC2.2, AC4.3 — a corrupt block of the horizon ends the same way as one of
+/// the window: released by the next call, and the node leaves Ready.
+#[test]
+fn a_corrupt_horizon_block_is_released_too() {
+    roomy(|| {
+        let (_, blocks, _, _) = joiner_world();
+        let storage = FaultyStorage {
+            inner: long_storage(3),
+            failing_read_slot: NONE_REF,
+            corrupt: true,
+            fail_saves: false,
+        };
+        let mut bc = peer_on(3, storage, &blocks);
+        let sequence = JOINER_ROOT + 1;
+        assert!(sequence < bc.active_snake_chain_window().expect("Ready").0);
+        let idx = active_at(&bc, sequence);
+        bc.storage.failing_read_slot = idx;
+        let answer = by_sequence(&bc, sequence);
+        assert_eq!(answer, Err(BlockQueryError::Unreadable));
+        assert!(bc.is_ready() && bc.blocks.get(idx).is_some());
+        let now = unpaced_now(&mut bc);
+        bc.on_tick(now);
+        assert!(bc.blocks.get(idx).is_none(), "released");
+        let answer = by_sequence(&bc, sequence);
+        assert_eq!(answer, Err(BlockQueryError::NotReady));
+    });
+}
+
 /// AC5 (DEC-611) — a joiner that holds the peer's head and a chain-config
 /// block (it asks for nothing without a configuration, DEC-105) fetches the
 /// rest from this one peer and is Ready at its head, with no new block.
@@ -1278,7 +1313,8 @@ fn a_joiner_completes_from_one_peer() {
                 && let Ok(bytes) = by_hash(&peer, request.missing_parent_hash())
             {
                 let block = Block::from_bytes(&bytes).ok().expect("a block");
-                joiner.receive_block(block.view(), now);
+                let outcome = joiner.receive_block(block.view(), now).0;
+                assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
                 fetched += 1;
             }
         }
@@ -1288,18 +1324,25 @@ fn a_joiner_completes_from_one_peer() {
     });
 }
 
-/// AC7 — two nodes fed one stream serve the same blocks, and asking changes
-/// nothing.
+/// AC7 — two nodes fed one stream serve the same blocks by both keys, and
+/// asking one of them on the way changes neither its answers nor its head.
 #[test]
 fn the_blocks_served_are_deterministic() {
     let (mut asked, _, _) = long_chain(8);
     let (mut silent, _, _) = long_chain(8);
-    let all = |bc: &Chain16<LongStorage>| (0..12).map(|s| by_sequence(bc, s)).collect::<Vec<_>>();
+    let all = |bc: &Chain16<LongStorage>| {
+        let by_sequence = (0..12).map(|s| by_sequence(bc, s));
+        let hashes = (0..=head_of(bc).0).map(|s| active_block(bc, s).view().hash());
+        let by_hash = hashes.map(|hash| by_hash(bc, &hash));
+        by_sequence.chain(by_hash).collect::<Vec<_>>()
+    };
     assert_eq!(all(&asked), all(&asked));
     for bc in [&mut asked, &mut silent] {
         grow_long_chain(bc, 10);
     }
     let served = all(&asked);
     assert_eq!(served, all(&silent));
-    assert_eq!(served.iter().filter(|block| block.is_ok()).count(), 11);
+    assert_eq!(served.iter().filter(|block| block.is_ok()).count(), 22);
+    assert_eq!(head_of(&asked), head_of(&silent));
+    assert_eq!(asked.corrupt_slot.get(), NONE_REF);
 }

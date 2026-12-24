@@ -200,9 +200,10 @@ impl<
     /// [`Self::query_address_utxos`] look at the window only, so a horizon
     /// block's transactions are unknown to them.
     ///
-    /// The view carries the exact bytes that were signed. It borrows `buf`,
-    /// whose content is unspecified after an error. A chain switch, or the
-    /// block's leaving the horizon, turns the answer into `NotAvailable`.
+    /// The view carries the block's exact bytes as received, signature
+    /// included. It borrows `buf`, whose content is unspecified after an error.
+    /// The answer becomes `NotAvailable` when a chain switch abandons the block
+    /// or it leaves the horizon, and a switch to its branch makes it available.
     pub fn query_block_by_hash<'b>(
         &self,
         hash: &[u8; 32],

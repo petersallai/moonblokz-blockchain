@@ -223,9 +223,9 @@ pub enum UtxoQueryError {
     NotReady,
     /// A block that still holds an unspent output could not be read: what was
     /// delivered is valid, the list is incomplete (DEC-597, DEC-600). A read
-    /// error can pass, so ask again. A corrupt block is released by the next
-    /// state-changing call, and the node answers `NotReady` until it is Ready
-    /// again (DEC-584).
+    /// error can pass, so ask again. A corrupt block is released by a later
+    /// state-changing call, one per call, and from then on the node answers
+    /// `NotReady` until it is Ready again (DEC-584).
     Unreadable,
 }
 
@@ -241,9 +241,9 @@ pub enum BlockQueryError {
     /// are not told apart (DEC-601).
     NotAvailable,
     /// The block is on the active chain but could not be read (DEC-597). A read
-    /// error can pass, so ask again. A corrupt block is released by the next
-    /// state-changing call, and the node answers `NotReady` until it is Ready
-    /// again (DEC-584).
+    /// error can pass, so ask again. A corrupt block is released by a later
+    /// state-changing call, one per call, and from then on the node answers
+    /// `NotReady` until it is Ready again (DEC-584).
     Unreadable,
 }
 
