@@ -95,6 +95,8 @@ fn init_sets_expected_defaults() {
         redissemination,
         replenishment_at,
         replenishment_jitter,
+        exchange,
+        recent_answers,
     } = &*bc;
 
     assert_eq!(*local_node_id, 7);
@@ -163,6 +165,16 @@ fn init_sets_expected_defaults() {
                 crate::prng::derive_subseed(&crate::test_seed(0xDEAD_BEEF), b"replenishment")[i]
             }))
     );
+    // Story 10.4 (DEC-377): the FR43 stream is the `exchange` sub-seed's, and
+    // nobody waits for an answer.
+    assert!(
+        *exchange
+            == Xoshiro256PlusPlus::from_seed(crate::prng::derive_subseed(
+                &crate::test_seed(0xDEAD_BEEF),
+                b"exchange"
+            ))
+    );
+    assert!(*recent_answers == RecentAnswers::new());
     assert_eq!(mempool.entry_count(), 0, "the mempool starts empty (FR59)");
     assert_eq!(mempool.byte_usage(), 0);
     assert_eq!(bc.local_node_id(), 7);
@@ -272,6 +284,8 @@ fn init_is_equivalent_to_new() {
         redissemination,
         replenishment_at,
         replenishment_jitter,
+        exchange,
+        recent_answers,
     } = &*built;
     let Blockchain {
         crypto: _,
@@ -311,6 +325,8 @@ fn init_is_equivalent_to_new() {
         redissemination: spec_redissemination,
         replenishment_at: spec_replenishment_at,
         replenishment_jitter: spec_replenishment_jitter,
+        exchange: spec_exchange,
+        recent_answers: spec_recent_answers,
     } = &spec;
 
     assert_eq!(local_node_id, spec_local_node_id);
@@ -349,6 +365,8 @@ fn init_is_equivalent_to_new() {
     assert!(redissemination == spec_redissemination);
     assert_eq!(replenishment_at, spec_replenishment_at);
     assert!(replenishment_jitter == spec_replenishment_jitter);
+    assert!(exchange == spec_exchange);
+    assert!(recent_answers == spec_recent_answers);
     // The mempool has no `PartialEq`; both sides are its own in-place `init`
     // with the same sub-seed and node id, so its observable state compares.
     assert_eq!(mempool.entry_count(), spec_mempool.entry_count());
@@ -856,10 +874,13 @@ fn process_genesis_block_zero_has_the_tier1_genesis_shape() {
 /// first 8 bytes of the golden `support-dedupe` sub-seed (`prng.rs`).
 #[test]
 fn the_seed_labels_are_pinned() {
-    use super::super::genesis::{MEMPOOL_SEED_LABEL, REDISSEMINATION_SEED_LABEL};
+    use super::super::genesis::{
+        EXCHANGE_SEED_LABEL, MEMPOOL_SEED_LABEL, REDISSEMINATION_SEED_LABEL,
+    };
     assert_eq!(MEMPOOL_SEED_LABEL, b"mempool");
     assert_eq!(DEDUPE_SALT_LABEL, b"support-dedupe");
     assert_eq!(REDISSEMINATION_SEED_LABEL, b"redissemination");
+    assert_eq!(EXCHANGE_SEED_LABEL, b"exchange");
     assert_eq!(
         dedupe_salt(&[0x5A; 32]),
         u64::from_le_bytes([0xb2, 0xaa, 0x74, 0xd8, 0x46, 0xd7, 0x07, 0x4d])

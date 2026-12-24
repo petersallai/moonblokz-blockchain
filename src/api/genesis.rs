@@ -17,6 +17,10 @@ const _: () = assert!(REDISSEMINATION_SEED_LABEL.len() <= crate::prng::MAX_LABEL
 pub(super) const REPLENISHMENT_SEED_LABEL: &[u8] = b"replenishment";
 const _: () = assert!(REPLENISHMENT_SEED_LABEL.len() <= crate::prng::MAX_LABEL);
 
+/// The FR43 responder stream's sub-seed label (DEC-377).
+pub(super) const EXCHANGE_SEED_LABEL: &[u8] = b"exchange";
+const _: () = assert!(EXCHANGE_SEED_LABEL.len() <= crate::prng::MAX_LABEL);
+
 /// The FR46 jitter stream: a `SplitMix64` seeded with the first 8 bytes of
 /// the node seed's `replenishment` sub-seed (DEC-461).
 pub(super) fn replenishment_stream(node_seed: &[u8; 32]) -> SplitMix64 {
@@ -273,6 +277,11 @@ impl<
             )));
             (&raw mut (*p).replenishment_at).write(u64::MAX);
             (&raw mut (*p).replenishment_jitter).write(replenishment_stream(&node_seed));
+            (&raw mut (*p).exchange).write(Xoshiro256PlusPlus::from_seed(derive_subseed(
+                &node_seed,
+                EXCHANGE_SEED_LABEL,
+            )));
+            (&raw mut (*p).recent_answers).write(RecentAnswers::new());
         }
         // SAFETY: every field of `Self` was written above.
         unsafe { slot.assume_init_mut() }
@@ -348,6 +357,11 @@ impl<
             )),
             replenishment_at: u64::MAX,
             replenishment_jitter: replenishment_stream(&node_seed),
+            exchange: Xoshiro256PlusPlus::from_seed(derive_subseed(
+                &node_seed,
+                EXCHANGE_SEED_LABEL,
+            )),
+            recent_answers: RecentAnswers::new(),
         }
     }
 

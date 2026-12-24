@@ -1430,16 +1430,15 @@ fn registry_sessions(b: &mut Builder, g: &SupportChain, blocks: &[Block; 6]) {
     b.tx(&pay(10, TEST_TRANSFER_FEE, 1), TX_ACCEPTED);
     let expiry = b.node().rank_instant(1).expect("armed") - b.anchor();
     assert_eq!(expiry, I + W2);
-    // A driver following `NextCall` sends the replenishment requests due
-    // before the expiry, so the term's instant lies ahead of it (ID 22).
-    for at in [ID22, 2 * ID22] {
-        assert!(at < expiry);
-        b.clock(at);
-        b.tick(
-            &std::format!("V tick replenishment @{at}"),
-            TICK_REPLENISHMENT,
-        );
-    }
+    // A driver following `NextCall` sends the replenishment request due
+    // before the expiry (2 × ID 22, DEC-617), so the term's instant lies ahead of it.
+    let at = 2 * ID22;
+    assert!(at < expiry);
+    b.clock(at);
+    b.tick(
+        &std::format!("V tick replenishment @{at}"),
+        TICK_REPLENISHMENT,
+    );
     b.clock(expiry);
     b.tick("V tick deviation", TICK_CREATED);
     let d = b.created();
@@ -1671,11 +1670,6 @@ fn grace_session(b: &mut Builder, phase: &str, m: usize, g: &SupportChain, block
     b.clock(10);
     b.mark(&std::format!("{phase} tx candidate"));
     b.tx(&pay(10, TEST_TRANSFER_FEE, 1), TX_ACCEPTED);
-    b.clock(ID22);
-    b.tick(
-        &std::format!("{phase} tick replenishment @{ID22}"),
-        TICK_REPLENISHMENT,
-    );
     b.clock(I + 10);
     b.block(&std::format!("{phase} #6 deviation by 5"), &d, BLOCK_SILENT);
     // The replenishment request due before the expiry (the first one was

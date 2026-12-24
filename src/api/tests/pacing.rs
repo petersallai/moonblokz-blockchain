@@ -880,6 +880,6 @@ fn a_parent_recovery_comes_before_a_replenishment() {
     assert_eq!(instant(next), Some(scheduled), "the replenishment, at once");
     let (outcome, next) = bc.on_tick(now);
     assert_eq!(outcome, TickOutcome::SendMempoolReplenishmentRequest);
-    assert_eq!(bc.replenishment_at, now + 500_000);
+    assert_eq!(bc.replenishment_at, now + 2 * 500_000);
     assert!(matches!(next, NextCall::At(at) if at > now));
 }

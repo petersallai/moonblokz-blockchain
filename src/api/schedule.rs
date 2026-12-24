@@ -259,7 +259,7 @@ impl<
     }
 
     /// ID 22 at the head's chain-info.
-    fn replenishment_interval(&self) -> Option<u32> {
+    pub(super) fn replenishment_interval(&self) -> Option<u32> {
         let source = self.chain_info_at_head();
         let configuration = self.chain_config.active_configuration()?;
         Some(
@@ -273,9 +273,9 @@ impl<
     /// no request scheduled — the drop, a Ready entry, a restart — the first
     /// request waits a uniform `j ∈ [0, ID 22]` from the `replenishment`
     /// stream; at or above it a past instant is cancelled and a future one
-    /// kept (an excursion above never brings a request sooner than ID 22
-    /// after the last); outside Ready nothing is scheduled. The fill level
-    /// the rule measured ([`Self::next_fill`]), for the grace origin.
+    /// kept (an excursion above never brings a request sooner than 2 × ID 22
+    /// after the last); outside Ready nothing is scheduled. The fill level the
+    /// rule measured ([`Self::next_fill`]), for the grace origin.
     fn settle_replenishment(&mut self, now: u64) -> Option<(usize, bool)> {
         let fill = self.next_fill();
         let below = fill.is_some_and(|(_, reaches)| !reaches);
@@ -296,13 +296,15 @@ impl<
 
     /// The tick's replenishment arm (precedence (5)): below the threshold
     /// with the scheduled instant reached, the request is due; the next one
-    /// comes ID 22 later, with no jitter.
+    /// comes 2 × ID 22 later, with no jitter: twice the wait a responder sets
+    /// between two answers (DEC-189), so the radio's delay cannot bring a
+    /// request under it (DEC-617).
     pub(super) fn replenishment_tick(&mut self, now: u64) -> Option<TickOutcome> {
         if self.replenishment_at > now || !self.replenishment_below() {
             return None;
         }
         let interval = self.replenishment_interval()?;
-        self.replenishment_at = now.saturating_add(u64::from(interval));
+        self.replenishment_at = now.saturating_add(2 * u64::from(interval));
         Some(TickOutcome::SendMempoolReplenishmentRequest)
     }
 

@@ -44,6 +44,7 @@ mod crediting;
 mod currency;
 mod eviction;
 mod evidence;
+mod exchange;
 mod fact;
 mod fallback;
 mod fixtures;

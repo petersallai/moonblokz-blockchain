@@ -12,12 +12,12 @@ type O = ReceiveTransactionOutcome;
 const F: u32 = TEST_TRANSFER_FEE;
 
 /// Node #1's transfer to node #0 at `fee` (non-own on a node-#0 chain).
-fn one(fee: u32, anchor: u32, comment: u64) -> NodeTransfer {
+pub(super) fn one(fee: u32, anchor: u32, comment: u64) -> NodeTransfer {
     transfer_by(1, NODE_ONE_KEY, 0, 10, anchor, fee, 0, comment)
 }
 
 /// Node #0's own transfer to node #1 at `fee`.
-fn own(fee: u32, anchor: u32, comment: u64) -> NodeTransfer {
+pub(super) fn own(fee: u32, anchor: u32, comment: u64) -> NodeTransfer {
     transfer_by(0, 1, 1, 10, anchor, fee, 1, comment)
 }
 
@@ -357,7 +357,7 @@ fn the_choice_is_seeded_per_node() {
 
 /// A registration of node `id` by node #0 at `fee` (the fixtures' carry the
 /// minimum): signed with node #0's key, its proof by `pk_byte`'s key.
-fn registration_at_fee(anchor: u32, id: u32, pk_byte: u8, fee: u64) -> Registration {
+pub(super) fn registration_at_fee(anchor: u32, id: u32, pk_byte: u8, fee: u64) -> Registration {
     let init_signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("init key");
     let new_signer = Crypto::new([pk_byte; PRIVATE_KEY_SIZE])
         .ok()

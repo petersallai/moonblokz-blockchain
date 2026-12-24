@@ -866,10 +866,18 @@ fn a_reentry_clears_the_mempool() {
 
 /// Every ordinary entry with its stored fee, in priority order.
 fn fees_of<S: StorageTrait>(bc: &Chain16<S>) -> std::vec::Vec<(std::vec::Vec<u8>, u64)> {
-    bc.mempool
-        .top_n_for_exchange(usize::MAX)
-        .map(|(tx, fee)| (tx.as_bytes().to_vec(), fee))
-        .collect()
+    let mut cursor = None;
+    core::iter::from_fn(|| {
+        let (slot, tx) = bc.mempool.top_after(cursor)?;
+        cursor = Some(slot);
+        let crc = bc.mempool.hash_crc32_at(slot);
+        let (fee, _) = bc
+            .mempool
+            .lowest_fee_per_byte_where(|value| Some(value) == crc)
+            .expect("the entry itself");
+        Some((tx.as_bytes().to_vec(), fee))
+    })
+    .collect()
 }
 
 /// FR63 / NFR18 / NFR25 — the same calls give the same mempool, entry by

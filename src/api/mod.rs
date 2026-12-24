@@ -84,6 +84,7 @@ use schedule::T_ACCEPT_UNSET;
 mod duplicate;
 mod eviction;
 mod evidence;
+mod exchange;
 mod fact;
 mod forward;
 mod genesis;
@@ -107,12 +108,13 @@ mod twin;
 mod window;
 
 use evidence::{deviation_sum, is_late, late_room, run_after, run_before, run_rules, slot_rule};
+use exchange::RecentAnswers;
 pub use outcomes::{
     AddressUtxo, BalanceQueryError, BlockQueryError, CallResult, GenesisBlocks,
     GenesisRejectReason, InitOutcome, LocalTransactionOutcome, NextCall, NodeBalance,
     ParentRecoveryRequest, ReceiveBlockOutcome, ReceiveSupportOutcome, ReceiveTransactionOutcome,
-    RejectReason, RestartRejectReason, StoredBlock, TickOutcome, TransactionState,
-    TxStateQueryError, UtxoQueryError,
+    RejectReason, ReplenishmentRequestOutcome, RestartRejectReason, StoredBlock, TickOutcome,
+    TransactionState, TxStateQueryError, UtxoQueryError,
 };
 use step::{VoteRun, currency_delta, fees_and_utxo_outputs, is_fr36_exempt, replay_reward};
 
@@ -916,12 +918,19 @@ pub struct Blockchain<
     // FR46 (Story 8.4, DEC-461): the next mempool-replenishment request —
     // `u64::MAX` when none is scheduled (outside Ready, at or above the fill
     // threshold). The first request after the content drops below the
-    // threshold waits a jitter, then one comes every ID 22. 8 B.
+    // threshold waits a jitter, then one comes every 2 × ID 22 (DEC-617). 8 B.
     replenishment_at: u64,
     // FR46 (DEC-461, DEC-377): the replenishment jitter stream, seeded with
     // the node's `replenishment` sub-seed; drawn once per drop below the
     // threshold. 8 B.
     replenishment_jitter: SplitMix64,
+    // FR43 (Story 10.4, DEC-377, DEC-603): the responder's stream, seeded with
+    // the node's `exchange` sub-seed; drawn only when there is a candidate,
+    // never reseeded. 32 B.
+    exchange: Xoshiro256PlusPlus,
+    // FR43 (DEC-189, DEC-602): whom this node answered lately. 32 × 12 B + a
+    // 1 B cursor, padded to 392 B. Never cleared; a restart starts empty.
+    recent_answers: RecentAnswers,
     // No completeness horizon (Story 6.14 D6, DEC-211, withdrawing DEC-167):
     // a balance entry is a snapshot of its node at its position, so the undo
     // of a seed is identity on the values, and every state below it follows
