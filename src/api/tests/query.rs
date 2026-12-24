@@ -853,9 +853,8 @@ fn an_empty_account_is_not_an_unknown_node() {
     );
 }
 
-/// AC2.4, AC3.3 — node #1's #4, which pays node #1 and mints, beside node
-/// #0's: while it is a side branch neither answer shows it, once it is active
-/// both do.
+/// AC2.4 — node #1's #4, which pays node #1 and mints, beside node #0's
+/// transfer: once it is active both answers show it, whichever came first.
 #[test]
 fn value_state_follows_the_active_branch() {
     let (mut bc, b3, b4) = w6_node_one_deviation();
@@ -886,6 +885,24 @@ fn value_state_follows_the_active_branch() {
         assert_eq!(utxos(&fresh, &address()), listed);
     }
     assert!(status_of(&fresh, &b4).is_some(), "held beside the chain");
+}
+
+/// AC3.3 — a side block's output is not listed, nor is the output it spends
+/// gone, although its block is held beside the chain.
+#[test]
+fn an_output_of_a_side_branch_is_not_listed() {
+    let (mut bc, mint, _) = utxo_side_fixture();
+    let on_the_chain = (std::vec![(4, 0, 60 + CX_FEE), (4, 1, 40 + CX_FEE)], Ok(()));
+    assert_eq!(utxos(&bc, &address()), on_the_chain);
+    let head = head_of(&bc);
+    let side = side_spend(5, mint.view().hash(), 0, 60);
+    assert_eq!(
+        receive(&mut bc, &side),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    assert_eq!(head_of(&bc), head, "no switch");
+    assert!(status_of(&bc, &side).is_some(), "held");
+    assert_eq!(utxos(&bc, &address()), on_the_chain);
 }
 
 /// AC3.1, AC3.2 — every unspent output of the address and no other, from the
@@ -927,14 +944,14 @@ fn an_entry_can_be_spent_and_is_then_gone() {
 
 /// AC3.3–AC3.5 (DEC-206, DEC-610) — the outputs of the block at `S_tail` are
 /// listed, although the next block can no longer spend them; once it carried
-/// them forward they are listed there, less the fee, and not in the horizon
-/// block, whose bits stay set.
+/// them forward they are listed there, less the fee, one of the fee's size is
+/// gone, and none is listed in the horizon block, whose bits stay set.
 #[test]
 fn an_output_leaving_the_window_is_listed_once() {
     let carry = carry_tx(0, &[(address(), 4_999), (address(), 2_999)]);
-    let (mut bc, _, nine) = world(&[5_000, 3_000], None, &[&carry]);
+    let (mut bc, _, nine) = world(&[5_000, 1, 3_000], None, &[&carry]);
     assert_eq!(bc.active_snake_chain_window(), Ok((3, 8)));
-    let at_the_tail = std::vec![(3, 0, 5_000), (3, 1, 3_000)];
+    let at_the_tail = std::vec![(3, 0, 5_000), (3, 1, 1), (3, 2, 3_000)];
     assert_eq!(utxos(&bc, &address()), (at_the_tail, Ok(())));
     let spend = utxo_tx(9, &[(3, 0, 5_000)], None, &[Ok(5_000 - CX_FEE)]);
     assert_eq!(
@@ -955,13 +972,16 @@ fn an_output_leaving_the_window_is_listed_once() {
     );
 }
 
-/// AC3.6, AC4.1, AC4.2 — one read for each block with a set bit and none for
-/// another; an unreadable one is passed over and reported, and a fault in a
-/// block without a bit does not matter.
+/// AC2.1, AC3.6, AC4.1, AC4.2 — the balance costs no read, the list one for
+/// each block with a set bit and none for another; an unreadable one is passed
+/// over and reported, and a fault in a block without a bit does not matter.
 #[test]
 fn an_unreadable_block_leaves_the_list_incomplete() {
     let mut bc = minted_on(failing_long_storage(0), 9);
     let all = [&AT_8[..], &AT_6, &AT_4].concat();
+    let before = bc.storage.reads.get();
+    assert!(bc.query_balance(1).is_ok());
+    assert_eq!(bc.storage.reads.get(), before, "from RAM");
     for (who, entries) in [
         (address(), all.clone()),
         ([7u8; PUBLIC_KEY_SIZE], Vec::new()),
@@ -1027,8 +1047,28 @@ fn the_value_answers_are_deterministic() {
     };
     assert_eq!(all(&asked), all(&asked));
     for bc in [&mut asked, &mut silent] {
-        grow_long_chain(bc, 11);
+        grow_long_chain(bc, 9);
     }
+    // #10 is the local node's own: both create the same block from one entry.
+    let spend = utxo_tx_vote(1, 10, &[(8, 0, 2_400)], None, &[Ok(2_400 - CX_FEE)]);
+    let [ours, theirs] = [&mut asked, &mut silent].map(|bc| {
+        let now = unpaced_now(bc);
+        let entered = bc.receive_transaction(view_of(spend.as_bytes()), now).0;
+        assert_eq!(entered, ReceiveTransactionOutcome::AcceptedToMempool);
+        now
+    });
+    assert_eq!(ours, theirs);
+    let _ = all(&asked);
+    let [ours, theirs] = [&mut asked, &mut silent].map(|bc| {
+        let at = ours + insertion_delay(bc);
+        let (outcome, _) = bc.on_tick(at);
+        created(bc, outcome)
+    });
+    assert_eq!(
+        ours.view().serialized_bytes(),
+        theirs.view().serialized_bytes()
+    );
+    assert_eq!(head_of(&asked), (10, ours.view().hash()));
     assert_eq!(head_of(&asked), head_of(&silent));
     assert_eq!(all(&asked), all(&silent));
 }

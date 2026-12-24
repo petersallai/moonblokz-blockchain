@@ -225,9 +225,7 @@ impl<const MAX_NODES: usize> NodeInfoState<MAX_NODES> {
     }
 
     /// Current derived balance of a node (`0` for an out-of-range / unseeded id).
-    /// Read surface for the FR6 validation (Story 5.4) and FR34 queries (7.1);
-    /// exercised by the Story-5.3 tests today.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Read by the FR6 validation and the FR41 balance query.
     pub(crate) fn balance_of(&self, node_id: u32) -> u64 {
         self.slot(node_id).map_or(0, |slot| self.balances[slot])
     }

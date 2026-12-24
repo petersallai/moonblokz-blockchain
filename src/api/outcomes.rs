@@ -222,8 +222,10 @@ pub enum UtxoQueryError {
     /// FR1 — the module is not in `Ready`; nothing was delivered.
     NotReady,
     /// A block that still holds an unspent output could not be read: what was
-    /// delivered is valid, the list is incomplete (DEC-597, DEC-600). Ask
-    /// again after a state-changing call.
+    /// delivered is valid, the list is incomplete (DEC-597, DEC-600). A read
+    /// error can pass, so ask again. A corrupt block is released by the next
+    /// state-changing call, and the node answers `NotReady` until it is Ready
+    /// again (DEC-584).
     Unreadable,
 }
 
