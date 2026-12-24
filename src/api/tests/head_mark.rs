@@ -22,8 +22,11 @@ use std::vec::Vec;
 /// A [`W6Storage`] with faults per slot and a count of its writes.
 struct Slots {
     inner: W6Storage,
-    /// Slots that fail their integrity check until they are written again.
+    /// Slots whose content is lost until they are written again.
     corrupt: RefCell<Vec<u32>>,
+    /// A lost slot reads as empty, mark included (DEC-616), instead of failing
+    /// its integrity check.
+    blank: bool,
     /// Slots that cannot be read.
     unreadable: Vec<u32>,
     /// A slot that cannot be read any more after so many reads.
@@ -41,6 +44,7 @@ fn slots() -> Slots {
     Slots {
         inner: w6_storage(),
         corrupt: RefCell::default(),
+        blank: false,
         unreadable: Vec::new(),
         fuse: core::cell::Cell::new((NONE_REF, 0)),
         fuse_corrupts: false,
@@ -48,6 +52,16 @@ fn slots() -> Slots {
         fail_marks: false,
         saves_left: u32::MAX,
         saved: Vec::new(),
+    }
+}
+
+impl Slots {
+    fn lost(&self) -> StorageError {
+        if self.blank {
+            StorageError::BlockAbsent
+        } else {
+            StorageError::IntegrityFailure
+        }
     }
 }
 
@@ -80,7 +94,7 @@ impl StorageTrait for Slots {
         out: &mut [u8; MAX_BLOCK_SIZE],
     ) -> Result<bool, StorageError> {
         if self.corrupt.borrow().contains(&idx) {
-            return Err(StorageError::IntegrityFailure);
+            return Err(self.lost());
         }
         if self.unreadable.contains(&idx) {
             return Err(StorageError::BackendIo { code: 9 });
@@ -90,7 +104,7 @@ impl StorageTrait for Slots {
             if left == 0 {
                 self.fused.set(true);
                 if self.fuse_corrupts {
-                    return Err(StorageError::IntegrityFailure);
+                    return Err(self.lost());
                 }
                 return Err(StorageError::BackendIo { code: 9 });
             }
@@ -107,6 +121,9 @@ impl StorageTrait for Slots {
     }
 
     fn is_marked(&self, idx: u32) -> Result<bool, StorageError> {
+        if self.blank && self.corrupt.borrow().contains(&idx) {
+            return Ok(false);
+        }
         self.inner.is_marked(idx)
     }
 
@@ -994,19 +1011,39 @@ fn a_lost_utxo_block_comes_back_with_its_outputs() {
     assert_same_projection(&bc, &fresh, "the mint is back");
 }
 
-/// Only an integrity failure is noted, the first one of a call.
+/// A slot whose content is lost is noted, the first one of a call; one that an
+/// I/O error hides is not (DEC-584, DEC-616).
 #[test]
-fn only_an_integrity_failure_is_noted() {
-    let (mut bc, a, _) = world();
-    let [first, second, io] = [&a[2], &a[3], &a[4]].map(|b| slot_in(&bc.storage, b));
-    bc.storage.unreadable.push(io);
+fn a_lost_slot_is_noted_an_io_error_is_not() {
+    for blank in [false, true] {
+        let (mut bc, a, _) = world();
+        bc.storage.blank = blank;
+        let [first, second, io] = [&a[2], &a[3], &a[4]].map(|b| slot_in(&bc.storage, b));
+        bc.storage.unreadable.push(io);
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        assert!(bc.read_slot(io, &mut buf).is_err());
+        assert_eq!(bc.corrupt_slot.get(), NONE_REF);
+        bc.storage.corrupt.borrow_mut().extend([first, second]);
+        assert!(bc.read_slot(first, &mut buf).is_err());
+        assert!(bc.read_slot(second, &mut buf).is_err());
+        assert_eq!(bc.corrupt_slot.get(), first);
+    }
+}
+
+/// DEC-616: an empty slot that holds no block is nobody's loss: the next call
+/// drops the note, releases nothing and stays Ready.
+#[test]
+fn an_empty_slot_without_a_block_releases_nothing() {
+    let (mut bc, a, r) = world();
+    let free = bc.blocks.next_free_index().expect("room");
     let mut buf = [0u8; MAX_BLOCK_SIZE];
-    assert!(bc.read_slot(io, &mut buf).is_err());
-    assert_eq!(bc.corrupt_slot.get(), NONE_REF);
-    bc.storage.corrupt.borrow_mut().extend([first, second]);
-    assert!(bc.read_slot(first, &mut buf).is_err());
-    assert!(bc.read_slot(second, &mut buf).is_err());
-    assert_eq!(bc.corrupt_slot.get(), first);
+    let read = bc.read_slot(free, &mut buf);
+    assert!(matches!(read, Err(StorageError::BlockAbsent)));
+    let now = unpaced_now(&mut bc);
+    bc.on_tick(now);
+    settled(&bc);
+    assert!(bc.is_ready());
+    assert!(a.iter().chain(&r).all(|block| holds(&bc, block)));
 }
 
 /// Story 10.1, FR40: a query passes over a corrupt slot, notes it, and leaves
@@ -1092,19 +1129,20 @@ fn a_slot_can_turn_corrupt_at_any_read() {
 
 /// DEC-587: every pending re-entry asks for the next tick at once, whatever set
 /// it, and that tick consumes it. A slot that goes bad for good at any read, as
-/// an I/O error or a failed hash, never makes the ticks repeat at one instant.
+/// an I/O error, a failed hash or an empty slot, never makes the ticks repeat at one instant.
 #[test]
 fn a_bad_slot_never_spins_the_tick() {
     let (_, a, r) = grown();
     let r5 = rival_head(&a, &r);
     let mut met = 0;
-    for corrupts in [false, true] {
+    for (corrupts, blank) in [(false, false), (true, false), (true, true)] {
         for arriving in [None, Some(&a[6]), Some(&r5)] {
             for victim in a[..6].iter().chain(&r) {
                 for reads in 0..50 {
                     let (mut bc, _, _) = world();
                     let idx = slot_in(&bc.storage, victim);
                     bc.storage.fuse_corrupts = corrupts;
+                    bc.storage.blank = blank;
                     bc.storage.fuse.set((idx, reads));
                     let now = unpaced_now(&mut bc);
                     let next = match arriving {
@@ -1127,7 +1165,7 @@ fn a_bad_slot_never_spins_the_tick() {
             }
         }
     }
-    assert!(met >= 60, "{met}");
+    assert!(met >= 90, "{met}");
 }
 
 /// FR59 says Ready only when the node is: block #1 turns corrupt after the pass,
@@ -1193,13 +1231,21 @@ fn a_joiner_loses_its_configuration_or_its_anchor() {
 
 /// Whichever older block an extension has to read is corrupt — its vote step's
 /// exit slot (`VoteRun::Unread`, deferred 896) among them: the extension waits
-/// no longer than for the lost block.
+/// no longer than for the lost block. A slot that reads as empty is no
+/// different: unnoticed, it stops the head for good (DEC-616).
 #[test]
 fn a_corrupt_slot_no_longer_blocks_an_extension() {
+    for blank in [false, true] {
+        an_extension_over_a_lost_slot(blank);
+    }
+}
+
+fn an_extension_over_a_lost_slot(blank: bool) {
     let (fresh, a, _) = grown();
     let mut met = Vec::new();
     for lost in 0..6 {
         let (mut bc, _, _) = world();
+        bc.storage.blank = blank;
         corrupt(&mut bc, &a[lost]);
         receive(&mut bc, &a[6]);
         settled(&bc);
