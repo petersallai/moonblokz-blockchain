@@ -13,7 +13,7 @@ use moonblokz_chain_types::ComplexTransaction;
 type Outputs = std::vec::Vec<([u8; PUBLIC_KEY_SIZE], u64)>;
 
 /// The universal test address every `utxo_tx` output pays.
-fn address() -> [u8; PUBLIC_KEY_SIZE] {
+pub(super) fn address() -> [u8; PUBLIC_KEY_SIZE] {
     *Crypto::new([1u8; PRIVATE_KEY_SIZE])
         .ok()
         .expect("test key")
@@ -23,7 +23,7 @@ fn address() -> [u8; PUBLIC_KEY_SIZE] {
 
 /// A zero-input complex transaction with `vote` paying `(address, amount)`
 /// UTXO outputs in order.
-fn carry_tx(vote: u32, outputs: &[([u8; PUBLIC_KEY_SIZE], u64)]) -> ComplexTransaction {
+pub(super) fn carry_tx(vote: u32, outputs: &[([u8; PUBLIC_KEY_SIZE], u64)]) -> ComplexTransaction {
     let mut cx = ComplexTransaction::new(vote);
     for (address, amount) in outputs {
         cx.add_utxo_output(address, *amount)
@@ -36,7 +36,7 @@ fn carry_tx(vote: u32, outputs: &[([u8; PUBLIC_KEY_SIZE], u64)]) -> ComplexTrans
 /// The W6 founder's mint at #3 (`mint`), with `spend` at #4, and the block #9
 /// that drops it carrying `carry`. Returns the founder Ready at #8, the chain
 /// #0..=#8 and #9.
-fn world(
+pub(super) fn world(
     mint: &[u64],
     spend: Option<&ComplexTransaction>,
     carry: &[&ComplexTransaction],

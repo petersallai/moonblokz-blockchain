@@ -44,11 +44,11 @@ pub(crate) mod staged_validation;
 pub(crate) mod uninit;
 
 pub use api::{
-    BalanceQueryError, BlockQueryError, Blockchain, CallResult, GenesisBlocks, GenesisRejectReason,
-    InitOutcome, LifecyclePhase, LocalTransactionOutcome, NextCall, ParentRecoveryRequest,
-    REPLENISHMENT_SNAPSHOT_MAX, ReceiveBlockOutcome, ReceiveSupportOutcome,
-    ReceiveTransactionOutcome, RejectReason, StoredBlock, TickOutcome, TransactionState,
-    TxStateQueryError,
+    AddressUtxo, BalanceQueryError, BlockQueryError, Blockchain, CallResult, GenesisBlocks,
+    GenesisRejectReason, InitOutcome, LifecyclePhase, LocalTransactionOutcome, NextCall,
+    NodeBalance, ParentRecoveryRequest, REPLENISHMENT_SNAPSHOT_MAX, ReceiveBlockOutcome,
+    ReceiveSupportOutcome, ReceiveTransactionOutcome, RejectReason, StoredBlock, TickOutcome,
+    TransactionState, TxStateQueryError, UtxoQueryError,
 };
 pub use approval::{SupportMessage, SupportView};
 

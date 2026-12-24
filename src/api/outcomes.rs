@@ -185,17 +185,48 @@ pub enum LocalTransactionOutcome {
     NotReady,
 }
 
-/// Why a value/balance query [`Blockchain::query_balance`] returned no value.
-///
-/// A `Result` (not `Option`) so `NotReady` stays distinct from the domain
-/// "absent" case: **Epic 10** adds `UnknownNode` (node not in the roster) when
-/// it builds the ready-state body — neither may be conflated with a legitimate
-/// zero balance (FR41).
+/// The answer of [`Blockchain::query_balance`] (FR41, DEC-599).
+#[cfg_attr(test, derive(Debug))]
+#[derive(PartialEq, Eq)]
+pub struct NodeBalance {
+    pub balance: u64,
+    pub accumulated_vote: u32,
+}
+
+/// Why a node-balance query [`Blockchain::query_balance`] returned no balance:
+/// neither reason may be read as a zero balance (FR41).
 #[cfg_attr(test, derive(Debug))]
 #[derive(PartialEq, Eq)]
 pub enum BalanceQueryError {
     /// FR1 — the module is not in `Ready`; value state does not exist yet.
     NotReady,
+    /// The identifier is above the highest registered node's (DEC-599).
+    UnknownNode,
+}
+
+/// One unspent output, as [`Blockchain::query_address_utxos`] reports it
+/// (FR41): the reference a UTXO input spends it by (ADR-016), and its amount.
+#[cfg_attr(test, derive(Debug))]
+#[derive(PartialEq, Eq)]
+pub struct AddressUtxo {
+    pub block_sequence: u32,
+    pub output_index: u16,
+    pub amount: u64,
+}
+
+/// Why the list of [`Blockchain::query_address_utxos`] is missing or
+/// incomplete.
+#[cfg_attr(test, derive(Debug))]
+#[derive(PartialEq, Eq)]
+pub enum UtxoQueryError {
+    /// FR1 — the module is not in `Ready`; nothing was delivered.
+    NotReady,
+    /// A block that still holds an unspent output could not be read: what was
+    /// delivered is valid, the list is incomplete (DEC-597, DEC-600). A read
+    /// error can pass, so ask again. A corrupt block is released by the next
+    /// state-changing call, and the node answers `NotReady` until it is Ready
+    /// again (DEC-584).
+    Unreadable,
 }
 
 /// Why a block-retrieval query ([`Blockchain::query_block_by_hash`] /

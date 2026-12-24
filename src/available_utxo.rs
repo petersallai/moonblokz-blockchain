@@ -30,8 +30,32 @@
 //! stream in the dropping block's one read ([`carry_forward_matches`], Story
 //! 9.5, DEC-520).
 
-use moonblokz_chain_types::{BlockView, ComplexTransactionView, PAYLOAD_TYPE_TRANSACTION};
+use moonblokz_chain_types::{
+    BlockView, ComplexTransactionView, OutputIterator, PAYLOAD_TYPE_TRANSACTION, UtxoOutputView,
+};
 use moonblokz_crypto::PUBLIC_KEY_SIZE;
+
+/// `view`'s UTXO-output stream: an output's position in it is its
+/// `output_index` and its bit. `None` when the block has no transaction list.
+/// One step function, not an adapter chain, which compiles a loop of its own
+/// for each kind of consumer (1.6 KB more on the RP2040).
+pub(crate) fn utxo_outputs<'a>(
+    view: &BlockView<'a>,
+) -> Option<impl Iterator<Item = UtxoOutputView<'a>>> {
+    let mut txs = view.transactions()?.iter();
+    let mut outputs = None::<OutputIterator<'a>>;
+    Some(core::iter::from_fn(move || {
+        loop {
+            if let Some(utxo) = outputs
+                .as_mut()
+                .and_then(|outputs| outputs.find_map(|output| output.as_utxo()))
+            {
+                return Some(utxo);
+            }
+            outputs = Some(txs.find_map(|tx| tx.as_complex())?.outputs());
+        }
+    }))
+}
 
 /// Returns the `output_index`-th output of `view`'s UTXO-output stream as
 /// `(address, amount)`, or `None` when the block has fewer UTXO outputs (or
@@ -40,11 +64,7 @@ pub(crate) fn utxo_output_at(
     view: &BlockView,
     output_index: u16,
 ) -> Option<([u8; PUBLIC_KEY_SIZE], u64)> {
-    view.transactions()?
-        .iter()
-        .filter_map(|tx| tx.as_complex())
-        .flat_map(|cx| cx.outputs())
-        .filter_map(|output| output.as_utxo())
+    utxo_outputs(view)?
         .nth(output_index as usize)
         .and_then(|utxo| Some((utxo.address().try_into().ok()?, utxo.amount())))
 }
@@ -60,11 +80,7 @@ pub(crate) fn unspent_sum(view: &BlockView, available: impl Fn(usize) -> bool) -
         return Some(0);
     }
     Some(
-        view.transactions()?
-            .iter()
-            .filter_map(|tx| tx.as_complex())
-            .flat_map(|cx| cx.outputs())
-            .filter_map(|output| output.as_utxo())
+        utxo_outputs(view)?
             .enumerate()
             .filter(|(i, _)| available(*i))
             .map(|(_, utxo)| u128::from(utxo.amount()))
@@ -86,11 +102,7 @@ pub(crate) fn carries_output_above(
     fee: u64,
 ) -> Option<bool> {
     Some(
-        view.transactions()?
-            .iter()
-            .filter_map(|tx| tx.as_complex())
-            .flat_map(|cx| cx.outputs())
-            .filter_map(|output| output.as_utxo())
+        utxo_outputs(view)?
             .enumerate()
             .any(|(i, utxo)| available(i) && utxo.amount() > fee),
     )
@@ -108,12 +120,7 @@ pub(crate) fn carry_forward_matches(
     fee: u64,
     carry: &ComplexTransactionView,
 ) -> Option<bool> {
-    let transactions = dropping.transactions()?;
-    let mut owed = transactions
-        .iter()
-        .filter_map(|tx| tx.as_complex())
-        .flat_map(|cx| cx.outputs())
-        .filter_map(|output| output.as_utxo())
+    let mut owed = utxo_outputs(dropping)?
         .enumerate()
         .filter(|(i, utxo)| available(*i) && utxo.amount() > fee)
         .map(|(_, utxo)| utxo);
