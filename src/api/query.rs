@@ -149,7 +149,8 @@ impl<
     /// although it can no longer be spent as it stands: the next block carries
     /// it forward or, at most the fee, discards it (DEC-610).
     ///
-    /// `entry` runs with this frame's block buffer on the stack.
+    /// After `Unreadable` the delivered list is incomplete. `entry` runs with
+    /// this frame's 2 KB block buffer on the stack and cannot wait.
     pub fn query_address_utxos(
         &self,
         address: &[u8; PUBLIC_KEY_SIZE],
