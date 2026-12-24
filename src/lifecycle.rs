@@ -31,7 +31,8 @@
 //! - local transaction creation `submit_local_transaction` (FR55) — Epic 10;
 //! - node-balance query `query_balance` and address query `query_address_utxos`
 //!   (FR41) — built (Story 10.2);
-//! - block-retrieval `query_block_by_hash`/`query_block_by_sequence` (FR42) — Epic 10;
+//! - block-retrieval `query_block_by_hash`/`query_block_by_sequence` (FR42)
+//!   — built (Story 10.3);
 //! - transaction-state query `query_transaction_state` (FR40) — built (Story 10.1);
 //! - top-mempool-items exchange (FR43) — Epic 10: gated with the same
 //!   `Result`/`NotReady` pattern by its story, which also defines the return

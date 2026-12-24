@@ -1,4 +1,5 @@
-//! Tests of `api/query.rs` (Story 10.1, FR40; Story 10.2, FR41), of the twin
+//! Tests of `api/query.rs` (Story 10.1, FR40; Story 10.2, FR41; Story 10.3,
+//! FR42), of the twin
 //! check intake makes for its disputed flag (DEC-598) and of the shared chain
 //! walk (DEC-606).
 //!
@@ -1071,4 +1072,234 @@ fn the_value_answers_are_deterministic() {
     assert_eq!(head_of(&asked), (10, ours.view().hash()));
     assert_eq!(head_of(&asked), head_of(&silent));
     assert_eq!(all(&asked), all(&silent));
+}
+
+// --- Story 10.3: block retrieval (FR42) -------------------------------------------------
+
+/// The bytes a block query returns.
+type Served = Result<Vec<u8>, BlockQueryError>;
+
+fn by_sequence<S: StorageTrait>(bc: &Chain16<S>, sequence: u32) -> Served {
+    let mut buf = [0xAA; MAX_BLOCK_SIZE];
+    let view = bc.query_block_by_sequence(sequence, &mut buf)?;
+    Ok(view.serialized_bytes().to_vec())
+}
+
+fn by_hash<S: StorageTrait>(bc: &Chain16<S>, hash: &[u8; 32]) -> Served {
+    let mut buf = [0xAA; MAX_BLOCK_SIZE];
+    let view = bc.query_block_by_hash(hash, &mut buf)?;
+    assert_eq!(&view.hash(), hash);
+    Ok(view.serialized_bytes().to_vec())
+}
+
+fn bytes_of(block: &Block) -> Vec<u8> {
+    block.view().serialized_bytes().to_vec()
+}
+
+/// The lowest block a node at the top of [`joiner_world`] holds.
+const JOINER_ROOT: u32 = JOINER_TOP + 1 - TEST_W - TEST_H;
+
+/// AC1.3 — no block outside Ready, and no read for one.
+#[test]
+fn a_block_is_served_only_in_ready() {
+    let mut bc = failing_chain(8);
+    let head = head_of(&bc).1;
+    assert!(by_sequence(&bc, 8).is_ok() && by_hash(&bc, &head).is_ok());
+    let before = bc.storage.reads.get();
+    for phase in [LifecyclePhase::Collecting, LifecyclePhase::Processing] {
+        bc.lifecycle_phase = phase;
+        assert_eq!(by_sequence(&bc, 8), Err(BlockQueryError::NotReady));
+        assert_eq!(by_hash(&bc, &head), Err(BlockQueryError::NotReady));
+    }
+    assert_eq!(bc.storage.reads.get(), before);
+}
+
+/// AC2.1, AC2.2, AC2.3, AC3.1, AC3.3 (DEC-611) — every block of the window and
+/// of the horizon, as it was received, for one read; what lies above the head,
+/// below the horizon or nowhere is not available and costs none.
+#[test]
+fn the_window_and_the_horizon_are_served() {
+    roomy(|| {
+        let (_, blocks, _, _) = joiner_world();
+        let bc = peer_on(3, failing_long_storage(3), &blocks);
+        let tail = JOINER_TOP + 1 - TEST_W;
+        assert_eq!(bc.active_snake_chain_window(), Ok((tail, JOINER_TOP)));
+        let reads = || bc.storage.reads.get();
+        let mut lengths = Vec::new();
+        for (block, sequence) in blocks.iter().zip(0..) {
+            let hash = block.view().hash();
+            let before = reads();
+            let answers = [by_sequence(&bc, sequence), by_hash(&bc, &hash)];
+            if sequence < JOINER_ROOT {
+                assert_eq!(answers, [const { Err(BlockQueryError::NotAvailable) }; 2]);
+                assert_eq!(reads(), before, "#{sequence}");
+            } else {
+                let bytes = bytes_of(block);
+                lengths.push(bytes.len());
+                assert_eq!(answers, [Ok(bytes.clone()), Ok(bytes)], "#{sequence}");
+                assert_eq!(reads() - before, 2, "#{sequence}");
+            }
+        }
+        lengths.sort_unstable();
+        lengths.dedup();
+        assert!(lengths.len() > 2, "blocks of several lengths");
+        let before = reads();
+        for sequence in [JOINER_TOP + 1, NONE_REF] {
+            let answer = by_sequence(&bc, sequence);
+            assert_eq!(answer, Err(BlockQueryError::NotAvailable));
+        }
+        for unknown in [[0; 32], [7; 32]] {
+            let answer = by_hash(&bc, &unknown);
+            assert_eq!(answer, Err(BlockQueryError::NotAvailable));
+        }
+        assert_eq!(reads(), before);
+    });
+}
+
+/// AC2.3, AC2.4 — a side block the node holds is not available by its hash,
+/// and its sequence names the active block.
+#[test]
+fn a_side_block_is_not_served() {
+    let (mut bc, _, _) = long_chain(9);
+    let active = bytes_of(&active_block(&bc, 8));
+    let side = plant_sibling(&mut bc, 8, creator_at(8), true);
+    assert!(status_of(&bc, &side).is_some(), "held");
+    assert_eq!(
+        by_hash(&bc, &side.view().hash()),
+        Err(BlockQueryError::NotAvailable)
+    );
+    assert_eq!(by_sequence(&bc, 8), Ok(active));
+}
+
+/// AC2.4, AC2.5 — after a switch the sequence names the new block, although
+/// the abandoned one is still held, in a lower slot.
+#[test]
+fn the_blocks_served_follow_a_switch() {
+    let (mut bc, b3, b4) = w6_node_one_deviation();
+    let (fresh, _, _) = w6_node_one_prefix();
+    let mint = minting(4, &[(Some(address()), 5_000), (None, 70)]);
+    let rival = complex_tx_block(4, b3.view().hash(), 0, 0, &[&mint]);
+    let rival = real_on(&fresh, &rival, 1, NODE_ONE_KEY);
+    let (old, new) = (b4.view().hash(), rival.view().hash());
+    assert_eq!(by_sequence(&bc, 4), Ok(bytes_of(&b4)));
+    assert_eq!(by_hash(&bc, &old), Ok(bytes_of(&b4)));
+
+    assert_eq!(
+        receive(&mut bc, &rival),
+        ReceiveBlockOutcome::AcceptedSilently
+    );
+    assert_eq!(head_of(&bc), (4, new), "switched");
+    assert!(slot(&bc, &b4) < slot(&bc, &rival), "held, and found first");
+    assert_eq!(by_sequence(&bc, 4), Ok(bytes_of(&rival)));
+    assert_eq!(by_hash(&bc, &new), Ok(bytes_of(&rival)));
+    assert_eq!(by_hash(&bc, &old), Err(BlockQueryError::NotAvailable));
+    assert_eq!(by_sequence(&bc, 3), Ok(bytes_of(&b3)));
+}
+
+/// AC3.2 — the same bytes after a restart from storage.
+#[test]
+fn the_blocks_keep_their_bytes_over_a_restart() {
+    roomy(|| {
+        let (founder, blocks, _, _) = joiner_world();
+        let mut bc = local_node(3, founder.storage);
+        bc.initialize_from_storage(500);
+        assert!(bc.is_ready());
+        for sequence in JOINER_ROOT..=JOINER_TOP {
+            let block = &blocks[sequence as usize];
+            let bytes = Ok(bytes_of(block));
+            assert_eq!(by_sequence(&bc, sequence), bytes, "#{sequence}");
+            assert_eq!(by_hash(&bc, &block.view().hash()), bytes);
+        }
+    });
+}
+
+/// AC4.1, AC4.2 — a read error on the block asked for is its own answer; one
+/// on another block does not matter.
+#[test]
+fn a_block_that_cannot_be_read_is_unreadable() {
+    let mut bc = failing_chain(9);
+    let (six, seven) = (active_block(&bc, 6), active_block(&bc, 7));
+    bc.storage.failing_slot = active_at(&bc, 6);
+    assert_eq!(by_sequence(&bc, 6), Err(BlockQueryError::Unreadable));
+    assert_eq!(
+        by_hash(&bc, &six.view().hash()),
+        Err(BlockQueryError::Unreadable)
+    );
+    assert_eq!(by_sequence(&bc, 7), Ok(bytes_of(&seven)));
+    assert_eq!(by_hash(&bc, &seven.view().hash()), Ok(bytes_of(&seven)));
+}
+
+/// AC1.4, AC4.1, AC4.3 — the same with a failed integrity check: the query
+/// notes the slot and the next state-changing call releases it.
+#[test]
+fn a_corrupt_block_is_unreadable_until_it_is_released() {
+    let six = active_block(&long_chain(9).0, 6).view().hash();
+    let asks: [fn(&Chain16<_>, &[u8; 32]) -> Served; 2] = [|bc, _| by_sequence(bc, 6), by_hash];
+    for ask in asks {
+        let storage = FaultyStorage {
+            inner: long_storage(0),
+            failing_read_slot: NONE_REF,
+            corrupt: true,
+            fail_saves: false,
+        };
+        let (mut bc, _, _) = long_chain_on(storage, 9);
+        let idx = active_at(&bc, 6);
+        bc.storage.failing_read_slot = idx;
+        assert_eq!(ask(&bc, &six), Err(BlockQueryError::Unreadable));
+        assert_eq!(bc.corrupt_slot.get(), idx);
+        assert!(bc.blocks.get(idx).is_some(), "not released by the query");
+        assert!(bc.is_ready());
+        let now = unpaced_now(&mut bc);
+        bc.on_tick(now);
+        assert!(bc.blocks.get(idx).is_none(), "released");
+        assert_eq!(ask(&bc, &six), Err(BlockQueryError::NotReady));
+    }
+}
+
+/// AC5 (DEC-611) — a joiner that holds the peer's head and a chain-config
+/// block (it asks for nothing without a configuration, DEC-105) fetches the
+/// rest from this one peer and is Ready at its head, with no new block.
+#[test]
+fn a_joiner_completes_from_one_peer() {
+    roomy(|| {
+        let (peer, blocks, _, _) = joiner_world();
+        let mut joiner = local_node(5, long_storage(5));
+        for given in [33, JOINER_TOP] {
+            joiner.receive_block(blocks[given as usize].view(), 0);
+        }
+        let mut fetched = 0;
+        for round in 1..=100 {
+            if joiner.is_ready() {
+                break;
+            }
+            // Past the retry interval of every head.
+            let now = round * 10_000_000;
+            if let TickOutcome::SendParentRecoveryRequest(request) = joiner.on_tick(now).0
+                && let Ok(bytes) = by_hash(&peer, request.missing_parent_hash())
+            {
+                let block = Block::from_bytes(&bytes).ok().expect("a block");
+                joiner.receive_block(block.view(), now);
+                fetched += 1;
+            }
+        }
+        assert!(joiner.is_ready());
+        assert_eq!(head_of(&joiner), head_of(&peer));
+        assert_eq!(fetched, TEST_W + TEST_H - 2, "each block once");
+    });
+}
+
+/// AC7 — two nodes fed one stream serve the same blocks, and asking changes
+/// nothing.
+#[test]
+fn the_blocks_served_are_deterministic() {
+    let (mut asked, _, _) = long_chain(8);
+    let (mut silent, _, _) = long_chain(8);
+    let all = |bc: &Chain16<LongStorage>| (0..12).map(|s| by_sequence(bc, s)).collect::<Vec<_>>();
+    assert_eq!(all(&asked), all(&asked));
+    for bc in [&mut asked, &mut silent] {
+        grow_long_chain(bc, 10);
+    }
+    let served = all(&asked);
+    assert_eq!(served, all(&silent));
+    assert_eq!(served.iter().filter(|block| block.is_ok()).count(), 11);
 }

@@ -311,11 +311,11 @@ fn collecting_gates_ready_only_queries() {
         Err(UtxoQueryError::NotReady)
     );
     assert!(matches!(
-        bc.query_block_by_hash(&[0u8; 32]),
+        bc.query_block_by_hash(&[0u8; 32], &mut [0; MAX_BLOCK_SIZE]),
         Err(BlockQueryError::NotReady)
     ));
     assert!(matches!(
-        bc.query_block_by_sequence(0),
+        bc.query_block_by_sequence(0, &mut [0; MAX_BLOCK_SIZE]),
         Err(BlockQueryError::NotReady)
     ));
     assert_eq!(

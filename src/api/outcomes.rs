@@ -231,15 +231,20 @@ pub enum UtxoQueryError {
 
 /// Why a block-retrieval query ([`Blockchain::query_block_by_hash`] /
 /// [`Blockchain::query_block_by_sequence`]) returned no block.
-///
-/// A `Result` (not `Option`) so `NotReady` (FR42: block-retrieval is Ready-state-only)
-/// stays distinct from the domain "absent" case: **Epic 10** adds `NotFound`
-/// when it builds the ready-state body.
 #[cfg_attr(test, derive(Debug))]
 #[derive(PartialEq, Eq)]
 pub enum BlockQueryError {
     /// FR1/FR42 — the module is not in `Ready`; block-retrieval is not served.
     NotReady,
+    /// The active chain as this node holds it has no such block: it is unknown,
+    /// ahead of the head, on a side branch only, or no longer held. The cases
+    /// are not told apart (DEC-601).
+    NotAvailable,
+    /// The block is on the active chain but could not be read (DEC-597). A read
+    /// error can pass, so ask again. A corrupt block is released by the next
+    /// state-changing call, and the node answers `NotReady` until it is Ready
+    /// again (DEC-584).
+    Unreadable,
 }
 
 /// The answer of [`Blockchain::query_transaction_state`] (FR40).

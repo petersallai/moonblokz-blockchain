@@ -193,23 +193,51 @@ impl<
         Err(UtxoQueryError::Unreadable)
     }
 
-    /// FR42 block-retrieval by hash (Ready-state-only). `Err(BlockQueryError::NotReady)`
-    /// while not `Ready` — a collecting node does not serve blocks, including
-    /// radio-forwarded peer requests (FR1). Ready-state lookup (and the
-    /// `NotFound` arm) is **Epic 10**.
-    pub fn query_block_by_hash(&self, _hash: &[u8; 32]) -> Result<BlockView<'_>, BlockQueryError> {
-        if !self.is_ready() {
-            return Err(BlockQueryError::NotReady);
-        }
-        todo!("FR42 ready-state block retrieval by hash — Epic 10")
+    /// FR42: the block with `hash`, read into `buf`, if it is on the active
+    /// chain. Served are all its blocks this node holds: the window and the
+    /// `H` horizon blocks below it, which a joining peer needs as well
+    /// (DEC-611). [`Self::query_transaction_state`] and
+    /// [`Self::query_address_utxos`] look at the window only, so a horizon
+    /// block's transactions are unknown to them.
+    ///
+    /// The view carries the exact bytes that were signed. It borrows `buf`,
+    /// whose content is unspecified after an error. A chain switch, or the
+    /// block's leaving the horizon, turns the answer into `NotAvailable`.
+    pub fn query_block_by_hash<'b>(
+        &self,
+        hash: &[u8; 32],
+        buf: &'b mut [u8; MAX_BLOCK_SIZE],
+    ) -> Result<BlockView<'b>, BlockQueryError> {
+        self.active_block(|entry| entry.hash() == hash, buf)
     }
 
-    /// FR42 block-retrieval by sequence (Ready-state-only). `Err(BlockQueryError::NotReady)`
-    /// while not `Ready`. Ready-state lookup is **Epic 10**.
-    pub fn query_block_by_sequence(&self, _seq: u32) -> Result<BlockView<'_>, BlockQueryError> {
+    /// FR42: the active chain's block at `sequence`, as
+    /// [`Self::query_block_by_hash`]. After a chain switch the same sequence
+    /// can name another block.
+    pub fn query_block_by_sequence<'b>(
+        &self,
+        sequence: u32,
+        buf: &'b mut [u8; MAX_BLOCK_SIZE],
+    ) -> Result<BlockView<'b>, BlockQueryError> {
+        self.active_block(|entry| entry.sequence() == sequence, buf)
+    }
+
+    /// The retained block of the active path that `is_asked` picks. The active
+    /// flag covers the window and the horizon (DEC-206). One read, and none
+    /// for a block that is not there.
+    fn active_block<'b>(
+        &self,
+        is_asked: impl Fn(&BlockEntry<AVAILABLE_UTXO_BYTES>) -> bool,
+        buf: &'b mut [u8; MAX_BLOCK_SIZE],
+    ) -> Result<BlockView<'b>, BlockQueryError> {
         if !self.is_ready() {
             return Err(BlockQueryError::NotReady);
         }
-        todo!("FR42 ready-state block retrieval by sequence — Epic 10")
+        let is_served = |entry: &BlockEntry<_>| entry.is_on_active_chain() && is_asked(entry);
+        let idx = (0..MAX_BLOCKS as u32)
+            .find(|idx| self.blocks.get(*idx).is_some_and(is_served))
+            .ok_or(BlockQueryError::NotAvailable)?;
+        self.view_retained(idx, buf)
+            .ok_or(BlockQueryError::Unreadable)
     }
 }
