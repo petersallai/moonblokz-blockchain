@@ -332,6 +332,7 @@ fn an_unavailable_output_is_refused_at_the_local_entrance_only() {
         ("missing", paying(&[(4, 99, 60 + CX_FEE)])),
         ("spent first", paying(&[spent, later])),
         ("spent last", paying(&[later, spent])),
+        ("missing last", paying(&[later, (4, 99, 60 + CX_FEE)])),
     ] {
         let (mut app, mut radio) = (node(), node());
         let told = local(&mut app, tx.as_bytes());
