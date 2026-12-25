@@ -137,8 +137,8 @@ impl<
     /// ID 22 after the last one at the earliest (DEC-618). Only an answer
     /// counts: `Nothing` and `NotReady` start no wait. The requester's id is
     /// not signed, so the limit does not stop a sender that invents ids or
-    /// snapshots (AR-011), and such a sender cannot use up another node's
-    /// answers.
+    /// snapshots (AR-011). A request forged in a node's name uses up that
+    /// node's answer only when it repeats the node's own snapshot.
     ///
     /// State-changing (DEC-602): the draw moves the stream, the answer is
     /// recorded, and a drawn transaction FR14 would not accept now is marked
