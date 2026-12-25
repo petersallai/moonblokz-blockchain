@@ -17,6 +17,14 @@ const _: () = assert!(REDISSEMINATION_SEED_LABEL.len() <= crate::prng::MAX_LABEL
 pub(super) const REPLENISHMENT_SEED_LABEL: &[u8] = b"replenishment";
 const _: () = assert!(REPLENISHMENT_SEED_LABEL.len() <= crate::prng::MAX_LABEL);
 
+/// The FR43 responder stream's sub-seed label (DEC-377).
+pub(super) const EXCHANGE_SEED_LABEL: &[u8] = b"exchange";
+const _: () = assert!(EXCHANGE_SEED_LABEL.len() <= crate::prng::MAX_LABEL);
+
+/// The label of the salt of [`RecentAnswers`]' keys (DEC-618, DEC-377).
+pub(super) const EXCHANGE_SALT_LABEL: &[u8] = b"exchange-limit";
+const _: () = assert!(EXCHANGE_SALT_LABEL.len() <= crate::prng::MAX_LABEL);
+
 /// The FR46 jitter stream: a `SplitMix64` seeded with the first 8 bytes of
 /// the node seed's `replenishment` sub-seed (DEC-461).
 pub(super) fn replenishment_stream(node_seed: &[u8; 32]) -> SplitMix64 {
@@ -27,7 +35,17 @@ pub(super) fn replenishment_stream(node_seed: &[u8; 32]) -> SplitMix64 {
 /// The FR26 relay-dedupe salt (DEC-230): the first 8 bytes of the node seed's
 /// `support-dedupe` sub-seed (DEC-377).
 pub(super) fn dedupe_salt(node_seed: &[u8; 32]) -> u64 {
-    let sub = derive_subseed(node_seed, DEDUPE_SALT_LABEL);
+    salt(node_seed, DEDUPE_SALT_LABEL)
+}
+
+/// The salt of the FR43 responder's request keys (DEC-618).
+pub(super) fn exchange_salt(node_seed: &[u8; 32]) -> u64 {
+    salt(node_seed, EXCHANGE_SALT_LABEL)
+}
+
+/// The first 8 bytes of the node seed's `label` sub-seed.
+fn salt(node_seed: &[u8; 32], label: &[u8]) -> u64 {
+    let sub = derive_subseed(node_seed, label);
     u64::from_le_bytes(core::array::from_fn(|i| sub[i]))
 }
 
@@ -273,6 +291,11 @@ impl<
             )));
             (&raw mut (*p).replenishment_at).write(u64::MAX);
             (&raw mut (*p).replenishment_jitter).write(replenishment_stream(&node_seed));
+            (&raw mut (*p).exchange).write(Xoshiro256PlusPlus::from_seed(derive_subseed(
+                &node_seed,
+                EXCHANGE_SEED_LABEL,
+            )));
+            (&raw mut (*p).recent_answers).write(RecentAnswers::new(exchange_salt(&node_seed)));
         }
         // SAFETY: every field of `Self` was written above.
         unsafe { slot.assume_init_mut() }
@@ -348,6 +371,11 @@ impl<
             )),
             replenishment_at: u64::MAX,
             replenishment_jitter: replenishment_stream(&node_seed),
+            exchange: Xoshiro256PlusPlus::from_seed(derive_subseed(
+                &node_seed,
+                EXCHANGE_SEED_LABEL,
+            )),
+            recent_answers: RecentAnswers::new(exchange_salt(&node_seed)),
         }
     }
 

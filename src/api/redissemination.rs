@@ -36,9 +36,21 @@ pub(super) fn utxo_outputs(tx: &TransactionView<'_>) -> usize {
     })
 }
 
+/// Copies the bytes of `tx` into `copy` and returns their length
+/// ([`Blockchain::draw_valid`]); `None` for one the buffer cannot hold (none
+/// can: the buffer is the protocol's bound).
+pub(super) fn copy_bytes(
+    tx: TransactionView<'_>,
+    copy: &mut [u8; MAX_TRANSACTION_SIZE],
+) -> Option<usize> {
+    let bytes = tx.as_bytes();
+    copy.get_mut(..bytes.len())?.copy_from_slice(bytes);
+    Some(bytes.len())
+}
+
 /// Whether the fee-per-byte `fee / len` is at least `other_fee / other_len`,
 /// by `u128` cross-multiplication like the mempool's priority order.
-fn ratio_at_least(fee: u64, len: usize, other_fee: u64, other_len: usize) -> bool {
+pub(super) fn ratio_at_least(fee: u64, len: usize, other_fee: u64, other_len: usize) -> bool {
     u128::from(fee) * other_len as u128 >= u128::from(other_fee) * len as u128
 }
 
@@ -187,18 +199,11 @@ impl<
     /// `None`. The block must trigger ([`Bound::of`]) and be on the active
     /// chain now; the candidates are the ordinary entries [`Bound::qualifies`]
     /// accepts, the own ones preferred, and the stream is drawn only when one
-    /// qualifies. The chosen one is dry-run on the post-state (DEC-379): an
-    /// ordinary entry was admissible, not necessarily valid now (DEC-367) — a
-    /// registration whose slot the block filled, a balance the block spent.
-    /// One that FR14 would not accept now is marked Deferred (DEC-366's
-    /// pattern; FR15 may promote it again) and the choice is drawn again among
-    /// the rest (DEC-382), until a valid one is found or none qualifies; a
-    /// dry-run that verified every signature sets the entry's verified bit
-    /// either way (DEC-374), so no signature is verified twice per ancestry.
-    /// Each
-    /// refused entry leaves the candidates, so the retries cost at most one
-    /// dry-run per entry a block invalidated, once: they cannot be used to
-    /// silence FR13, nor can the node's own invalid entries shadow valid ones.
+    /// qualifies. The chosen one is judged on the post-state and gives way to
+    /// another draw when refused ([`Self::draw_valid`]): an ordinary entry was
+    /// admissible, not necessarily valid now (DEC-367) — a registration whose
+    /// slot the block filled, a balance the block spent. So invalid entries
+    /// cannot silence FR13, nor can the node's own ones shadow valid others.
     /// The block's view is the caller's: no read (DEC-136).
     #[inline(never)]
     pub(super) fn choose_redissemination(&mut self, block: &BlockView<'_>) -> Option<[u8; 32]> {
@@ -207,24 +212,47 @@ impl<
         if !self.blocks.get(idx)?.is_on_active_chain() {
             return None;
         }
-        let next = self.next_block().ok()?;
         let limit = self.enforceable_block_size_limit() as usize;
         let max_outputs = usize::from(self.enforceable_max_utxo_outputs());
+        self.draw_valid(&mut |chain, copy| {
+            let stream = &mut chain.redissemination;
+            copy_bytes(
+                chain.mempool.choose_eligible(
+                    true,
+                    |candidate, fee, _| bound.qualifies(candidate, fee, limit, max_outputs),
+                    || stream.next_u64(),
+                )?,
+                copy,
+            )
+        })
+    }
+
+    /// The one loop behind FR13 and FR43 (DEC-382, DEC-603): `choose` draws an
+    /// ordinary mempool entry and copies its bytes out, with their length; the
+    /// drawn one is dry-run on the post-state (DEC-379). The hash of the first
+    /// one FR14 would accept now, or `None` once `choose` finds none.
+    ///
+    /// One FR14 would not accept now is marked Deferred (DEC-366's pattern;
+    /// FR15 may promote it again) and `choose` is asked again among the rest;
+    /// a dry-run that verified every signature sets the entry's verified bit
+    /// either way (DEC-374), so no signature is verified twice per ancestry.
+    /// A dry-run that could not read a block has no verdict and marks the entry
+    /// too, as FR45's fill does. Each refused entry leaves the candidates, so
+    /// the retries cost at most one dry-run per such entry until FR15 looks at
+    /// it again.
+    ///
+    /// `choose` is a `dyn` so that the loop, its buffer and the dry-run below
+    /// it are compiled once.
+    #[inline(never)]
+    pub(super) fn draw_valid(
+        &mut self,
+        choose: &mut dyn FnMut(&mut Self, &mut [u8; MAX_TRANSACTION_SIZE]) -> Option<usize>,
+    ) -> Option<[u8; 32]> {
+        let next = self.next_block().ok()?;
         // The chosen bytes are copied: the dry-run takes `&mut self`.
         let mut copy = [0u8; MAX_TRANSACTION_SIZE];
         loop {
-            let stream = &mut self.redissemination;
-            let len = self
-                .mempool
-                .choose_eligible(
-                    |candidate, fee| bound.qualifies(candidate, fee, limit, max_outputs),
-                    || stream.next_u64(),
-                )
-                .and_then(|tx| {
-                    let bytes = tx.as_bytes();
-                    copy.get_mut(..bytes.len())?.copy_from_slice(bytes);
-                    Some(bytes.len())
-                })?;
+            let len = choose(self, &mut copy)?;
             let chosen = TransactionView::from_bytes(&copy[..len])?;
             let judgment = self.judge_on_chain(&chosen, next, false);
             let bytes = chosen.as_bytes();

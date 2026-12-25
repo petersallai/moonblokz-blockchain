@@ -430,6 +430,23 @@ impl ParentRecoveryRequest {
     }
 }
 
+/// Outcome of [`Blockchain::receive_replenishment_request`] (FR43, DEC-602).
+#[cfg_attr(test, derive(Debug))]
+#[derive(PartialEq, Eq)]
+pub enum ReplenishmentRequestOutcome {
+    /// The node is not Ready (FR1): no answer.
+    NotReady,
+    /// No answer: every transaction this node could include in its next block
+    /// is in the snapshot or refused now, or the same request was answered less
+    /// than ID 22 ago (DEC-189, DEC-618), or the node's own state gave no next
+    /// block (the sequence ceiling, a missing configuration).
+    Nothing,
+    /// Send the transaction with this hash to the requester; its bytes are
+    /// read with [`Blockchain::mempool_transaction`]; `None` there means that
+    /// there is nothing to send any more.
+    SendTransaction([u8; 32]),
+}
+
 /// Single-outcome result of [`Blockchain::on_tick`] (AR4). One per call, in
 /// the FR46 precedence (Story 8.4, DEC-409, DEC-458): the FR9 pacing release,
 /// a created block, the parent-recovery request, the replenishment request

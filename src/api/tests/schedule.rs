@@ -62,7 +62,7 @@ fn top_block(g: &SupportChain, blocks: &[Block; 6], txs: &[&NodeTransfer]) -> Bl
 }
 
 /// IEEE CRC32 (reflected, polynomial `0xEDB88320`) — the FR30 `hash_crc32`.
-fn crc32_ieee(bytes: &[u8]) -> u32 {
+pub(super) fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for &byte in bytes {
         crc ^= u32::from(byte);
@@ -488,7 +488,7 @@ fn an_accumulator_the_reads_kill_arms_no_evidence_call() {
 
 /// AC7 (M13, M9) — below the threshold the first request waits the seeded
 /// jitter `j ∈ [0, ID 22]` (reproducible: an identical node draws the same),
-/// then comes every ID 22.
+/// then comes every 2 × ID 22 (DEC-617).
 #[test]
 fn the_first_request_waits_the_seeded_jitter_then_every_interval() {
     let (mut bc, _, _) = ready_genesis(16);
@@ -501,10 +501,45 @@ fn the_first_request_waits_the_seeded_jitter_then_every_interval() {
     assert_eq!(bc.on_tick(T0 + j - 1).0, TickOutcome::Idle, "not before");
     let (outcome, next) = bc.on_tick(T0 + j);
     assert_eq!(outcome, TickOutcome::SendMempoolReplenishmentRequest);
-    assert_eq!(instant(next), Some(T0 + j + ID22), "then every ID 22");
-    let (outcome, next) = bc.on_tick(T0 + j + ID22);
+    assert_eq!(
+        instant(next),
+        Some(T0 + j + 2 * ID22),
+        "then every 2 × ID 22"
+    );
+    assert_eq!(
+        bc.on_tick(T0 + j + 2 * ID22 - 1).0,
+        TickOutcome::Idle,
+        "not before"
+    );
+    let (outcome, next) = bc.on_tick(T0 + j + 2 * ID22);
     assert_eq!(outcome, TickOutcome::SendMempoolReplenishmentRequest);
-    assert_eq!(instant(next), Some(T0 + j + 2 * ID22));
+    assert_eq!(instant(next), Some(T0 + j + 4 * ID22));
+}
+
+/// Story 10.4 AC10.4 — twice the largest ID 22 does not overflow.
+#[test]
+fn the_request_period_is_twice_the_largest_interval() {
+    let mut builder = window_config_builder(16);
+    builder
+        .add_literal(
+            parameter::MEMPOOL_REPLENISHMENT_INTERVAL_MS,
+            &u32::MAX.to_le_bytes(),
+        )
+        .ok()
+        .expect("ID 22");
+    let (crypto, storage, chain_config) = test_backends();
+    let mut bc = new_chain(crypto, storage, chain_config, 0, 0);
+    let _ = bc
+        .process_genesis(CURRENCY, builder.content())
+        .ok()
+        .expect("genesis");
+    let _ = bc.on_tick(T0);
+    let at = bc.replenishment_at;
+    assert_eq!(
+        bc.on_tick(at).0,
+        TickOutcome::SendMempoolReplenishmentRequest
+    );
+    assert_eq!(bc.replenishment_at, at + 2 * u64::from(u32::MAX));
 }
 
 /// AC7 — two nodes with different seeds draw different jitters.
@@ -522,9 +557,9 @@ fn different_seeds_draw_different_jitters() {
     assert_ne!(draw(0), draw(1));
 }
 
-/// AC7 (M15) — an excursion above the threshold and back below within ID 22
+/// AC7 (M15) — an excursion above the threshold and back below within 2 × ID 22
 /// of the last request does not bring the next one sooner than that request
-/// + ID 22: the future instant is kept above the threshold.
+/// + 2 × ID 22: the future instant is kept above the threshold.
 #[test]
 fn an_excursion_above_never_requests_sooner_than_the_interval() {
     let (g, mut l, blocks) = non_creator();
@@ -534,7 +569,7 @@ fn an_excursion_above_never_requests_sooner_than_the_interval() {
         l.on_tick(first).0,
         TickOutcome::SendMempoolReplenishmentRequest
     );
-    assert_eq!(l.replenishment_at, first + ID22);
+    assert_eq!(l.replenishment_at, first + 2 * ID22);
     let (a, b) = (pay(F, 1), pay(F, 2));
     for tx in [&a, &b] {
         assert_eq!(
@@ -543,12 +578,20 @@ fn an_excursion_above_never_requests_sooner_than_the_interval() {
         );
     }
     assert!(!l.replenishment_below(), "above the threshold");
-    assert_eq!(l.replenishment_at, first + ID22, "a future instant is kept");
+    assert_eq!(
+        l.replenishment_at,
+        first + 2 * ID22,
+        "a future instant is kept"
+    );
     let block = top_block(&g, &blocks, &[&a, &b]);
     let (outcome, _) = l.receive_block(block.view(), first + 20);
     assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
     assert!(l.replenishment_below(), "back below");
-    assert_eq!(l.replenishment_at, first + ID22, "no fresh, sooner draw");
+    assert_eq!(
+        l.replenishment_at,
+        first + 2 * ID22,
+        "no fresh, sooner draw"
+    );
 }
 
 /// AC7 (M14) — a scheduled instant that elapses while the content is above
