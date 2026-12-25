@@ -7,10 +7,13 @@
 use super::creation::{INTERVAL, at, creator_chain, pay, tick, two_transfer_percent};
 use super::intake::transfer_by;
 use super::mempool_drive::{is_deferred, is_verified};
+use super::schedule::ID22;
 use super::*;
 use LocalRejectReason as R;
 use LocalTransactionOutcome::{Created, Held, Rejected};
 use ReceiveTransactionOutcome as O;
+use moonblokz_chain_types::NODE_TRANSFER_SIZE;
+use rand_xoshiro::rand_core::RngCore;
 use std::vec::Vec;
 
 fn view_of(bytes: &[u8]) -> TransactionView<'_> {
@@ -268,6 +271,36 @@ fn only_a_foreign_transaction_meets_a_full_mempool() {
         assert_eq!(local(&mut full_node(seed), mine.as_bytes()), Created);
     }
     assert!(refused > 0, "no seed drew the arrival");
+}
+
+/// AC1.4 — the call is a root: a held transaction of the local node's own
+/// takes an ordinary entry's place, which brings the content below the fill
+/// threshold; an elapsed request instant is cancelled at the start and a new
+/// one drawn, instead of a request at once.
+#[test]
+fn a_call_that_takes_the_content_below_the_threshold_schedules_a_request() {
+    let full = 16.min(MAX_BLOCK_SIZE / NODE_TRANSFER_SIZE);
+    let percent = ((2 + full * NODE_TRANSFER_SIZE) * 100 / 2015) as u8;
+    let mut builder = window_config_builder(16);
+    builder
+        .add_literal(parameter::BLOCK_FILL_THRESHOLD_PERCENT, &[percent])
+        .ok()
+        .expect("ID 20");
+    let (mut bc, _) = faulty_utxo_genesis_with(0, builder);
+    for comment in 0..full as u64 {
+        assert_eq!(local(&mut bc, foreign(comment).as_bytes()), Created);
+    }
+    assert!(!bc.replenishment_below(), "precondition: filled");
+    let now = 10 * ID22;
+    bc.replenishment_at = ID22;
+    let drawn = bc.replenishment_jitter.clone().next_u64() % (ID22 + 1);
+    let waiting = transfer_by(0, 1, 1, 1, 4, TEST_TRANSFER_FEE, 7, 0);
+    let outcome = bc
+        .submit_local_transaction(view_of(waiting.as_bytes()), now)
+        .0;
+    assert_eq!(outcome, Held);
+    assert!(bc.replenishment_below(), "one ordinary entry less");
+    assert_eq!(bc.replenishment_at, now + drawn);
 }
 
 /// AC5 — the same seed and calls give the same answers and the same mempool,

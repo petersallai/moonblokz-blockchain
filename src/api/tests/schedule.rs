@@ -13,7 +13,7 @@ use rand_xoshiro::rand_core::RngCore;
 type O = ReceiveTransactionOutcome;
 const F: u32 = TEST_TRANSFER_FEE;
 /// ID 22's code-baked default: the replenishment interval.
-const ID22: u64 = 500_000;
+pub(super) const ID22: u64 = 500_000;
 
 // --- Fixtures ------------------------------------------------------------------
 
