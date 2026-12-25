@@ -203,7 +203,7 @@ pub enum LocalRejectReason {
     /// Invalid: correct it. In two cases the same bytes can become valid later
     /// (FR14): a reference more than `W` above the head, when this node is far
     /// behind the signer (DEC-357), and a signature against a key that a
-    /// branch switch replaces (DEC-361).
+    /// chain switch replaces (DEC-361).
     Invalid,
     /// Acceptable, but FR33 found no room for it, never for a transaction of
     /// the local node. Send it again later. Entries evicted before the refusal
