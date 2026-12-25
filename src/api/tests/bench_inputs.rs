@@ -1179,7 +1179,7 @@ fn creation_pool() -> Vec<NodeTransfer> {
 /// session's first CLOCK at offset 0 and the last block — the head accepted
 /// at the anchor, `t_accept = anchor`. Then the tick that sends the
 /// replenishment request the Ready entry scheduled (its jitter was drawn at
-/// `#0`'s `virtual_now`, long past), so the next one waits ID 22 (DEC-461).
+/// `#0`'s `virtual_now`, long past), so the next one waits 2 × ID 22 (DEC-617).
 fn world(b: &mut Builder, phase: &str, blocks: &[Block]) {
     let (head, below) = blocks.split_last().expect("a chain");
     b.inputs.erase(&std::format!("{phase} erase"));

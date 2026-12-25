@@ -53,8 +53,8 @@ pub(super) fn reaches_threshold(payload: usize, limit: usize, percent: u8) -> bo
 
 /// FR45 conditions (1) and (3) for block `s` in a window of `w` (DEC-450):
 /// its references lie below `s` and inside its window, and at a clean slot
-/// it is clean (DEC-265). The one predicate of the fill, its RAM bound and
-/// the replenishment snapshot (DEC-461).
+/// it is clean (DEC-265). The one predicate of the fill, its RAM bound,
+/// the replenishment snapshot (DEC-461) and its responder (DEC-603).
 pub(super) fn includable(tx: &TransactionView<'_>, s: u32, w: u32, clean_slot: bool) -> bool {
     inclusion_floor(tx) <= s && !expired(tx, s, w) && (!clean_slot || is_clean_transaction(tx))
 }

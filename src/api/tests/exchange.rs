@@ -22,6 +22,26 @@ fn crc(bytes: &[u8]) -> u32 {
     crc32_ieee(&hash_of(bytes))
 }
 
+fn instant(next: NextCall) -> Option<u64> {
+    match next {
+        NextCall::At(at) => Some(at),
+        NextCall::Idle => None,
+    }
+}
+
+/// The earliest pending deadline at `now`, settled again (the end of a root is
+/// idempotent).
+fn pending<S: StorageTrait>(bc: &mut Chain16<S>, now: u64) -> Option<u64> {
+    let before = bc.begin_call(now);
+    instant(bc.settle_call(
+        before,
+        now,
+        super::super::creation::Creation::Open,
+        false,
+        None,
+    ))
+}
+
 /// One request of `requester` naming `known`, at `now`.
 fn ask<S: StorageTrait>(
     bc: &mut Chain16<S>,
@@ -155,7 +175,32 @@ fn a_call_that_empties_the_content_schedules_a_request() {
         assert!(is_deferred(&bc, copy.as_bytes()));
     }
     assert_eq!(bc.replenishment_at, now + drawn);
-    assert!(matches!(next, NextCall::At(at) if at <= now + drawn));
+    let next = instant(next);
+    assert_eq!(next, pending(&mut bc, now));
+    assert!(next.is_some_and(|at| at <= now + drawn));
+}
+
+/// AC1.4 — the pending deadlines come back with an answer and with `NotReady`
+/// too: with an answer the node's own request, in Collecting the parent
+/// recovery.
+#[test]
+fn every_outcome_carries_the_pending_deadlines() {
+    let tx = one(2 * F, 4, 1);
+    let mut bc = node_with(&[tx.as_bytes()]);
+    let (outcome, next) = bc.receive_replenishment_request(3, &[], 0);
+    assert!(matches!(outcome, SendTransaction(_)));
+    let next = instant(next);
+    assert!(next.is_some());
+    assert_eq!(next, pending(&mut bc, 0));
+
+    let mut collecting = new_test_chain();
+    let orphan = node_transfer_block(5, 3, 4, 7);
+    let _ = collecting.receive_block(orphan.view(), 0);
+    let (outcome, next) = collecting.receive_replenishment_request(3, &[], 0);
+    assert_eq!(outcome, NotReady);
+    let next = instant(next);
+    assert!(next.is_some());
+    assert_eq!(next, instant(collecting.next_parent_recovery_call()));
 }
 
 // --- AC2: the candidates -----------------------------------------------------------
@@ -429,8 +474,8 @@ fn the_dry_runs_verification_is_kept() {
 
 // --- AC5: the rate limit -----------------------------------------------------------
 
-/// AC5.1, AC5.3, AC5.7 — after an answer the requester waits exactly ID 22,
-/// here a configured one; another requester does not.
+/// AC5.1, AC5.3, AC5.7 — after an answer the same request waits exactly
+/// ID 22, here a configured one; another requester's does not.
 #[test]
 fn a_requester_waits_the_interval_after_an_answer() {
     const WAIT: u64 = 7_000;
@@ -493,23 +538,105 @@ fn the_ring_forgets_the_oldest_answer_only() {
     assert_eq!(ask(&mut bc, 1, &[], 0), answer(), "the next oldest");
 }
 
-/// AC5.5 — a request inside the wait draws nothing and judges nothing.
+/// AC5.5 — a request inside the wait draws nothing, so it judges nothing.
 #[test]
-fn a_refused_request_draws_and_judges_nothing() {
-    let (mut bc, copies) = with_invalidated(window_config_builder(16));
-    let valid = one(4 * F, 4, 1);
-    submit_all(&mut bc, &[valid.as_bytes()]);
-    // Naming the invalidated ones leaves them unjudged.
-    let known = copies.each_ref().map(|copy| crc(copy.as_bytes()));
-    assert_eq!(
-        ask(&mut bc, 3, &known, 0),
-        SendTransaction(hash_of(valid.as_bytes()))
-    );
+fn a_refused_request_draws_nothing() {
+    let (a, b) = (one(2 * F, 4, 1), one(3 * F, 4, 2));
+    let mut bc = node_with(&[a.as_bytes(), b.as_bytes()]);
+    assert!(matches!(ask(&mut bc, 3, &[], 0), SendTransaction(_)));
     let stream = bc.exchange.clone();
     assert_eq!(ask(&mut bc, 3, &[], 1), Nothing);
     assert!(bc.exchange == stream, "no draw");
-    for copy in &copies {
-        assert!(!is_deferred(&bc, copy.as_bytes()), "not judged");
+}
+
+/// DEC-618 — a request forged in node #7's name, asking for what node #7
+/// holds, does not use up node #7's answer.
+#[test]
+fn a_forged_request_does_not_use_up_the_nodes_answer() {
+    let (held, lacking) = (one(3 * F, 4, 1), one(2 * F, 4, 2));
+    let mut bc = node_with(&[held.as_bytes(), lacking.as_bytes()]);
+    let forged = [crc(lacking.as_bytes())];
+    let real = [crc(held.as_bytes())];
+    assert_eq!(
+        ask(&mut bc, 7, &forged, 0),
+        SendTransaction(hash_of(held.as_bytes())),
+        "the forger's request sends what node #7 has"
+    );
+    assert_eq!(
+        ask(&mut bc, 7, &real, 1),
+        SendTransaction(hash_of(lacking.as_bytes())),
+        "node #7 is served"
+    );
+    // The same request again waits, whoever sent it: what node #7 lacks has
+    // just been sent.
+    assert_eq!(ask(&mut bc, 7, &real, 2), Nothing);
+    assert_eq!(ask(&mut bc, 7, &forged, 2), Nothing);
+}
+
+/// DEC-618 — the key covers the requester, every value of the snapshot, also
+/// past the first hash, its length and its order; and the node's salt.
+#[test]
+fn the_request_key_covers_the_whole_request() {
+    let bc = node_with(&[]);
+    let key = |requester: u32, known: &[u32]| bc.recent_answers.key(requester, known);
+    let long: Vec<u32> = (0..60).collect();
+    let base = key(7, &long);
+    assert_eq!(base, key(7, &long));
+    assert_ne!(base, key(8, &long), "the requester");
+    for k in [0, 23, 24, 47, 48, 59] {
+        let mut other = long.clone();
+        other[k] ^= 1 << 31;
+        assert_ne!(base, key(7, &other), "value {k}");
+    }
+    for len in [0, 24, 48, 59] {
+        assert_ne!(base, key(7, &long[..len]), "length {len}");
+    }
+    assert_ne!(key(7, &[]), key(7, &[0]), "none and a zero");
+    assert_ne!(key(7, &[1, 2]), key(7, &[2, 1]), "the order");
+    let (other, _) = faulty_utxo_genesis_seeded(1);
+    assert_ne!(base, other.recent_answers.key(7, &long), "the salt");
+}
+
+/// AC5 (FR59) — the waits survive a re-entry to Collecting: they are instants,
+/// not chain state.
+#[test]
+fn the_waits_survive_a_re_entry() {
+    let tx = one(2 * F, 4, 1);
+    let mut bc = node_with(&[tx.as_bytes()]);
+    assert!(matches!(ask(&mut bc, 3, &[], 0), SendTransaction(_)));
+    let _ = bc.reenter_collecting();
+    assert!(bc.is_ready(), "precondition: Ready again");
+    if !in_pool(&bc, tx.as_bytes()) {
+        submit_all(&mut bc, &[tx.as_bytes()]);
+    }
+    assert_eq!(ask(&mut bc, 3, &[], 1), Nothing, "still waits");
+    assert!(matches!(ask(&mut bc, 4, &[], 1), SendTransaction(_)));
+}
+
+/// DEC-617 — the real schedule of a requester against the real wait of a
+/// responder: every request is answered although each one spends another time
+/// on the radio, up to a tenth of ID 22, and the snapshot never changes.
+#[test]
+fn the_request_schedule_never_meets_the_wait() {
+    let tx = one(2 * F, 4, 1);
+    let mut responder = node_with(&[tx.as_bytes()]);
+    let mut requester = node_with(&[]);
+    let _ = requester.on_tick(0);
+    for (k, delay) in [ID22 / 10, 0, ID22 / 20, 0, ID22 / 10, 0]
+        .into_iter()
+        .enumerate()
+    {
+        let at = requester.replenishment_at;
+        assert_eq!(
+            requester.on_tick(at).0,
+            TickOutcome::SendMempoolReplenishmentRequest,
+            "request {k}"
+        );
+        assert_eq!(
+            ask(&mut responder, 1, &[], at + delay),
+            SendTransaction(hash_of(tx.as_bytes())),
+            "request {k}"
+        );
     }
 }
 
@@ -565,6 +692,27 @@ fn the_stream_moves_alone_and_only_for_a_candidate() {
     let _ = expected.next_u64();
     assert!(bc.exchange == expected, "one draw");
     assert!(others == (bc.redissemination.clone(), bc.replenishment_jitter.clone()));
+}
+
+/// AC6.3 — one draw for each entry drawn: two refused ones are two draws; the
+/// fallback below the floor is one draw, not two.
+#[test]
+fn every_choice_is_one_draw() {
+    let (mut bc, _) = with_invalidated(window_config_builder(16));
+    let mut expected = bc.exchange.clone();
+    assert_eq!(ask(&mut bc, 3, &[], 0), Nothing);
+    let _ = (expected.next_u64(), expected.next_u64());
+    assert!(bc.exchange == expected, "two refused");
+
+    let (named, low) = (one(3 * F, 4, 1), one(F, 4, 2));
+    let mut bc = node_with(&[named.as_bytes(), low.as_bytes()]);
+    let mut expected = bc.exchange.clone();
+    assert!(matches!(
+        ask(&mut bc, 3, &[crc(named.as_bytes())], 0),
+        SendTransaction(_)
+    ));
+    let _ = expected.next_u64();
+    assert!(bc.exchange == expected, "the fallback");
 }
 
 // --- The two sides together --------------------------------------------------------

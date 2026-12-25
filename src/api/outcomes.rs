@@ -437,11 +437,13 @@ pub enum ReplenishmentRequestOutcome {
     /// The node is not Ready (FR1): no answer.
     NotReady,
     /// No answer: every transaction this node could include in its next block
-    /// is in the snapshot or invalid now, or the requester was answered less
-    /// than ID 22 ago (DEC-189).
+    /// is in the snapshot or refused now, or the same request was answered less
+    /// than ID 22 ago (DEC-189, DEC-618), or the node's own state gave no next
+    /// block (the sequence ceiling, a missing configuration).
     Nothing,
     /// Send the transaction with this hash to the requester; its bytes are
-    /// read with [`Blockchain::mempool_transaction`].
+    /// read with [`Blockchain::mempool_transaction`]; `None` there means that
+    /// there is nothing to send any more.
     SendTransaction([u8; 32]),
 }
 

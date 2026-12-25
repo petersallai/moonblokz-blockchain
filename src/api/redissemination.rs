@@ -236,8 +236,10 @@ impl<
     /// FR15 may promote it again) and `choose` is asked again among the rest;
     /// a dry-run that verified every signature sets the entry's verified bit
     /// either way (DEC-374), so no signature is verified twice per ancestry.
-    /// Each refused entry leaves the candidates, so the retries cost at most
-    /// one dry-run per entry a block invalidated, once.
+    /// A dry-run that could not read a block has no verdict and marks the entry
+    /// too, as FR45's fill does. Each refused entry leaves the candidates, so
+    /// the retries cost at most one dry-run per such entry until FR15 looks at
+    /// it again.
     ///
     /// `choose` is a `dyn` so that the loop, its buffer and the dry-run below
     /// it are compiled once.

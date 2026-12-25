@@ -1,6 +1,6 @@
 //! Tests of `api/genesis.rs`.
 
-use super::super::genesis::dedupe_salt;
+use super::super::genesis::{dedupe_salt, exchange_salt};
 use super::*;
 use rand_xoshiro::rand_core::SeedableRng;
 use rand_xoshiro::{SplitMix64, Xoshiro256PlusPlus};
@@ -174,7 +174,7 @@ fn init_sets_expected_defaults() {
                 b"exchange"
             ))
     );
-    assert!(*recent_answers == RecentAnswers::new());
+    assert!(*recent_answers == RecentAnswers::new(exchange_salt(&crate::test_seed(0xDEAD_BEEF))));
     assert_eq!(mempool.entry_count(), 0, "the mempool starts empty (FR59)");
     assert_eq!(mempool.byte_usage(), 0);
     assert_eq!(bc.local_node_id(), 7);
@@ -875,12 +875,17 @@ fn process_genesis_block_zero_has_the_tier1_genesis_shape() {
 #[test]
 fn the_seed_labels_are_pinned() {
     use super::super::genesis::{
-        EXCHANGE_SEED_LABEL, MEMPOOL_SEED_LABEL, REDISSEMINATION_SEED_LABEL,
+        EXCHANGE_SALT_LABEL, EXCHANGE_SEED_LABEL, MEMPOOL_SEED_LABEL, REDISSEMINATION_SEED_LABEL,
     };
     assert_eq!(MEMPOOL_SEED_LABEL, b"mempool");
     assert_eq!(DEDUPE_SALT_LABEL, b"support-dedupe");
     assert_eq!(REDISSEMINATION_SEED_LABEL, b"redissemination");
     assert_eq!(EXCHANGE_SEED_LABEL, b"exchange");
+    assert_eq!(EXCHANGE_SALT_LABEL, b"exchange-limit");
+    assert_eq!(
+        exchange_salt(&[0x5A; 32]),
+        u64::from_le_bytes([0x95, 0xd6, 0x18, 0x3b, 0x6f, 0x3a, 0xe5, 0x52])
+    );
     assert_eq!(
         dedupe_salt(&[0x5A; 32]),
         u64::from_le_bytes([0xb2, 0xaa, 0x74, 0xd8, 0x46, 0xd7, 0x07, 0x4d])

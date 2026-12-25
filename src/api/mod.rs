@@ -928,8 +928,9 @@ pub struct Blockchain<
     // the node's `exchange` sub-seed; drawn only when there is a candidate,
     // never reseeded. 32 B.
     exchange: Xoshiro256PlusPlus,
-    // FR43 (DEC-189, DEC-602): whom this node answered lately. 32 × 12 B + a
-    // 1 B cursor, padded to 392 B. Never cleared; a restart starts empty.
+    // FR43 (DEC-189, DEC-602, DEC-618): the requests this node answered lately.
+    // 32 × 12 B + an 8 B salt + a 1 B cursor, padded to 400 B. Never cleared; a
+    // restart starts empty.
     recent_answers: RecentAnswers,
     // No completeness horizon (Story 6.14 D6, DEC-211, withdrawing DEC-167):
     // a balance entry is a snapshot of its node at its position, so the undo

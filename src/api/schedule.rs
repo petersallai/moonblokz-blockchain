@@ -297,8 +297,9 @@ impl<
     /// The tick's replenishment arm (precedence (5)): below the threshold
     /// with the scheduled instant reached, the request is due; the next one
     /// comes 2 × ID 22 later, with no jitter: twice the wait a responder sets
-    /// between two answers (DEC-189), so the radio's delay cannot bring a
-    /// request under it (DEC-617).
+    /// between two answers to one request (DEC-189, DEC-618), so a delay on the
+    /// radio of up to ID 22 does not bring a request under it (DEC-617). The
+    /// first request after a restart or a Ready entry can still come sooner.
     pub(super) fn replenishment_tick(&mut self, now: u64) -> Option<TickOutcome> {
         if self.replenishment_at > now || !self.replenishment_below() {
             return None;
