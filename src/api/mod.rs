@@ -111,10 +111,10 @@ use evidence::{deviation_sum, is_late, late_room, run_after, run_before, run_rul
 use exchange::RecentAnswers;
 pub use outcomes::{
     AddressUtxo, BalanceQueryError, BlockQueryError, CallResult, GenesisBlocks,
-    GenesisRejectReason, InitOutcome, LocalTransactionOutcome, NextCall, NodeBalance,
-    ParentRecoveryRequest, ReceiveBlockOutcome, ReceiveSupportOutcome, ReceiveTransactionOutcome,
-    RejectReason, ReplenishmentRequestOutcome, RestartRejectReason, StoredBlock, TickOutcome,
-    TransactionState, TxStateQueryError, UtxoQueryError,
+    GenesisRejectReason, HeldReason, InitOutcome, LocalRejectReason, LocalTransactionOutcome,
+    NextCall, NodeBalance, ParentRecoveryRequest, ReceiveBlockOutcome, ReceiveSupportOutcome,
+    ReceiveTransactionOutcome, RejectReason, ReplenishmentRequestOutcome, RestartRejectReason,
+    StoredBlock, TickOutcome, TransactionState, TxStateQueryError, UtxoQueryError,
 };
 use step::{VoteRun, currency_delta, fees_and_utxo_outputs, is_fr36_exempt, replay_reward};
 

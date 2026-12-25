@@ -16,7 +16,6 @@ use super::duplicate::inclusion_floor;
 use super::evidence::{is_clean_slot, is_clean_transaction};
 use super::step::transaction_fee;
 use super::*;
-use ReceiveTransactionOutcome as O;
 use moonblokz_chain_types::TransactionBlockPayloadView;
 use rand_xoshiro::rand_core::RngCore;
 
@@ -263,7 +262,7 @@ impl<
                 self.mempool
                     .mark_verified_where(|entry| entry.as_bytes() == bytes);
             }
-            if judgment.outcome == O::AcceptedToMempool {
+            if judgment.outcome == LocalTransactionOutcome::Created {
                 return Some(chosen.hash());
             }
             // The chosen entry was ordinary, so the mark always lands and the

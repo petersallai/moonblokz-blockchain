@@ -894,6 +894,78 @@ fn lost_head_resumes(bc: &mut Node, head: &Block) {
     settled(bc);
 }
 
+/// Story 10.5 AC4 (DEC-619) — a call that takes a transaction and then
+/// releases a corrupt block of the active chain has lost the mempool: it
+/// answers not-ready at both entrances. `scanned` is met by the duplicate scan,
+/// which alone would have the transaction held, `paired` only by the twin check
+/// at the end of the call, after the admission.
+#[test]
+fn a_transaction_taken_before_the_node_left_ready_is_answered_not_ready() {
+    /// What each entrance answers, and what the node holds then.
+    fn ask(prepare: &dyn Fn(&mut Node, &[Block; 6]), tx: &NodeTransfer) -> [(bool, bool, u16); 2] {
+        [false, true].map(|local| {
+            let (mut bc, a, _) = world();
+            prepare(&mut bc, &a);
+            let now = unpaced_now(&mut bc);
+            let view = TransactionView::from_bytes(tx.as_bytes()).expect("a transaction");
+            let (refused, next) = if local {
+                let (outcome, next) = bc.submit_local_transaction(view, now);
+                let refused =
+                    outcome == LocalTransactionOutcome::Rejected(LocalRejectReason::NotReady);
+                assert!(refused || outcome == LocalTransactionOutcome::Created);
+                (refused, next)
+            } else {
+                let (outcome, next) = bc.receive_transaction(view, now);
+                let refused = outcome == ReceiveTransactionOutcome::NotReady;
+                assert!(refused || outcome == ReceiveTransactionOutcome::AcceptedToMempool);
+                (refused, next)
+            };
+            if refused {
+                // AC4.2: the lost block is asked for, or the tick re-enters.
+                assert!(matches!(next, NextCall::At(_)), "nothing pending");
+            }
+            (refused, bc.is_ready(), bc.mempool.entry_count())
+        })
+    }
+    /// An unverified second block of #4's creator beside it, in its slot.
+    fn pair(bc: &mut Node, a: &[Block; 6]) -> Block {
+        let twin = transfer(4, hash(&a[3]), 0, 77);
+        let parent = bc.blocks.find(3, &hash(&a[3])).expect("held");
+        plant_child(bc, &twin, parent, false, true);
+        twin
+    }
+    let (taken, lost) = ([(false, true, 1); 2], [(true, false, 0); 2]);
+    let scanned = transfer_tx(3, 0, 5);
+    let paired = transfer_tx(6, 0, 5);
+
+    assert_eq!(ask(&|_, _| (), &scanned), taken);
+    assert_eq!(ask(&|bc, a| corrupt(bc, &a[4]), &scanned), lost);
+
+    let sound = |bc: &mut Node, a: &[Block; 6]| {
+        pair(bc, a);
+    };
+    assert_eq!(ask(&sound, &paired), taken);
+    let active = |bc: &mut Node, a: &[Block; 6]| {
+        pair(bc, a);
+        corrupt(bc, &a[4]);
+    };
+    assert_eq!(ask(&active, &paired), lost);
+
+    // Neither a corrupt block off the active chain nor a read error that can
+    // pass takes the node out of Ready.
+    let beside = |bc: &mut Node, a: &[Block; 6]| {
+        let twin = pair(bc, a);
+        corrupt(bc, &twin);
+    };
+    assert_eq!(ask(&beside, &paired), taken);
+    let passing = |bc: &mut Node, a: &[Block; 6]| {
+        pair(bc, a);
+        let slot = slot_in(&bc.storage, &a[4]);
+        bc.storage.unreadable.push(slot);
+    };
+    assert_eq!(ask(&passing, &paired), taken);
+}
+
 /// `everySlotTest`: any number of slots, one after the other; what comes back
 /// makes the node a joiner.
 #[test]

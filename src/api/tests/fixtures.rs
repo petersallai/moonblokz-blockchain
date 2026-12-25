@@ -1398,7 +1398,22 @@ pub(super) fn registration_tx_priced(
     price: u64,
     vote: u32,
 ) -> Registration {
-    let init_signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("init key");
+    registration_tx_keyed(anchor, initializer, new_node_id, pk_byte, price, vote, 1)
+}
+
+/// [`registration_tx_priced`] signed with the initializer's key `[init_key; _]`.
+pub(super) fn registration_tx_keyed(
+    anchor: u32,
+    initializer: u32,
+    new_node_id: u32,
+    pk_byte: u8,
+    price: u64,
+    vote: u32,
+    init_key: u8,
+) -> Registration {
+    let init_signer = Crypto::new([init_key; PRIVATE_KEY_SIZE])
+        .ok()
+        .expect("init key");
     let new_signer = Crypto::new([pk_byte; PRIVATE_KEY_SIZE])
         .ok()
         .expect("new key");

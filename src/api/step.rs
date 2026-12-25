@@ -1152,7 +1152,8 @@ impl<
         // input resolves here (its one read: amount, address); one that
         // cannot yet be judged — spent on this ancestry, an output the block
         // does not hold, a block above `seq` (intake only, Tier 1 refuses it
-        // in a block) — is remembered and reported after every signature.
+        // in a block) — is remembered and reported after every signature, an
+        // unavailable output before one still to come (DEC-620).
         let mut deferred: Option<(ValidationReason, u32)> = None;
         // DEC-374: whether every input's key was known, so that pass 1
         // verified (or already knew) every signature.
@@ -1200,11 +1201,11 @@ impl<
                     Ok(Some((_, address))) => Some(address),
                     Ok(None) => None,
                     Err(UtxoSpendError::Spent(address)) => {
-                        deferred.get_or_insert((ValidationReason::UtxoUnavailable, reference));
+                        deferred = Some((ValidationReason::UtxoUnavailable, reference));
                         Some(address)
                     }
                     Err(UtxoSpendError::Invalid(ValidationReason::UtxoUnavailable)) => {
-                        deferred.get_or_insert((ValidationReason::UtxoUnavailable, reference));
+                        deferred = Some((ValidationReason::UtxoUnavailable, reference));
                         None
                     }
                     Err(UtxoSpendError::Invalid(ValidationReason::UtxoUnresolvable))
