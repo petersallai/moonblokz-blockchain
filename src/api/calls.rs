@@ -135,21 +135,16 @@ impl<
         }
     }
 
-    // --- State-changing Ready-state-only intake entry points (FR14 / FR55) ---------
-    // Not-ready-gated in Story 5.1 (FR1). These are **state-changing** (`&mut
-    // self`) and carry a `NextCall` (AR4) — grouped here with the other
-    // state-changing methods (`receive_block`, `on_tick`), NOT with the read-only
-    // queries below. While not `Ready` each returns its `Outcome::NotReady` with
-    // `NextCall::Idle`; the ready-state body is built by the owning epic
-    // (`todo!()` forward-tag, reachable only by a genesis(Ready) node in tests).
+    // --- The transaction entrances (FR14 / FR55): two answers to one root -------
 
-    /// FR14/FR10 transaction intake (Ready-state-only). While not `Ready` the module
+    /// FR14/FR10 transaction intake (Ready-state-only). Outside `Ready` the module
     /// returns [`ReceiveTransactionOutcome::NotReady`] (FR1: FR14's classification
     /// inputs — anchor-sequence window, already-confirmed detection, deferred
     /// evaluation — are defined against the active chain, which does not exist
-    /// while collecting). In `Ready` it classifies the transaction against the
+    /// while collecting), also when it left `Ready` during this call (DEC-619).
+    /// In `Ready` it classifies the transaction against the
     /// head and admits an Accepted or Deferred one to the mempool (Story 7.3,
-    /// [`Self::classify_and_admit`]). Every return carries the pending
+    /// [`Self::take_transaction`]). Every return carries the pending
     /// parent-recovery and block-creation deadlines (AC2 of Story 8.3). The
     /// classification reads no clock, so the outcome depends only on the
     /// bytes and the state (FR14, FR63); `now` dates only the deadlines.
@@ -158,36 +153,45 @@ impl<
         tx: TransactionView<'_>,
         now: u64,
     ) -> CallResult<ReceiveTransactionOutcome> {
-        let before = self.begin_call(now);
-        let outcome = if self.is_ready() {
-            self.classify_and_admit(tx)
-        } else {
-            ReceiveTransactionOutcome::NotReady
-        };
-        (
-            outcome,
-            self.settle_call(before, now, Creation::Open, false, None),
-        )
+        let (outcome, next) = self.take_transaction(tx, now);
+        (outcome.unwrap_or(ReceiveTransactionOutcome::Rejected), next)
     }
 
-    /// FR55 local transaction-creation surface (Ready-state-only). While not `Ready`
-    /// returns [`LocalTransactionOutcome::NotReady`] (FR55's mandated
-    /// `Rejected(not-ready)`) with the pending deadline — a Collecting node's
-    /// parent recovery (Story 8.4, deferred-work 587). The `Created` / `Held`
-    /// / `Rejected` body is **Epic 10**; Story 5.1 builds only the gate.
+    /// FR55 — submits a transaction of the local application (Story 10.5,
+    /// DEC-604). The caller supplies it complete and signed, its vote target
+    /// chosen; nothing in it is changed. It is judged and admitted exactly as
+    /// one from the radio ([`Self::receive_transaction`]); only the answer
+    /// says more. Sending it on the radio is the caller's next step, after
+    /// `Created` or `Held`.
+    ///
+    /// `Created` and `Held` say that the transaction is in the mempool when
+    /// this call returns, not that it stays there. FR33 goes by the signer: a
+    /// transaction of the local node is always admitted; any other — signed
+    /// elsewhere, or spending only UTXOs — can be refused with
+    /// [`LocalRejectReason::MempoolFull`] or evicted later, as one from the
+    /// radio.
+    ///
+    /// Carries the pending deadlines, as every root does (AR4), and reads no
+    /// clock for the answer (FR63).
     pub fn submit_local_transaction(
         &mut self,
-        _tx: TransactionView<'_>,
+        tx: TransactionView<'_>,
         now: u64,
     ) -> CallResult<LocalTransactionOutcome> {
-        if !self.is_ready() {
-            let before = self.begin_call(now);
-            return (
-                LocalTransactionOutcome::NotReady,
-                self.settle_call(before, now, Creation::Open, false, None),
-            );
-        }
-        todo!("FR55 ready-state local transaction creation — Epic 10")
+        use LocalRejectReason as R;
+        use LocalTransactionOutcome::{Created, Held, Rejected};
+        use ReceiveTransactionOutcome as O;
+        let (outcome, next) = self.take_transaction(tx, now);
+        let outcome = match outcome {
+            Some(O::AcceptedToMempool) => Created,
+            Some(O::Deferred) => Held,
+            Some(O::NotReady) => Rejected(R::NotReady),
+            Some(O::AlreadyConfirmed) => Rejected(R::AlreadyConfirmed),
+            Some(O::DuplicateInMempool) => Rejected(R::DuplicateInMempool),
+            Some(O::Rejected) => Rejected(R::Invalid),
+            None => Rejected(R::MempoolFull),
+        };
+        (outcome, next)
     }
 
     /// The next parent-recovery wake-up as the **exact** instant a request can

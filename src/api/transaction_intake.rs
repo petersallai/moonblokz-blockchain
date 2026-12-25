@@ -117,17 +117,15 @@ impl<
 {
     /// FR14 in Ready (Story 7.3 AC9): classifies `tx` and, when it is
     /// Accepted or Deferred, adds it to the mempool with its fee and marker
-    /// (FR31); an FR33 refusal is Rejected (DEC-351).
-    pub(super) fn classify_and_admit(
-        &mut self,
-        tx: TransactionView<'_>,
-    ) -> ReceiveTransactionOutcome {
+    /// (FR31). `None` when FR33 finds no room for it (DEC-351): FR55 tells
+    /// that case from an invalid transaction (DEC-604), FR14 does not.
+    fn classify_and_admit(&mut self, tx: TransactionView<'_>) -> Option<ReceiveTransactionOutcome> {
         use ReceiveTransactionOutcome as O;
         let judgment = self.classify_transaction(&tx);
         let is_deferred = match judgment.outcome {
             O::AcceptedToMempool => false,
             O::Deferred => true,
-            settled => return settled,
+            settled => return Some(settled),
         };
         let fee = transaction_fee(&tx, false);
         // DEC-374: the entry is verified when the dry-run verified every
@@ -140,10 +138,34 @@ impl<
             judgment.signatures_verified,
             judgment.scan_fault,
         ) {
-            AddResult::Admitted if is_deferred => O::Deferred,
-            AddResult::Admitted => O::AcceptedToMempool,
-            AddResult::Rejected => O::Rejected,
+            AddResult::Admitted => Some(judgment.outcome),
+            AddResult::Rejected => None,
         }
+    }
+
+    /// The root both transaction entrances share (FR14, FR55): the Ready gate,
+    /// the classification and the admission, `None` as
+    /// [`Self::classify_and_admit`] returns it.
+    ///
+    /// The end of the call can release a corrupt block of the active chain and
+    /// leave Ready, which empties the mempool (DEC-584, DEC-315). What was
+    /// decided before no longer holds then: the answer is `NotReady`
+    /// (DEC-619).
+    pub(super) fn take_transaction(
+        &mut self,
+        tx: TransactionView<'_>,
+        now: u64,
+    ) -> CallResult<Option<ReceiveTransactionOutcome>> {
+        let before = self.begin_call(now);
+        let mut outcome = None;
+        if self.is_ready() {
+            outcome = self.classify_and_admit(tx);
+        }
+        let next = self.settle_call(before, now, Creation::Open, false, None);
+        if !self.is_ready() {
+            outcome = Some(ReceiveTransactionOutcome::NotReady);
+        }
+        (outcome, next)
     }
 
     /// The judged block `h + 1` on the active head: `(head, h, s)`. `Err`

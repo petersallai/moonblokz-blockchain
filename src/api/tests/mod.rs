@@ -55,6 +55,7 @@ mod head_mark;
 mod intake;
 mod joiner;
 mod late_hold;
+mod local_transaction;
 mod mempool_drive;
 mod pacing;
 mod proposer;

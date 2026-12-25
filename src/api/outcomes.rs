@@ -172,17 +172,43 @@ pub enum ReceiveTransactionOutcome {
     Rejected,
 }
 
-/// Not-ready result of the FR55 local transaction-creation surface
-/// [`Blockchain::submit_local_transaction`] while the node is not `Ready`.
-///
-/// Story 5.1 builds only the not-ready gate. FR55's `Created` / `Held(reason)` /
-/// `Rejected(reason)` outcomes are added by **Epic 10** when it builds the body
-/// (`NotReady` is FR55's mandated `Rejected(not-ready)` case).
+/// The answer of [`Blockchain::submit_local_transaction`] (FR55, DEC-604).
 #[cfg_attr(test, derive(Debug))]
 #[derive(PartialEq, Eq)]
 pub enum LocalTransactionOutcome {
-    /// FR1/FR55 — the module is not in `Ready`; the transaction is not created.
+    /// In the mempool, and a candidate for the next block.
+    Created,
+    /// In the mempool, but some context is still missing (FR14's Deferred: an
+    /// unknown node, a balance short of the debit, a later slot or anchor). It
+    /// becomes ordinary by itself when that arrives (FR15).
+    Held,
+    /// Not in the mempool.
+    Rejected(LocalRejectReason),
+}
+
+/// Why [`Blockchain::submit_local_transaction`] did not take a transaction.
+#[cfg_attr(test, derive(Debug))]
+#[derive(PartialEq, Eq)]
+pub enum LocalRejectReason {
+    /// FR1 — the module is not in `Ready`, or left it during this call
+    /// (DEC-619). Send the transaction again when it is.
     NotReady,
+    /// A transaction with the same FR14 uniqueness key is on the active chain,
+    /// or the registration's key is registered. It need not be this one: a
+    /// variant with another fee has the same key, while
+    /// [`Blockchain::query_transaction_state`] matches the exact bytes.
+    AlreadyConfirmed,
+    /// A mempool entry has the same key, with the same reservation.
+    DuplicateInMempool,
+    /// Invalid: correct it. In two cases the same bytes can become valid later
+    /// (FR14): a reference more than `W` above the head, when this node is far
+    /// behind the signer (DEC-357), and a signature against a key that a
+    /// branch switch replaces (DEC-361).
+    Invalid,
+    /// Acceptable, but FR33 found no room for it, never for a transaction of
+    /// the local node. Send it again later. Entries evicted before the refusal
+    /// stay evicted (DEC-394).
+    MempoolFull,
 }
 
 /// The answer of [`Blockchain::query_balance`] (FR41, DEC-599).

@@ -27,16 +27,16 @@
 //! return `CallResult<Outcome>` with an `Outcome::NotReady` variant. Each
 //! surface's *ready-state body* is built by its owning epic; Story 5.1 builds
 //! only the gate. The gated surfaces + owning epic:
-//! - transaction intake `receive_transaction` (FR14/FR10) — Epic 7;
-//! - local transaction creation `submit_local_transaction` (FR55) — Epic 10;
+//! - transaction intake `receive_transaction` (FR14/FR10) — built (Story 7.3);
+//! - local transaction creation `submit_local_transaction` (FR55) — built
+//!   (Story 10.5);
 //! - node-balance query `query_balance` and address query `query_address_utxos`
 //!   (FR41) — built (Story 10.2);
 //! - block-retrieval `query_block_by_hash`/`query_block_by_sequence` (FR42)
 //!   — built (Story 10.3);
 //! - transaction-state query `query_transaction_state` (FR40) — built (Story 10.1);
-//! - top-mempool-items exchange (FR43) — Epic 10: gated with the same
-//!   `Result`/`NotReady` pattern by its story, which also defines the return
-//!   type.
+//! - top-mempool-items exchange `receive_replenishment_request` (FR43) — built
+//!   (Story 10.4).
 //!
 //! FR44 creator-role determination is **not** a public query — it is an Epic-8
 //! internal input to FR45 block creation (phase-gated inside the FR46 deadline

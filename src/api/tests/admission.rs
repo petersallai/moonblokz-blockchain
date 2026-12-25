@@ -342,7 +342,10 @@ fn collecting_gates_transaction_intake() {
 
     let tx2 = payload.iter().next().expect("one transaction");
     let (o2, n2) = bc.submit_local_transaction(tx2, 1_000);
-    assert_eq!(o2, LocalTransactionOutcome::NotReady);
+    assert_eq!(
+        o2,
+        LocalTransactionOutcome::Rejected(LocalRejectReason::NotReady)
+    );
     assert!(matches!(n2, NextCall::Idle));
 }
 

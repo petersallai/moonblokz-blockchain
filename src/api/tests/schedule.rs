@@ -154,7 +154,10 @@ fn submit_local_transaction_returns_the_pending_recovery() {
     let tx = transfer_tx(2, 0, 7);
     let view = TransactionView::from_bytes(tx.as_bytes()).expect("a transaction");
     let (outcome, next) = bc.submit_local_transaction(view, 500);
-    assert_eq!(outcome, LocalTransactionOutcome::NotReady);
+    assert_eq!(
+        outcome,
+        LocalTransactionOutcome::Rejected(LocalRejectReason::NotReady)
+    );
     let recovery = instant(bc.next_parent_recovery_call());
     assert!(recovery.is_some());
     assert_eq!(instant(next), recovery);

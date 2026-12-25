@@ -45,8 +45,8 @@ pub(crate) mod uninit;
 
 pub use api::{
     AddressUtxo, BalanceQueryError, BlockQueryError, Blockchain, CallResult, GenesisBlocks,
-    GenesisRejectReason, InitOutcome, LifecyclePhase, LocalTransactionOutcome, NextCall,
-    NodeBalance, ParentRecoveryRequest, REPLENISHMENT_SNAPSHOT_MAX, ReceiveBlockOutcome,
+    GenesisRejectReason, InitOutcome, LifecyclePhase, LocalRejectReason, LocalTransactionOutcome,
+    NextCall, NodeBalance, ParentRecoveryRequest, REPLENISHMENT_SNAPSHOT_MAX, ReceiveBlockOutcome,
     ReceiveSupportOutcome, ReceiveTransactionOutcome, RejectReason, StoredBlock, TickOutcome,
     TransactionState, TxStateQueryError, UtxoQueryError,
 };
