@@ -28,7 +28,7 @@
 use super::duplicate::{confirms, same_key};
 use super::step::{anchor_outside, transaction_fee, utxo_outside};
 use super::*;
-use ReceiveTransactionOutcome as O;
+use LocalTransactionOutcome as Outcome;
 use moonblokz_chain_types::TransactionBlockPayloadView;
 
 /// DEC-363: whether a block `s` could not include `tx` for its window — an
@@ -228,7 +228,7 @@ impl<
                 // For a scan-pending entry the scan runs first, so
                 // Already-confirmed is its verdict (a registration's scan is
                 // the dry-run's registered-key check).
-                if judgment.outcome == O::AlreadyConfirmed {
+                if judgment.outcome == Outcome::Rejected(LocalRejectReason::AlreadyConfirmed) {
                     let bytes = tx.as_bytes();
                     self.mempool.remove_where(|entry| entry.as_bytes() == bytes);
                     continue;
@@ -239,7 +239,7 @@ impl<
             }
             self.mempool.settle_deferred(
                 at,
-                judgment.outcome == O::AcceptedToMempool,
+                judgment.outcome == Outcome::Created,
                 judgment.signatures_verified,
             );
         }

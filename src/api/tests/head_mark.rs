@@ -908,18 +908,22 @@ fn a_transaction_taken_before_the_node_left_ready_is_answered_not_ready() {
             prepare(&mut bc, &a);
             let now = unpaced_now(&mut bc);
             let view = TransactionView::from_bytes(tx.as_bytes()).expect("a transaction");
-            let refused = if local {
-                let outcome = bc.submit_local_transaction(view, now).0;
+            let (refused, next) = if local {
+                let (outcome, next) = bc.submit_local_transaction(view, now);
                 let refused =
                     outcome == LocalTransactionOutcome::Rejected(LocalRejectReason::NotReady);
                 assert!(refused || outcome == LocalTransactionOutcome::Created);
-                refused
+                (refused, next)
             } else {
-                let outcome = bc.receive_transaction(view, now).0;
+                let (outcome, next) = bc.receive_transaction(view, now);
                 let refused = outcome == ReceiveTransactionOutcome::NotReady;
                 assert!(refused || outcome == ReceiveTransactionOutcome::AcceptedToMempool);
-                refused
+                (refused, next)
             };
+            if refused {
+                // AC4.2: the lost block is asked for, or the tick re-enters.
+                assert!(matches!(next, NextCall::At(_)), "nothing pending");
+            }
             (refused, bc.is_ready(), bc.mempool.entry_count())
         })
     }

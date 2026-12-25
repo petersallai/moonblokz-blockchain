@@ -24,9 +24,8 @@
 //! return `Result<T, E>` with an `E::NotReady` arm (a `Result`, **not**
 //! `Option`, so not-ready is distinct from a domain "absent" case — e.g.
 //! `NotReady` ≠ `UnknownNode` ≠ zero balance); state-changing entry points
-//! return `CallResult<Outcome>` with an `Outcome::NotReady` variant. Each
-//! surface's *ready-state body* is built by its owning epic; Story 5.1 builds
-//! only the gate. The gated surfaces + owning epic:
+//! return `CallResult<Outcome>` with a `NotReady` outcome, or, for FR55,
+//! `Rejected(LocalRejectReason::NotReady)`. The gated surfaces:
 //! - transaction intake `receive_transaction` (FR14/FR10) — built (Story 7.3);
 //! - local transaction creation `submit_local_transaction` (FR55) — built
 //!   (Story 10.5);

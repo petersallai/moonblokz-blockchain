@@ -12,6 +12,8 @@ use super::duplicate::{inclusion_floor, is_balance_only, same_key};
 use super::step::transaction_fee;
 use super::*;
 use crate::staged_validation::tier1_transaction;
+use LocalRejectReason as R;
+use LocalTransactionOutcome as Outcome;
 
 /// DEC-223: whether a transaction of `len` bytes cannot fit into a block of
 /// the chain's `block_size_limit` — the header and the transaction-count
@@ -38,7 +40,7 @@ struct FailureContext {
 /// The FR14 judgment of a transaction against the head (DEC-350): the outcome
 /// and what the caller stores with an admitted entry.
 pub(super) struct Judgment {
-    pub(super) outcome: ReceiveTransactionOutcome,
+    pub(super) outcome: Outcome,
     /// The dry-run verified every signature of the transaction (DEC-374).
     pub(super) signatures_verified: bool,
     /// The window duplicate scan could not read (DEC-350, DEC-373).
@@ -46,7 +48,7 @@ pub(super) struct Judgment {
 }
 
 impl Judgment {
-    fn settled(outcome: ReceiveTransactionOutcome) -> Self {
+    fn settled(outcome: Outcome) -> Self {
         Self {
             outcome,
             signatures_verified: false,
@@ -55,38 +57,35 @@ impl Judgment {
     }
 }
 
-/// The FR14 outcome of a step failure at intake (DEC-350's table): `Deferred`
-/// where a later chain state can cure it — an unknown or unseeded node, a vote
-/// target not yet registered, a balance short of the debit, a registration for
-/// a later slot, a spent UTXO input, a UTXO reference at or above `h + 1`
-/// (RD1), and a UTXO input whose amount or address signature disagrees with a
-/// referenced block a switch can still replace (RD4.3) — and `Rejected` for
-/// every other reason. A registered key is Already-confirmed (DEC-352).
-fn outcome_of(
-    reason: ValidationReason,
-    tx: &TransactionView<'_>,
-    at: &FailureContext,
-) -> ReceiveTransactionOutcome {
-    use ReceiveTransactionOutcome as O;
-    use ValidationReason as R;
+/// The FR14 outcome of a step failure at intake (DEC-350's table), as FR55
+/// tells it (DEC-620). `Held(Waiting)` where the chain's progress can cure it:
+/// an unknown or unseeded node, a vote target not yet registered, a balance
+/// short of the debit, a registration for a later slot, a UTXO reference at or
+/// above `h + 1` (RD1). `OutputUnavailable`, Deferred on the radio, where only
+/// a switch can: a spent or missing output, and a UTXO input whose amount or
+/// address signature disagrees with a referenced block a switch can still
+/// replace (RD4.3). `Invalid` for every other reason; a registered key is
+/// Already-confirmed (DEC-352).
+fn outcome_of(reason: ValidationReason, tx: &TransactionView<'_>, at: &FailureContext) -> Outcome {
+    use ValidationReason as V;
+    let waiting = Outcome::Held(HeldReason::Waiting);
     match reason {
-        R::NodeIdOutOfRange
-        | R::UnseededActor
-        | R::VoteTargetUnknown
-        | R::InsufficientBalance
-        | R::UtxoUnavailable => O::Deferred,
-        R::RegistrationWatermark => match tx.as_registration() {
-            Some(reg) if reg.new_node_id() > at.max_known.saturating_add(1) => O::Deferred,
-            _ => O::Rejected,
+        V::NodeIdOutOfRange | V::UnseededActor | V::VoteTargetUnknown | V::InsufficientBalance => {
+            waiting
+        }
+        V::RegistrationWatermark => match tx.as_registration() {
+            Some(reg) if reg.new_node_id() > at.max_known.saturating_add(1) => waiting,
+            _ => Outcome::Rejected(R::Invalid),
         },
-        R::UtxoUnresolvable if at.failed_utxo_ref >= at.s => O::Deferred,
-        R::UtxoAmountMismatch | R::UtxoSignatureInvalid
+        V::UtxoUnresolvable if at.failed_utxo_ref >= at.s => waiting,
+        V::UtxoUnavailable => Outcome::Rejected(R::OutputUnavailable),
+        V::UtxoAmountMismatch | V::UtxoSignatureInvalid
             if at.failed_utxo_ref >= at.switchable_from =>
         {
-            O::Deferred
+            Outcome::Rejected(R::OutputUnavailable)
         }
-        R::DuplicatePublicKey => O::AlreadyConfirmed,
-        _ => O::Rejected,
+        V::DuplicatePublicKey => Outcome::Rejected(R::AlreadyConfirmed),
+        _ => Outcome::Rejected(R::Invalid),
     }
 }
 
@@ -115,22 +114,22 @@ impl<
         MEMPOOL_MAX_ENTRIES,
     >
 {
-    /// FR14 in Ready (Story 7.3 AC9): classifies `tx` and, when it is
-    /// Accepted or Deferred, adds it to the mempool with its fee and marker
-    /// (FR31). `None` when FR33 finds no room for it (DEC-351): FR55 tells
-    /// that case from an invalid transaction (DEC-604), FR14 does not.
-    fn classify_and_admit(&mut self, tx: TransactionView<'_>) -> Option<ReceiveTransactionOutcome> {
-        use ReceiveTransactionOutcome as O;
+    /// FR14 in Ready (Story 7.3 AC9): classifies `tx` and adds an Accepted or
+    /// Deferred one to the mempool with its fee and marker (FR31). One naming an
+    /// unavailable output is Deferred on the radio (DEC-353) and refused at the
+    /// local entrance (DEC-620); `radio` tells them apart.
+    fn classify_and_admit(&mut self, tx: TransactionView<'_>, radio: bool) -> Outcome {
         let judgment = self.classify_transaction(&tx);
         let is_deferred = match judgment.outcome {
-            O::AcceptedToMempool => false,
-            O::Deferred => true,
-            settled => return Some(settled),
+            Outcome::Created => false,
+            Outcome::Held(_) => true,
+            Outcome::Rejected(R::OutputUnavailable) if radio => true,
+            settled => return settled,
         };
         let fee = transaction_fee(&tx, false);
         // DEC-374: the entry is verified when the dry-run verified every
-        // signature, Deferred or not (DEC-364 at Accepted); DEC-373: an
-        // admission whose duplicate scan could not read is rescanned by FR15.
+        // signature, scan-pending when the scan could not read. The key search
+        // ran in the classification, so no duplicate reaches the add.
         match self.mempool.try_add(
             tx,
             fee,
@@ -138,14 +137,14 @@ impl<
             judgment.signatures_verified,
             judgment.scan_fault,
         ) {
-            AddResult::Admitted => Some(judgment.outcome),
-            AddResult::Rejected => None,
+            AddResult::Admitted => judgment.outcome,
+            AddResult::Rejected => Outcome::Rejected(R::MempoolFull),
         }
     }
 
     /// The root both transaction entrances share (FR14, FR55): the Ready gate,
-    /// the classification and the admission, `None` as
-    /// [`Self::classify_and_admit`] returns it.
+    /// the classification and the admission. The answer is the local one, of
+    /// which the radio's says less.
     ///
     /// The end of the call can release a corrupt block of the active chain and
     /// leave Ready, which empties the mempool (DEC-584, DEC-315). What was
@@ -155,15 +154,16 @@ impl<
         &mut self,
         tx: TransactionView<'_>,
         now: u64,
-    ) -> CallResult<Option<ReceiveTransactionOutcome>> {
+        radio: bool,
+    ) -> CallResult<Outcome> {
         let before = self.begin_call(now);
-        let mut outcome = None;
+        let mut outcome = Outcome::Rejected(R::NotReady);
         if self.is_ready() {
-            outcome = self.classify_and_admit(tx);
+            outcome = self.classify_and_admit(tx, radio);
         }
         let next = self.settle_call(before, now, Creation::Open, false, None);
         if !self.is_ready() {
-            outcome = Some(ReceiveTransactionOutcome::NotReady);
+            outcome = Outcome::Rejected(R::NotReady);
         }
         (outcome, next)
     }
@@ -171,14 +171,14 @@ impl<
     /// The judged block `h + 1` on the active head: `(head, h, s)`. `Err`
     /// carries the FR14 answer when none can be judged — a missing head
     /// (unreachable in Ready) waits, the FR53 ceiling refuses.
-    pub(super) fn next_block(&self) -> Result<(u32, u32, u32), ReceiveTransactionOutcome> {
+    pub(super) fn next_block(&self) -> Result<(u32, u32, u32), Outcome> {
         let head = self.active_chain_head_idx;
         let Some(h) = self.blocks.get(head).map(|entry| entry.sequence()) else {
-            return Err(ReceiveTransactionOutcome::Deferred);
+            return Err(Outcome::Held(HeldReason::NotChecked));
         };
         match crate::snake_chain::next_sequence(h) {
             Some(s) => Ok((head, h, s)),
-            None => Err(ReceiveTransactionOutcome::Rejected),
+            None => Err(Outcome::Rejected(R::Invalid)),
         }
     }
 
@@ -186,7 +186,6 @@ impl<
     /// cheap-first order; the first step that decides wins. Mutates nothing it
     /// does not restore: the dry-run is undone by the step's exact inverse.
     fn classify_transaction(&mut self, tx: &TransactionView<'_>) -> Judgment {
-        use ReceiveTransactionOutcome as O;
         let (head, h, s) = match self.next_block() {
             Ok(next) => next,
             Err(outcome) => return Judgment::settled(outcome),
@@ -199,7 +198,7 @@ impl<
         if exceeds_block_room(tx.len(), self.enforceable_block_size_limit())
             || tx.as_complex().is_some_and(|cx| cx.input_count() == 0)
         {
-            return Judgment::settled(O::Rejected);
+            return Judgment::settled(Outcome::Rejected(R::Invalid));
         }
         // A reference above `h + W` is beyond this node's horizon: Rejected,
         // FR14's second named exception beside FR31's (RD1 addendum) — it
@@ -209,7 +208,7 @@ impl<
             .active_chain_length()
             .is_some_and(|w| floor.saturating_sub(1) > h.saturating_add(w))
         {
-            return Judgment::settled(O::Rejected);
+            return Judgment::settled(Outcome::Rejected(R::Invalid));
         }
         // A reference at or above `h + 1` waits for the chain, but is judged
         // as fully as any (RD1): Tier 1 at its inclusion floor, then the
@@ -223,10 +222,10 @@ impl<
             &self.crypto,
         ) {
             Ok(utxo_outputs) if utxo_outputs > u32::from(self.enforceable_max_utxo_outputs()) => {
-                return Judgment::settled(O::Rejected); // no block can carry it (RD4.2)
+                return Judgment::settled(Outcome::Rejected(R::Invalid)); // no block can carry it (RD4.2)
             }
             Ok(_) => {}
-            Err(_) => return Judgment::settled(O::Rejected),
+            Err(_) => return Judgment::settled(Outcome::Rejected(R::Invalid)),
         }
 
         // 2. The mempool, Deferred entries included (AC10, DEC-354 keys).
@@ -235,7 +234,7 @@ impl<
             .entries_iter()
             .any(|entry| same_key(&entry, tx))
         {
-            return Judgment::settled(O::DuplicateInMempool);
+            return Judgment::settled(Outcome::Rejected(R::DuplicateInMempool));
         }
 
         self.judge_on_chain(tx, (head, h, s), true)
@@ -254,7 +253,6 @@ impl<
         (head, h, s): (u32, u32, u32),
         scan: bool,
     ) -> Judgment {
-        use ReceiveTransactionOutcome as O;
         let future = inclusion_floor(tx) > s;
 
         // 3. Already on the active chain (DEC-349, DEC-352, DEC-353). A
@@ -262,7 +260,7 @@ impl<
         //    transaction may be on the chain, so it is at most Deferred — after
         //    the dry-run has verified its signatures (DEC-350).
         let scan_fault = match scan.then(|| self.already_confirmed(tx, head, s)) {
-            Some(Ok(true)) => return Judgment::settled(O::AlreadyConfirmed),
+            Some(Ok(true)) => return Judgment::settled(Outcome::Rejected(R::AlreadyConfirmed)),
             Some(Err(())) => true,
             Some(Ok(false)) | None => false,
         };
@@ -287,7 +285,7 @@ impl<
             match self.apply_transaction(tx, NONE_REF, head, s, &projection, &mut derivation) {
                 Ok(()) => {
                     self.invert_transaction(tx, head, false);
-                    O::AcceptedToMempool
+                    Outcome::Created
                 }
                 Err(ProcessingError::Invalid { reason, .. }) => {
                     let at = FailureContext {
@@ -301,14 +299,21 @@ impl<
                     outcome_of(reason, tx, &at)
                 }
                 // A failed read or an inconsistent ancestry is the node's own.
-                Err(_) => O::Deferred,
+                Err(_) => Outcome::Held(HeldReason::NotChecked),
             };
+        // A scan that could not read hides the verdict (DEC-620): the outputs of
+        // a confirmed transaction are spent by itself.
+        let outcome = match outcome {
+            Outcome::Created | Outcome::Held(_) | Outcome::Rejected(R::OutputUnavailable)
+                if scan_fault =>
+            {
+                Outcome::Held(HeldReason::NotChecked)
+            }
+            Outcome::Created if future => Outcome::Held(HeldReason::Waiting),
+            judged => judged,
+        };
         Judgment {
-            outcome: if (scan_fault || future) && outcome == O::AcceptedToMempool {
-                O::Deferred
-            } else {
-                outcome
-            },
+            outcome,
             signatures_verified: derivation.signatures_verified,
             scan_fault,
         }

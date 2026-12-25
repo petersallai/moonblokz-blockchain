@@ -153,7 +153,8 @@ pub enum RestartRejectReason {
 #[cfg_attr(test, derive(Debug))]
 #[derive(PartialEq, Eq)]
 pub enum ReceiveTransactionOutcome {
-    /// FR1 — the module is not in `Ready`; no classification is performed.
+    /// FR1 — the module is not in `Ready`, or left it during this call
+    /// (DEC-619).
     NotReady,
     /// Valid for the next block, its signatures verified, and admitted to the
     /// mempool (FR31).
@@ -172,18 +173,35 @@ pub enum ReceiveTransactionOutcome {
     Rejected,
 }
 
-/// The answer of [`Blockchain::submit_local_transaction`] (FR55, DEC-604).
+/// The answer of [`Blockchain::submit_local_transaction`] (FR55, DEC-604,
+/// DEC-620). The sender's vote counts as used after `Created` and
+/// `Held(Waiting)`, never after `Rejected`.
 #[cfg_attr(test, derive(Debug))]
 #[derive(PartialEq, Eq)]
 pub enum LocalTransactionOutcome {
-    /// In the mempool, and a candidate for the next block.
+    /// In the mempool, and a candidate for the next block that can carry it: a
+    /// clean slot takes no registration and no UTXO output.
     Created,
-    /// In the mempool, but some context is still missing (FR14's Deferred: an
-    /// unknown node, a balance short of the debit, a later slot or anchor). It
-    /// becomes ordinary by itself when that arrives (FR15).
-    Held,
-    /// Not in the mempool.
+    /// In the mempool under FR14's Deferred mark, in no block until a later
+    /// state clears it.
+    Held(HeldReason),
+    /// Not added by this call.
     Rejected(LocalRejectReason),
+}
+
+/// Why [`Blockchain::submit_local_transaction`] holds a transaction (DEC-620).
+#[cfg_attr(test, derive(Debug))]
+#[derive(PartialEq, Eq)]
+pub enum HeldReason {
+    /// Something is still to come: an unknown node, a balance short of the
+    /// debit, a later slot or block. It becomes ordinary by itself when that
+    /// arrives (FR15), or leaves the mempool when its references expire.
+    Waiting,
+    /// This node could not read a block it needed; the transaction may be
+    /// sound, or on the active chain already. Ask
+    /// [`Blockchain::query_transaction_state`] later, before making another,
+    /// and count its vote when that finds it in a block.
+    NotChecked,
 }
 
 /// Why [`Blockchain::submit_local_transaction`] did not take a transaction.
@@ -194,16 +212,26 @@ pub enum LocalRejectReason {
     /// (DEC-619). Send the transaction again when it is.
     NotReady,
     /// A transaction with the same FR14 uniqueness key is on the active chain,
-    /// or the registration's key is registered. It need not be this one: a
-    /// variant with another fee has the same key, while
-    /// [`Blockchain::query_transaction_state`] matches the exact bytes.
+    /// or the registration's key is registered. Nothing is left to send. It
+    /// need not be this one: a variant with another fee has the same key, while
+    /// [`Blockchain::query_transaction_state`] matches the exact bytes. Another
+    /// payment needs another comment or anchor.
     AlreadyConfirmed,
-    /// A mempool entry has the same key, with the same reservation.
+    /// The mempool holds these bytes or a variant with the same key (a
+    /// registration's key includes its sponsor there). Wait for that one: a
+    /// variant with another fee does not replace it.
     DuplicateInMempool,
-    /// Invalid: correct it. In two cases the same bytes can become valid later
-    /// (FR14): a reference more than `W` above the head, when this node is far
-    /// behind the signer (DEC-357), and a signature against a key that a
-    /// chain switch replaces (DEC-361).
+    /// A UTXO input names an output that is spent, does not exist, or differs
+    /// in amount or address from the one in a block a chain switch can still
+    /// replace. Make a new transaction from the available outputs; only a chain
+    /// switch could make this one valid. The radio entrance holds such a
+    /// transaction instead (DEC-353, DEC-620).
+    OutputUnavailable,
+    /// Invalid: correct it. The same bytes can still become valid when the
+    /// judging state changes, for example with a reference more than `W` above
+    /// the head, when this node is far behind the signer (DEC-357), after a
+    /// chain switch that replaces a key (DEC-361) or frees a registration's id,
+    /// or with a fee limit computed from the chain (DEC-355).
     Invalid,
     /// Acceptable, but FR33 found no room for it, never for a transaction of
     /// the local node. Send it again later. Entries evicted before the refusal

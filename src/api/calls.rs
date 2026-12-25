@@ -153,23 +153,34 @@ impl<
         tx: TransactionView<'_>,
         now: u64,
     ) -> CallResult<ReceiveTransactionOutcome> {
-        let (outcome, next) = self.take_transaction(tx, now);
-        (outcome.unwrap_or(ReceiveTransactionOutcome::Rejected), next)
+        use LocalRejectReason as R;
+        use LocalTransactionOutcome::{Created, Held, Rejected};
+        use ReceiveTransactionOutcome as O;
+        let (outcome, next) = self.take_transaction(tx, now, true);
+        let outcome = match outcome {
+            Created => O::AcceptedToMempool,
+            Held(_) | Rejected(R::OutputUnavailable) => O::Deferred,
+            Rejected(R::NotReady) => O::NotReady,
+            Rejected(R::AlreadyConfirmed) => O::AlreadyConfirmed,
+            Rejected(R::DuplicateInMempool) => O::DuplicateInMempool,
+            Rejected(R::Invalid | R::MempoolFull) => O::Rejected,
+        };
+        (outcome, next)
     }
 
     /// FR55 — submits a transaction of the local application (Story 10.5,
     /// DEC-604). The caller supplies it complete and signed, its vote target
-    /// chosen; nothing in it is changed. It is judged and admitted exactly as
-    /// one from the radio ([`Self::receive_transaction`]); only the answer
-    /// says more. Sending it on the radio is the caller's next step, after
-    /// `Created` or `Held`.
+    /// chosen; nothing in it is changed. It is judged as one from the radio
+    /// ([`Self::receive_transaction`]) and admitted alike, except that one
+    /// naming an unavailable output is refused, not held (DEC-620). Sending it
+    /// on the radio is the caller's next step, after `Created` or `Held`.
     ///
     /// `Created` and `Held` say that the transaction is in the mempool when
-    /// this call returns, not that it stays there. FR33 goes by the signer: a
-    /// transaction of the local node is always admitted; any other — signed
-    /// elsewhere, or spending only UTXOs — can be refused with
-    /// [`LocalRejectReason::MempoolFull`] or evicted later, as one from the
-    /// radio.
+    /// this call returns, not that it stays there. A transaction of the local
+    /// node — signed by it or, unless held, paying a balance output to it — is
+    /// always admitted, and evicted only by a later one of its own (FR33). Any
+    /// other can be refused with [`LocalRejectReason::MempoolFull`] or evicted
+    /// later, as one from the radio.
     ///
     /// Carries the pending deadlines, as every root does (AR4), and reads no
     /// clock for the answer (FR63).
@@ -178,20 +189,7 @@ impl<
         tx: TransactionView<'_>,
         now: u64,
     ) -> CallResult<LocalTransactionOutcome> {
-        use LocalRejectReason as R;
-        use LocalTransactionOutcome::{Created, Held, Rejected};
-        use ReceiveTransactionOutcome as O;
-        let (outcome, next) = self.take_transaction(tx, now);
-        let outcome = match outcome {
-            Some(O::AcceptedToMempool) => Created,
-            Some(O::Deferred) => Held,
-            Some(O::NotReady) => Rejected(R::NotReady),
-            Some(O::AlreadyConfirmed) => Rejected(R::AlreadyConfirmed),
-            Some(O::DuplicateInMempool) => Rejected(R::DuplicateInMempool),
-            Some(O::Rejected) => Rejected(R::Invalid),
-            None => Rejected(R::MempoolFull),
-        };
-        (outcome, next)
+        self.take_transaction(tx, now, false)
     }
 
     /// The next parent-recovery wake-up as the **exact** instant a request can
