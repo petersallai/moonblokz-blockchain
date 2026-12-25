@@ -592,6 +592,7 @@ fn the_request_key_covers_the_whole_request() {
         assert_ne!(base, key(7, &long[..len]), "length {len}");
     }
     assert_ne!(key(7, &[]), key(7, &[0]), "none and a zero");
+    assert_ne!(key(7, &[1]), key(7, &[1, 0]), "a zero at the end");
     assert_ne!(key(7, &[1, 2]), key(7, &[2, 1]), "the order");
     let (other, _) = faulty_utxo_genesis_seeded(1);
     assert_ne!(base, other.recent_answers.key(7, &long), "the salt");
