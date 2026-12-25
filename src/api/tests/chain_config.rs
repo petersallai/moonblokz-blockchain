@@ -90,8 +90,8 @@ fn chain_info_reads_the_derived_watermark() {
         "not Ready yet"
     );
 
-    bc.set_lifecycle_phase(LifecyclePhase::Processing);
-    bc.set_lifecycle_phase(LifecyclePhase::Ready);
+    bc.set_lifecycle_phase(LifecyclePhase::Processing, crate::logging::cause("test"));
+    bc.set_lifecycle_phase(LifecyclePhase::Ready, crate::logging::cause("test"));
     let info = bc.chain_info_at_head();
     assert_eq!(info.read(chain_info::REGISTERED_NODE_COUNT, &[]), Some(3));
     assert_eq!(
@@ -478,7 +478,11 @@ fn fr8_mismatch_adopts_candidate_content_and_reruns_in_one_call() {
     let genesis = genesis_zero_block(1_000);
     let cfg = chain_config_anchor_block(1, genesis.view().hash());
     bc.receive_block(cfg.view(), 0);
+    logging::listen();
     let (outcome, _) = bc.receive_block(genesis.view(), 0);
+    assert!(logging::heard_of(
+        "to=collecting cause=config-adopted head="
+    ));
 
     assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
     assert!(
@@ -554,7 +558,7 @@ fn fr8_recovery_unloads_a_deleted_tentative_configuration() {
         .expect("config block retained");
     assert!(bc.chain_config.active_configuration().is_some());
 
-    bc.set_lifecycle_phase(LifecyclePhase::Processing);
+    bc.set_lifecycle_phase(LifecyclePhase::Processing, crate::logging::cause("test"));
     bc.recover_from_failed_pass(
         ProcessingError::Invalid {
             block_idx: cfg_idx,
@@ -591,7 +595,7 @@ fn fr8_recovery_keeps_a_surviving_tentative_configuration() {
         .find(200, &other.view().hash())
         .expect("other block retained");
 
-    bc.set_lifecycle_phase(LifecyclePhase::Processing);
+    bc.set_lifecycle_phase(LifecyclePhase::Processing, crate::logging::cause("test"));
     bc.recover_from_failed_pass(
         ProcessingError::Invalid {
             block_idx: other_idx,
@@ -625,7 +629,7 @@ fn fr8_recovery_never_unloads_a_durable_configuration() {
         .find(100, &cfg.view().hash())
         .expect("a matching config block is admitted post-lock");
 
-    bc.set_lifecycle_phase(LifecyclePhase::Processing);
+    bc.set_lifecycle_phase(LifecyclePhase::Processing, crate::logging::cause("test"));
     bc.recover_from_failed_pass(
         ProcessingError::Invalid {
             block_idx: cfg_idx,
@@ -1038,6 +1042,7 @@ fn an_unreadable_config_block_survives_the_lock() {
     };
     let all = lock(u32::MAX).storage.attempts.get();
     let mut ready_after_a_fault = 0;
+    logging::listen();
     for reads in 0..all {
         let bc = lock(reads);
         if bc.is_ready() {
@@ -1047,6 +1052,9 @@ fn an_unreadable_config_block_survives_the_lock() {
             }
         }
     }
+    assert!(logging::heard_of(
+        "from=processing to=collecting cause=lock-failed head="
+    ));
     // A release build compiles the comparison out.
     if cfg!(debug_assertions) {
         assert!(ready_after_a_fault > 0, "the comparison met the fault");

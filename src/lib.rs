@@ -36,6 +36,7 @@ pub(crate) mod chain_heads;
 pub(crate) mod creator;
 pub(crate) mod intake;
 pub(crate) mod lifecycle;
+pub(crate) mod logging;
 pub(crate) mod node_info;
 pub(crate) mod prng;
 pub(crate) mod reconciliation;

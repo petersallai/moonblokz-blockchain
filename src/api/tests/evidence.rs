@@ -2744,10 +2744,16 @@ fn a_failed_restore_in_the_evidence_check_reenters_at_the_root() {
         };
         let mut l = failing_observer(&blocks, &d, &replays);
         l.storage.failing_slot = l.active_chain_head_idx;
-        l.storage.reads_left.set(1);
+        l.storage.reads_left.set(2);
         l.storage.failures_left.set(1);
+        let exits = counted(&READY_EXITS);
+        logging::listen();
         assert_eq!(receive(&mut l, &e), ReceiveBlockOutcome::AcceptedSilently);
-        assert!(l.storage.attempts.get() >= 2, "the restore's read of r");
+        assert_eq!(counted(&READY_EXITS), exits + 1, "it re-entered");
+        assert!(logging::heard_of(
+            "to=collecting cause=projection-restore head="
+        ));
+        assert!(l.storage.attempts.get() >= 3, "the restore's read of r");
         assert_eq!(l.storage.failures_left.get(), 0, "the fault was hit");
         assert!(!l.reentry_due, "consumed at the root");
         assert!(l.is_ready(), "the re-entry's spine reached Ready again");

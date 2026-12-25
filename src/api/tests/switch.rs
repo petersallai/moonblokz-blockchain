@@ -1196,7 +1196,7 @@ fn failing_zero_tip_chain() -> (Chain16<FailingReadStorage>, Block, Block, Block
 /// tests whose switch must be honest use the latter (Story 8.2 review D6),
 /// [`fr22_an_honest_tie_switches_once_the_loser_outranks`] this one. Returns
 /// `a2`, `d3`, `g3` and `g4`.
-fn tie_fork(salt: u64) -> (Block, Block, Block, Block) {
+pub(super) fn tie_fork(salt: u64) -> (Block, Block, Block, Block) {
     let (_, _, b1) = ready_genesis(16);
     let a2 = alt(2, b1.view().hash(), 0, 0, 0, salt, true);
     let d3 = reheader(
@@ -1548,6 +1548,7 @@ fn undo_inverts_every_block_kind() {
             advance: None,
             value,
             creator,
+            ..
         } => bc.promote_replayed(idx, value, creator),
         _ => panic!("genesis #1 re-applies"),
     }
@@ -2435,6 +2436,7 @@ fn fr23_restore_failure_on_the_new_branch_reenters_collecting() {
         );
         replica.storage.failing_slot = replica.blocks.next_free_index().expect("a free slot");
         replica.storage.reads_left.set(1000);
+        logging::listen();
         assert_eq!(
             receive(&mut replica, &x3),
             ReceiveBlockOutcome::AcceptedSilently
@@ -2444,6 +2446,10 @@ fn fr23_restore_failure_on_the_new_branch_reenters_collecting() {
             (3, a3.view().hash()),
             "the replica restored fully"
         );
+        assert!(
+            logging::heard().is_empty(),
+            "an undone switch names no head"
+        );
         replica.storage.attempts.get()
     };
     let mut bc = ready_on_a3();
@@ -2451,12 +2457,16 @@ fn fr23_restore_failure_on_the_new_branch_reenters_collecting() {
     bc.storage.failing_slot = bc.blocks.next_free_index().expect("a free slot");
     bc.storage.reads_left.set(reads - 1);
     bc.storage.failures_left.set(1);
+    logging::listen();
     assert_eq!(receive(&mut bc, &x3), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(
         bc.storage.failures_left.get(),
         0,
         "the restore's undo failed"
     );
+    assert!(logging::heard_of(
+        "from=ready to=collecting cause=switch-restore head="
+    ));
     assert_eq!(status_of(&bc, &x4), None, "the offender is deleted");
     assert!(bc.is_ready(), "re-entered ready in the same call");
     let (mut fresh, _, _) = ready_genesis(16);

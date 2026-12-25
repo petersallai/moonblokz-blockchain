@@ -715,9 +715,13 @@ fn a_balance_block_below_w_is_refused() {
         "the locked pass"
     );
     let mut joiner = new_unconfigured_test_chain();
+    logging::listen();
     for block in [&balance, &b2, &b1, &b0] {
         receive(&mut joiner, block);
     }
+    assert!(logging::heard_of(
+        "from=processing to=collecting cause=pass-failed head="
+    ));
     assert!(joiner.is_ready());
     assert_eq!(head_of(&joiner), (2, b2.view().hash()), "the joiner's pass");
     assert_eq!(

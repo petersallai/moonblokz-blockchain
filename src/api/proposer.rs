@@ -801,7 +801,7 @@ impl<
             self.compare_and_switch([None, driver_best]);
         }
         if self.reentry_due {
-            self.leave_ready();
+            self.leave_ready(self.head_name());
         }
     }
 
@@ -870,7 +870,7 @@ impl<
             VoteRun::Unread => false,
             VoteRun::Faulted => {
                 // The engine's result is not trusted: escalate (DEC-205).
-                self.reentry_due |= self.is_ready();
+                self.ask_reentry(self.is_ready(), logging::cause("vote-fault"));
                 false
             }
         }

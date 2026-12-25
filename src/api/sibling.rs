@@ -131,7 +131,7 @@ impl<
             Projected::Refused => return None,
             Projected::RestoreFailed => {
                 // The tick re-enters after the creation arm (code review RP4).
-                self.reentry_due = true;
+                self.ask_reentry(true, logging::cause("projection-restore"));
                 return None;
             }
         }

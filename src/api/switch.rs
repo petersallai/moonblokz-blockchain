@@ -207,7 +207,11 @@ impl<
                 break;
             };
             let outcome = self.switch_toward(head);
-            if matches!(outcome, SwitchOutcome::RestoreFailed) || self.reentry_due {
+            let failed = matches!(outcome, SwitchOutcome::RestoreFailed);
+            if failed {
+                self.name_reentry(logging::cause("switch-restore"));
+            }
+            if failed || self.reentry_due {
                 return true;
             }
             if !matches!(outcome, SwitchOutcome::Deleted) {
@@ -236,7 +240,7 @@ impl<
     /// (DEC-587), and only the spine runs.
     pub(super) fn reenter_collecting(&mut self) -> Option<Option<u32>> {
         if self.is_ready() {
-            self.leave_ready();
+            self.leave_ready(self.head_name());
         }
         self.reentry_due = false;
         if self.chain_config.active_configuration().is_some() {
@@ -246,9 +250,27 @@ impl<
         self.is_ready().then(|| self.connect_side_branches())
     }
 
+    /// Asks the call's root for the return to Collecting, when `due`.
+    #[inline(always)]
+    pub(super) fn ask_reentry(&mut self, due: bool, cause: Cause) {
+        self.name_reentry(cause);
+        self.reentry_due |= due;
+    }
+
+    /// Names the cause of a return to Collecting for its record. Once the
+    /// return is due the cause stays: a later fault follows from it.
+    #[inline(always)]
+    pub(super) fn name_reentry(&mut self, cause: Cause) {
+        if !self.reentry_due {
+            self.reentry_cause = cause;
+        }
+    }
+
     /// `Ready → Collecting` alone, without a new acquisition: the first half
-    /// of [`Self::reenter_collecting`].
-    pub(super) fn leave_ready(&mut self) {
+    /// of [`Self::reenter_collecting`]. `given_up` is the head's name, for the
+    /// record: a released slot no longer has it.
+    pub(super) fn leave_ready(&mut self, given_up: Note<logging::Name>) {
+        let dropped = Note::new(|| self.mempool.entry_count());
         #[cfg(test)]
         crate::approval::test_seams::count(&crate::approval::test_seams::READY_EXITS);
         // Story 6.6 AC4: the accumulator is Ready-state work.
@@ -287,8 +309,16 @@ impl<
                 break; // the single-genesis guard admits at most one block #0
             }
         }
-        self.set_lifecycle_phase(LifecyclePhase::Collecting);
+        self.enter_phase(LifecyclePhase::Collecting);
         self.rebuild_chain_heads();
+        record!(
+            info,
+            "phase from=ready to=collecting cause={} head={} given_up={} dropped={}",
+            self.reentry_cause,
+            self.head_name(),
+            given_up,
+            dropped
+        );
     }
 
     /// The FR23 chain switch toward `head` (FR22; Story 6.3, DEC-166..171,
@@ -308,7 +338,7 @@ impl<
     /// (`commit_block`), and the window expiry runs first in the commit — the
     /// restore takes the same path and expires at its end.
     ///
-    /// FR64 (Epic 11 `LogSink`): emit the active-branch change per FR22 with
+    /// FR64 (Stories 11.2, 11.6): emit the active-branch change per FR22 with
     /// the old head, the new head and the common ancestor, and the walk's
     /// step counts. Deferred — see deferred-work.md.
     pub(super) fn switch_toward(&mut self, head: u32) -> SwitchOutcome {
@@ -370,6 +400,7 @@ impl<
                     advance,
                     value,
                     creator,
+                    ..
                 } => {
                     self.promote_replayed(next, value, creator);
                     if let Some(step) = advance {
@@ -414,11 +445,33 @@ impl<
         if advances > 0 && !self.releases_will_succeed(head, virtual_tail) {
             return self.abort_switch(ancestor, old_head, old_value, None, advances);
         }
+        let above = Note::new(|| self.blocks.get(ancestor).map(BlockEntry::sequence));
         self.commit_switch(head, old_head, old_value, advances, released_value);
+        self.record_new_heads(above);
         if advances > 0 {
             self.active_set.set_tail_creator(virtual_tail_creator);
         }
         SwitchOutcome::Switched
+    }
+
+    /// FR64: one record for each block a completed switch made active, lowest
+    /// first, with what is in RAM (DEC-636). `above` is the common ancestor's
+    /// sequence.
+    #[inline(always)]
+    fn record_new_heads(&self, above: Note<Option<u32>>) {
+        if !logging::ON {
+            return;
+        }
+        let head = self.active_chain_head_idx;
+        let top = self.blocks.get(head).map(BlockEntry::sequence);
+        let (Some(Some(above)), Some(top)) = (above.get(), top) else {
+            return;
+        };
+        for sequence in above + 1..=top {
+            if let Ok(Some(idx)) = self.ancestor_at(head, sequence) {
+                record!(info, "head seq={}", logging::name(self.blocks.get(idx)));
+            }
+        }
     }
 
     /// A failed replay: unwinds the active set's virtual-advance removals,
@@ -762,7 +815,7 @@ impl<
                 // The engine's result is not trusted: escalate (DEC-205), as
                 // the commit and the vote step do; the FR3 pass has no
                 // re-entry of its own (code review P7).
-                self.reentry_due |= self.is_ready();
+                self.ask_reentry(self.is_ready(), logging::cause("vote-fault"));
                 return Err(());
             }
         }
@@ -875,6 +928,7 @@ impl<
                     advance,
                     value,
                     creator,
+                    ..
                 } => {
                     // Its effects are committed: promote it either way. The
                     // original chain fit the window, so an advance means an
@@ -932,7 +986,7 @@ impl<
     /// deletion retargets onto its parent that parent's value, when the
     /// parent is a Connected side block.
     ///
-    /// FR64 (Epic 11 `LogSink`): emit the deletion event carrying the block's
+    /// FR64 (Stories 11.2, 11.6): emit the deletion event carrying the block's
     /// hash. Deferred — see deferred-work.md.
     pub(super) fn delete_offender(&mut self, block: u32, parent_value: Option<u64>) {
         let parent = self

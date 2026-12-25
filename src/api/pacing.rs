@@ -141,14 +141,14 @@ impl<
             }
             VoteRun::Ran(Err(_)) | VoteRun::Unread => return HeldVotes::Local,
             VoteRun::Faulted => {
-                self.reentry_due |= self.is_ready();
+                self.ask_reentry(self.is_ready(), logging::cause("vote-fault"));
                 return HeldVotes::Local;
             }
         }
         match self.run_vote_step(block, idx, true, liveness, hold_exit) {
             VoteRun::Ran(Ok(())) => HeldVotes::Valid,
             VoteRun::Ran(Err(_)) | VoteRun::Unread | VoteRun::Faulted => {
-                self.reentry_due |= self.is_ready();
+                self.ask_reentry(self.is_ready(), logging::cause("vote-fault"));
                 HeldVotes::Local
             }
         }
@@ -233,9 +233,10 @@ impl<
                 advance,
                 value,
                 creator,
-            } => self.promote_head_extension(child, value, creator, advance),
+                facts,
+            } => self.promote_head_extension(child, value, creator, advance, facts),
             ChildStep::Local => return Release::Refused,
-            // FR64 (Epic 11 `LogSink`): emit the deletion event carrying the
+            // FR64 (Stories 11.2, 11.6): emit the deletion event carrying the
             // child's hash. Deferred — see deferred-work.md.
             ChildStep::Invalid => {
                 self.delete_subtree_with_followup(child);

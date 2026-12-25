@@ -346,6 +346,7 @@ impl<
         value: u64,
         creator: u32,
         advance: Option<TailStep>,
+        facts: Note<HeadFacts>,
     ) {
         self.blocks.set_status(idx, BlockStatus::Active);
         self.blocks.set_on_active_chain(idx, true);
@@ -353,8 +354,6 @@ impl<
         self.chain_heads.refresh_head(&self.blocks, idx);
         self.active_branch_value += value;
         self.active_set.add(creator);
-        // FR64 (Epic 11 `LogSink`): emit the head-extension event carrying the
-        // promoted block's hash and sequence. Deferred — see deferred-work.md.
         if let Some(step) = advance
             && self.advance_snake_chain_tail()
         {
@@ -371,6 +370,16 @@ impl<
         // FR32 step (3) (DEC-365): per promoted block — the bound only rises,
         // so this equals once at completion.
         self.expire_mempool();
+        record!(
+            info,
+            "head seq={} {} value={} tail={}",
+            logging::name(self.blocks.get(idx)),
+            facts,
+            self.active_branch_value,
+            self.blocks
+                .get(self.snake_chain_tail_idx)
+                .map_or(0, BlockEntry::sequence)
+        );
     }
 
     /// Story 6.0 AC4 — continues the active head over children that are
@@ -405,15 +414,16 @@ impl<
                     advance,
                     value,
                     creator,
+                    facts,
                 } => {
-                    self.promote_head_extension(child, value, creator, advance);
+                    self.promote_head_extension(child, value, creator, advance, facts);
                 }
                 // A local failure: the child stays Stored for a later retry.
                 ChildStep::Local => return,
                 // AC5: no derived state was touched (D1), the head stays, and
                 // the node stays Ready — never the FR5 recovery.
                 //
-                // FR64 (Epic 11 `LogSink`): emit the deletion event carrying
+                // FR64 (Stories 11.2, 11.6): emit the deletion event carrying
                 // the child's hash. Deferred — see deferred-work.md.
                 ChildStep::Invalid => {
                     self.delete_subtree_with_followup(child);
@@ -467,7 +477,7 @@ impl<
                 progressed = true;
                 match walk.failing {
                     None => {
-                        // FR64 (Epic 11 `LogSink`): emit the connect event.
+                        // FR64 (Stories 11.2, 11.6): emit the connect event.
                         // Deferred — see deferred-work.md.
                         self.mark_connected(head);
                         let value = self.side_value(walk.active, walk.branch);
@@ -480,7 +490,7 @@ impl<
                             .get(failing)
                             .map_or(NONE_REF, |entry| entry.parent_ref());
                         self.mark_connected(parent);
-                        // FR64 (Epic 11 `LogSink`): emit the deletion event
+                        // FR64 (Stories 11.2, 11.6): emit the deletion event
                         // carrying the block's hash. Deferred — see
                         // deferred-work.md.
                         self.delete_subtree_with_followup(failing);
@@ -702,6 +712,7 @@ impl<
                     advance,
                     value: block_value::<MAX_NODES>(&view),
                     creator: view.creator(),
+                    facts: logging::head_facts(&view),
                 },
                 Err(err) if is_evidence(&err) => ChildStep::Invalid,
                 Err(_) => ChildStep::Local,

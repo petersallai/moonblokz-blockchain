@@ -575,6 +575,7 @@ impl<
                 block_value::<MAX_NODES>(block),
                 block.creator(),
                 advance,
+                logging::head_facts(block),
             );
         }
         if side_judged && let Some(p) = parent {

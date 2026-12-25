@@ -278,6 +278,7 @@ impl<
             ApprovalAccumulator::init(field_slot(&raw mut (*p).approval));
             (&raw mut (*p).active_open_run).write(NO_OPEN_RUN);
             (&raw mut (*p).reentry_due).write(false);
+            (&raw mut (*p).reentry_cause).write(logging::cause("none"));
             (&raw mut (*p).corrupt_slot).write(core::cell::Cell::new(NONE_REF));
             (&raw mut (*p).reevaluation_due).write(false);
             Mempool::init(
@@ -351,6 +352,7 @@ impl<
             approval: ApprovalAccumulator::new(),
             active_open_run: NO_OPEN_RUN,
             reentry_due: false,
+            reentry_cause: logging::cause("none"),
             corrupt_slot: core::cell::Cell::new(NONE_REF),
             reevaluation_due: false,
             mempool: {
@@ -632,7 +634,14 @@ impl<
         // runtime `Collecting→Ready` transition (which is illegal, Story 5.1) —
         // genesis therefore writes the field directly rather than through the
         // guarded `set_lifecycle_phase`.
+        let from = logging::phase(&self.lifecycle_phase);
         self.lifecycle_phase = LifecyclePhase::Ready;
+        record!(
+            info,
+            "phase from={} to=ready cause=genesis head={}",
+            from,
+            self.head_name()
+        );
         self.mark_active_head();
         Ok(())
     }
@@ -733,12 +742,34 @@ impl<
     /// transition; see [`Self::process_genesis`]).
     // First runtime caller is the Story 5.2 FR2 dominant-chain acquisition hook in
     // `receive_block` (Collecting→Processing); Stories 5.4/5.5 add the other edges.
-    pub(crate) fn set_lifecycle_phase(&mut self, to: LifecyclePhase) {
+    //
+    // The FR64 record of the change; leaving Ready says more
+    // ([`Self::leave_ready`]).
+    pub(crate) fn set_lifecycle_phase(&mut self, to: LifecyclePhase, cause: Cause) {
+        let from = logging::phase(&self.lifecycle_phase);
+        self.enter_phase(to);
+        record!(
+            info,
+            "phase from={} to={} cause={} head={}",
+            from,
+            logging::phase(&self.lifecycle_phase),
+            cause,
+            self.head_name()
+        );
+    }
+
+    /// [`Self::set_lifecycle_phase`] without its record.
+    pub(super) fn enter_phase(&mut self, to: LifecyclePhase) {
         debug_assert!(
             is_legal_transition(&self.lifecycle_phase, &to),
             "illegal lifecycle transition"
         );
         self.lifecycle_phase = to;
+    }
+
+    /// The active head's name for a record.
+    pub(super) fn head_name(&self) -> Note<logging::Name> {
+        logging::name(self.blocks.get(self.active_chain_head_idx))
     }
 
     /// The single readiness gate (FR1). `true` iff the node is in `Ready`; every

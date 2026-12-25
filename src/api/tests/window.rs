@@ -722,7 +722,7 @@ fn snake_reset_sites_clear_the_tail() {
     assert_eq!(bc.snake_chain_tail_idx, NONE_REF);
 
     // FR5 recovery (Processing → Collecting).
-    bc.set_lifecycle_phase(LifecyclePhase::Processing);
+    bc.set_lifecycle_phase(LifecyclePhase::Processing, crate::logging::cause("test"));
     bc.snake_chain_tail_idx = gi;
     bc.recover_from_failed_pass(ProcessingError::MissingBlock, gi);
     assert!(!bc.is_ready());

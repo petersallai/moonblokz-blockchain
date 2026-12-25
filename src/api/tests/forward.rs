@@ -928,7 +928,7 @@ fn missing_block_repairs_the_index_and_deletes_nothing() {
     bc.blocks.set_parent_ref(bi2, NONE_REF);
     bc.blocks.set_parent_ref(bi2, freed);
 
-    bc.set_lifecycle_phase(LifecyclePhase::Processing);
+    bc.set_lifecycle_phase(LifecyclePhase::Processing, crate::logging::cause("test"));
     let err = bc
         .run_processing_pass(bi2)
         .expect_err("the walk meets the freed slot");

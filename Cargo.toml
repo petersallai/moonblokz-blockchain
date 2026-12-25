@@ -21,6 +21,7 @@ moonblokz-crypto = { path = "../moonblokz-crypto-lib", default-features = false 
 moonblokz-vote = { path = "../moonblokz-vote", default-features = false }
 moonblokz-mempool = { path = "../moonblokz-mempool", default-features = false }
 rand_xoshiro = { version = "0.7", default-features = false }
+log = { version = "0.4", default-features = false, optional = true }
 
 # Test-only: turns on `moonblokz-vote`'s by-value `VoteEngine::new()` oracle
 # and its `PartialEq`, so `Blockchain::new()` (the executable specification of
@@ -38,6 +39,10 @@ moonblokz-storage = { path = "../moonblokz-storage", default-features = false, f
 # exactly one, the default is `schnorr` (BIP-340). Storage's `backend-memory`
 # storage backend stays enabled directly — it is orthogonal to this choice.
 default = ["schnorr", "block-size-2015"]
+# The FR64 log records, through the `log` crate (DEC-625). Off, they cost
+# nothing; on, they change nothing but the log. Only `src/logging.rs` and the
+# tests may ask for this feature (DEC-634).
+logging = ["dep:log", "moonblokz-mempool/logging", "moonblokz-vote/logging"]
 block-size-2015 = [
     "moonblokz-mempool/block-size-2015",
     "moonblokz-vote/block-size-2015",

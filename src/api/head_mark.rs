@@ -223,6 +223,7 @@ impl<
         let Some(active) = self.blocks.get(idx).map(BlockEntry::is_on_active_chain) else {
             return false;
         };
+        let given_up = self.head_name();
         self.blocks.delete(idx);
         for child in 0..MAX_BLOCKS as u32 {
             if self
@@ -235,7 +236,8 @@ impl<
         }
         self.reload_lost_configuration();
         if self.is_ready() && active {
-            self.leave_ready();
+            self.name_reentry(logging::cause("corrupt-slot"));
+            self.leave_ready(given_up);
             return true;
         }
         if self.active_chain_head_idx == idx {
