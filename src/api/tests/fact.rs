@@ -479,7 +479,7 @@ fn a_late_twin_gets_its_fact_block_at_s_plus_h() {
     let drop = CreditDrop::<_, TEST_MAX_BLOCKS, 16, TEST_UTXO_BYTES>::new(
         &bc.blocks,
         &bc.storage,
-        &bc.corrupt_slot,
+        &bc.slot_faults,
         idx,
         Some(8),
     );
@@ -587,7 +587,7 @@ fn the_credit_drop_reads_the_horizon_not_the_window() {
             CreditDrop::<_, TEST_MAX_BLOCKS, 16, TEST_UTXO_BYTES>::new(
                 &bc.blocks,
                 &bc.storage,
-                &bc.corrupt_slot,
+                &bc.slot_faults,
                 idx,
                 Some(8)
             )
@@ -600,7 +600,7 @@ fn the_credit_drop_reads_the_horizon_not_the_window() {
             !CreditDrop::<_, TEST_MAX_BLOCKS, 16, TEST_UTXO_BYTES>::new(
                 &bc.blocks,
                 &bc.storage,
-                &bc.corrupt_slot,
+                &bc.slot_faults,
                 idx,
                 Some(8)
             )
@@ -699,7 +699,7 @@ fn the_snapshot_restores_credits_banked_since_the_twin() {
     let drop = CreditDrop::<_, TEST_MAX_BLOCKS, 16, TEST_UTXO_BYTES>::new(
         &bc.blocks,
         &bc.storage,
-        &bc.corrupt_slot,
+        &bc.slot_faults,
         parent,
         h,
     );
@@ -746,7 +746,7 @@ fn a_wide_build_confirms_a_filter_match_by_reading_the_block() {
     let wide = CreditDrop::<_, TEST_MAX_BLOCKS, 70_000, TEST_UTXO_BYTES>::new(
         &bc.blocks,
         &bc.storage,
-        &bc.corrupt_slot,
+        &bc.slot_faults,
         parent,
         Some(8),
     );
@@ -760,7 +760,7 @@ fn a_wide_build_confirms_a_filter_match_by_reading_the_block() {
     let narrow = CreditDrop::<_, TEST_MAX_BLOCKS, 16, TEST_UTXO_BYTES>::new(
         &bc.blocks,
         &bc.storage,
-        &bc.corrupt_slot,
+        &bc.slot_faults,
         parent,
         Some(8),
     );
@@ -774,7 +774,7 @@ fn a_wide_build_confirms_a_filter_match_by_reading_the_block() {
     let faulty = CreditDrop::<_, TEST_MAX_BLOCKS, 70_000, TEST_UTXO_BYTES>::new(
         &bc.blocks,
         &bc.storage,
-        &bc.corrupt_slot,
+        &bc.slot_faults,
         ghost_idx,
         Some(8),
     );
@@ -787,20 +787,20 @@ fn a_wide_build_confirms_a_filter_match_by_reading_the_block() {
     let unread = CreditDrop::<_, TEST_MAX_BLOCKS, 70_000, TEST_UTXO_BYTES>::new(
         &bc.blocks,
         &bc.storage,
-        &bc.corrupt_slot,
+        &bc.slot_faults,
         ghost_idx,
         Some(8),
     );
     assert!(!unread.excluded(1), "a failed read answers not excluded");
     assert!(unread.faulted(), "and raises the fault");
     assert_eq!(
-        bc.corrupt_slot.get(),
+        bc.slot_faults.corrupt.get(),
         NONE_REF,
         "an absent slot is not noted"
     );
 
     // Story 9.9: the one read beside `read_slot` notes a corrupt slot too.
-    let noted = core::cell::Cell::new(NONE_REF);
+    let noted = SlotFaults::new();
     let storage = FaultyStorage {
         inner: w6_storage(),
         failing_read_slot: e_idx,
@@ -815,7 +815,7 @@ fn a_wide_build_confirms_a_filter_match_by_reading_the_block() {
         Some(8),
     );
     assert!(!corrupt.excluded(1));
-    assert_eq!(noted.get(), e_idx);
+    assert_eq!(noted.corrupt.get(), e_idx);
 }
 
 // --- DEC-501 (a): the deviation form ---------------------------------------

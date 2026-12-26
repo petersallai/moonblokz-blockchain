@@ -275,8 +275,10 @@ fn a_forged_twin_is_deleted_by_the_tick_and_arms_nothing_again() {
         bc.due_twin_fact(head, f).is_some(),
         "the scan verifies nothing"
     );
+    logging::listen();
     let (block, _) = super::creation::tick(&mut bc, 100);
     assert!(block.is_none(), "nothing built");
+    logging::deletes(&forged, "forged");
     assert_eq!(status_of(&bc, &forged), None, "deleted");
     assert!(bc.due_twin_fact(head, f).is_none());
     assert_eq!(

@@ -15,6 +15,7 @@ use super::creation::{Creation, reaches_threshold};
 use super::evidence::is_clean_slot;
 use super::twin::TwinScan;
 use super::*;
+use crate::creator::rank_of;
 use moonblokz_chain_types::{MAX_PAYLOAD_SIZE, MIN_TRANSACTION_SIZE};
 use rand_xoshiro::rand_core::RngCore;
 
@@ -59,6 +60,22 @@ pub(super) struct CallStart {
     pub(super) head: HeadMark,
     pub(super) anchor: HeadMark,
     pub(super) grace_head: HeadMark,
+}
+
+/// What record 8 says beside the wake-up: why this node may not create, and
+/// which term won.
+pub(super) struct Plan {
+    pub(super) blocked: Cause,
+    pub(super) why: Note<&'static str>,
+}
+
+impl Plan {
+    fn waking(self, why: &'static str) -> Self {
+        Self {
+            why: logging::word(why),
+            ..self
+        }
+    }
 }
 
 impl<
@@ -146,18 +163,22 @@ impl<
                 creation = Creation::Open;
                 release_refused = false;
             }
-            let next = self.settle(&mut before, now, creation, release_refused, &mut scan);
+            let (next, plan) = self.settle(&mut before, now, creation, release_refused, &mut scan);
             let pick = released && !self.is_ready() && self.evaluate_stopping_condition().is_some();
             // The release, the settling and the evaluation read blocks too and
             // can note the next slot. Each round frees one.
-            if self.corrupt_slot.get() == NONE_REF {
+            if self.slot_faults.corrupt.get() == NONE_REF {
                 self.mark_active_head();
                 self.reentry_due |= pick;
-                return if self.reentry_due || twin_waits {
-                    NextCall::At(now)
+                let (next, plan) = if self.reentry_due {
+                    (NextCall::At(now), plan.waking("re-entry"))
+                } else if twin_waits {
+                    (NextCall::At(now), plan.waking("twin"))
                 } else {
-                    next
+                    (next, plan)
                 };
+                self.record_next(&before, &next, plan);
+                return next;
             }
         }
     }
@@ -170,7 +191,7 @@ impl<
         creation: Creation,
         release_refused: bool,
         scan: &mut Option<TwinScan>,
-    ) -> NextCall {
+    ) -> (NextCall, Plan) {
         let changed = self.head_mark() != before.head;
         if changed || self.t_accept == T_ACCEPT_UNSET {
             self.t_accept = now;
@@ -186,22 +207,32 @@ impl<
 
     /// The one `NextCall` rule (AC1): the earliest of the armed terms; `Idle`
     /// when none is. A past instant calls back at once.
-    fn next_call(
+    pub(super) fn next_call(
         &self,
         now: u64,
         creation: Creation,
         release_refused: bool,
         below: bool,
         scan: &mut Option<TwinScan>,
-    ) -> NextCall {
+    ) -> (NextCall, Plan) {
         let recovery = match self.next_parent_recovery_call() {
             NextCall::At(at) => Some(at),
             NextCall::Idle => None,
         };
+        let mut blocked = logging::cause("none");
         let (create, run) = match creation {
-            Creation::Refused => (None, None),
+            Creation::Refused => {
+                blocked = logging::cause("refused");
+                (None, None)
+            }
             Creation::Open | Creation::FillShort => (
-                self.creation_instant(now, creation, scan),
+                match self.creation_gate_open() {
+                    Ok((_, s, rank)) => self.creation_instant_at(s, rank, now, creation, scan),
+                    Err(closed) => {
+                        blocked = logging::why(&closed);
+                        None
+                    }
+                },
                 self.run_step(now).map(|(_, step)| match step {
                     ApprovalStep::WaitUntil(at) => at,
                     _ => now,
@@ -215,18 +246,55 @@ impl<
         };
         let replenishment =
             (below && self.replenishment_at != u64::MAX).then_some(self.replenishment_at);
-        [
-            recovery,
-            create,
-            release,
-            run,
-            self.grace_term(),
-            replenishment,
+        let first = [
+            (recovery, logging::word("parent-request")),
+            (create, logging::word("creation")),
+            (release, logging::word("release")),
+            (run, logging::word("approval")),
+            (self.grace_term(), logging::word("grace")),
+            (replenishment, logging::word("replenishment")),
         ]
         .into_iter()
-        .flatten()
-        .min()
-        .map_or(NextCall::Idle, NextCall::At)
+        .filter_map(|(at, why)| Some((at?, why)))
+        .min_by_key(|(at, _)| *at);
+        let (next, why) = match first {
+            Some((at, why)) => (NextCall::At(at), why),
+            None => (NextCall::Idle, logging::word("none")),
+        };
+        (next, Plan { blocked, why })
+    }
+
+    /// Record 8: what comes after the new head. Once per call that changed it.
+    pub(super) fn record_next(&self, before: &CallStart, next: &NextCall, plan: Plan) {
+        if !logging::ON || self.head_mark() == before.head {
+            return;
+        }
+        let top =
+            |of: &dyn Fn() -> Option<u32>| logging::OrNone(self.is_ready().then(of).flatten());
+        record!(
+            debug,
+            "next seq={} creator={} rank={} owes={} blocked={} at={} why={}",
+            logging::OrNone(
+                self.blocks
+                    .get(self.active_chain_head_idx)
+                    .map(|head| head.sequence().saturating_add(1))
+            ),
+            top(&|| self.vote_engine.top_creator()),
+            top(&|| Some(rank_of(&self.vote_engine, self.local_node_id))),
+            match self.next_obligation {
+                None => "unknown",
+                Some(TailObligation::None) => "none",
+                Some(TailObligation::ChainConfig) => "chain-config",
+                Some(TailObligation::Balance) => "balance",
+                Some(TailObligation::Utxo) => "utxo",
+            },
+            plan.blocked,
+            logging::OrNone(match next {
+                NextCall::At(at) => Some(*at),
+                NextCall::Idle => None,
+            }),
+            plan.why
+        );
     }
 
     /// FR46 (DEC-461) — whether the mempool content is below the fill

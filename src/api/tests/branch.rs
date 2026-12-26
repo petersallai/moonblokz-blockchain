@@ -232,6 +232,7 @@ fn no_root_projects_the_branch() {
                 Some((d_idx, ApprovalStep::WaitUntil(due))),
                 "paced (FR29, ID 27)"
             );
+            logging::next_waits_for(&mut l, now, "approval");
             let (outcome, _) = l.on_tick(now);
             assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
         }
@@ -265,7 +266,7 @@ fn a_tip_the_classification_does_not_name_holds() {
             Some(TailObligation::ChainConfig),
             "#25 drops #9"
         );
-        l.delete_offender(r_idx, None);
+        l.delete_offender(r_idx, None, crate::logging::cause("forged"));
         assert_eq!(l.evidence_run_tip(d_idx, CONFIG_RUN_P), None, "no tip");
         let stored = l.blocks.len();
         for now in [due, due + insertion_delay(&l)] {
@@ -298,7 +299,7 @@ fn a_refilled_slot_does_not_keep_the_classification() {
             (l.run_obligation, l.run_obligation_tip),
             (Some(TailObligation::ChainConfig), r_idx)
         );
-        l.delete_offender(r_idx, None);
+        l.delete_offender(r_idx, None, crate::logging::cause("forged"));
         receive(&mut l, &replay);
         assert_eq!(slot(&l, &replay), r_idx, "the freed slot refilled");
         assert_eq!((l.run_obligation, l.run_obligation_tip), (None, NONE_REF));
@@ -321,7 +322,7 @@ fn a_slot_refilled_by_another_node_is_not_the_runs_tip() {
         let r_idx = slot(&l, &created(&l, outcome));
         assert_eq!(l.run_obligation_tip, r_idx);
         consistent(&l);
-        l.delete_offender(r_idx, None);
+        l.delete_offender(r_idx, None, crate::logging::cause("forged"));
         assert_eq!(l.run_obligation_tip, r_idx, "it names the freed slot");
         consistent(&l);
         let foreign = deviation_after(&g, &blocks[22], 0, 5);

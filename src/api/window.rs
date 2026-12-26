@@ -562,7 +562,7 @@ impl<
                 .get(tail_point)
                 .is_some_and(|entry| entry.sequence() <= limit)
             {
-                self.delete_subtree_with_followup(tail_point);
+                self.delete_subtree(tail_point, logging::cause("out-of-reach"));
             }
         }
     }
@@ -576,7 +576,7 @@ impl<
                 .get(idx)
                 .is_some_and(|child| child.parent_ref() == block && !child.is_on_active_chain())
             {
-                self.delete_subtree_with_followup(idx);
+                self.delete_subtree(idx, logging::cause("out-of-reach"));
             }
         }
     }
@@ -674,12 +674,12 @@ impl<
             let Some(successor) = self.tail_successor(root) else {
                 return;
             };
+            let config = self.config_source();
             self.blocks.set_on_active_chain(root, false);
             self.blocks.delete(root);
             self.node_info.release_seed_source(root);
             if self.tentative_config_block_idx == root {
-                self.tentative_config_block_idx = NONE_REF;
-                self.chain_config.discard_tentative();
+                self.drop_tentative_config(config, "released");
             }
             self.blocks.set_parent_ref(successor, NONE_REF);
             root = successor;

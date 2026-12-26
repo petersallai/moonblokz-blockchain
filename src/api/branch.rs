@@ -103,7 +103,7 @@ impl<
         let at = |bc: &Self, from: u32, s: u32| bc.ancestor_at(from, s).ok().flatten();
         // 1. Pre-check, RAM only.
         if fork == tip
-            || !self.in_place_switch_allowed(fork)
+            || self.in_place_switch_allowed(fork).is_err()
             || (fork_seq + 1..=tip_seq).any(|s| {
                 at(self, tip, s).is_none_or(|idx| {
                     self.blocks

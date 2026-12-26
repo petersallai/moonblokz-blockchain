@@ -87,7 +87,21 @@ fn a_wrong_mined_amount_is_refused_in_ready_and_at_tier_two() {
         ReceiveBlockOutcome::AcceptedSilently
     );
     assert_eq!(receive(&mut bc, &b2), ReceiveBlockOutcome::AcceptedSilently);
+    logging::listen();
     release_held(&mut bc);
+    logging::said(
+        &["released", "deleted"],
+        &[
+            std::format!(
+                "DEBUG released block={} result=invalid cause=mined-amount-mismatch",
+                logging::name(&bad3)
+            ),
+            std::format!(
+                "DEBUG deleted first={} count=1 cause=invalid:mined-amount-mismatch",
+                logging::name(&bad3)
+            ),
+        ],
+    );
     assert_eq!(head_of(&bc), (2, b2.view().hash()), "the child is refused");
     assert_eq!(status_of(&bc, &bad3), None, "deleted");
 }

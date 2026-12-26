@@ -144,8 +144,8 @@ impl<
                 Twin::Yes { .. } => {
                     self.blocks.mark_signature_verified(y);
                 }
-                // FR64 (Stories 11.2, 11.6): the deletion event. Deferred.
-                Twin::Forged => self.delete_offender(y, None),
+                // Record 24 (twin found / forgery deleted) comes with Story 11.6.
+                Twin::Forged => self.delete_offender(y, None, logging::cause("forged")),
                 Twin::No | Twin::Unknown => continue,
             }
             return (y + 1..MAX_BLOCKS as u32).any(|y| waits(self, y).is_some());
@@ -243,8 +243,8 @@ impl<
                 }
             }
             Twin::Forged => {
-                // FR64 (Stories 11.2, 11.6): the deletion event. Deferred.
-                self.delete_offender(due.y, None);
+                // Record 24 (twin found / forgery deleted) comes with Story 11.6.
+                self.delete_offender(due.y, None, logging::cause("forged"));
                 return Err(Creation::Open);
             }
             Twin::No | Twin::Unknown => return Err(Creation::Refused),

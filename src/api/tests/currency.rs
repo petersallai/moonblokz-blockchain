@@ -50,7 +50,7 @@ fn oracle(bc: &W6Chain, w: u32) -> u128 {
 ///
 /// Returns the founder, the blocks #0..=#10, and the total held at each
 /// head.
-fn currency_chain() -> (W6Chain, std::vec::Vec<Block>, std::vec::Vec<u128>) {
+pub(super) fn currency_chain() -> (W6Chain, std::vec::Vec<Block>, std::vec::Vec<u128>) {
     let (mut founder, g, c1) = w6_founder();
     let mut totals = std::vec![CURRENCY as u128, founder.circulating_currency];
     assert_eq!(founder.circulating_currency, CURRENCY as u128, "the mint");

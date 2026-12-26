@@ -237,7 +237,11 @@ fn no_replay_is_made_at_the_sequence_ceiling() {
         TailObligation::Balance,
     ] {
         bc.next_obligation = Some(owed);
-        assert_eq!(bc.creation_gate_open(), None, "{owed:?}");
+        assert_eq!(
+            bc.creation_gate_open(),
+            Err(GateClosed::SequenceCeiling),
+            "{owed:?}"
+        );
         let now = bc.t_accept;
         assert_eq!(
             bc.creation_instant(now, Creation::Open, &mut None),

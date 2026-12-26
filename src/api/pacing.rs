@@ -47,9 +47,9 @@ pub(super) enum HeldVotes {
     Valid,
     /// A read failed, the engine is unparameterized, or its result is not
     /// trusted: held without the mark, judged in full at the release.
-    Local,
+    Local(ProcessingError),
     /// The apply refused on the block's own content: exact evidence.
-    Invalid,
+    Invalid(ProcessingError),
 }
 
 impl<
@@ -136,20 +136,28 @@ impl<
         let (liveness, hold_exit) = (derivation.liveness, derivation.hold_exit);
         match self.run_vote_step(block, idx, false, liveness, hold_exit) {
             VoteRun::Ran(Ok(())) => {}
-            VoteRun::Ran(Err(e)) if is_evidence(&ProcessingError::Vote(e)) => {
-                return HeldVotes::Invalid;
+            VoteRun::Ran(Err(e)) => {
+                let err = ProcessingError::Vote(e);
+                return if is_evidence(&err) {
+                    HeldVotes::Invalid(err)
+                } else {
+                    HeldVotes::Local(err)
+                };
             }
-            VoteRun::Ran(Err(_)) | VoteRun::Unread => return HeldVotes::Local,
+            VoteRun::Unread => return HeldVotes::Local(ProcessingError::StorageRead),
             VoteRun::Faulted => {
                 self.ask_reentry(self.is_ready(), logging::cause("vote-fault"));
-                return HeldVotes::Local;
+                return HeldVotes::Local(ProcessingError::StorageRead);
             }
         }
         match self.run_vote_step(block, idx, true, liveness, hold_exit) {
             VoteRun::Ran(Ok(())) => HeldVotes::Valid,
-            VoteRun::Ran(Err(_)) | VoteRun::Unread | VoteRun::Faulted => {
+            failed => {
                 self.ask_reentry(self.is_ready(), logging::cause("vote-fault"));
-                HeldVotes::Local
+                HeldVotes::Local(match failed {
+                    VoteRun::Ran(Err(e)) => ProcessingError::Vote(e),
+                    _ => ProcessingError::StorageRead,
+                })
             }
         }
     }
@@ -216,18 +224,19 @@ impl<
         if self.release_instant(pacing, now) > now {
             return Release::None;
         }
-        let Some(child) = self.best_stored_child(true) else {
-            // A held child whose rank cannot be read is a local failure, not
-            // "nothing held": the release term would otherwise stay due.
-            return if self.release_call(now).is_some() {
-                Release::Refused
-            } else {
-                Release::None
-            };
+        let child = match self.best_stored_child(true) {
+            Ok(Some(child)) => child,
+            Ok(None) => return Release::None,
+            // Held children that cannot be ranked: a child without a verdict.
+            Err(unread) => {
+                self.record_stalled(unread, &ProcessingError::StorageRead);
+                return Release::Refused;
+            }
         };
         let Some(hash) = self.blocks.get(child).map(|entry| *entry.hash()) else {
             return Release::None;
         };
+        let name = logging::name(self.blocks.get(child));
         match self.apply_stored_child(child, self.snake_chain_tail_idx) {
             ChildStep::Applied {
                 advance,
@@ -235,11 +244,18 @@ impl<
                 creator,
                 facts,
             } => self.promote_head_extension(child, value, creator, advance, facts),
-            ChildStep::Local => return Release::Refused,
-            // FR64 (Stories 11.2, 11.6): emit the deletion event carrying the
-            // child's hash. Deferred — see deferred-work.md.
-            ChildStep::Invalid => {
-                self.delete_subtree_with_followup(child);
+            ChildStep::Local(err) => {
+                self.record_stalled(child, &err);
+                return Release::Refused;
+            }
+            ChildStep::Invalid(err) => {
+                record!(
+                    debug,
+                    "released block={} result=invalid cause={}",
+                    logging::name(self.blocks.get(child)),
+                    logging::why(&err)
+                );
+                self.delete_subtree(child, logging::because("invalid", &err));
                 return Release::None;
             }
         }
@@ -255,13 +271,18 @@ impl<
         // DEC-447 / DEC-456: only a block that is the active head at the end
         // of the call is relayed — not one a re-entry the call ends in may
         // move away.
-        if !self.reentry_due
-            && self.active_chain_head_idx == child
+        let is_head = self.active_chain_head_idx == child
             && self
                 .blocks
                 .get(child)
-                .is_some_and(|entry| *entry.hash() == hash)
-        {
+                .is_some_and(|entry| *entry.hash() == hash);
+        record!(
+            debug,
+            "released block={} result={} cause=none",
+            name,
+            if is_head { "head" } else { "replaced" }
+        );
+        if is_head && !self.reentry_due {
             Release::Relayed(StoredBlock { idx: child, hash })
         } else {
             Release::None

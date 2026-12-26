@@ -21,27 +21,33 @@ use std::vec::Vec;
 
 /// A [`W6Storage`] with faults per slot and a count of its writes.
 pub(super) struct Slots {
-    inner: W6Storage,
+    pub(super) inner: W6Storage,
     /// Slots whose content is lost until they are written again.
     corrupt: RefCell<Vec<u32>>,
     /// A lost slot reads as empty, mark included (DEC-616), instead of failing
     /// its integrity check.
     blank: bool,
     /// Slots that cannot be read.
-    unreadable: Vec<u32>,
+    pub(super) unreadable: Vec<u32>,
     /// A slot that cannot be read any more after so many reads.
-    fuse: core::cell::Cell<(u32, u32)>,
+    pub(super) fuse: core::cell::Cell<(u32, u32)>,
     /// Whether it then fails its integrity check, and whether one read met it.
     fuse_corrupts: bool,
     fused: core::cell::Cell<bool>,
-    fail_marks: bool,
+    pub(super) fail_marks: bool,
+    /// No mark can be read.
+    pub(super) marks_unreadable: bool,
+    /// The configuration lock cannot be written.
+    pub(super) fail_lock: bool,
     /// Saves that still succeed.
-    saves_left: u32,
+    pub(super) saves_left: u32,
     saved: Vec<u32>,
     pub(super) reads: core::cell::Cell<u32>,
+    /// What every read of the control plane fails with.
+    pub(super) control_fault: Option<fn() -> StorageError>,
 }
 
-fn slots() -> Slots {
+pub(super) fn slots() -> Slots {
     Slots {
         inner: w6_storage(),
         corrupt: RefCell::default(),
@@ -51,9 +57,12 @@ fn slots() -> Slots {
         fuse_corrupts: false,
         fused: core::cell::Cell::new(false),
         fail_marks: false,
+        marks_unreadable: false,
+        fail_lock: false,
         saves_left: u32::MAX,
         saved: Vec::new(),
         reads: core::cell::Cell::new(0),
+        control_fault: None,
     }
 }
 
@@ -124,6 +133,9 @@ impl StorageTrait for Slots {
     }
 
     fn is_marked(&self, idx: u32) -> Result<bool, StorageError> {
+        if self.marks_unreadable {
+            return Err(StorageError::BackendIo { code: 5 });
+        }
         if self.blank && self.corrupt.borrow().contains(&idx) {
             return Ok(false);
         }
@@ -135,10 +147,16 @@ impl StorageTrait for Slots {
     }
 
     fn set_chain_configuration(&mut self, block: &Block) -> Result<(), StorageError> {
+        if self.fail_lock {
+            return Err(StorageError::BackendIo { code: 6 });
+        }
         self.inner.set_chain_configuration(block)
     }
 
     fn load_control_data(&mut self) -> Result<ControlPlaneData, StorageError> {
+        if let Some(fault) = self.control_fault {
+            return Err(fault());
+        }
         self.inner.load_control_data()
     }
 }
@@ -150,7 +168,7 @@ fn hash(block: &Block) -> [u8; 32] {
 }
 
 /// The active chain #0..=#5 of this file: every block of node #0's, worth 0.
-fn active() -> [Block; 6] {
+pub(super) fn active() -> [Block; 6] {
     let a0 = genesis_zero_block(CURRENCY);
     let a1 = chain_config_block_from(1, hash(&a0), &mut window_config_builder(W6));
     let a2 = transfer(2, hash(&a1), 0, 7);
@@ -162,7 +180,7 @@ fn active() -> [Block; 6] {
 
 /// The rival from #2, valid: #3 registers node #1 and votes for it, node #1's
 /// #4 is worth 1100, so it outranks the longer [`active`].
-fn rival(a: &[Block]) -> [Block; 2] {
+pub(super) fn rival(a: &[Block]) -> [Block; 2] {
     let r3 = alt(3, hash(&a[2]), 0, 0, 1, 7, true);
     let r4 = alt(4, hash(&r3), 1, 1, 1, 8, false);
     [r3, r4]
@@ -170,13 +188,13 @@ fn rival(a: &[Block]) -> [Block; 2] {
 
 /// An invalid block on `parent`: its header claims `value`, which its creator
 /// does not have (I-09), so a pass or a switch over it fails there.
-fn forged(parent: &Block, value: u32) -> Block {
+pub(super) fn forged(parent: &Block, value: u32) -> Block {
     let view = parent.view();
     revalue(&transfer(view.sequence() + 1, view.hash(), 0, 77), value)
 }
 
 /// A block whose parent nobody has.
-fn orphan(seq: u32, salt: u8) -> Block {
+pub(super) fn orphan(seq: u32, salt: u8) -> Block {
     resign(
         &transfer_vote(seq, [0xA0 + salt; 32], 0, 100 + u64::from(salt), 1),
         0,
@@ -267,7 +285,7 @@ fn holds(bc: &Node, block: &Block) -> bool {
 }
 
 /// The durable slot that holds `block`'s bytes.
-fn slot_in(storage: &Slots, block: &Block) -> u32 {
+pub(super) fn slot_in(storage: &Slots, block: &Block) -> u32 {
     (0..storage.capacity())
         .find(|idx| {
             storage.inner.read_block(*idx).is_ok_and(|held| {
@@ -278,7 +296,7 @@ fn slot_in(storage: &Slots, block: &Block) -> u32 {
 }
 
 /// Writes `block` to a free slot, as a save whose block then left the tree.
-fn put(storage: &mut Slots, block: &Block) -> u32 {
+pub(super) fn put(storage: &mut Slots, block: &Block) -> u32 {
     let idx = (0..storage.capacity())
         .find(|idx| storage.inner.read_block(*idx).is_err())
         .expect("a free slot");
@@ -363,11 +381,20 @@ fn a_tick_marks_the_head_and_retries_a_failed_mark() {
     assert!(matches!(outcome, ReceiveBlockOutcome::Deferred { .. }));
     bc.storage.fail_marks = true;
     let release = unpaced_now(&mut bc);
+    logging::listen();
     let (outcome, _) = bc.on_tick(release);
     assert!(matches!(outcome, TickOutcome::RelayReleasedBlock(_)));
     assert_eq!(head_of(&bc), (5, hash(held)), "the outcome is unchanged");
     let head = bc.active_chain_head_idx;
     assert!(matches!(bc.storage.is_marked(head), Ok(false)));
+    // Every call tries again and fails, and it is told once.
+    let _ = bc.on_tick(release);
+    logging::said(
+        &["storage-error"],
+        &[std::format!(
+            "ERROR storage-error slot={head} op=mark kind=backend-io:8"
+        )],
+    );
     bc.storage.fail_marks = false;
     bc.on_tick(release);
     assert!(matches!(bc.storage.is_marked(head), Ok(true)));
@@ -488,7 +515,17 @@ fn the_marks_drop_what_forks_below_the_bound() {
         .load_durable(Node::exact_view(a[1].serialized_bytes()).unwrap().payload())
         .ok()
         .expect("accepted");
+    logging::listen();
     bc.rebuild_block_tree_from_storage();
+    logging::said(
+        &["deleted"],
+        &[&below, &shown].map(|first| {
+            std::format!(
+                "DEBUG deleted first={} count=2 cause=head-marks",
+                logging::name(first)
+            )
+        }),
+    );
     for block in &a {
         assert!(holds(&bc, block));
     }
@@ -776,7 +813,7 @@ fn a_mark_that_cannot_be_rewritten_stays() {
     let (mut bc, a, _) = world();
     corrupt(&mut bc, &a[4]);
     bc.clear_marks();
-    assert_eq!(bc.corrupt_slot.get(), slot_in(&bc.storage, &a[4]));
+    assert_eq!(bc.slot_faults.corrupt.get(), slot_in(&bc.storage, &a[4]));
 }
 
 /// A read that fails for the node's own reasons ends the pass without touching
@@ -1005,7 +1042,17 @@ fn a_lost_side_slot_leaves_the_node_ready() {
     assert!(value.is_some_and(|value| value > 0));
     let head = head_of(&bc);
     corrupt(&mut bc, &r[0]);
+    logging::listen();
     meet(&mut bc, &r[0]);
+    // A lost slot is this record, not a storage error (DEC-645).
+    logging::said(
+        &["slot-released", "storage-error"],
+        &[std::format!(
+            "ERROR slot-released slot={} block={} active=false",
+            slot_in(&bc.storage, &r[0]),
+            logging::name(&r[0])
+        )],
+    );
     assert!(bc.is_ready());
     assert_eq!(head_of(&bc), head);
     assert!(!holds(&bc, &r[0]) && holds(&bc, &r[1]));
@@ -1097,11 +1144,11 @@ fn a_lost_slot_is_noted_an_io_error_is_not() {
         bc.storage.unreadable.push(io);
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         assert!(bc.read_slot(io, &mut buf).is_err());
-        assert_eq!(bc.corrupt_slot.get(), NONE_REF);
+        assert_eq!(bc.slot_faults.corrupt.get(), NONE_REF);
         bc.storage.corrupt.borrow_mut().extend([first, second]);
         assert!(bc.read_slot(first, &mut buf).is_err());
         assert!(bc.read_slot(second, &mut buf).is_err());
-        assert_eq!(bc.corrupt_slot.get(), first);
+        assert_eq!(bc.slot_faults.corrupt.get(), first);
     }
 }
 
@@ -1146,7 +1193,7 @@ fn a_query_leaves_the_release_to_the_next_call() {
         Ok(TransactionState::Confirmed { depth: 2, .. })
     ));
     assert!(blocks == bc.blocks, "nothing released by a query");
-    assert_eq!(bc.corrupt_slot.get(), slot_in(&bc.storage, &a[4]));
+    assert_eq!(bc.slot_faults.corrupt.get(), slot_in(&bc.storage, &a[4]));
     let now = unpaced_now(&mut bc);
     bc.on_tick(now);
     settled(&bc);
@@ -1351,7 +1398,9 @@ fn a_pass_over_an_unreadable_dropped_slot_is_a_local_failure() {
     let before = marks(&storage);
     let mut failed = 0;
     let mut ready = false;
-    for reads in 1..50 {
+    // The restart's own two reads, for the tree and for the link, come first:
+    // a block they cannot read is left out (DEC-647).
+    for reads in 2..50 {
         storage.fuse.set((dropped, reads));
         let (bc, _) = restarted(storage);
         assert!(a.iter().all(|block| holds(&bc, block)), "{reads}");
@@ -1365,7 +1414,7 @@ fn a_pass_over_an_unreadable_dropped_slot_is_a_local_failure() {
         storage = bc.storage;
     }
     assert!(ready, "once every read succeeds");
-    // The tree's scan, the block's own step, the read as the dropped block.
+    // The block's own step, the read as the dropped block.
     assert!(failed >= 2, "{failed}");
 }
 

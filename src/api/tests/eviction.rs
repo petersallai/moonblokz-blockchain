@@ -727,7 +727,7 @@ fn a_waiting_branch_gives_its_tip_as_a_last_resort() {
             let Ok(Eviction::BeforeSlot(victim)) = bc.plan_eviction(&hash(&five), 5, parent) else {
                 panic!("a slot is needed");
             };
-            bc.evict(victim);
+            bc.evict(victim, crate::logging::no_name());
             consistent(&bc);
             let first = hash(&one[1]) < hash(&two[1]);
             assert_eq!(kept(&bc, &trunk), [true, true]);
@@ -810,7 +810,7 @@ fn own_branches_of_one_fork_yield_by_tip_and_hash() {
     let Ok(Eviction::BeforeSlot(victim)) = bc.plan_eviction(&hash(&five), 5, parent) else {
         panic!("a slot is needed");
     };
-    bc.evict(victim);
+    bc.evict(victim, crate::logging::no_name());
     consistent(&bc);
     assert_eq!(kept(&bc, &waiting), [true; 4]);
     assert_eq!(kept(&bc, &higher), [false; 2]);
@@ -830,7 +830,17 @@ fn one_eviction_frees_the_slot_and_the_entry() {
         take_all(&mut bc, blocks);
     }
     assert_eq!((bc.blocks.len(), bc.chain_heads.count()), (BLOCKS, HEADS));
-    take(&mut bc, &side(4, hash(&c[3]), 1, 0, 30));
+    logging::listen();
+    let newcomer = side(4, hash(&c[3]), 1, 0, 30);
+    take(&mut bc, &newcomer);
+    logging::said(
+        &["evicted"],
+        &[std::format!(
+            "DEBUG evicted tip={} count=2 value=none room_for={}",
+            logging::name(&far[1]),
+            logging::name(&newcomer)
+        )],
+    );
     assert_eq!(kept(&bc, &far), [false, false]);
     assert_eq!(kept(&bc, &near), [true, true]);
     assert_eq!(kept(&bc, &light), [true; 3]);
@@ -995,7 +1005,7 @@ fn an_unvalued_tip_is_judged_again() {
     let Ok(Eviction::BeforeSlot(victim)) = bc.plan_eviction(&hash(&new), 4, parent) else {
         panic!("a slot is needed");
     };
-    bc.evict(victim);
+    bc.evict(victim, crate::logging::no_name());
     let tip = slot(&bc, &light[1]);
     let status = |bc: &Small<_>| bc.blocks.get(tip).map(|e| e.status());
     assert_eq!(bc.storage.failures_left.get(), 0);
@@ -1191,7 +1201,7 @@ fn in_collecting_own_branches_go_last_for_a_slot() {
     };
     let on = Some(slot(&bc, &parent[1]));
     let victim = plan(&bc, &child, on);
-    bc.evict(victim);
+    bc.evict(victim, crate::logging::no_name());
     assert_eq!(kept(&bc, &other), [false; 4]);
     assert!(holds(&bc, &parent[1]) && holds(&bc, &waits[0]));
     // Off the condition: an unrelated block takes the lowest branch.
@@ -1200,7 +1210,7 @@ fn in_collecting_own_branches_go_last_for_a_slot() {
         take_all(&mut bc, blocks);
     }
     let victim = plan(&bc, &five, None);
-    bc.evict(victim);
+    bc.evict(victim, crate::logging::no_name());
     assert_eq!(kept(&bc, &parent), [false; 2]);
 }
 
@@ -1498,7 +1508,38 @@ fn a_restart_follows_the_pick_of_a_reloaded_configuration() {
             .ok()
             .expect("save");
     }
+    logging::listen();
     bc.rebuild_block_tree_from_storage();
+    // No block needs the room at a restart. The first tip took the
+    // configuration with it, and another one takes its place.
+    logging::said(
+        &["evicted", "config"],
+        &[
+            std::format!(
+                "INFO config result=loaded block={} digest={} cause=held",
+                logging::name(&long),
+                logging::digest(&long)
+            ),
+            std::format!(
+                "DEBUG evicted tip={} count=1 value=none room_for=none",
+                logging::name(&long)
+            ),
+            std::format!(
+                "INFO config result=dropped block={} digest={} cause=evicted",
+                logging::name(&long),
+                logging::digest(&long)
+            ),
+            std::format!(
+                "INFO config result=loaded block={} digest={} cause=held",
+                logging::name(&short),
+                logging::digest(&short)
+            ),
+            std::format!(
+                "DEBUG evicted tip={} count=1 value=none room_for=none",
+                logging::name(&orphans[0])
+            ),
+        ],
+    );
     let held = |block: &Block| {
         bc.blocks
             .find(block.view().sequence(), &hash(block))
@@ -1535,7 +1576,17 @@ fn a_refilled_slot_is_not_released() {
     let taken = slot(&bc, &x);
     bc.storage.corrupt = true;
     bc.storage.failing_read_slot = taken;
+    let value = bc.known_value(taken).expect("judged");
+    logging::listen();
     take(&mut bc, &next);
+    logging::said(
+        &["evicted", "slot-released"],
+        &[std::format!(
+            "DEBUG evicted tip={} count=1 value={value} room_for={}",
+            logging::name(&x),
+            logging::name(&next)
+        )],
+    );
     assert_eq!(slot(&bc, &next), taken);
     assert!(bc.is_ready());
     assert_eq!(head_of(&bc), (5, hash(&next)));

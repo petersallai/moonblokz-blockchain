@@ -5,6 +5,76 @@ use super::*;
 use core::cell::Cell;
 use moonblokz_chain_types::calculate_hash;
 
+/// An operation of the storage, for its record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Op {
+    Read,
+    Save,
+    Mark,
+    ReadMark,
+    ControlRead,
+    ControlWrite,
+}
+
+impl Op {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Save => "save",
+            Self::Mark => "mark",
+            Self::ReadMark => "read-mark",
+            Self::ControlRead => "control-read",
+            Self::ControlWrite => "control-write",
+        }
+    }
+}
+
+/// What the slots of the storage did wrong.
+pub(super) struct SlotFaults {
+    /// The first corrupt or empty slot a read met, until the end of the call
+    /// releases it (DEC-584, DEC-616), else [`NONE_REF`].
+    pub(super) corrupt: Cell<u32>,
+    /// The last storage error written, by slot and operation.
+    told: logging::Told<(u32, Op)>,
+}
+
+impl SlotFaults {
+    pub(super) fn new() -> Self {
+        Self {
+            corrupt: Cell::new(NONE_REF),
+            told: logging::Told::new(),
+        }
+    }
+
+    /// Record 31, once until the operation works again or another one fails.
+    /// `slot` is [`NONE_REF`] for the control plane.
+    #[inline(always)]
+    pub(super) fn tell<T>(&self, slot: u32, op: Op, done: &Result<T, StorageError>) {
+        if !logging::ON {
+            return;
+        }
+        match done {
+            Ok(_) => self.told.forget((slot, op)),
+            Err(err) => self.tell_error(slot, op, err),
+        }
+    }
+
+    /// Apart, because it stands under every read.
+    #[cold]
+    #[inline(never)]
+    fn tell_error(&self, slot: u32, op: Op, err: &StorageError) {
+        if self.told.changes_to((slot, op)) {
+            record!(
+                error,
+                "storage-error slot={} op={} kind={}",
+                logging::OrNone((slot != NONE_REF).then_some(slot)),
+                op.word(),
+                logging::why(err)
+            );
+        }
+    }
+}
+
 /// What a check that may reach below a window-anchored pass's segment found.
 enum Reach {
     Holds,
@@ -40,7 +110,7 @@ pub(super) struct CreditDrop<'a, S, const MAX_BLOCKS: usize, const MAX_NODES: us
 {
     blocks: &'a BlockTable<MAX_BLOCKS, B>,
     storage: &'a S,
-    corrupt: &'a Cell<u32>,
+    faults: &'a SlotFaults,
     parent: u32,
     /// `H`, or 0 when no fact block lies in the range (the fast path: one
     /// walk at construction, then every answer is "no").
@@ -59,12 +129,12 @@ pub(super) fn credit_drop<
 >(
     blocks: &'a BlockTable<MAX_BLOCKS, B>,
     storage: &'a S,
-    corrupt: &'a Cell<u32>,
+    faults: &'a SlotFaults,
     h: Option<u32>,
     idx: u32,
 ) -> CreditDrop<'a, S, MAX_BLOCKS, MAX_NODES, B> {
     let parent = blocks.get(idx).map_or(NONE_REF, |entry| entry.parent_ref());
-    CreditDrop::new(blocks, storage, corrupt, parent, h)
+    CreditDrop::new(blocks, storage, faults, parent, h)
 }
 
 impl<'a, S: StorageTrait, const MAX_BLOCKS: usize, const MAX_NODES: usize, const B: usize>
@@ -76,7 +146,7 @@ impl<'a, S: StorageTrait, const MAX_BLOCKS: usize, const MAX_NODES: usize, const
     pub(super) fn new(
         blocks: &'a BlockTable<MAX_BLOCKS, B>,
         storage: &'a S,
-        corrupt: &'a Cell<u32>,
+        faults: &'a SlotFaults,
         parent: u32,
         h: Option<u32>,
     ) -> Self {
@@ -93,7 +163,7 @@ impl<'a, S: StorageTrait, const MAX_BLOCKS: usize, const MAX_NODES: usize, const
         Self {
             blocks,
             storage,
-            corrupt,
+            faults,
             parent,
             h: if any { h } else { 0 },
             fault: Cell::new(false),
@@ -111,7 +181,7 @@ impl<'a, S: StorageTrait, const MAX_BLOCKS: usize, const MAX_NODES: usize, const
                 if !ids_exceed_filter(MAX_NODES) {
                     return true;
                 }
-                match fact_creator(self.blocks, self.storage, self.corrupt, cur) {
+                match fact_creator(self.blocks, self.storage, self.faults, cur) {
                     Some(c) if c == node => return true,
                     Some(_) => {}
                     None => {
@@ -158,7 +228,7 @@ impl<'a, S: StorageTrait, const MAX_BLOCKS: usize, const MAX_NODES: usize, const
 /// can pass and notes nothing.
 pub(super) fn read_noting<S: StorageTrait>(
     storage: &S,
-    corrupt: &Cell<u32>,
+    faults: &SlotFaults,
     idx: u32,
     buf: &mut [u8; MAX_BLOCK_SIZE],
 ) -> Result<bool, StorageError> {
@@ -166,9 +236,12 @@ pub(super) fn read_noting<S: StorageTrait>(
     if matches!(
         read,
         Err(StorageError::IntegrityFailure | StorageError::BlockAbsent)
-    ) && corrupt.get() == NONE_REF
-    {
-        corrupt.set(idx);
+    ) {
+        if faults.corrupt.get() == NONE_REF {
+            faults.corrupt.set(idx);
+        }
+    } else {
+        faults.tell(idx, Op::Read, &read);
     }
     read
 }
@@ -180,11 +253,11 @@ pub(super) fn read_noting<S: StorageTrait>(
 fn fact_creator<S: StorageTrait, const MAX_BLOCKS: usize, const B: usize>(
     blocks: &BlockTable<MAX_BLOCKS, B>,
     storage: &S,
-    corrupt: &Cell<u32>,
+    faults: &SlotFaults,
     idx: u32,
 ) -> Option<u32> {
     let mut buf = [0u8; MAX_BLOCK_SIZE];
-    read_noting(storage, corrupt, idx, &mut buf).ok()?;
+    read_noting(storage, faults, idx, &mut buf).ok()?;
     let n = match blocks.get(idx).map(|entry| entry.len() as usize) {
         Some(len) if len > 0 && len <= MAX_BLOCK_SIZE => len,
         _ => MAX_BLOCK_SIZE,

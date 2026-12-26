@@ -254,7 +254,16 @@ fn fr17_discards_mismatching_config_block_only_once_durably_locked() {
     let mut bc = new_test_chain(); // durably locked on the base override set
     let cfg = chain_config_block_from(100, [0xAB; 32], &mut alt_config_builder());
 
+    logging::listen();
     let (outcome, _) = bc.receive_block(cfg.view(), 0);
+    logging::said(
+        &["block"],
+        &[std::format!(
+            "DEBUG block block={} creator=0 kind=3 result=refused \
+             cause=chain-config-mismatch-discarded",
+            logging::name(&cfg)
+        )],
+    );
 
     assert_eq!(
         outcome,
@@ -387,8 +396,16 @@ fn fr8_ready_locks_durably_and_deletes_disagreeing_config_subtrees() {
         "config A is the tentative; config B is retained but does not override"
     );
 
+    logging::listen();
     let (outcome, _) = bc.receive_block(genesis.view(), 0);
     assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
+    logging::said(
+        &["deleted"],
+        &[std::format!(
+            "DEBUG deleted first={} count=2 cause=configuration",
+            logging::name(&cfg_b)
+        )],
+    );
 
     // AC4: the commitment is durable, over config A's content.
     assert!(bc.is_ready(), "the main candidate validates → Ready");
@@ -439,15 +456,16 @@ fn fr8_second_durable_commit_is_refused() {
         .find(1, &cfg.view().hash())
         .expect("config block on the active chain");
 
-    assert!(
-        bc.commit_durable_chain_config(cfg_idx).is_err(),
+    assert_eq!(
+        bc.commit_durable_chain_config(cfg_idx),
+        Err(LockFailure::Differs),
         "the lock is set-once for the lifetime of the chain"
     );
     assert!(
         bc.chain_config.is_durable_locked(),
         "and the refusal leaves the existing lock intact"
     );
-    // The lifecycle refuses above because the storage seam is itself set-once,
+    // The commit refuses above because nothing is loaded tentatively any more,
     // so that assertion alone never reaches the module. Assert the module's
     // own refusal directly — it is the guarantee AC4 actually names, and the
     // one this story must not paper over.
@@ -468,7 +486,24 @@ fn fr8_mismatch_adopts_candidate_content_and_reruns_in_one_call() {
     // Sequence 500, alone: a length-1 window-anchored segment never qualifies
     // under FR2, so it is never itself a candidate.
     let stray = chain_config_block_from(500, [0xEE; 32], &mut alt_config_builder());
+    logging::listen();
     bc.receive_block(stray.view(), 0);
+    // FR2 is asked, as a configuration is held: one block is too short.
+    logging::said(
+        &["config", "collecting"],
+        &[
+            std::format!(
+                "INFO config result=loaded block={} digest={} cause=received",
+                logging::name(&stray),
+                logging::digest(&stray)
+            ),
+            std::format!(
+                "DEBUG collecting tip={} length=1 needed={} reason=too-short",
+                logging::name(&stray),
+                TEST_W + TEST_H
+            ),
+        ],
+    );
     assert_eq!(
         bc.chain_config.tentative_content(),
         Some(content_of(&stray)),
@@ -480,6 +515,18 @@ fn fr8_mismatch_adopts_candidate_content_and_reruns_in_one_call() {
     bc.receive_block(cfg.view(), 0);
     logging::listen();
     let (outcome, _) = bc.receive_block(genesis.view(), 0);
+    let [cfg_name, stray_name] = [&cfg, &stray].map(logging::name);
+    let digest = logging::digest(&cfg);
+    logging::said(
+        &["config", "deleted"],
+        &[
+            std::format!(
+                "INFO config result=loaded block={cfg_name} digest={digest} cause=adopted"
+            ),
+            std::format!("DEBUG deleted first={stray_name} count=1 cause=configuration"),
+            std::format!("INFO config result=locked block={cfg_name} digest={digest} cause=check"),
+        ],
+    );
     assert!(logging::heard_of(
         "to=collecting cause=config-adopted head="
     ));
@@ -526,6 +573,7 @@ fn fr8_two_differing_config_contents_take_the_hard_rollback() {
         "the upper config block supplied the tentative"
     );
     bc.receive_block(cfg_a.view(), 0);
+    logging::listen();
     let (outcome, _) = bc.receive_block(genesis.view(), 0);
 
     assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
@@ -542,6 +590,18 @@ fn fr8_two_differing_config_contents_take_the_hard_rollback() {
         "the chain locked on its first in-scope configuration"
     );
     assert_eq!(bc.blocks.len(), 2, "genesis + config A");
+    let [a, b] = [&cfg_a, &cfg_b].map(logging::name);
+    logging::said(
+        &["check-end"],
+        &[
+            std::format!("INFO check-end tip={b} length=3 result=config-adopted"),
+            std::format!(
+                "WARN check-end tip={b} length=3 result=invalid block={b} \
+                 cause=chain-config-mismatch deleted=1"
+            ),
+            std::format!("INFO check-end tip={a} length=2 result=valid"),
+        ],
+    );
 }
 
 /// AC8 — when an FR5 recovery deletes the subtree containing the tentatively
@@ -953,6 +1013,7 @@ fn fr9_size_limit_is_reevaluated_at_the_durable_lock() {
         assert!(small.len() <= SMALL_BLOCK_SIZE_LIMIT as usize);
     }
     assert!(big.len() > SMALL_BLOCK_SIZE_LIMIT as usize);
+    logging::listen();
     for block in [&base, &s101, &big, &b103, &s104, &cfg] {
         let (outcome, _) = bc.receive_block(block.view(), 0);
         assert_eq!(
@@ -962,6 +1023,27 @@ fn fr9_size_limit_is_reevaluated_at_the_durable_lock() {
         );
     }
 
+    logging::said(
+        &["config", "check-end"],
+        &[
+            std::format!(
+                "INFO config result=loaded block={} digest={} cause=received",
+                logging::name(&cfg),
+                logging::digest(&cfg)
+            ),
+            std::format!(
+                "INFO config result=dropped block={} digest={} cause=check-failed",
+                logging::name(&cfg),
+                logging::digest(&cfg)
+            ),
+            std::format!(
+                "WARN check-end tip={} length=9 result=invalid block={} \
+                 cause=block-too-large deleted=4",
+                logging::name(&cfg),
+                logging::name(&big)
+            ),
+        ],
+    );
     assert!(
         !bc.is_ready(),
         "the re-evaluation at the lock refuses the candidate"

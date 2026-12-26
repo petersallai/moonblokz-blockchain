@@ -90,7 +90,8 @@ fn init_sets_expected_defaults() {
         active_open_run,
         reentry_due,
         reentry_cause: _,
-        corrupt_slot,
+        slot_faults,
+        stalled: _,
         reevaluation_due,
         mempool,
         redissemination,
@@ -147,7 +148,7 @@ fn init_sets_expected_defaults() {
     // Story 6.7: no open deviation run.
     assert_eq!(*active_open_run, NO_OPEN_RUN);
     assert!(!*reentry_due);
-    assert_eq!(corrupt_slot.get(), NONE_REF);
+    assert_eq!(slot_faults.corrupt.get(), NONE_REF);
     assert!(!*reevaluation_due, "Story 7.5: no FR15 pass is due");
     // DEC-377: the FR13 stream is the `redissemination` sub-seed's.
     assert!(
@@ -280,7 +281,8 @@ fn init_is_equivalent_to_new() {
         active_open_run,
         reentry_due,
         reentry_cause: _,
-        corrupt_slot,
+        slot_faults,
+        stalled: _,
         reevaluation_due,
         mempool,
         redissemination,
@@ -322,7 +324,8 @@ fn init_is_equivalent_to_new() {
         active_open_run: spec_active_open_run,
         reentry_due: spec_reentry_due,
         reentry_cause: _,
-        corrupt_slot: spec_corrupt_slot,
+        slot_faults: spec_slot_faults,
+        stalled: _,
         reevaluation_due: spec_reevaluation_due,
         mempool: spec_mempool,
         redissemination: spec_redissemination,
@@ -355,7 +358,7 @@ fn init_is_equivalent_to_new() {
     assert!(approval == spec_approval);
     assert_eq!(active_open_run, spec_active_open_run);
     assert_eq!(reentry_due, spec_reentry_due);
-    assert_eq!(corrupt_slot, spec_corrupt_slot);
+    assert_eq!(slot_faults.corrupt, spec_slot_faults.corrupt);
     assert_eq!(reevaluation_due, spec_reevaluation_due);
     assert_eq!(t_accept, spec_t_accept);
     assert_eq!(grace_base, spec_grace_base);

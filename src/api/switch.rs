@@ -2,6 +2,7 @@
 //! 6.3; DEC-171).
 
 use super::*;
+use crate::reconciliation::SwitchRefusal;
 
 /// An upper bound on a balance block's entries (the payload also carries
 /// its header): the owner list a committed-block undo copies before its
@@ -24,6 +25,30 @@ pub(super) enum Twin {
     /// trust, DEC-157): not evidence either way, so the producer builds
     /// nothing (DEC-452).
     Unknown,
+}
+
+/// The block a switch failed on, the value of its parent's branch and the
+/// cause of its deletion.
+type Offender = (u32, u64, Cause);
+
+/// A tip that may not be taken, with its value and sequence.
+type Refused = Note<Option<(u32, (Option<u64>, u32))>>;
+
+/// What the end record of a switch tells.
+struct SwitchEnd {
+    undone: Note<u32>,
+    applied: Note<u32>,
+    cause: Cause,
+}
+
+impl SwitchEnd {
+    fn new() -> Self {
+        Self {
+            undone: Note::new(|| 0),
+            applied: Note::new(|| 0),
+            cause: logging::cause("none"),
+        }
+    }
 }
 
 impl<
@@ -116,11 +141,65 @@ impl<
         candidates: impl IntoIterator<Item = Option<u32>>,
     ) -> Option<u32> {
         let mut best = None;
+        let mut refused = Note::new(|| None);
         for head in candidates.into_iter().flatten() {
             self.consider(&mut best, head);
+            refused = self.higher_refused(refused, head);
         }
-        let (head, rank) = best?;
-        rank.outranks(&self.active_rank()?).then_some(head)
+        let Some((head, rank)) = best else {
+            if let Some((head, _)) = refused.get().flatten() {
+                let short = !self.is_admissible_head(head);
+                self.record_comparison(
+                    head,
+                    logging::cause(if short { "too-short" } else { "no-value" }),
+                );
+            }
+            return None;
+        };
+        if !rank.outranks(&self.active_rank()?) {
+            self.record_comparison(head, logging::cause("lower"));
+            return None;
+        }
+        Some(head)
+    }
+
+    /// For record 15: of the tips that may not be taken, the one with the
+    /// highest value, then sequence.
+    #[inline(always)]
+    fn higher_refused(&self, best: Refused, head: u32) -> Refused {
+        Note::new(|| {
+            let best = best.get().flatten();
+            let entry = self
+                .blocks
+                .get(head)
+                .filter(|_| head != self.active_chain_head_idx);
+            let key = entry.map(|entry| (self.known_value(head), entry.sequence()));
+            match key {
+                Some(key) if best.is_none_or(|(_, top)| key > top) => Some((head, key)),
+                _ => best,
+            }
+        })
+    }
+
+    /// The value of the side branch up to `tip`, once it is judged.
+    pub(super) fn known_value(&self, tip: u32) -> Option<u64> {
+        self.blocks
+            .get(tip)
+            .filter(|entry| entry.status() == BlockStatus::Connected)
+            .and_then(|_| self.chain_heads.branch_value_of(tip))
+    }
+
+    /// Record 15: `result` says what the comparison with the active branch led
+    /// to.
+    fn record_comparison(&self, tip: u32, result: Cause) {
+        record!(
+            debug,
+            "compare tip={} value={} active={} result={}",
+            logging::name(self.blocks.get(tip)),
+            logging::OrNone(self.known_value(tip)),
+            self.active_branch_value,
+            result
+        );
     }
 
     /// FR70 (Story 6.12 AC2, DEC-273): whether `x` is a twin of the active
@@ -347,24 +426,23 @@ impl<
     /// (`undo_committed_block`), each applied block's leave
     /// (`commit_block`), and the window expiry runs first in the commit — the
     /// restore takes the same path and expires at its end.
-    ///
-    /// FR64 (Stories 11.2, 11.6): emit the active-branch change per FR22 with
-    /// the old head, the new head and the common ancestor, and the walk's
-    /// step counts. Deferred — see deferred-work.md.
     pub(super) fn switch_toward(&mut self, head: u32) -> SwitchOutcome {
         #[cfg(test)]
         crate::approval::test_seams::count(&crate::approval::test_seams::SWITCH_ATTEMPTS);
         let Some(ancestor) = self.common_ancestor(head) else {
+            self.record_comparison(head, logging::cause("no-common-block"));
             return SwitchOutcome::NotAdmitted;
         };
-        if !self.in_place_switch_allowed(ancestor) {
-            // FR64: the switch-bound / completeness / evaluability refusal.
-            // Deferred — see deferred-work.md.
+        if let Err(refusal) = self.in_place_switch_allowed(ancestor) {
+            self.record_comparison(head, logging::why(&refusal));
             return SwitchOutcome::NotAdmitted;
         }
         match self.switch_signature_prepass(head, ancestor) {
-            PrePass::Clean => {}
-            PrePass::Local => return SwitchOutcome::Kept,
+            PrePass::Clean => self.record_comparison(head, logging::cause("taken")),
+            PrePass::Local(err) => {
+                self.record_comparison(head, logging::because("local", &err));
+                return SwitchOutcome::Kept;
+            }
             PrePass::Invalid { block, through } => {
                 // No projection was mutated (the pre-pass only marked the
                 // signatures it verified): delete the forgery, and give the
@@ -373,10 +451,86 @@ impl<
                     .chain_heads
                     .branch_value_of(head)
                     .map(|value| value.saturating_sub(through));
-                self.delete_offender(block, value);
+                self.record_comparison(head, logging::cause("forged"));
+                self.delete_offender(block, value, logging::cause("forged"));
                 return SwitchOutcome::Deleted;
             }
         }
+        let from = self.head_name();
+        let to = logging::name(self.blocks.get(head));
+        let fork = logging::name(self.blocks.get(ancestor));
+        let above = Note::new(|| self.blocks.get(ancestor).map(BlockEntry::sequence));
+        record!(info, "switch from={} to={} ancestor={}", from, to, fork);
+        let mut end = SwitchEnd::new();
+        let outcome = self.carry_out_switch(head, ancestor, &mut end);
+        if matches!(outcome, SwitchOutcome::Switched) {
+            record!(
+                info,
+                "switch-end from={} to={} ancestor={} undone={} applied={} result=done",
+                from,
+                to,
+                fork,
+                end.undone,
+                end.applied
+            );
+            self.record_new_heads(above);
+        } else {
+            record!(
+                warn,
+                "switch-end from={} to={} ancestor={} undone={} applied={} result={} cause={}",
+                from,
+                to,
+                fork,
+                end.undone,
+                end.applied,
+                if matches!(outcome, SwitchOutcome::RestoreFailed) {
+                    "restore-failed"
+                } else {
+                    "abandoned"
+                },
+                end.cause
+            );
+        }
+        outcome
+    }
+
+    /// Notes how far the walk came, before a failed one goes back: `undoing`
+    /// while it still undoes the old branch.
+    #[inline(always)]
+    fn note_steps(
+        &self,
+        end: &mut SwitchEnd,
+        ancestor: u32,
+        old_head: u32,
+        undoing: bool,
+        cause: Cause,
+    ) {
+        let sequence = |idx| self.blocks.get(idx).map_or(0, BlockEntry::sequence);
+        let at = || sequence(self.active_chain_head_idx);
+        let lowest = || if undoing { at() } else { sequence(ancestor) };
+        *end = SwitchEnd {
+            undone: Note::new(|| sequence(old_head) - lowest()),
+            applied: Note::new(|| at() - lowest()),
+            cause,
+        };
+    }
+
+    /// Record 32: the block table, all in RAM, lost a block of the walk toward
+    /// `head`.
+    fn record_lost_step(&self, site: &'static str, head: u32) {
+        record!(
+            error,
+            "impossible site={} tip={} at={}",
+            site,
+            logging::name(self.blocks.get(head)),
+            self.head_name()
+        );
+    }
+
+    /// The walk of [`Self::switch_toward`] after its checks; `end` gets what
+    /// its record tells.
+    #[inline(always)]
+    fn carry_out_switch(&mut self, head: u32, ancestor: u32, end: &mut SwitchEnd) -> SwitchOutcome {
         let old_head = self.active_chain_head_idx;
         let old_value = self.active_branch_value;
 
@@ -384,6 +538,7 @@ impl<
         // transactions to the mempool (FR32 (1)).
         while self.active_chain_head_idx != ancestor {
             if self.undo_active_head().is_err() {
+                self.note_steps(end, ancestor, old_head, true, logging::cause("undo"));
                 return self.restore_original(ancestor, old_head, old_value, None);
             }
         }
@@ -403,6 +558,8 @@ impl<
         let mut released_value = 0u64;
         while self.active_chain_head_idx != head {
             let Some(next) = self.next_toward(head) else {
+                self.record_lost_step("switch-next", head);
+                self.note_steps(end, ancestor, old_head, false, logging::cause("next-block"));
                 return self.abort_switch(ancestor, old_head, old_value, None, advances);
             };
             match self.apply_stored_child(next, virtual_tail) {
@@ -415,6 +572,8 @@ impl<
                     self.promote_replayed(next, value, creator);
                     if let Some(step) = advance {
                         let Some(successor) = self.tail_successor(virtual_tail) else {
+                            self.record_lost_step("switch-successor", head);
+                            self.note_steps(end, ancestor, old_head, false, logging::cause("tail"));
                             return self
                                 .abort_switch(ancestor, old_head, old_value, None, advances);
                         };
@@ -425,7 +584,8 @@ impl<
                         virtual_tail_creator = step.creator;
                     }
                 }
-                ChildStep::Invalid => {
+                ChildStep::Invalid(err) => {
+                    self.note_steps(end, ancestor, old_head, false, logging::why(&err));
                     // `next`'s parent is the current head: its value is the
                     // active value now, before anything is undone.
                     let parent_value = self.active_branch_value;
@@ -433,11 +593,12 @@ impl<
                         ancestor,
                         old_head,
                         old_value,
-                        Some((next, parent_value)),
+                        Some((next, parent_value, logging::because("invalid", &err))),
                         advances,
                     );
                 }
-                ChildStep::Local => {
+                ChildStep::Local(err) => {
+                    self.note_steps(end, ancestor, old_head, false, logging::why(&err));
                     return self.abort_switch(ancestor, old_head, old_value, None, advances);
                 }
             }
@@ -445,6 +606,14 @@ impl<
         // The walk must land on the value the comparison ranked (FR21): a
         // mismatch means an inconsistent table — a local failure.
         if self.chain_heads.branch_value_of(head) != Some(self.active_branch_value) {
+            record!(
+                error,
+                "impossible site=switch-value tip={} ranked={} reached={}",
+                logging::name(self.blocks.get(head)),
+                logging::OrNone(self.chain_heads.branch_value_of(head)),
+                self.active_branch_value
+            );
+            self.note_steps(end, ancestor, old_head, false, logging::cause("value"));
             return self.abort_switch(ancestor, old_head, old_value, None, advances);
         }
         // Every deferred release must succeed, so the commit's summed FR21
@@ -453,11 +622,17 @@ impl<
         // `advance_snake_chain_tail` walks. A breach is a local failure,
         // before anything is committed.
         if advances > 0 && !self.releases_will_succeed(head, virtual_tail) {
+            record!(
+                error,
+                "impossible site=switch-release tip={} advances={}",
+                logging::name(self.blocks.get(head)),
+                advances
+            );
+            self.note_steps(end, ancestor, old_head, false, logging::cause("release"));
             return self.abort_switch(ancestor, old_head, old_value, None, advances);
         }
-        let above = Note::new(|| self.blocks.get(ancestor).map(BlockEntry::sequence));
+        self.note_steps(end, ancestor, old_head, false, logging::cause("none"));
         self.commit_switch(head, old_head, old_value, advances, released_value);
-        self.record_new_heads(above);
         if advances > 0 {
             self.active_set.set_tail_creator(virtual_tail_creator);
         }
@@ -491,7 +666,7 @@ impl<
         ancestor: u32,
         old_head: u32,
         old_value: u64,
-        offender: Option<(u32, u64)>,
+        offender: Option<Offender>,
         advances: usize,
     ) -> SwitchOutcome {
         self.unwind_virtual_advances(advances);
@@ -558,7 +733,7 @@ impl<
 
     /// Whether a switch with common ancestor `ancestor` may run in place
     /// (Story 6.3 AC1; [`crate::reconciliation::switch_admitted`]).
-    pub(super) fn in_place_switch_allowed(&self, ancestor: u32) -> bool {
+    pub(super) fn in_place_switch_allowed(&self, ancestor: u32) -> Result<(), SwitchRefusal> {
         let (Some(ancestor), Some(tail), Some(root), Some(top), Some(w), Some(h)) = (
             self.blocks.get(ancestor),
             self.blocks.get(self.snake_chain_tail_idx),
@@ -567,7 +742,7 @@ impl<
             self.active_chain_length(),
             self.verification_horizon(),
         ) else {
-            return false;
+            return Err(SwitchRefusal::Local);
         };
         crate::reconciliation::switch_admitted(
             ancestor.sequence(),
@@ -596,7 +771,7 @@ impl<
     #[inline(never)]
     fn switch_signature_prepass(&mut self, head: u32, ancestor: u32) -> PrePass {
         let Some(bound) = self.blocks.get(ancestor).map(|entry| entry.sequence()) else {
-            return PrePass::Local;
+            return PrePass::Local(ProcessingError::MissingBlock);
         };
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let mut through = 0u64;
@@ -614,10 +789,10 @@ impl<
                 .get(cur)
                 .map(|entry| (entry.parent_ref(), entry.is_signature_verified()))
             else {
-                return PrePass::Local;
+                return PrePass::Local(ProcessingError::MissingBlock);
             };
             let Some(view) = self.view_retained(cur, &mut buf) else {
-                return PrePass::Local;
+                return PrePass::Local(ProcessingError::StorageRead);
             };
             through = through.saturating_add(block_value::<MAX_NODES>(&view));
             if !verified && self.key_is_branch_independent(view.creator(), bound) {
@@ -631,7 +806,7 @@ impl<
             }
             cur = parent;
         }
-        PrePass::Local
+        PrePass::Local(ProcessingError::MissingBlock)
     }
 
     /// AC2 + AC3: undoes the active head block — the exact inverse of
@@ -874,7 +1049,7 @@ impl<
     /// (FR22 (d)). The mempool window expiry (FR32 (3), DEC-365) reads only
     /// the new head and `W` (literal under the irrevocable lock), neither of
     /// which the commit changes, so it runs first.
-    fn commit_switch(
+    pub(super) fn commit_switch(
         &mut self,
         head: u32,
         old_head: u32,
@@ -892,9 +1067,14 @@ impl<
         for _ in 0..advances {
             if !self.advance_snake_chain_tail() {
                 // Unreachable by construction — the replay advanced the
-                // virtual tail along the same flagged chain. FR64: log the
-                // invariant breach. Deferred — see deferred-work.md. The
-                // active set no longer matches the window (Story 6.4 D2).
+                // virtual tail along the same flagged chain. The active set no
+                // longer matches the window (Story 6.4 D2).
+                record!(
+                    error,
+                    "impossible site=switch-tail tip={} tail={}",
+                    logging::name(self.blocks.get(head)),
+                    logging::name(self.blocks.get(self.snake_chain_tail_idx))
+                );
                 self.active_set.invalidate();
                 return;
             }
@@ -916,12 +1096,12 @@ impl<
     /// evidence at `offender`, deletes it with its descendants. Any error
     /// while restoring stops it where it is (a restore failure), whatever its
     /// kind.
-    fn restore_original(
+    pub(super) fn restore_original(
         &mut self,
         ancestor: u32,
         old_head: u32,
         old_value: u64,
-        offender: Option<(u32, u64)>,
+        offender: Option<Offender>,
     ) -> SwitchOutcome {
         while !self.on_path_to(old_head) {
             if self.active_chain_head_idx == ancestor || self.undo_active_head().is_err() {
@@ -952,17 +1132,24 @@ impl<
                 _ => return self.stop_restore(offender),
             }
         }
-        // FR64: a recomputed value differing from the recorded one is an
-        // invariant breach to log; the recorded value stands. Deferred — see
-        // deferred-work.md.
+        // The recorded value stands even where the walk came to another one.
+        if self.active_branch_value != old_value {
+            record!(
+                error,
+                "impossible site=restored-value head={} recorded={} reached={}",
+                logging::name(self.blocks.get(old_head)),
+                old_value,
+                self.active_branch_value
+            );
+        }
         self.active_branch_value = old_value;
         self.chain_heads.recompute_all_caches(&self.blocks);
         // FR32 step (3) (DEC-365): the undone new blocks returned entries
         // whose references may lie below the original head's bound.
         self.expire_mempool();
         match offender {
-            Some((block, parent_value)) => {
-                self.delete_offender(block, Some(parent_value));
+            Some((block, parent_value, cause)) => {
+                self.delete_offender(block, Some(parent_value), cause);
                 SwitchOutcome::Deleted
             }
             None => SwitchOutcome::Kept,
@@ -984,9 +1171,9 @@ impl<
     /// caller re-enters collecting (DEC-205), which rebuilds every derived
     /// structure from the tree. Nothing of the original chain is deleted; the
     /// offender, if any, is still exact evidence and goes first.
-    fn stop_restore(&mut self, offender: Option<(u32, u64)>) -> SwitchOutcome {
-        if let Some((block, parent_value)) = offender {
-            self.delete_offender(block, Some(parent_value));
+    fn stop_restore(&mut self, offender: Option<Offender>) -> SwitchOutcome {
+        if let Some((block, parent_value, cause)) = offender {
+            self.delete_offender(block, Some(parent_value), cause);
         }
         SwitchOutcome::RestoreFailed
     }
@@ -995,15 +1182,12 @@ impl<
     /// evidence, FR9; no FR5 in Ready, DEC-019) and gives the entry the
     /// deletion retargets onto its parent that parent's value, when the
     /// parent is a Connected side block.
-    ///
-    /// FR64 (Stories 11.2, 11.6): emit the deletion event carrying the block's
-    /// hash. Deferred — see deferred-work.md.
-    pub(super) fn delete_offender(&mut self, block: u32, parent_value: Option<u64>) {
+    pub(super) fn delete_offender(&mut self, block: u32, parent_value: Option<u64>, cause: Cause) {
         let parent = self
             .blocks
             .get(block)
             .map_or(NONE_REF, |entry| entry.parent_ref());
-        self.delete_subtree_with_followup(block);
+        self.delete_subtree(block, cause);
         if let Some(value) = parent_value
             && self
                 .blocks

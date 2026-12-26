@@ -13,10 +13,11 @@ use core::fmt;
 #[cfg(not(feature = "logging"))]
 use core::marker::PhantomData;
 
-use moonblokz_chain_types::BlockView;
+use moonblokz_chain_types::{BlockView, calculate_hash};
 
 use crate::blocks::BlockEntry;
 use crate::lifecycle::LifecyclePhase;
+use crate::why::Explain;
 
 /// Whether records are written: for a loop that does nothing else.
 pub(crate) const ON: bool = cfg!(feature = "logging");
@@ -66,6 +67,16 @@ impl<T> Note<T> {
         None
     }
 
+    #[cfg(feature = "logging")]
+    fn value(&self) -> Option<&T> {
+        Some(&self.0)
+    }
+
+    #[cfg(not(feature = "logging"))]
+    fn value(&self) -> Option<&T> {
+        None
+    }
+
     #[cfg(not(feature = "logging"))]
     #[inline(always)]
     pub(crate) fn new(_value: impl FnOnce() -> T) -> Self {
@@ -85,12 +96,63 @@ impl<T: fmt::Display> fmt::Display for Note<T> {
     }
 }
 
-/// Why something happened, in one word.
-pub(crate) type Cause = Note<&'static str>;
+/// Why something happened, in one word; `<word>:<code>` where the error carries
+/// a number, `<group>:<word>` where a rule stands behind the cause.
+#[derive(Clone, Copy)]
+pub(crate) struct Why {
+    group: Option<&'static str>,
+    word: &'static str,
+    code: Option<u16>,
+}
+
+pub(crate) type Cause = Note<Why>;
+
+/// A constant word.
+#[inline(always)]
+pub(crate) fn word(word: &'static str) -> Note<&'static str> {
+    Note::new(|| word)
+}
 
 #[inline(always)]
 pub(crate) fn cause(word: &'static str) -> Cause {
-    Note::new(|| word)
+    Note::new(|| Why {
+        group: None,
+        word,
+        code: None,
+    })
+}
+
+/// The cause a typed error names (DEC-644).
+#[inline(always)]
+pub(crate) fn why(error: &impl Explain) -> Cause {
+    Note::new(|| Why {
+        group: None,
+        word: error.word(),
+        code: error.code(),
+    })
+}
+
+/// A cause of the kind `group`, and the rule behind it.
+#[inline(always)]
+pub(crate) fn because(group: &'static str, error: &impl Explain) -> Cause {
+    Note::new(|| Why {
+        group: Some(group),
+        word: error.word(),
+        code: error.code(),
+    })
+}
+
+impl fmt::Display for Why {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(group) = self.group {
+            write!(f, "{group}:")?;
+        }
+        f.write_str(self.word)?;
+        match self.code {
+            Some(code) => write!(f, ":{code}"),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The phase's word.
@@ -102,26 +164,95 @@ pub(crate) fn phase(phase: &LifecyclePhase) -> Note<&'static str> {
     })
 }
 
-struct Hex([u8; 32]);
+/// Bytes in hexadecimal, whole.
+pub(crate) struct Hex<const N: usize>(pub(crate) [u8; N]);
 
-impl fmt::Display for Hex {
+impl<const N: usize> fmt::Display for Hex<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
     }
 }
 
 /// A block's name, `<sequence>:<hash>`, or `none` (DEC-639).
-pub(crate) struct Name(Option<(u32, Hex)>);
+#[derive(Clone, Copy)]
+pub(crate) struct Name(Option<(u32, [u8; 32])>);
 
 #[inline(always)]
 pub(crate) fn name<const N: usize>(entry: Option<&BlockEntry<N>>) -> Note<Name> {
-    Note::new(|| Name(entry.map(|entry| (entry.sequence(), Hex(*entry.hash())))))
+    Note::new(|| Name(entry.map(|entry| (entry.sequence(), *entry.hash()))))
+}
+
+/// The name of a block that is not in the table.
+#[inline(always)]
+pub(crate) fn name_of(sequence: u32, hash: &[u8; 32]) -> Note<Name> {
+    Note::new(|| Name(Some((sequence, *hash))))
+}
+
+/// No block: `none`.
+#[inline(always)]
+pub(crate) fn no_name() -> Note<Name> {
+    Note::new(|| Name(None))
+}
+
+/// The digest of a configuration's content.
+#[inline(always)]
+pub(crate) fn digest(content: Option<&[u8]>) -> Note<OrNone<Hex<32>>> {
+    Note::new(|| OrNone(content.map(|content| Hex(calculate_hash(content)))))
+}
+
+/// The last fault written, so that a repeating one is written when it changes
+/// (DEC-645). With logging off it has no size and nothing repeats.
+pub(crate) struct Told<T: Copy + PartialEq>(Note<core::cell::Cell<Option<T>>>);
+
+impl<T: Copy + PartialEq> Told<T> {
+    pub(crate) fn new() -> Self {
+        Self(Note::new(|| core::cell::Cell::new(None)))
+    }
+
+    /// Whether `fault` is another one than the last; remembers it.
+    pub(crate) fn changes_to(&self, fault: T) -> bool {
+        self.0
+            .value()
+            .is_some_and(|told| told.replace(Some(fault)) != Some(fault))
+    }
+
+    /// The place of `fault` works again: its next fault is a new one.
+    #[inline(always)]
+    pub(crate) fn forget(&self, fault: T) {
+        if let Some(told) = self.0.value()
+            && told.get() == Some(fault)
+        {
+            told.set(None);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn forget_any(&self) {
+        if let Some(told) = self.0.value() {
+            told.set(None);
+        }
+    }
+}
+
+#[cfg(not(feature = "logging"))]
+const _: () = assert!(size_of::<Told<(u32, u32)>>() == 0);
+
+/// A value that may be missing: `none`.
+pub(crate) struct OrNone<T>(pub(crate) Option<T>);
+
+impl<T: fmt::Display> fmt::Display for OrNone<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some(value) => value.fmt(f),
+            None => f.write_str("none"),
+        }
+    }
 }
 
 impl fmt::Display for Name {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
-            Some((sequence, hash)) => write!(f, "{sequence}:{hash}"),
+            Some((sequence, hash)) => write!(f, "{sequence}:{}", Hex(*hash)),
             None => f.write_str("none"),
         }
     }

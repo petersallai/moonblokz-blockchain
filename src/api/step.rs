@@ -615,7 +615,13 @@ impl<
                     Some(total) => Some(total),
                     None => {
                         self.invert_transactions(view, idx, usize::MAX);
-                        return Err(ProcessingError::StorageRead);
+                        record!(
+                            error,
+                            "impossible site=currency block={} total={}",
+                            logging::name(self.blocks.get(idx)),
+                            self.circulating_currency
+                        );
+                        return Err(ProcessingError::CurrencyOutOfRange);
                     }
                 }
             }
@@ -855,7 +861,7 @@ impl<
         let drop = fact::credit_drop::<_, MAX_BLOCKS, MAX_NODES, AVAILABLE_UTXO_BYTES>(
             &self.blocks,
             &self.storage,
-            &self.corrupt_slot,
+            &self.slot_faults,
             self.verification_horizon(),
             idx,
         );

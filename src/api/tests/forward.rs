@@ -311,7 +311,15 @@ fn invalid_stored_child_is_deleted_with_its_descendants() {
     }
     assert_eq!(bc.blocks.len(), 4, "both orphans stored");
 
+    logging::listen();
     assert_eq!(receive(&mut bc, &a), ReceiveBlockOutcome::AcceptedSilently);
+    logging::said(
+        &["deleted"],
+        &[std::format!(
+            "DEBUG deleted first={} count=2 cause=invalid:insufficient-balance",
+            logging::name(&bad)
+        )],
+    );
     assert_eq!(
         receive(&mut replica, &a),
         ReceiveBlockOutcome::AcceptedSilently
@@ -344,9 +352,17 @@ fn read_failure_at_intake_stores_the_extension_and_retries_it() {
     let spend = by_top(&bc, &complex_tx_block(5, mint.view().hash(), 0, 0, &[&tx]));
 
     bc.storage.failing_read_slot = mint_idx;
+    logging::listen();
     assert_eq!(
         receive(&mut bc, &spend),
         ReceiveBlockOutcome::AcceptedSilently
+    );
+    logging::said(
+        &["block"],
+        &[std::format!(
+            "DEBUG block block={} creator=1 kind=1 result=stored cause=storage-read",
+            logging::name(&spend)
+        )],
     );
     let si = bc
         .blocks
@@ -388,9 +404,21 @@ fn save_failure_inverts_the_extension_and_is_unstorable() {
     let tx = utxo_tx_vote(1, 5, &[(4, 1, 40 + CX_FEE)], Some((0, 5)), &[Err((1, 44))]);
     let spend = by_top(&bc, &complex_tx_block(5, mint.view().hash(), 0, 0, &[&tx]));
     bc.storage.fail_saves = true;
+    let room = bc.blocks.next_free_index().expect("room");
+    logging::listen();
     assert_eq!(
         receive(&mut bc, &spend),
         ReceiveBlockOutcome::Rejected(RejectReason::Unstorable)
+    );
+    logging::said(
+        &["storage-error", "block"],
+        &[
+            std::format!("ERROR storage-error slot={room} op=save kind=backend-io:7"),
+            std::format!(
+                "DEBUG block block={} creator=1 kind=1 result=refused cause=backend-io:7",
+                logging::name(&spend)
+            ),
+        ],
     );
     assert_same_state(&bc, &replica, "save failure");
 }
@@ -481,7 +509,7 @@ fn window_classification_failure_changes_nothing() {
     bc.snake_chain_tail_idx = idx + 1; // an empty slot
     assert!(matches!(
         bc.judge_head_extension(&view, idx, bc.snake_chain_tail_idx, false),
-        Extension::Local
+        Extension::Local(ProcessingError::MissingBlock)
     ));
     bc.snake_chain_tail_idx = real_tail;
     bc.blocks.delete(idx);
@@ -1372,6 +1400,7 @@ fn unreadable_sibling_stops_the_continuation() {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
     bc.storage.failing_read_slot = slot(&bc, &high);
+    logging::listen();
     assert_eq!(
         receive(&mut bc, &parent),
         ReceiveBlockOutcome::AcceptedSilently
@@ -1386,6 +1415,25 @@ fn unreadable_sibling_stops_the_continuation() {
         status_of(&bc, &low),
         Some(BlockStatus::Stored),
         "not taken instead"
+    );
+
+    // The release meets the fault in every tick, and tells it once.
+    for _ in 0..2 {
+        let at = bc.release_call(0).expect("held children");
+        let _ = bc.on_tick(at.max(bc.t_accept));
+    }
+    logging::said(
+        &["stalled", "storage-error"],
+        &[
+            std::format!(
+                "ERROR storage-error slot={} op=read kind=backend-io:9",
+                slot(&bc, &high)
+            ),
+            std::format!(
+                "WARN stalled block={} cause=storage-read",
+                logging::name(&high)
+            ),
+        ],
     );
 
     bc.storage.failing_read_slot = NONE_REF;
@@ -1558,18 +1606,37 @@ fn tier2_read_failure_at_intake_is_retried_by_the_driver() {
 /// than `W` back.
 #[test]
 fn driver_deletes_a_failing_side_block_and_values_the_retarget() {
-    for (index, amount) in [(0, 61), (5, 60)] {
+    for (index, amount, rule) in [
+        (0, 61, "utxo-amount-mismatch"),
+        (5, 60, "utxo-unresolvable"),
+    ] {
         let (mut bc, mint, _) = utxo_side_fixture();
         let (replica, _, _) = utxo_side_fixture();
         let p5 = valued(5, mint.view().hash(), 4, 30);
         let bad6 = revalue(&side_spend(6, p5.view().hash(), index, amount), 5);
         let c7 = valued(7, bad6.view().hash(), 6, 31);
+        logging::listen();
         for blk in [&c7, &bad6, &p5] {
             assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
         }
         assert_eq!(status_of(&bc, &bad6), None, "deleted");
         assert_eq!(status_of(&bc, &c7), None, "with its descendant");
         let pi = slot(&bc, &p5);
+        logging::said(
+            &["deleted", "joined"],
+            &[
+                std::format!(
+                    "DEBUG deleted first={} count=2 cause=invalid:{rule}",
+                    logging::name(&bad6)
+                ),
+                std::format!(
+                    "DEBUG joined tip={} value={} active={}",
+                    logging::name(&p5),
+                    brute_value(&bc, pi),
+                    bc.active_branch_value
+                ),
+            ],
+        );
         assert_eq!(status_of(&bc, &p5), Some(BlockStatus::Connected));
         assert_eq!(
             bc.chain_heads.branch_value_of(pi),
@@ -1621,6 +1688,7 @@ fn driver_deletes_a_failing_side_block_and_values_the_retarget() {
     let p5 = valued(5, mint.view().hash(), 4, 30);
     let q6 = valued(6, p5.view().hash(), 5, 31);
     let q7 = valued(7, q6.view().hash(), 6, 32);
+    logging::listen();
     for blk in [&q7, &q6, &p5] {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
@@ -1628,6 +1696,15 @@ fn driver_deletes_a_failing_side_block_and_values_the_retarget() {
         assert_eq!(status_of(&bc, blk), Some(BlockStatus::Connected));
     }
     let qi = slot(&bc, &q7);
+    logging::said(
+        &["joined"],
+        &[std::format!(
+            "DEBUG joined tip={} value={} active={}",
+            logging::name(&q7),
+            brute_value(&bc, qi),
+            bc.active_branch_value
+        )],
+    );
     assert_eq!(
         bc.chain_heads.branch_value_of(qi),
         Some(brute_value(&bc, qi))

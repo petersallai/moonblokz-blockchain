@@ -140,8 +140,9 @@ impl<
     /// eviction stops at a block another branch needs. While there are more
     /// tips than entries, one branch goes, never one of
     /// [`Self::kept_branches`], own branches last (DEC-563). Outside Ready the
-    /// blocks the head marks exclude go before all that (DEC-467).
-    pub(super) fn rebuild_chain_heads(&mut self) {
+    /// blocks the head marks exclude go before all that (DEC-467). Returns the
+    /// first tail-point that could not be read for its missing parent's hash.
+    pub(super) fn rebuild_chain_heads(&mut self) -> Option<(u32, Cause)> {
         if !self.is_ready() {
             self.drop_blocks_the_marks_exclude();
         }
@@ -158,11 +159,11 @@ impl<
             let Some(victim) = self.victim(Need::Entry, None, kept) else {
                 break;
             };
-            self.evict(victim);
+            self.evict(victim, logging::no_name());
             tips = self.tips();
         }
         self.chain_heads.rebuild_from_blocks(&self.blocks, &tips);
-        self.seed_missing_parent_hashes();
+        self.seed_missing_parent_hashes()
     }
 
     /// The tips of the block tree: every block no held block names as its
@@ -416,8 +417,12 @@ impl<
     /// moves to the new tip if there is one, and the tentative configuration
     /// is loaded again from another block if its own went (DEC-567).
     #[inline(never)]
-    pub(super) fn evict(&mut self, victim: Victim) {
+    /// `arriving` is the block that needs the room, for the record.
+    pub(super) fn evict(&mut self, victim: Victim, arriving: Note<Name>) {
         let Victim { tip, keep } = victim;
+        let config = self.config_source();
+        let evicted = logging::name(self.blocks.get(tip));
+        let evicted_value = Note::new(|| logging::OrNone(self.known_value(tip)));
         // The value of the branch without the evicted blocks, when `keep` may
         // become its tip.
         let value = self
@@ -427,12 +432,14 @@ impl<
             .filter(|_| self.blocks.head_ref_count(keep) == Some(1))
             .and_then(|_| self.chain_heads.branch_value_of(tip))
             .and_then(|value| Some(value.saturating_sub(self.segment_value(tip, keep)?)));
+        let mut count = 0;
         let mut cur = tip;
         while cur != keep {
             let Some(parent) = self.blocks.get(cur).map(|entry| entry.parent_ref()) else {
                 break;
             };
             self.blocks.delete(cur);
+            count += 1;
             cur = parent;
         }
         self.chain_heads
@@ -451,17 +458,25 @@ impl<
             }
             self.chain_heads.set_branch_value(keep, value.unwrap_or(0));
         }
-        self.reload_lost_configuration();
+        record!(
+            debug,
+            "evicted tip={} count={} value={} room_for={}",
+            evicted,
+            count,
+            evicted_value,
+            arriving
+        );
+        self.reload_lost_configuration(config, "evicted");
     }
 
     /// Loads the tentative configuration again from another block if the one it
     /// came from was just deleted (DEC-567). Only outside Ready, where the vote
     /// engine is empty: loading another configuration parameterizes it.
-    pub(super) fn reload_lost_configuration(&mut self) {
-        let source = self.tentative_config_block_idx;
-        if source != NONE_REF && self.blocks.get(source).is_none() {
-            self.tentative_config_block_idx = NONE_REF;
-            self.chain_config.discard_tentative();
+    /// `source` is that block's name, taken before the deletion.
+    pub(super) fn reload_lost_configuration(&mut self, source: Note<Name>, cause: &'static str) {
+        let idx = self.tentative_config_block_idx;
+        if idx != NONE_REF && self.blocks.get(idx).is_none() {
+            self.drop_tentative_config(source, cause);
             self.reestablish_tentative_chain_config();
         }
     }

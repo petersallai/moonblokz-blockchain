@@ -227,8 +227,27 @@ fn a_failed_read_deletes_nothing() {
     bc.storage.attempts.set(0);
     let x = twin_of_a3(&a2, 40);
     let reads = bc.storage.reads.get();
+    logging::listen();
     assert_eq!(receive(&mut bc, &x), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&bc), (3, a3.view().hash()));
+    logging::said(
+        &["compare", "switch-end"],
+        &[
+            std::format!(
+                "DEBUG compare tip={} value={} active={} result=taken",
+                logging::name(&x),
+                v(&x),
+                bc.active_branch_value
+            ),
+            std::format!(
+                "WARN switch-end from={} to={} ancestor={} undone=0 applied=0 \
+                 result=abandoned cause=undo",
+                logging::name(&a3),
+                logging::name(&x),
+                logging::name(&a2)
+            ),
+        ],
+    );
     assert_eq!(status_of(&bc, &x), Some(BlockStatus::Connected));
     assert_eq!(status_of(&bc, &a3), Some(BlockStatus::Active));
     assert_eq!(

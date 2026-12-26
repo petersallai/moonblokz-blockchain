@@ -1,6 +1,7 @@
 //! FR59 restart: the block tree rebuilt from durable storage (Story 5.10).
 
 use super::*;
+use moonblokz_storage::ControlPlaneData;
 
 /// What an FR59 rebuild sweep found: how many blocks entered the tree, and how
 /// many slots held something that could not be turned into one. `unusable` is
@@ -8,6 +9,23 @@ use super::*;
 pub(super) struct RebuildStats {
     admitted: usize,
     unusable: usize,
+    /// Links cut because the parent was left out after its child was linked.
+    unlinked: usize,
+    /// The first unusable slot and what was wrong with it, for the record.
+    first: Note<Option<(u32, logging::Why)>>,
+}
+
+impl RebuildStats {
+    fn skip(&mut self, slot: u32, cause: Cause) {
+        self.unusable += 1;
+        let first = self.first;
+        self.first = Note::new(|| {
+            first
+                .get()
+                .flatten()
+                .or_else(|| cause.get().map(|cause| (slot, cause)))
+        });
+    }
 }
 
 impl<
@@ -42,8 +60,12 @@ impl<
     /// "in-place constructor + role-specific follow-up"), so the raw-pointer
     /// memory init stays isolated from the storage-reading business logic.
     ///
-    /// **Empty storage** is the fresh-join path: the node stays `Collecting` and
-    /// returns `StartedCollecting` (FR1).
+    /// **Without a readable control plane** the node is not initialized: the
+    /// restart is refused, whatever the cause and whatever the slots hold, and
+    /// no slot is read (DEC-646).
+    ///
+    /// **An initialized store without blocks** is the fresh-join path: the node
+    /// stays `Collecting` and returns `StartedCollecting` (FR1).
     ///
     /// **Durable blocks present** is the FR59 restart. The minimal durable
     /// footprint is the node id, the private key (held by the `Crypto` handle,
@@ -95,6 +117,7 @@ impl<
         // in exactly the release builds that run on the device. Refused at
         // runtime instead.
         if self.blocks.len() != 0 || !matches!(self.lifecycle_phase, LifecyclePhase::Collecting) {
+            self.record_refused_boot(logging::cause("already-initialized"));
             return (
                 InitOutcome::Rejected(RestartRejectReason::AlreadyInitialized),
                 NextCall::Idle,
@@ -103,24 +126,16 @@ impl<
 
         let before = self.begin_call(now);
 
-        // Step 1 — the durable footprint, read exactly once.
-        //
-        // A store whose control plane was never initialized is indistinguishable
-        // from a fresh node, so it is only an error when blocks are actually
-        // present: then the node would be rebuilding a chain without knowing the
-        // configuration those blocks were accepted under.
-        let control = match self.storage.load_control_data() {
+        // Step 1 — the durable footprint, read exactly once. It is stored three
+        // times; if no copy can be read, the node counts as not initialized
+        // (DEC-646), and without its private key it could not work.
+        let control = match self.load_control_data() {
             Ok(control) => control,
-            Err(_) => {
-                return if !self.durable_blocks_present() {
-                    (InitOutcome::StartedCollecting, NextCall::Idle)
-                } else {
-                    self.restart_refused = true;
-                    (
-                        InitOutcome::Rejected(RestartRejectReason::ControlPlaneUnreadable),
-                        NextCall::Idle,
-                    )
-                };
+            Err(err) => {
+                return self.refuse_restart(
+                    RestartRejectReason::ControlPlaneUnreadable,
+                    logging::why(&err),
+                );
             }
         };
 
@@ -140,10 +155,9 @@ impl<
             // has to come from the recovered exact length — never from
             // `serialized_bytes().len()`.
             let Some(view) = Self::exact_view(bytes) else {
-                self.restart_refused = true;
-                return (
-                    InitOutcome::Rejected(RestartRejectReason::ChainConfigUnusable),
-                    NextCall::Idle,
+                return self.refuse_restart(
+                    RestartRejectReason::ChainConfigUnusable,
+                    logging::cause("configuration-unparsable"),
                 );
             };
             // FR7 before an irrevocable commitment (review decision, 2026-09-21).
@@ -154,36 +168,57 @@ impl<
             // CRC32 is bit-rot detection, explicitly not tamper resistance, and
             // `node_zero_public_key` is a construction parameter precisely so a
             // corrupted store cannot supply its own trust anchor.
-            if tier1_chain_config_block(&view, &self.node_zero_public_key, &self.crypto).is_err() {
-                self.restart_refused = true;
-                return (
-                    InitOutcome::Rejected(RestartRejectReason::ChainConfigUnusable),
-                    NextCall::Idle,
+            if let Err(failure) =
+                tier1_chain_config_block(&view, &self.node_zero_public_key, &self.crypto)
+            {
+                return self.refuse_restart(
+                    RestartRejectReason::ChainConfigUnusable,
+                    logging::why(&failure),
                 );
             }
             let payload = view.payload();
-            if self.chain_config.load_durable(payload).is_err() {
-                self.restart_refused = true;
-                return (
-                    InitOutcome::Rejected(RestartRejectReason::ChainConfigUnusable),
-                    NextCall::Idle,
-                );
+            if let Err(err) = self.chain_config.load_durable(payload) {
+                return self
+                    .refuse_restart(RestartRejectReason::ChainConfigUnusable, logging::why(&err));
             }
             self.reset_vote_engine();
             restored_durable_config = true;
         }
 
         // Step 3 — rebuild the tree, its linkage and its heads.
-        let RebuildStats { admitted, unusable } = self.rebuild_block_tree_from_storage();
-        if admitted == 0 {
-            let outcome = if unusable != 0 {
-                // Slots were present and not one of them could be rebuilt. This
-                // is a damaged store, not an empty one; answering
-                // `StartedCollecting` here would discard the node's whole chain
-                // and present it as fresh.
-                self.restart_refused = true;
-                InitOutcome::Rejected(RestartRejectReason::NoUsableTree)
-            } else if restored_durable_config {
+        let stats = self.rebuild_block_tree_from_storage();
+        if stats.admitted == 0 && stats.unusable != 0 {
+            // Slots were present and not one of them could be rebuilt. This is
+            // a damaged store, not an empty one; answering `StartedCollecting`
+            // here would discard the node's whole chain and present it as fresh.
+            return self.refuse_restart(
+                RestartRejectReason::NoUsableTree,
+                logging::cause("no-usable-block"),
+            );
+        }
+        // Before the full check, which can take hours.
+        let first = stats.first.get().flatten();
+        record!(
+            info,
+            "boot blocks={} skipped={} first={} cause={} unlinked={} config={} w={} h={}",
+            stats.admitted,
+            stats.unusable,
+            logging::OrNone(first.map(|(slot, _)| slot)),
+            logging::OrNone(first.map(|(_, cause)| cause)),
+            stats.unlinked,
+            if self.chain_config.is_durable_locked() {
+                "locked"
+            } else if self.chain_config.active_configuration().is_some() {
+                "loaded"
+            } else {
+                "none"
+            },
+            logging::OrNone(self.active_chain_length()),
+            logging::OrNone(self.verification_horizon())
+        );
+        if stats.admitted == 0 {
+            let next = self.settle_call(before, now, Creation::Open, false, None);
+            let (outcome, result) = if restored_durable_config {
                 // No blocks, but a configuration *was* restored from the control
                 // plane: something was resumed, and the node is not the pure
                 // receiver `StartedCollecting` promises — it will refuse any
@@ -191,19 +226,21 @@ impl<
                 // on the restore actually having happened, not on
                 // `is_durable_locked()`, which is also true for a node
                 // constructed already-locked and never restarted.
-                InitOutcome::ResumedCollecting
+                (InitOutcome::ResumedCollecting, "resumed")
             } else {
-                InitOutcome::StartedCollecting
+                (InitOutcome::StartedCollecting, "started")
             };
-            return (
-                outcome,
-                self.settle_call(before, now, Creation::Open, false, None),
-            );
+            self.record_boot_end(result);
+            return (outcome, next);
         }
 
         // Step 4 — the identical acquisition spine a fresh join runs.
         if self.chain_config.active_configuration().is_some() {
-            self.drive_dominant_chain_acquisition();
+            if self.drive_dominant_chain_acquisition() {
+                self.record_collecting();
+            }
+        } else {
+            self.record_collecting();
         }
 
         // Step 5 — the FR8 lock-time cleanups, for a lock that was *restored*
@@ -241,12 +278,52 @@ impl<
 
         // The settling can release a corrupt slot and leave Ready (DEC-584).
         let next = self.settle_call(before, now, Creation::Open, false, None);
+        self.record_boot_end("resumed");
         let outcome = if self.is_ready() {
             InitOutcome::ResumedReady
         } else {
             InitOutcome::ResumedCollecting
         };
         (outcome, next)
+    }
+
+    /// The control plane, a failure told as record 31. The result, which holds
+    /// a block, is made in the caller's place and is not copied.
+    pub(super) fn load_control_data(&mut self) -> Result<ControlPlaneData, StorageError> {
+        let control = self.storage.load_control_data();
+        self.slot_faults.tell(NONE_REF, Op::ControlRead, &control);
+        control
+    }
+
+    /// Ends a restart this node cannot make: it stores nothing from now on.
+    fn refuse_restart(
+        &mut self,
+        reason: RestartRejectReason,
+        cause: Cause,
+    ) -> CallResult<InitOutcome> {
+        self.restart_refused = true;
+        self.record_refused_boot(cause);
+        (InitOutcome::Rejected(reason), NextCall::Idle)
+    }
+
+    fn record_refused_boot(&self, cause: Cause) {
+        record!(
+            error,
+            "boot-end result=refused phase={} head={} cause={}",
+            logging::phase(&self.lifecycle_phase),
+            self.head_name(),
+            cause
+        );
+    }
+
+    fn record_boot_end(&self, result: &'static str) {
+        record!(
+            info,
+            "boot-end result={} phase={} head={}",
+            result,
+            logging::phase(&self.lifecycle_phase),
+            self.head_name()
+        );
     }
 
     /// Parses `bytes` and trims it to the block's own structurally recovered
@@ -262,17 +339,6 @@ impl<
         let probe = BlockView::from_bytes(bytes).ok()?;
         let exact = probe.content_length()?;
         BlockView::from_bytes(bytes.get(..exact)?).ok()
-    }
-
-    /// Whether any durable slot reads back as a block. Used only to tell a
-    /// never-initialized store apart from a populated one whose control plane is
-    /// unreadable, so presence is the whole question — it stops at the first hit
-    /// rather than counting, which matters because this runs precisely when the
-    /// device has already suffered a storage fault.
-    fn durable_blocks_present(&self) -> bool {
-        let limit = self.durable_scan_limit();
-        let mut buf = [0u8; MAX_BLOCK_SIZE];
-        (0..limit).any(|idx| self.storage.read_block_into(idx, &mut buf).is_ok())
     }
 
     /// Upper bound for a durable scan: the storage's slot capacity, never past
@@ -303,7 +369,10 @@ impl<
     /// slot must not cost the node its chain. That covers an unreadable slot
     /// (`IntegrityFailure`, which the rp2040 backend can produce and the memory
     /// backend cannot) and one whose payload does not frame coherently enough to
-    /// recover its exact length.
+    /// recover its exact length. A block whose later read fails is left out the
+    /// same way (DEC-647): in the tree without its link or its missing parent's
+    /// hash it would keep its branch unusable until the next restart, while its
+    /// children name it by hash and the network supplies it again.
     ///
     /// **Blocks deleted before the restart come back** (ratified 2026-09-20).
     /// `StorageTrait` has no delete: freeing a slot releases it, and the durable
@@ -317,8 +386,12 @@ impl<
     /// equals the pre-shutdown tree.
     pub(super) fn rebuild_block_tree_from_storage(&mut self) -> RebuildStats {
         let limit = self.durable_scan_limit();
-        let mut admitted = 0usize;
-        let mut unusable = 0usize;
+        let mut stats = RebuildStats {
+            admitted: 0,
+            unusable: 0,
+            unlinked: 0,
+            first: Note::new(|| None),
+        };
         let mut genesis_admitted = false;
 
         // Pass 1 — materialize every readable slot at its own index. Parent
@@ -333,22 +406,19 @@ impl<
             // whose payload does not frame coherently enough to measure is
             // skipped rather than fatal — one bad slot must not cost the node
             // its chain. `InvalidIndex` cannot occur: the scan is already bounded
-            // by `capacity()`.
-            //
-            // FR64 — the skipped-slot count is a structured-log event, not a
-            // field: surfacing it would mean carrying a counter no caller reads
-            // until Story 11.2 writes it. Emission point marked here.
+            // by `capacity()`. The `boot` record counts them: a dead chip has
+            // one error per slot, so none has a record of its own.
             match self.storage.read_block_into(idx, &mut buf) {
                 Ok(_) => {}
                 // An empty slot is not damage; anything else is.
                 Err(StorageError::BlockAbsent) => continue,
-                Err(_) => {
-                    unusable += 1;
+                Err(err) => {
+                    stats.skip(idx, logging::why(&err));
                     continue;
                 }
             }
             let Some(view) = Self::exact_view(&buf) else {
-                unusable += 1;
+                stats.skip(idx, logging::cause("unparsable"));
                 continue;
             };
             let hash = view.hash();
@@ -379,28 +449,25 @@ impl<
             entry.set_len(view.len() as u32);
             entry.set_payload(&view);
             self.blocks.insert_at(idx, entry);
-            admitted += 1;
+            stats.admitted += 1;
         }
 
         // Pass 2 — resolve parent linkage now that every block is present.
-        // One read buffer for the whole scan; a successful read overwrites
-        // all of it (`read_block_into`), and a failed one is skipped.
-        let mut buf = [0u8; MAX_BLOCK_SIZE];
         for idx in 0..limit {
-            if self.blocks.get(idx).is_none() {
-                continue;
-            }
-            if self.read_slot(idx, &mut buf).is_err() {
-                continue;
-            }
-            let Some(view) = Self::exact_view(&buf) else {
+            let Some(sequence) = self.blocks.get(idx).map(BlockEntry::sequence) else {
                 continue;
             };
-            let Ok(prev_hash) = <[u8; 32]>::try_from(view.previous_hash()) else {
-                continue;
+            let prev_hash = match self.storage.read_block_into(idx, &mut buf) {
+                Ok(_) => Self::previous_hash_in(&buf),
+                Err(err) => Err(logging::why(&err)),
             };
-            if let Some(parent) = self.blocks.find_parent(&prev_hash, view.sequence()) {
-                self.blocks.resolve_parent_ref(idx, parent);
+            match prev_hash {
+                Ok(prev_hash) => {
+                    if let Some(parent) = self.blocks.find_parent(&prev_hash, sequence) {
+                        self.blocks.resolve_parent_ref(idx, parent);
+                    }
+                }
+                Err(cause) => self.leave_out(&mut stats, idx, cause),
             }
         }
 
@@ -449,25 +516,40 @@ impl<
         // all-zero sentinel and `select_parent_recovery` emits FR19 requests for
         // a hash that can never resolve — for the lifetime of the node. The
         // crate warns about exactly that state twice already.
-        self.rebuild_chain_heads();
+        while let Some((tail, cause)) = self.rebuild_chain_heads() {
+            let config = self.config_source();
+            self.leave_out(&mut stats, tail, cause);
+            self.reload_lost_configuration(config, "unreadable");
+        }
 
-        RebuildStats { admitted, unusable }
+        stats
+    }
+
+    /// Takes the block at `idx`, whose later read failed, out of the rebuilt
+    /// tree (DEC-647).
+    fn leave_out(&mut self, stats: &mut RebuildStats, idx: u32, cause: Cause) {
+        stats.unlinked += self.delete_alone(idx);
+        stats.admitted -= 1;
+        stats.skip(idx, cause);
     }
 
     /// Seeds every Stored head's missing-parent cache from its tail-point's
     /// durable `previous_hash` — the one `chain_heads` field the tree cannot
-    /// derive. One read per Stored head; an unreadable tail keeps its value.
-    /// Used by the FR59 rebuild and the index self-repair.
-    pub(super) fn seed_missing_parent_hashes(&mut self) {
+    /// derive. One read per Stored head; an unreadable tail keeps its value,
+    /// and the first one is returned. Used by the FR59 rebuild and the index
+    /// self-repair.
+    pub(super) fn seed_missing_parent_hashes(&mut self) -> Option<(u32, Cause)> {
+        let mut unread = None;
         for slot in 0..MAX_BRANCH_COUNT {
             let Some(tail_idx) = self.chain_heads.stored_head_tail(slot) else {
                 continue;
             };
-            let Some(prev_hash) = self.previous_hash_of(tail_idx) else {
-                continue;
-            };
-            self.chain_heads.set_missing_parent_hash(slot, &prev_hash);
+            match self.previous_hash_of(tail_idx) {
+                Ok(prev_hash) => self.chain_heads.set_missing_parent_hash(slot, &prev_hash),
+                Err(cause) => unread = unread.or(Some((tail_idx, cause))),
+            }
         }
+        unread
     }
 
     /// Index self-repair after a `MissingBlock` failure (DEC-134): every block
@@ -500,12 +582,19 @@ impl<
     }
 
     /// The `previous_hash` of the block in durable slot `idx`, trimmed to its
-    /// recovered exact length. `None` when the slot cannot be read or measured.
-    fn previous_hash_of(&self, idx: u32) -> Option<[u8; 32]> {
+    /// recovered exact length; why, when the slot cannot be read or measured.
+    fn previous_hash_of(&self, idx: u32) -> Result<[u8; 32], Cause> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
-        self.read_slot(idx, &mut buf).ok()?;
-        let view = Self::exact_view(&buf)?;
-        <[u8; 32]>::try_from(view.previous_hash()).ok()
+        self.read_slot(idx, &mut buf)
+            .map_err(|err| logging::why(&err))?;
+        Self::previous_hash_in(&buf)
+    }
+
+    /// The `previous_hash` in a slot's bytes.
+    fn previous_hash_in(buf: &[u8; MAX_BLOCK_SIZE]) -> Result<[u8; 32], Cause> {
+        Self::exact_view(buf)
+            .and_then(|view| <[u8; 32]>::try_from(view.previous_hash()).ok())
+            .ok_or_else(|| logging::cause("unparsable"))
     }
 
     /// FR8 tentative re-establishment after a restart that found no durable
@@ -553,6 +642,7 @@ impl<
             if self.chain_config.load_tentative(view.payload()).is_ok() {
                 self.tentative_config_block_idx = idx;
                 self.reset_vote_engine();
+                self.record_config("loaded", self.config_source(), "held");
                 return;
             }
         }
