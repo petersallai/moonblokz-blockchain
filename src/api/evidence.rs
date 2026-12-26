@@ -500,7 +500,7 @@ impl<
                 Projected::Done => {}
                 Projected::Refused => return Err(ProcessingError::StorageRead),
                 Projected::RestoreFailed => {
-                    self.reentry_due |= !in_pass;
+                    self.ask_reentry(!in_pass, logging::cause("projection-restore"));
                     return Err(ProcessingError::StorageRead);
                 }
             }

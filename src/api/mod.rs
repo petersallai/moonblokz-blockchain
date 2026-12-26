@@ -52,6 +52,7 @@ use crate::branch_value::{Rank, block_value, value_cap};
 use crate::chain_heads::ChainHeadsTable;
 use crate::intake::classify_block;
 use crate::lifecycle::is_legal_transition;
+use crate::logging::{self, Cause, HeadFacts, Note, record};
 use crate::node_info::{NodeInfoState, SEED_SOURCE_RELEASED};
 use crate::snake_chain::{
     TailBinding, TailObligation, TailUnreadable, carry_forward_of, classify_tail_drop,
@@ -544,11 +545,12 @@ enum Extension {
 enum ChildStep {
     /// Applied: promote it. `value` is its FR21 value and `creator` its
     /// creator; `advance` moves the tail, carrying the new `S_tail` block's
-    /// [`TailStep`].
+    /// [`TailStep`]. `facts` are for the head's log record.
     Applied {
         advance: Option<TailStep>,
         value: u64,
         creator: u32,
+        facts: Note<HeadFacts>,
     },
     /// Exact evidence: delete it with its descendants.
     Invalid,
@@ -896,6 +898,9 @@ pub struct Blockchain<
     // from inside the step or a switch. A release that leaves an FR2 pick
     // outside Ready sets it too, for the next tick (DEC-587). 1 B.
     reentry_due: bool,
+    // FR64: the first cause asked for since the flag was clear
+    // ([`Self::ask_reentry`]). No size without the `logging` feature, else 8 B.
+    reentry_cause: Cause,
     // DEC-320 / DEC-584 (Story 9.9): the slot a read found corrupt or empty
     // (DEC-616), or `NONE_REF`; the root releases its block at the end of
     // the call. A `Cell`, as reads take `&self`; one noted by a query waits for

@@ -20,7 +20,7 @@ use core::cell::RefCell;
 use std::vec::Vec;
 
 /// A [`W6Storage`] with faults per slot and a count of its writes.
-struct Slots {
+pub(super) struct Slots {
     inner: W6Storage,
     /// Slots whose content is lost until they are written again.
     corrupt: RefCell<Vec<u32>>,
@@ -38,6 +38,7 @@ struct Slots {
     /// Saves that still succeed.
     saves_left: u32,
     saved: Vec<u32>,
+    pub(super) reads: core::cell::Cell<u32>,
 }
 
 fn slots() -> Slots {
@@ -52,6 +53,7 @@ fn slots() -> Slots {
         fail_marks: false,
         saves_left: u32::MAX,
         saved: Vec::new(),
+        reads: core::cell::Cell::new(0),
     }
 }
 
@@ -93,6 +95,7 @@ impl StorageTrait for Slots {
         idx: u32,
         out: &mut [u8; MAX_BLOCK_SIZE],
     ) -> Result<bool, StorageError> {
+        self.reads.set(self.reads.get() + 1);
         if self.corrupt.borrow().contains(&idx) {
             return Err(self.lost());
         }
@@ -140,7 +143,7 @@ impl StorageTrait for Slots {
     }
 }
 
-type Node = Chain16<Slots>;
+pub(super) type Node = Chain16<Slots>;
 
 fn hash(block: &Block) -> [u8; 32] {
     block.view().hash()
@@ -182,11 +185,11 @@ fn orphan(seq: u32, salt: u8) -> Block {
     )
 }
 
-fn node() -> Node {
+pub(super) fn node() -> Node {
     local_node(5, slots())
 }
 
-fn take(bc: &mut Node, block: &Block) {
+pub(super) fn take(bc: &mut Node, block: &Block) {
     assert_eq!(
         receive(bc, block),
         ReceiveBlockOutcome::AcceptedSilently,
@@ -208,7 +211,7 @@ fn settled(bc: &Node) {
 }
 
 /// The model's `shorterHeavierLateSetup`: head #5 with the rival #4 beside it.
-fn world() -> (Node, [Block; 6], [Block; 2]) {
+pub(super) fn world() -> (Node, [Block; 6], [Block; 2]) {
     let mut bc = node();
     let a = active();
     let r = rival(&a);
@@ -310,7 +313,7 @@ fn restarted(storage: Slots) -> (Node, InitOutcome) {
 }
 
 /// One read of `block`'s slot, then the end of a call.
-fn meet(bc: &mut Node, block: &Block) {
+pub(super) fn meet(bc: &mut Node, block: &Block) {
     let idx = bc
         .blocks
         .find(block.view().sequence(), &hash(block))
@@ -322,7 +325,7 @@ fn meet(bc: &mut Node, block: &Block) {
     settled(bc);
 }
 
-fn corrupt(bc: &mut Node, block: &Block) {
+pub(super) fn corrupt(bc: &mut Node, block: &Block) {
     let idx = slot_in(&bc.storage, block);
     bc.storage.corrupt.borrow_mut().push(idx);
 }
@@ -558,7 +561,7 @@ fn the_marks_bind_a_later_evaluation() {
     let (mut bc, a, _) = grown();
     let idx = slot_in(&bc.storage, &a[2]);
     bc.storage.unreadable.push(idx);
-    bc.leave_ready();
+    bc.leave_ready(bc.head_name());
     assert!(!bc.is_ready());
     let top = bc.marked_top().expect("bound");
     let mut parent = Block::from_bytes(a[2].serialized_bytes()).ok().unwrap();
@@ -662,7 +665,7 @@ fn an_arrival_leaves_the_pick_and_the_marked_branch() {
     // that keeps the node from running the pass to its end.
     let idx = slot_in(&bc.storage, &a[2]);
     bc.storage.unreadable.push(idx);
-    bc.leave_ready();
+    bc.leave_ready(bc.head_name());
     let pick = forged(&a[4], 9000);
     take(&mut bc, &pick);
     let kept = bc.kept_branches();
@@ -680,7 +683,7 @@ fn an_arrival_in_collecting_leaves_the_marked_branch() {
     let (mut bc, a, r) = world();
     let idx = slot_in(&bc.storage, &a[4]);
     bc.storage.unreadable.push(idx);
-    bc.leave_ready();
+    bc.leave_ready(bc.head_name());
     // Tips: #5, the rival #4, and two orphans; then a fifth.
     for salt in [1, 2, 3] {
         take(&mut bc, &orphan(9, salt));

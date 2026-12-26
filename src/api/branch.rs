@@ -232,7 +232,7 @@ impl<
             if let Projected::RestoreFailed =
                 self.branch_projection(idx, |bc| classified = bc.obligation_after(idx))
             {
-                self.reentry_due = true;
+                self.ask_reentry(true, logging::cause("projection-restore"));
             }
             classified
         };

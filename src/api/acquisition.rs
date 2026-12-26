@@ -274,7 +274,14 @@ impl<
         let mut retries_left = 1u8;
         let mut adopt_retries_left = 1u8;
         while let Some(candidate_tip_idx) = self.evaluate_stopping_condition() {
-            self.set_lifecycle_phase(LifecyclePhase::Processing);
+            self.enter_phase(LifecyclePhase::Processing);
+            // No head in Collecting: the record names the tip of the chain that
+            // is checked (DEC-641).
+            record!(
+                info,
+                "phase from=collecting to=processing cause=candidate tip={}",
+                logging::name(self.blocks.get(candidate_tip_idx))
+            );
             // Story 5.3 (FR3) + Story 5.4 (FR6/FR4): reconstruct AND validate the
             // derived projection for the FR2 candidate in one forward pass. A
             // bootstrap-anchored genesis's `active_chain_head_idx` is a placeholder
@@ -352,7 +359,10 @@ impl<
                             for idx in 0..MAX_BLOCKS {
                                 self.blocks.clear_available_utxo(idx as u32);
                             }
-                            self.set_lifecycle_phase(LifecyclePhase::Collecting);
+                            self.set_lifecycle_phase(
+                                LifecyclePhase::Collecting,
+                                logging::cause("lock-failed"),
+                            );
                             break;
                         }
                         // FR6 passed over the full candidate → FR4 Ready
@@ -374,7 +384,7 @@ impl<
                     }
                     // Processing→Ready. The FR40-series ready-only surface
                     // becomes live.
-                    self.set_lifecycle_phase(LifecyclePhase::Ready);
+                    self.set_lifecycle_phase(LifecyclePhase::Ready, logging::cause("valid"));
                     // Side branches retained while Collecting are connected by
                     // the caller, after every cleanup (Story 6.1 AC3).
                     break;
@@ -431,7 +441,10 @@ impl<
                             // off-candidate subtree, which can only remove a
                             // *competitor* — the candidate's own dominance
                             // cannot be reduced by it.
-                            self.set_lifecycle_phase(LifecyclePhase::Collecting);
+                            self.set_lifecycle_phase(
+                                LifecyclePhase::Collecting,
+                                logging::cause("config-adopted"),
+                            );
                             continue;
                         }
                         // Adoption impossible (unreadable block, signature
@@ -844,7 +857,7 @@ impl<
         }
 
         // Step 6 — revert. The caller re-evaluates FR2 (see step 6 in the doc).
-        self.set_lifecycle_phase(LifecyclePhase::Collecting);
+        self.set_lifecycle_phase(LifecyclePhase::Collecting, logging::cause("pass-failed"));
         self.any_marked(&delete_set[..deleted_count])
     }
 

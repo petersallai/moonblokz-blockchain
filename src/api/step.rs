@@ -635,7 +635,7 @@ impl<
             VoteRun::Faulted => {
                 // A confirm read failed inside the engine: its result is not
                 // trusted. A local fault, escalated in Ready (DEC-205).
-                self.reentry_due |= self.is_ready();
+                self.ask_reentry(self.is_ready(), logging::cause("vote-fault"));
                 self.invert_transactions(view, idx, usize::MAX);
                 return Err(ProcessingError::StorageRead);
             }

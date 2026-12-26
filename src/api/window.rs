@@ -444,7 +444,7 @@ impl<
                     Some(unspent) => {
                         self.circulating_currency = self.node_info.balance_total() + unspent
                     }
-                    None => self.reentry_due = true,
+                    None => self.ask_reentry(true, logging::cause("recount-failed")),
                 }
             }
             None => self.active_set.invalidate(),

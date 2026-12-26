@@ -167,25 +167,42 @@ fn a_failed_restore_re_enters_collecting() {
                 }
             }
         }
-        let reads = restore_failed_at.expect("a restore failed");
-        let (_, mut l, _, d, y) = off_chain_run_on(failing_long_storage(2));
-        let d_idx = slot(&l, &d);
-        accumulate(&mut l, &d, d_idx, 1);
-        let due = l.t_accept + insertion_delay(&l);
-        l.last_emit_ms = l.t_accept;
-        assert_eq!(l.run_step(due), Some((d_idx, ApprovalStep::Replay)));
-        l.storage.failing_slot = slot(&l, &y);
-        l.storage.reads_left.set(reads);
-        l.storage.failures_left.set(1);
-        let (outcome, _) = l.on_tick(due);
-        assert!(
-            !matches!(outcome, TickOutcome::SendCreatedBlock(_)),
-            "{outcome:?}"
-        );
-        assert_eq!(l.storage.failures_left.get(), 0, "the fault was hit");
-        assert!(!l.reentry_due, "consumed at the root");
-        assert!(l.is_ready(), "the re-entry reached Ready again");
-        same_live_state(&l, &twin, "re-derived");
+        assert!(restore_failed_at.is_some(), "a restore failed");
+        // The own emission projects twice: to build the replay, then to record
+        // the next position's obligation. Each of the two restores can fail.
+        let mut reentered = 0;
+        for reads in 0..6 {
+            let (_, mut l, _, d, y) = off_chain_run_on(failing_long_storage(2));
+            let d_idx = slot(&l, &d);
+            accumulate(&mut l, &d, d_idx, 1);
+            let due = l.t_accept + insertion_delay(&l);
+            l.last_emit_ms = l.t_accept;
+            assert_eq!(l.run_step(due), Some((d_idx, ApprovalStep::Replay)));
+            l.storage.failing_slot = slot(&l, &y);
+            l.storage.reads_left.set(reads);
+            l.storage.failures_left.set(1);
+            let exits = counted(&READY_EXITS);
+            logging::listen();
+            let (outcome, _) = l.on_tick(due);
+            assert!(!l.reentry_due, "consumed at the root");
+            let restore_failed =
+                logging::heard_of("from=ready to=collecting cause=projection-restore head=");
+            if counted(&READY_EXITS) == exits {
+                continue;
+            }
+            reentered += 1;
+            assert!(restore_failed, "reads {reads}");
+            assert_eq!(l.storage.failures_left.get(), 0, "the fault was hit");
+            assert!(
+                !matches!(outcome, TickOutcome::SendCreatedBlock(_)),
+                "{outcome:?}"
+            );
+            assert!(l.is_ready(), "the re-entry reached Ready again");
+            // The mempool restarts empty (DEC-315).
+            assert_eq!(l.mempool.entry_count(), 0);
+            assert_eq!(derived(&l), derived(&twin), "re-derived");
+        }
+        assert_eq!(reentered, 2);
     });
 }
 

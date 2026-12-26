@@ -2,7 +2,7 @@
 //! sibling (AC6, DEC-493, DEC-494, DEC-496). The support chain's order at
 //! #5: #1 (the top), #5, #0, #2, #3, #4.
 
-use super::creation::{PARKED, creator_chain, pay};
+use super::creation::{PARKED, creator_chain, creator_chain_on, pay};
 use super::fact::fact_reason;
 use super::*;
 use crate::creator::rank_of;
@@ -253,6 +253,37 @@ fn a_peer_holding_d1_admits_the_sibling() {
         ReceiveBlockOutcome::AcceptedSilently | ReceiveBlockOutcome::AcceptedAndSendSupport(_)
     ));
     assert!(g.blocks.find(6, &sibling.view().hash()).is_some(), "held");
+}
+
+/// DEC-205 — a fault while the sibling's rewind of `d1` is restored: the tick
+/// creates nothing and the node re-enters Collecting. A fault before the rewind
+/// only refuses.
+#[test]
+fn a_failed_restore_of_the_siblings_rewind_reenters_collecting() {
+    let mut reentered = 0;
+    for reads in 0..6 {
+        let (g, mut l, blocks) = creator_chain_on(3, failing_storage(3), 80);
+        clocked(&mut l);
+        let tx = pay(10, F, 1);
+        let view = TransactionView::from_bytes(tx.as_bytes()).expect("a transaction");
+        let _ = l.receive_transaction(view, 10);
+        let d1 = deviation_after(&g, &blocks[5], 5, 1);
+        let _ = l.receive_block(d1.view(), I + 10);
+        let now = l.rank_instant(4).expect("armed");
+        l.storage.failing_slot = slot(&l, &d1);
+        l.storage.reads_left.set(reads);
+        l.storage.failures_left.set(1);
+        let exits = counted(&READY_EXITS);
+        logging::listen();
+        let (outcome, _) = l.on_tick(now);
+        let lines = logging::heard_of("from=ready to=collecting cause=projection-restore head=");
+        if counted(&READY_EXITS) > exits {
+            reentered += 1;
+            assert!(lines, "reads {reads}");
+            assert!(created(&l, &outcome).is_none(), "reads {reads}");
+        }
+    }
+    assert!(reentered > 0);
 }
 
 /// AC6 / M10 (deferred-work 867) — under a chain-info-bound reward

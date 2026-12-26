@@ -432,6 +432,11 @@ fn a_failed_ready_entry_walk_asks_for_the_re_entry() {
     bc.storage.failing_read_slot = mint_idx;
     bc.establish_snake_chain_window();
     assert!(bc.reentry_due, "the failed walk escalates");
+    logging::listen();
+    bc.reenter_if_due();
+    assert!(logging::heard_of(
+        "to=collecting cause=recount-failed head="
+    ));
 }
 
 /// RD1 (DEC-390) — a restart consumes a pending re-entry at its root, as

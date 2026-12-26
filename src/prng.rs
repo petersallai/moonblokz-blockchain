@@ -21,8 +21,7 @@
 //! of its request keys, DEC-618). Consensus never reads a
 //! seed: the ADR-015 subgroup, the FR38 creator order, the FR50 replay order
 //! (DEC-201), the FR45 assembly order and signing are deterministic. The seed
-//! is never logged: FR63's initialisation event (Epic 11's log sink) must
-//! carry a fingerprint only.
+//! is never logged: its FR64 record (Story 11.2) carries a fingerprint only.
 
 use moonblokz_chain_types::calculate_hash;
 

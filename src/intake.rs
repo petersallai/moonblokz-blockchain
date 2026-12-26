@@ -170,7 +170,7 @@ where
     {
         match snake_chain_window_verdict(block.sequence(), s_head, w, h) {
             WindowVerdict::TooFarAhead => {
-                // FR64 (Epic 11 `LogSink`): emit `long-disconnect-detected`
+                // FR64 (Stories 11.2, 11.6): emit `long-disconnect-detected`
                 // carrying S_new = block.sequence(), the incoming block hash,
                 // and the local (S_tail, S_head). Deferred — see deferred-work.md.
                 return (
@@ -199,7 +199,7 @@ where
         && let Some(locked_content) = bc.durable_chain_config_content()
         && !chain_config_content_matches(block, locked_content)
     {
-        // FR64 (Epic 11 `LogSink`): emit `chain-config-mismatch-discarded`
+        // FR64 (Stories 11.2, 11.6): emit `chain-config-mismatch-discarded`
         // carrying the discarded block hash, block.sequence(), and
         // block.creator(). Deferred — see deferred-work.md.
         return (

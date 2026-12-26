@@ -144,7 +144,7 @@ impl<
                 Twin::Yes { .. } => {
                     self.blocks.mark_signature_verified(y);
                 }
-                // FR64 (Epic 11 `LogSink`): the deletion event. Deferred.
+                // FR64 (Stories 11.2, 11.6): the deletion event. Deferred.
                 Twin::Forged => self.delete_offender(y, None),
                 Twin::No | Twin::Unknown => continue,
             }
@@ -243,7 +243,7 @@ impl<
                 }
             }
             Twin::Forged => {
-                // FR64 (Epic 11 `LogSink`): the deletion event. Deferred.
+                // FR64 (Stories 11.2, 11.6): the deletion event. Deferred.
                 self.delete_offender(due.y, None);
                 return Err(Creation::Open);
             }

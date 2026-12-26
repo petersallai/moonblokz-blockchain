@@ -1026,7 +1026,7 @@ fn fr5_deletes_offender_subtree_and_spares_sibling() {
         .expect("c1 admitted");
     assert_eq!(bc.blocks.len(), 4);
 
-    bc.set_lifecycle_phase(LifecyclePhase::Processing);
+    bc.set_lifecycle_phase(LifecyclePhase::Processing, crate::logging::cause("test"));
     bc.recover_from_failed_pass(
         ProcessingError::Invalid {
             block_idx: bi1,
@@ -1079,7 +1079,7 @@ fn fr5_non_invalid_error_deletes_only_the_candidate_head() {
         let bi2 = bc
             .tier1_admit(&b2.view(), &b2.view().hash())
             .expect("b2 admitted");
-        bc.set_lifecycle_phase(LifecyclePhase::Processing);
+        bc.set_lifecycle_phase(LifecyclePhase::Processing, crate::logging::cause("test"));
         bc.recover_from_failed_pass(err, bi2);
         (
             bc.blocks.len(),
@@ -1144,7 +1144,7 @@ fn fr5_degenerate_target_still_rolls_back_and_reverts() {
         *slot = head;
     }
 
-    bc.set_lifecycle_phase(LifecyclePhase::Processing);
+    bc.set_lifecycle_phase(LifecyclePhase::Processing, crate::logging::cause("test"));
     bc.recover_from_failed_pass(
         ProcessingError::Invalid {
             block_idx: NONE_REF,
@@ -1208,7 +1208,7 @@ fn fr5_working_set_is_clean_after_recovery() {
     assert!(bc.node_info.is_seeded(1));
     assert_eq!(bc.node_info.max_known_node_id(), 5);
 
-    bc.set_lifecycle_phase(LifecyclePhase::Processing);
+    bc.set_lifecycle_phase(LifecyclePhase::Processing, crate::logging::cause("test"));
     bc.recover_from_failed_pass(err, ri);
 
     assert!(!bc.node_info.is_seeded(1), "roster reset");
@@ -1257,7 +1257,7 @@ fn fr5_clears_active_head_when_its_block_is_deleted() {
 
     // The genesis pair is not exempt: an `Invalid` pinned at block #0 deletes
     // it and everything descending from it (FR5 deletion is forward progress).
-    bc.set_lifecycle_phase(LifecyclePhase::Processing);
+    bc.set_lifecycle_phase(LifecyclePhase::Processing, crate::logging::cause("test"));
     bc.recover_from_failed_pass(
         ProcessingError::Invalid {
             block_idx: gi,
@@ -1312,7 +1312,7 @@ fn fr5_restores_active_chain_marking_and_keeps_the_genesis_bootstrap() {
     bc.active_chain_head_idx = bi2;
 
     // Fail at b2 → only b2 is deleted; the genesis and b1 survive marked.
-    bc.set_lifecycle_phase(LifecyclePhase::Processing);
+    bc.set_lifecycle_phase(LifecyclePhase::Processing, crate::logging::cause("test"));
     bc.recover_from_failed_pass(
         ProcessingError::Invalid {
             block_idx: bi2,

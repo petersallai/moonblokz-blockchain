@@ -402,3 +402,53 @@ fn a_hold_count_fault_is_not_evidence() {
         VoteEngineError::AccumulatedVoteOverflow
     )));
 }
+
+/// DEC-205 — a held block's vote step is run and undone at intake; when the
+/// undo cannot read the hold's exit block (#27 for #35), the engine is not
+/// trusted and the node re-enters Collecting. An unreadable exit at the apply
+/// is a plain local fault.
+#[test]
+fn a_failed_undo_of_a_held_blocks_votes_reenters_collecting() {
+    roomy(|| {
+        let (mut g, _, mut chain, e, _) = hold_run();
+        assert_eq!(receive(&mut g, &e), ReceiveBlockOutcome::AcceptedSilently);
+        chain.push(e);
+        for seq in 28..=34u32 {
+            let block = top_next(&g, &chain, &[3], u64::from(seq));
+            assert_eq!(
+                receive(&mut g, &block),
+                ReceiveBlockOutcome::AcceptedSilently
+            );
+            chain.push(block);
+        }
+        let next = top_next(&g, &chain, &[3], 35);
+        assert_eq!(
+            receive(&mut g, &next),
+            ReceiveBlockOutcome::AcceptedSilently
+        );
+        let mut reentered = 0;
+        for reads in 0..4 {
+            let mut l = peer_on(1, failing_long_storage(1), &chain);
+            l.storage.failing_slot = slot_of(&l, &chain, 27);
+            l.storage.reads_left.set(reads);
+            l.storage.failures_left.set(1);
+            let exits = counted(&READY_EXITS);
+            let now = l.t_accept;
+            logging::listen();
+            let (outcome, _) = l.receive_block(next.view(), now);
+            assert!(
+                matches!(outcome, ReceiveBlockOutcome::Deferred { .. }),
+                "held"
+            );
+            let faulted = logging::heard_of("from=ready to=collecting cause=vote-fault head=");
+            if counted(&READY_EXITS) > exits {
+                reentered += 1;
+                assert!(faulted, "reads {reads}");
+                // The acquisition paces nothing: the stored #35 is the head.
+                assert_eq!(head_of(&l), (35, next.view().hash()));
+                assert_eq!(engine_votes(&l), engine_votes(&g));
+            }
+        }
+        assert_eq!(reentered, 1);
+    });
+}

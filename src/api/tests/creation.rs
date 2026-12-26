@@ -30,14 +30,21 @@ fn repay(amount: u64, fee: u32, comment: u64) -> NodeTransfer {
 /// ID 20 at `percent`: at its head #5 node #1 is the creator-order top and
 /// node #5 the second (equal votes, the higher id).
 pub(super) fn creator_chain(local: u32, percent: u8) -> (SupportChain, SupportChain, [Block; 6]) {
-    let (mut g, mut l, blocks) = support_chain_on(local, local_storage(local), TEST_W, |c| {
+    creator_chain_on(local, local_storage(local), percent)
+}
+
+pub(super) fn creator_chain_on<S: StorageTrait>(
+    local: u32,
+    storage: S,
+    percent: u8,
+) -> (SupportChain, Chain16<S>, [Block; 6]) {
+    let (mut g, mut l, blocks) = support_chain_on(local, storage, TEST_W, |c| {
         c.add_literal(parameter::BLOCK_FILL_THRESHOLD_PERCENT, &[percent])
             .ok()
             .expect("a one-byte literal is well-formed");
     });
-    for bc in [&mut g, &mut l] {
-        park_clock(bc);
-    }
+    park_clock(&mut g);
+    park_clock(&mut l);
     (g, l, blocks)
 }
 

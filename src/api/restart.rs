@@ -337,7 +337,7 @@ impl<
             //
             // FR64 — the skipped-slot count is a structured-log event, not a
             // field: surfacing it would mean carrying a counter no caller reads
-            // until Epic 11 builds the log sink. Emission point marked here.
+            // until Story 11.2 writes it. Emission point marked here.
             match self.storage.read_block_into(idx, &mut buf) {
                 Ok(_) => {}
                 // An empty slot is not damage; anything else is.

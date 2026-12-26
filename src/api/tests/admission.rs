@@ -257,15 +257,15 @@ fn genesis_node_is_ready() {
 fn set_lifecycle_phase_accepts_legal_edges() {
     // Collecting → Processing → Ready.
     let mut bc = new_test_chain();
-    bc.set_lifecycle_phase(LifecyclePhase::Processing);
+    bc.set_lifecycle_phase(LifecyclePhase::Processing, crate::logging::cause("test"));
     assert!(bc.current_phase() == LifecyclePhase::Processing);
-    bc.set_lifecycle_phase(LifecyclePhase::Ready);
+    bc.set_lifecycle_phase(LifecyclePhase::Ready, crate::logging::cause("test"));
     assert!(bc.current_phase() == LifecyclePhase::Ready);
 
     // Processing → Collecting (FR5 recovery edge).
     let mut bc2 = new_test_chain();
-    bc2.set_lifecycle_phase(LifecyclePhase::Processing);
-    bc2.set_lifecycle_phase(LifecyclePhase::Collecting);
+    bc2.set_lifecycle_phase(LifecyclePhase::Processing, crate::logging::cause("test"));
+    bc2.set_lifecycle_phase(LifecyclePhase::Collecting, crate::logging::cause("test"));
     assert!(bc2.current_phase() == LifecyclePhase::Collecting);
 }
 
@@ -275,7 +275,7 @@ fn set_lifecycle_phase_accepts_legal_edges() {
 #[should_panic(expected = "illegal lifecycle transition")]
 fn set_lifecycle_phase_rejects_collecting_to_ready() {
     let mut bc = new_test_chain();
-    bc.set_lifecycle_phase(LifecyclePhase::Ready);
+    bc.set_lifecycle_phase(LifecyclePhase::Ready, crate::logging::cause("test"));
 }
 
 /// AC5 — the snake-chain window seam is phase-gated: `None` while not Ready

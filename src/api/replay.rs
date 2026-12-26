@@ -177,7 +177,7 @@ impl<
         if direct {
             build(self);
         } else if let Projected::RestoreFailed = self.branch_projection(tip, build) {
-            self.reentry_due = true;
+            self.ask_reentry(true, logging::cause("projection-restore"));
             return Err(refused);
         }
         built.ok_or(refused)?;
