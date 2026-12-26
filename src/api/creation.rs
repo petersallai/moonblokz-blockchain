@@ -572,6 +572,9 @@ impl<
     /// record 18 for a failure, once until the kind, the step or the cause
     /// changes, because every received message can start the next attempt
     /// (DEC-452). `checked`: the builder guarantees that the block is valid.
+    /// Its own frame: inlined, it widens the tick's, below which the evidence
+    /// is verified.
+    #[inline(never)]
     pub(super) fn conclude_creation(
         &self,
         kind: Note<&'static str>,

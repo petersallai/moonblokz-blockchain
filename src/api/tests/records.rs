@@ -945,9 +945,16 @@ fn a_transaction_larger_than_a_block_is_refused() {
         .ok()
         .expect("literal");
     let mut bc = super::creation::founder_on(&config);
-    let outputs: Vec<_> = (0..20).map(|i| Err((0, 1 + i))).collect();
-    let big = super::creation::complex_at(2, 0, 0, 2, &outputs);
-    assert!(big.as_bytes().len() > limit as usize - HEADER_SIZE);
+    // The keys and signatures of the scheme set the limit, so grow to it.
+    let room = limit as usize - HEADER_SIZE;
+    let of = |outputs: u32| {
+        let outputs: Vec<_> = (0..outputs).map(|i| Err((0, 1 + u64::from(i)))).collect();
+        super::creation::complex_at(2, 0, 0, 2, &outputs)
+    };
+    let big = (1..60)
+        .map(of)
+        .find(|tx| tx.as_bytes().len() > room)
+        .expect("a transaction above the limit");
     listen();
     submit(&mut bc, big.as_bytes());
     answers(big.as_bytes(), "radio", "result=rejected cause=too-large");
