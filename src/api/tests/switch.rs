@@ -2452,6 +2452,7 @@ fn fr23_restore_failure_on_the_new_branch_reenters_collecting() {
         );
         replica.storage.attempts.get()
     };
+    let (_, b0, _) = ready_genesis(16);
     let mut bc = ready_on_a3();
     assert_eq!(receive(&mut bc, &x4), ReceiveBlockOutcome::AcceptedSilently);
     bc.storage.failing_slot = bc.blocks.next_free_index().expect("a free slot");
@@ -2464,9 +2465,12 @@ fn fr23_restore_failure_on_the_new_branch_reenters_collecting() {
         0,
         "the restore's undo failed"
     );
-    assert!(logging::heard_of(
-        "from=ready to=collecting cause=switch-restore head="
-    ));
+    // The head from before the call is given up, not where the walk stopped.
+    assert!(logging::heard_of(&std::format!(
+        "from=ready to=collecting cause=switch-restore head={} given_up={} ",
+        logging::name(&b0),
+        logging::name(&a3)
+    )));
     assert_eq!(status_of(&bc, &x4), None, "the offender is deleted");
     assert!(bc.is_ready(), "re-entered ready in the same call");
     let (mut fresh, _, _) = ready_genesis(16);

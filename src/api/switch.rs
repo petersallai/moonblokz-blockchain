@@ -177,10 +177,13 @@ impl<
             // A Ready entry whose recount failed left the currency total stale
             // (DEC-390), and a program may read it: no walk before the root
             // re-enters, or it could condemn a valid block (DEC-579).
-            if self.reentry_due || !self.switch_with_retry(candidates) {
+            if self.reentry_due {
                 return;
             }
-            let Some(driver_best) = self.reenter_collecting() else {
+            let Some(given_up) = self.switch_with_retry(candidates) else {
+                return;
+            };
+            let Some(driver_best) = self.reenter_collecting_from(given_up) else {
                 return;
             };
             if !comparisons_left {
@@ -197,22 +200,24 @@ impl<
     /// new tip. Each round deletes at least one block, which bounds the loop.
     /// A local failure or a refused switch deletes nothing, so the same head
     /// would come first again: it ends the call's comparison (DEC-575).
-    /// Returns whether the node must re-enter collecting: the restore failed,
-    /// or an evidence check on the walk could not restore the vote engine
-    /// (Story 6.7 AC8) — before any further walk.
-    fn switch_with_retry(&mut self, candidates: [Option<u32>; 2]) -> bool {
+    /// Returns the head given up when the node must re-enter collecting: the
+    /// restore failed, or an evidence check on the walk could not restore the
+    /// vote engine (Story 6.7 AC8) — before any further walk.
+    fn switch_with_retry(&mut self, candidates: [Option<u32>; 2]) -> Option<Note<logging::Name>> {
         let mut target = self.switch_target(candidates);
         for _ in 0..MAX_BLOCKS {
             let Some(head) = target else {
                 break;
             };
+            // A failed restore leaves the head where the walk stopped.
+            let before = self.head_name();
             let outcome = self.switch_toward(head);
-            let failed = matches!(outcome, SwitchOutcome::RestoreFailed);
-            if failed {
+            if matches!(outcome, SwitchOutcome::RestoreFailed) {
                 self.name_reentry(logging::cause("switch-restore"));
+                return Some(before);
             }
-            if failed || self.reentry_due {
-                return true;
+            if self.reentry_due {
+                return Some(self.head_name());
             }
             if !matches!(outcome, SwitchOutcome::Deleted) {
                 break;
@@ -221,7 +226,7 @@ impl<
                 (0..MAX_BRANCH_COUNT).map(|slot| self.chain_heads.connected_head_at(slot)),
             );
         }
-        false
+        None
     }
 
     /// DEC-205: `Ready → Collecting` over the retained tree, then the
@@ -239,8 +244,13 @@ impl<
     /// After the release of a corrupt slot the node is in Collecting already
     /// (DEC-587), and only the spine runs.
     pub(super) fn reenter_collecting(&mut self) -> Option<Option<u32>> {
+        self.reenter_collecting_from(self.head_name())
+    }
+
+    /// [`Self::reenter_collecting`] with the name of the head given up.
+    fn reenter_collecting_from(&mut self, given_up: Note<logging::Name>) -> Option<Option<u32>> {
         if self.is_ready() {
-            self.leave_ready(self.head_name());
+            self.leave_ready(given_up);
         }
         self.reentry_due = false;
         if self.chain_config.active_configuration().is_some() {
@@ -469,7 +479,7 @@ impl<
         };
         for sequence in above + 1..=top {
             if let Ok(Some(idx)) = self.ancestor_at(head, sequence) {
-                record!(info, "head seq={}", logging::name(self.blocks.get(idx)));
+                record!(info, "head block={}", logging::name(self.blocks.get(idx)));
             }
         }
     }

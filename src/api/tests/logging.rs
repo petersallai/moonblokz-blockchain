@@ -62,15 +62,15 @@ pub(super) fn heard_of(text: &str) -> bool {
     !ON || lines.iter().any(|line| line.contains(text))
 }
 
-/// `<sequence> hash=<hash>`, as a record names a block.
-fn name(block: &Block) -> String {
+/// `<sequence>:<hash>`, as a record names a block.
+pub(super) fn name(block: &Block) -> String {
     let view = block.view();
     let hex: String = view
         .hash()
         .iter()
         .map(|b| std::format!("{b:02x}"))
         .collect();
-    std::format!("{} hash={hex}", view.sequence())
+    std::format!("{}:{hex}", view.sequence())
 }
 
 /// What a build without records hears is nothing.
@@ -105,7 +105,7 @@ fn a_joining_node_says_how_it_became_ready() {
     ];
     want.extend(a[2..].iter().map(|block| {
         std::format!(
-            "INFO head seq={} creator=0 kind=1 txs=1 votes=0 spent=0 added=0 value=0 tail=0",
+            "INFO head block={} creator=0 kind=1 txs=1 votes=0 spent=0 added=0 value=0 tail=0",
             name(block)
         )
     }));
@@ -120,8 +120,8 @@ fn genesis_is_a_phase_change() {
     assert_heard(&[phase("collecting", "ready", "genesis", &name(&b1))]);
 }
 
-/// `value` is the active branch's after the block, `votes` the creator's
-/// before it, `tail` a sequence and not a slot.
+/// `value` is the active branch's after the block, `votes` what the block
+/// consumes, `tail` a sequence and not a slot.
 #[test]
 fn a_head_names_its_value_votes_and_tail() {
     let (mut bc, _, _) = world();
@@ -133,7 +133,7 @@ fn a_head_names_its_value_votes_and_tail() {
     let tail = bc.blocks.get(bc.snake_chain_tail_idx).expect("held");
     assert_eq!((tail.sequence(), a6.view().payload_type()), (1, 2));
     assert_heard(&[std::format!(
-        "INFO head seq={} creator=0 kind=2 txs=0 votes=0 spent=0 added=0 value=0 tail=1",
+        "INFO head block={} creator=0 kind=2 txs=0 votes=0 spent=0 added=0 value=0 tail=1",
         name(&a6)
     )]);
 
@@ -153,10 +153,31 @@ fn a_head_names_its_value_votes_and_tail() {
     let value = bc.active_branch_value;
     assert!(0 < before && before < value);
     assert_heard(&[std::format!(
-        "INFO head seq={} creator=0 kind=1 txs=1 votes={} spent=0 added=0 value={value} tail=0",
+        "INFO head block={} creator=0 kind=1 txs=1 votes={} spent=0 added=0 value={value} tail=0",
         name(&a4),
         a4.view().consumed_votes()
     )]);
+}
+
+/// A stored child whose parent arrives becomes the head in the same call: one
+/// record each, the parent first. FR9 pacing holds the last one, #4.
+#[test]
+fn a_stored_child_has_its_own_record() {
+    let (mut bc, _, _) = ready_genesis(16);
+    let (a2, _, g3, g4) = tie_fork(20);
+    listen();
+    receive(&mut bc, &g3);
+    receive(&mut bc, &g4);
+    assert_heard(&[]);
+    listen();
+    receive(&mut bc, &a2);
+    assert_eq!(head_of(&bc), (3, g3.view().hash()));
+    assert_heard(&[(&a2, 2), (&g3, 1)].map(|(block, txs)| {
+        std::format!(
+            "INFO head block={} creator=0 kind=1 txs={txs} votes=0 spent=0 added=0 value=0 tail=0",
+            name(block)
+        )
+    }));
 }
 
 /// UTXO outputs only: a balance input spends none and a balance output adds
@@ -192,7 +213,7 @@ fn a_switch_names_each_adopted_block() {
     listen();
     receive(&mut bc, &g4);
     assert_eq!(head_of(&bc), (4, g4.view().hash()));
-    assert_heard(&[&g3, &g4].map(|block| std::format!("INFO head seq={}", name(block))));
+    assert_heard(&[&g3, &g4].map(|block| std::format!("INFO head block={}", name(block))));
 }
 
 /// A lost block of the active chain ends Ready: the record names the head
@@ -204,13 +225,13 @@ fn a_lost_head_says_what_is_given_up() {
     let tx = TransactionView::from_bytes(pending.as_bytes()).expect("a transaction");
     let now = bc.t_accept;
     let _ = bc.receive_transaction(tx, now);
-    let dropped = bc.mempool.entry_count();
+    assert_eq!(bc.mempool.entry_count(), 1);
     corrupt(&mut bc, &a[5]);
     listen();
     meet(&mut bc, &a[5]);
     assert!(!bc.is_ready());
     assert_heard(&[std::format!(
-        "INFO phase from=ready to=collecting cause=corrupt-slot head={} given_up={} dropped={dropped}",
+        "INFO phase from=ready to=collecting cause=corrupt-slot head={} given_up={} dropped=1",
         name(&a[0]),
         name(&a[5])
     )]);

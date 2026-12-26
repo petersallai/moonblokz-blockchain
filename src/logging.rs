@@ -110,7 +110,7 @@ impl fmt::Display for Hex {
     }
 }
 
-/// A block's name, `<sequence> hash=<hash>`, or `none`.
+/// A block's name, `<sequence>:<hash>`, or `none` (DEC-639).
 pub(crate) struct Name(Option<(u32, Hex)>);
 
 #[inline(always)]
@@ -121,7 +121,7 @@ pub(crate) fn name<const N: usize>(entry: Option<&BlockEntry<N>>) -> Note<Name> 
 impl fmt::Display for Name {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
-            Some((sequence, hash)) => write!(f, "{sequence} hash={hash}"),
+            Some((sequence, hash)) => write!(f, "{sequence}:{hash}"),
             None => f.write_str("none"),
         }
     }
@@ -132,6 +132,8 @@ pub(crate) struct HeadFacts {
     creator: u32,
     kind: u8,
     transactions: u16,
+    /// What the block consumes: the creator's votes with this block's interest
+    /// (DEC-640).
     votes: u64,
     /// UTXO outputs the block spends and adds.
     spent: u16,

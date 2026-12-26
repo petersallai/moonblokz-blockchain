@@ -372,7 +372,7 @@ impl<
         self.expire_mempool();
         record!(
             info,
-            "head seq={} {} value={} tail={}",
+            "head block={} {} value={} tail={}",
             logging::name(self.blocks.get(idx)),
             facts,
             self.active_branch_value,
