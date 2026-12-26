@@ -1057,6 +1057,9 @@ fn an_unreadable_block_is_named_as_the_reason() {
 
     l.storage.failing_slot = NONE_REF;
     accumulate(&mut l, &d, d_idx, 2);
+    let head = core::mem::replace(&mut l.active_chain_head_idx, NONE_REF);
+    assert_eq!(l.approval_live_ram(), Err(ApprovalEnd::NotReady));
+    l.active_chain_head_idx = head;
     l.storage.failing_slot = d_idx;
     assert_eq!(
         l.build_evidence_into(d_idx, &mut out),

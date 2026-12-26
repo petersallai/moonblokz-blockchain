@@ -1137,6 +1137,11 @@ fn a_run_ends_before_the_subgroup_half_defers() {
         assert!(super::logging::heard_of(
             "result=refused cause=evidence-held"
         ));
+        let grace = crate::api::grace::GraceCheck::Admitted;
+        let (d_idx, u) = (slot(&r, &d), d.view().first_voted_node());
+        super::logging::listen();
+        assert!(r.decide_support(d_idx, 4, u, grace).is_none());
+        super::logging::told_once("DEBUG support state=withheld", &d, "cause=evidence-held");
     });
 }
 

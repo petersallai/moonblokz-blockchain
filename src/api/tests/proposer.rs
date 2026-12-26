@@ -1149,6 +1149,12 @@ fn the_rewind_restores_or_reenters_collecting() {
         assert!(!l.is_ready(), "re-entered collecting");
         assert!(l.approval.deviation().is_none());
 
+        // Evidence above `d`: its approval is over, and none is opened.
+        let (mut l, d_idx, tip) = failing_proposer();
+        l.approval.clear();
+        l.blocks.stamp_payload_type(tip, PAYLOAD_TYPE_APPROVAL);
+        assert_eq!(l.open_approval(d_idx), Err(NotOpened::OtherBlockActive));
+
         // A tip that is not the head in the direct case: refused up front.
         let (mut l, d_idx, _) = failing_proposer();
         let (before, reads) = (engine_votes(&l), l.storage.reads.get());
