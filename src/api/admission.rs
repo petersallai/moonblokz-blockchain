@@ -5,6 +5,7 @@ use super::eviction::Eviction;
 use super::grace::GraceCheck;
 use super::pacing::HeldVotes;
 use super::*;
+use crate::logging::{OrNone, Why};
 
 /// Where a block entering [`Blockchain::admit_resolved`] comes from (Story
 /// 8.4).
@@ -17,6 +18,15 @@ enum Source {
     /// the aggregate verification (D7, DEC-460), and as a side block carries
     /// bit 6 for the switch replay (code review RD2).
     Own,
+}
+
+/// A block [`Blockchain::admit_resolved`] stored.
+pub(crate) struct Admitted {
+    pub(crate) idx: u32,
+    /// The FR9 wait of a held block.
+    pub(crate) wait: Option<u64>,
+    /// The fault of this node that kept the block from being judged.
+    pub(crate) fault: Note<Option<Why>>,
 }
 
 impl<
@@ -93,7 +103,7 @@ impl<
         block: &BlockView,
         hash: &[u8; 32],
         now: u64,
-    ) -> Result<(u32, Option<u64>), AdmitError> {
+    ) -> Result<Admitted, AdmitError> {
         self.tier1_admit_at(block, hash, Some(now))
     }
 
@@ -105,7 +115,8 @@ impl<
         block: &BlockView,
         hash: &[u8; 32],
     ) -> Result<u32, AdmitError> {
-        self.tier1_admit_at(block, hash, None).map(|(idx, _)| idx)
+        self.tier1_admit_at(block, hash, None)
+            .map(|admitted| admitted.idx)
     }
 
     fn tier1_admit_at(
@@ -113,7 +124,7 @@ impl<
         block: &BlockView,
         hash: &[u8; 32],
         pace_now: Option<u64>,
-    ) -> Result<(u32, Option<u64>), AdmitError> {
+    ) -> Result<Admitted, AdmitError> {
         // Single-genesis guard (Story 5.1, deferred from the Story-4.4 review).
         // There is structurally exactly one genesis anchor. A distinct `sequence
         // == 0` block (FR11 dedup already filtered an identical one upstream) that
@@ -221,10 +232,10 @@ impl<
             // the slot rule reads the block alone.
             let verdict = match self.deviation_run_at(q) {
                 Ok(run) => run_rules(block, run, h),
-                Err(()) => slot_rule(block, h),
+                Err(_) => slot_rule(block, h),
             };
-            if verdict.is_err() {
-                return Err(AdmitError::Rejected(Tier1Failure::DeviationRun));
+            if let Err(reason) = verdict {
+                return Err(AdmitError::Rejected(Tier1Failure::DeviationRun(reason)));
             }
         }
 
@@ -283,7 +294,55 @@ impl<
         self.tier1_gate_enforceable(block)?;
         let prev_hash: [u8; 32] = block.previous_hash().try_into().unwrap_or([0; 32]);
         self.admit_resolved(block, hash, Some(parent), prev_hash, true, Source::Own)
-            .map(|(idx, _)| idx)
+            .map(|admitted| admitted.idx)
+    }
+
+    /// Record 6 for a block that was stored: where it stands now.
+    pub(crate) fn record_stored(&self, block: &BlockView, hash: &[u8; 32], admitted: &Admitted) {
+        if !logging::ON {
+            return;
+        }
+        let fault = admitted.fault.get().flatten();
+        let result = if admitted.wait.is_some() {
+            "held"
+        } else if fault.is_some() {
+            "stored"
+        } else if self.is_ready() && admitted.idx == self.active_chain_head_idx {
+            "head"
+        } else if block.sequence() == 0
+            || self
+                .blocks
+                .get(admitted.idx)
+                .is_some_and(|entry| entry.parent_ref() != NONE_REF)
+        {
+            "side"
+        } else {
+            "orphan"
+        };
+        self.record_block(block, Some(hash), result, OrNone(fault));
+    }
+
+    /// Record 6: what became of a received block. `hash` is computed here for a
+    /// block that was not looked at.
+    pub(crate) fn record_block(
+        &self,
+        block: &BlockView,
+        hash: Option<&[u8; 32]>,
+        result: &'static str,
+        cause: impl core::fmt::Display,
+    ) {
+        record!(
+            debug,
+            "block block={} creator={} kind={} result={} cause={}",
+            logging::name_of(
+                block.sequence(),
+                &hash.copied().unwrap_or_else(|| block.hash())
+            ),
+            block.creator(),
+            block.payload_type(),
+            result,
+            cause
+        );
     }
 
     /// The shared admission core (NFR5, DEC-019, DEC-446) of a block that
@@ -302,7 +361,7 @@ impl<
         prev_hash: [u8; 32],
         signature_verified: bool,
         source: Source,
-    ) -> Result<(u32, Option<u64>), AdmitError> {
+    ) -> Result<Admitted, AdmitError> {
         let (pace_now, own) = match source {
             Source::Inbound { pace_now } => (pace_now, false),
             Source::Own => (None, true),
@@ -313,7 +372,7 @@ impl<
         // for a `chain_heads` entry waits until the block is judged and saved.
         let eviction = self.plan_eviction(hash, block.sequence(), parent)?;
         if let Eviction::BeforeSlot(victim) = eviction {
-            self.evict(victim);
+            self.evict(victim, logging::name_of(block.sequence(), hash));
         }
         // Peek the slot; the entry and the durable write both land there
         // (`persist` reconstructs the owned `Block` the storage seam takes).
@@ -355,7 +414,9 @@ impl<
         if loads_tentative {
             self.chain_config
                 .load_tentative(block.payload())
-                .map_err(|_| AdmitError::Rejected(Tier1Failure::ChainConfigContentRejected))?;
+                .map_err(|err| {
+                    AdmitError::Rejected(Tier1Failure::ChainConfigContentRejected(err))
+                })?;
         } else if is_chain_config {
             // PRD FR8 states of each structural bound that a violating chain-config
             // "is exact evidence of invalidity per FR16 and **shall not enter
@@ -370,8 +431,9 @@ impl<
             // not parse configuration content, it asks the module. Nothing is
             // loaded here — a configuration is already held and FR8 forbids
             // overriding it; this only decides whether the block is worth keeping.
-            moonblokz_configuration::accept_content(block.payload(), Self::BUILD_LIMITS)
-                .map_err(|_| AdmitError::Rejected(Tier1Failure::ChainConfigContentRejected))?;
+            moonblokz_configuration::accept_content(block.payload(), Self::BUILD_LIMITS).map_err(
+                |err| AdmitError::Rejected(Tier1Failure::ChainConfigContentRejected(err)),
+            )?;
         }
 
         // FR19 bootstrap (AC7): a genesis block (sequence 0, no parent) anchors
@@ -407,8 +469,8 @@ impl<
         }
         // The same for the slot noted as corrupt (DEC-584): this call can have
         // read, evicted and refilled it, and its new block is good.
-        if idx == self.corrupt_slot.get() {
-            self.corrupt_slot.set(NONE_REF);
+        if idx == self.slot_faults.corrupt.get() {
+            self.slot_faults.corrupt.set(NONE_REF);
         }
 
         // Story 6.0 AC3 (D2): in Ready, a direct extension of the active head
@@ -424,6 +486,7 @@ impl<
         let mut extension = None;
         let mut held = None;
         let mut held_valid = false;
+        let mut fault = Note::new(|| None);
         if self.lifecycle_phase == LifecyclePhase::Ready
             && self.active_chain_head_idx != NONE_REF
             && parent == Some(self.active_chain_head_idx)
@@ -435,10 +498,10 @@ impl<
                     self.invert_transactions(block, idx, usize::MAX);
                     match votes {
                         HeldVotes::Valid => held_valid = true,
-                        HeldVotes::Local => {}
-                        HeldVotes::Invalid => {
+                        HeldVotes::Local(err) => fault = fault_of(&err),
+                        HeldVotes::Invalid(err) => {
                             self.blocks.delete(idx);
-                            return Err(AdmitError::InvalidExtension);
+                            return Err(AdmitError::InvalidExtension(err));
                         }
                     }
                     held = wait;
@@ -447,14 +510,17 @@ impl<
                     advance,
                     derivation,
                 } => extension = Some((advance, derivation)),
-                Extension::Invalid => {
+                Extension::Invalid(err) => {
                     self.blocks.delete(idx);
-                    return Err(AdmitError::InvalidExtension);
+                    return Err(AdmitError::InvalidExtension(err));
                 }
                 // No evidence (FR16): the block is admitted as Stored and the
                 // continuation retries it at a later admission — or, held,
                 // the release.
-                Extension::Local => held = wait,
+                Extension::Local(err) => {
+                    fault = fault_of(&err);
+                    held = wait;
+                }
             }
         }
 
@@ -475,11 +541,11 @@ impl<
                 Ok(()) => side_judged = true,
                 Err(err) if is_evidence(&err) => {
                     self.blocks.delete(idx);
-                    return Err(AdmitError::InvalidExtension);
+                    return Err(AdmitError::InvalidExtension(err));
                 }
                 // No evidence (FR16): stored as Stored; the side-branch
                 // driver judges it again.
-                Err(_) => {}
+                Err(err) => fault = fault_of(&err),
             }
         }
 
@@ -491,9 +557,8 @@ impl<
         // built from supports it verified (code review RD2, D7): a switch
         // replay skips its evidence check.
         let own_side = own && side_judged;
-        if self
-            .persist(idx, block, extension.is_some() || held_valid || own_side)
-            .is_err()
+        if let Err(failure) =
+            self.persist(idx, block, extension.is_some() || held_valid || own_side)
         {
             // The durable write is the one step after the load that can still
             // fail. Undo the load rather than keep a configuration whose block
@@ -508,7 +573,7 @@ impl<
                 self.invert_transactions(block, idx, usize::MAX);
             }
             self.blocks.delete(idx);
-            return Err(AdmitError::StorageSaveFailed);
+            return Err(AdmitError::StorageSaveFailed(failure));
         }
         if held_valid || own_side {
             self.blocks.mark_signatures_accepted(idx);
@@ -528,9 +593,9 @@ impl<
                 Ok(()) => promote = Some(advance),
                 Err(err) if is_evidence(&err) => {
                     self.blocks.delete(idx);
-                    return Err(AdmitError::InvalidExtension);
+                    return Err(AdmitError::InvalidExtension(err));
                 }
-                Err(_) => {}
+                Err(err) => fault = fault_of(&err),
             }
         }
 
@@ -544,10 +609,11 @@ impl<
         // that actually loaded, so it always names a live block.
         if loads_tentative {
             self.tentative_config_block_idx = idx;
+            self.record_config("loaded", self.config_source(), "received");
         }
 
         if let Eviction::BeforeEntry(victim) = eviction {
-            self.evict(victim);
+            self.evict(victim, logging::name_of(block.sequence(), hash));
         }
 
         // A Connected parent that is a head is extended (FR21 (i)): its value
@@ -579,9 +645,16 @@ impl<
             );
         }
         if side_judged && let Some(p) = parent {
-            self.connect_judged_side_block(idx, p, block_value::<MAX_NODES>(block), parent_value);
+            let value = block_value::<MAX_NODES>(block);
+            if let Err(err) = self.connect_judged_side_block(idx, p, value, parent_value) {
+                fault = fault_of(&err);
+            }
         }
-        Ok((idx, held))
+        Ok(Admitted {
+            idx,
+            wait: held,
+            fault,
+        })
     }
 
     /// Saves `block` at `idx` through the storage seam, which takes an owned
@@ -595,11 +668,19 @@ impl<
         idx: u32,
         block: &BlockView,
         signatures_accepted: bool,
-    ) -> Result<(), ()> {
-        let owned = Block::from_bytes(block.serialized_bytes()).map_err(|_| ())?;
-        self.storage
-            .save_block(idx, &owned, signatures_accepted)
-            .map_err(|_| ())
+    ) -> Result<(), SaveFailure> {
+        let Ok(owned) = Block::from_bytes(block.serialized_bytes()) else {
+            record!(
+                error,
+                "impossible site=unparsable-view slot={} len={}",
+                idx,
+                block.len()
+            );
+            return Err(SaveFailure::Unparsable);
+        };
+        let saved = self.storage.save_block(idx, &owned, signatures_accepted);
+        self.slot_faults.tell(idx, Op::Save, &saved);
+        saved.map_err(SaveFailure::Storage)
     }
 
     /// FR10 block-intake surface (Story 4.3). Classifies a submitted block into
@@ -643,6 +724,7 @@ impl<
         // Story 8.4 AC2: `Idle` — a refused restart is terminal, its tree
         // empty: nothing to schedule.
         if self.restart_refused {
+            self.record_block(&block, None, "refused", logging::cause("restart-refused"));
             return (
                 ReceiveBlockOutcome::Rejected(RejectReason::Unstorable),
                 NextCall::Idle,
@@ -686,7 +768,13 @@ impl<
             && self.lifecycle_phase == LifecyclePhase::Collecting
             && self.chain_config.active_configuration().is_some()
         {
-            self.drive_dominant_chain_acquisition();
+            if self.drive_dominant_chain_acquisition() {
+                self.record_collecting();
+            }
+        } else if outcome == ReceiveBlockOutcome::AcceptedSilently
+            && self.lifecycle_phase == LifecyclePhase::Collecting
+        {
+            self.record_collecting();
         }
         if outcome == ReceiveBlockOutcome::AcceptedSilently && was_ready && !self.reentry_due {
             self.drive_forward_extension();
@@ -751,4 +839,10 @@ impl<
             self.settle_call(before, now, Creation::Open, false, None),
         )
     }
+}
+
+#[inline(always)]
+fn fault_of(err: &ProcessingError) -> Note<Option<Why>> {
+    let cause = logging::why(err);
+    Note::new(|| cause.get())
 }

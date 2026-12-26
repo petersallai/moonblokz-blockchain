@@ -630,7 +630,15 @@ fn snake_extension_reclaims_fragments_that_can_never_connect() {
     assert_eq!(stored_before.iter().flatten().count(), 2, "precondition");
 
     let b106 = w6_extension(&bc, 106, h[5]);
+    logging::listen();
     extend_active_head(&mut bc, &b106, 0);
+    logging::said(
+        &["deleted"],
+        &[std::format!(
+            "DEBUG deleted first={} count=1 cause=out-of-reach",
+            logging::name(&stale)
+        )],
+    );
     assert_eq!(bc.active_snake_chain_window(), Ok((101, 106)));
 
     assert!(

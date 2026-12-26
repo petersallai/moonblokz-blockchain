@@ -185,7 +185,10 @@ impl<
         let hash = view.hash();
         let idx = self.admit_created(&view, &hash, tip).map_err(|err| {
             debug_assert!(
-                !matches!(err, AdmitError::Rejected(_) | AdmitError::InvalidExtension),
+                !matches!(
+                    err,
+                    AdmitError::Rejected(_) | AdmitError::InvalidExtension(_)
+                ),
                 "a created run replay was refused"
             );
             refused

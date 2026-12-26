@@ -406,7 +406,7 @@ fn a_refusal_does_not_outlive_the_corrupt_slot() {
         .find(|idx| bc.blocks.get(*idx).is_some_and(|b| b.sequence() == 9))
         .expect("held");
     for (corrupt, due) in [(NONE_REF, None), (side, Some(INTERVAL))] {
-        bc.corrupt_slot.set(corrupt);
+        bc.slot_faults.corrupt.set(corrupt);
         let before = bc.begin_call(0);
         // The fragment's parent is asked for only once the block is there.
         let next = bc.settle_call(before, 0, Creation::Refused, false, None);

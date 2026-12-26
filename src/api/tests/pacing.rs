@@ -132,7 +132,15 @@ fn a_small_early_block_is_deferred_with_the_exact_wait() {
     let (mut bc, b1) = paced();
     let (replica, _) = paced();
     let x = small(2, b1.view().hash(), 7);
+    logging::listen();
     let (outcome, next) = bc.receive_block(x.view(), T0 + 10);
+    logging::said(
+        &["block", "next", "compare"],
+        &[std::format!(
+            "DEBUG block block={} creator=0 kind=1 result=held cause=none",
+            logging::name(&x)
+        )],
+    );
     assert_eq!(outcome, deferred(I - 10));
     assert_eq!(instant(next), Some(T0 + I), "the release term");
     assert_eq!(status_of(&bc, &x), Some(BlockStatus::Stored));
@@ -146,6 +154,32 @@ fn a_small_early_block_is_deferred_with_the_exact_wait() {
     assert!(bc.vote_engine == replica.vote_engine);
     assert_eq!(bc.circulating_currency, replica.circulating_currency);
     assert_eq!(held_children(&bc), 1);
+    logging::listen();
+    let _ = bc.on_tick(T0 + I);
+    logging::said(
+        &["released"],
+        &[std::format!(
+            "DEBUG released block={} result=head cause=none",
+            logging::name(&x)
+        )],
+    );
+
+    // A fault met in the release takes the head back at the end of the call.
+    let (mut bc, _) = paced();
+    let _ = bc.receive_block(x.view(), T0 + 10);
+    bc.ask_reentry(true, crate::logging::cause("asked"));
+    logging::listen();
+    assert!(matches!(
+        bc.release_tick(T0 + I),
+        crate::api::pacing::Release::None
+    ));
+    logging::said(
+        &["released"],
+        &[std::format!(
+            "DEBUG released block={} result=replaced cause=none",
+            logging::name(&x)
+        )],
+    );
 }
 
 /// AC3 — FR13 does not run on a `Deferred` intake: a mempool entry the held
@@ -572,6 +606,7 @@ fn a_persistently_refused_release_does_not_spin_the_tick() {
         Some(now),
         "the creation is due with the release"
     );
+    logging::listen();
     let mut calls = 0;
     let mut next = Some(now);
     while let Some(at) = next.filter(|&at| at <= now) {
@@ -582,6 +617,15 @@ fn a_persistently_refused_release_does_not_spin_the_tick() {
         assert!(calls <= 2, "the tick spins: {outcome:?} then {next:?}");
     }
     assert_eq!(status_of(&l, &d6), Some(BlockStatus::Stored), "kept");
+    // Judged in vain in every tick, told once (DEC-645); not released.
+    let _ = l.on_tick(now + 1);
+    logging::said(
+        &["stalled", "released"],
+        &[std::format!(
+            "WARN stalled block={} cause=not-parameterized",
+            logging::name(&d6)
+        )],
+    );
 }
 
 /// AC4 (code review P2) — of two held siblings, one whose rank read fails:
@@ -703,7 +747,15 @@ fn a_release_that_ends_on_another_head_through_the_retry_is_not_relayed() {
     assert_eq!(status_of(&l, &q2), Some(BlockStatus::Stored));
     assert_eq!(status_of(&l, &f3), Some(BlockStatus::Stored));
     let before = counted(&SWITCH_ATTEMPTS);
+    logging::listen();
     let (outcome, _) = l.on_tick(T0 + I);
+    logging::said(
+        &["released"],
+        &[std::format!(
+            "DEBUG released block={} result=replaced cause=none",
+            logging::name(&x)
+        )],
+    );
     assert_eq!(counted(&SWITCH_ATTEMPTS) - before, 2, "`f3`, then `q3`");
     assert_eq!(status_of(&l, &f3), None);
     assert_eq!(head_of(&l), (7, q3.view().hash()));

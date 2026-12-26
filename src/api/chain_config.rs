@@ -2,6 +2,20 @@
 //! parameter readers (Stories 5.8, 5.9, 5.12).
 
 use super::*;
+use moonblokz_configuration::ChainConfigError;
+
+/// The step at which the FR8 lock failed.
+pub(crate) enum LockFailure {
+    /// The configuration block could not be read.
+    Unreadable,
+    Unparsable,
+    /// The block's content is not the loaded one.
+    Differs,
+    /// The control plane was not written.
+    Storage(StorageError),
+    /// The configuration module refused the promotion.
+    Refused(ChainConfigError),
+}
 
 impl<
     Crypto: CryptoTrait,
@@ -45,6 +59,36 @@ impl<
             Some(durable) => Some(durable),
             None => self.chain_config.tentative_content(),
         }
+    }
+
+    /// The block the tentative configuration was loaded from, for a record.
+    #[inline(always)]
+    pub(super) fn config_source(&self) -> Note<Name> {
+        logging::name(self.blocks.get(self.tentative_config_block_idx))
+    }
+
+    /// Discards the tentative configuration, whose block `source` is gone.
+    pub(super) fn drop_tentative_config(&mut self, source: Note<Name>, cause: &'static str) {
+        self.record_config("dropped", source, cause);
+        self.tentative_config_block_idx = NONE_REF;
+        self.chain_config.discard_tentative();
+    }
+
+    /// Record 5, for the configuration held now.
+    pub(super) fn record_config(
+        &self,
+        result: &'static str,
+        source: Note<Name>,
+        cause: &'static str,
+    ) {
+        record!(
+            info,
+            "config result={} block={} digest={} cause={}",
+            result,
+            source,
+            logging::digest(self.held_chain_config_content()),
+            cause
+        );
     }
 
     /// Walks the candidate segment `tip → anchor` over `parent_ref`, answering
@@ -154,7 +198,7 @@ impl<
             if entry.is_on_active_chain() || (entry.len() as usize) <= limit {
                 continue;
             }
-            self.delete_subtree_with_followup(idx);
+            self.delete_subtree(idx, logging::cause("too-large"));
         }
     }
 
@@ -174,19 +218,44 @@ impl<
     /// try again, whereas promoting first would engage an *irrevocable* lock over
     /// content the control plane does not hold.
     ///
-    /// Returns `Err(())` if the durable write fails or the promotion is refused.
+    /// Returns the step that failed: a read, the durable write or the promotion.
     /// A refused promotion is not papered over: `promote_durable` refuses a
     /// second promotion by design (Story 5.7), and swallowing that would turn the
     /// set-once guarantee into a no-op.
     // Its own frame (stack budget, DEC-136): its block buffer stays out of
     // the acquisition loop's frame.
+    pub(super) fn commit_durable_chain_config(
+        &mut self,
+        first_config_idx: u32,
+    ) -> Result<(), LockFailure> {
+        let source = logging::name(self.blocks.get(first_config_idx));
+        let locked = self.lock_chain_config(first_config_idx);
+        match &locked {
+            Ok(()) => self.record_config("locked", source, "check"),
+            Err(failure) => {
+                self.check_fault.fail(logging::why(failure));
+                record!(
+                    self.check_fault.repeats() => Error,
+                    "config result=lock-failed block={} digest={} cause={}",
+                    source,
+                    logging::digest(self.held_chain_config_content()),
+                    logging::why(failure)
+                );
+            }
+        }
+        locked
+    }
+
     #[inline(never)]
-    pub(super) fn commit_durable_chain_config(&mut self, first_config_idx: u32) -> Result<(), ()> {
+    fn lock_chain_config(&mut self, first_config_idx: u32) -> Result<(), LockFailure> {
         // The control plane takes an owned `Block`, so this one-shot path holds
         // the read buffer and that copy (both in this frame, DEC-136).
         let mut buf = [0u8; MAX_BLOCK_SIZE];
-        let view = self.view_retained(first_config_idx, &mut buf).ok_or(())?;
-        let block = Block::from_bytes(view.serialized_bytes()).map_err(|_| ())?;
+        let view = self
+            .view_retained(first_config_idx, &mut buf)
+            .ok_or(LockFailure::Unreadable)?;
+        let block =
+            Block::from_bytes(view.serialized_bytes()).map_err(|_| LockFailure::Unparsable)?;
         // The pass compared content from one read of this slot; this is a second
         // read, and it is the one whose bytes reach the control plane. Check it
         // still carries what the module is about to lock: a divergence between the
@@ -198,12 +267,14 @@ impl<
             .and_then(|view| view.chain_config().map(|config| config.content()))
             == self.chain_config.tentative_content();
         if !commits_what_is_locked {
-            return Err(());
+            return Err(LockFailure::Differs);
         }
-        self.storage
-            .set_chain_configuration(&block)
-            .map_err(|_| ())?;
-        self.chain_config.promote_durable().map_err(|_| ())?;
+        let written = self.storage.set_chain_configuration(&block);
+        self.slot_faults.tell(NONE_REF, Op::ControlWrite, &written);
+        written.map_err(LockFailure::Storage)?;
+        self.chain_config
+            .promote_durable()
+            .map_err(LockFailure::Refused)?;
         // The provenance named a *tentative*; the commitment is durable now and
         // the module will never discard it. Clearing keeps the index from
         // outliving what it describes and firing the AC8 unload for a block that
@@ -267,7 +338,7 @@ impl<
             ) {
                 continue;
             }
-            self.delete_subtree_with_followup(idx);
+            self.delete_subtree(idx, logging::cause("configuration"));
         }
     }
 
@@ -360,15 +431,16 @@ impl<
         tip: u32,
         first_config_idx: u32,
     ) -> Result<(), ()> {
-        let mut buf = [0u8; MAX_BLOCK_SIZE];
-        let view = self.view_retained(first_config_idx, &mut buf).ok_or(())?;
-        // FR7 re-verification, over the same state-free gate the intake path uses,
-        // so the two can never drift apart.
-        tier1_chain_config_block(&view, &self.node_zero_public_key, &self.crypto)
-            .map_err(|_| ())?;
-        self.chain_config
-            .load_tentative(view.payload())
-            .map_err(|_| ())?;
+        if let Err(cause) = self.load_candidate_chain_config(first_config_idx) {
+            record!(
+                warn,
+                "config result=not-adopted block={} digest={} cause={}",
+                logging::name(self.blocks.get(first_config_idx)),
+                logging::digest(self.held_chain_config_content()),
+                cause
+            );
+            return Err(());
+        }
         // The FR37 parameters just changed under the engine. The re-run's pass
         // entry would reset it anyway, but the re-evaluation can legitimately
         // select no candidate at all, and leaving the engine parameterized from a
@@ -378,13 +450,31 @@ impl<
 
         let previous = self.tentative_config_block_idx;
         self.tentative_config_block_idx = first_config_idx;
+        self.record_config("loaded", self.config_source(), "adopted");
         if previous != NONE_REF && previous != first_config_idx {
             let (_, on_candidate) = self.scan_candidate_chain_config(tip, previous);
             if !on_candidate {
-                self.delete_subtree_with_followup(previous);
+                self.delete_subtree(previous, logging::cause("configuration"));
             }
         }
         Ok(())
+    }
+
+    /// The read, the FR7 re-verification and the load of
+    /// [`Self::adopt_candidate_chain_config`].
+    #[inline(always)]
+    fn load_candidate_chain_config(&mut self, idx: u32) -> Result<(), Cause> {
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        let view = self
+            .view_retained(idx, &mut buf)
+            .ok_or(logging::cause("unreadable"))?;
+        // FR7 re-verification, over the same state-free gate the intake path uses,
+        // so the two can never drift apart.
+        tier1_chain_config_block(&view, &self.node_zero_public_key, &self.crypto)
+            .map_err(|failure| logging::why(&failure))?;
+        self.chain_config
+            .load_tentative(view.payload())
+            .map_err(|err| logging::why(&err))
     }
 
     /// The durable-locked chain-config **content** — the FR17 comparand — or

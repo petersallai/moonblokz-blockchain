@@ -412,7 +412,9 @@ pub(crate) struct SupportDedupe {
 }
 
 impl SupportDedupe {
-    /// An empty cache keyed with `salt`.
+    /// An empty cache keyed with `salt`. Apart, so that the 1.5 KB it is built
+    /// in are not part of the caller's frame, the node's topmost one.
+    #[inline(never)]
     pub(crate) const fn new(salt: u64) -> Self {
         Self {
             entries: [[0xFF; DEDUPE_ENTRY_SIZE]; DEDUPE_SLOTS],

@@ -1,5 +1,6 @@
 //! Tests of `api/restart.rs`.
 
+use super::head_mark::slots;
 use super::*;
 
 // ===================================================================
@@ -352,16 +353,9 @@ fn payload_late_count(raw: &mut [u8], fixed: usize, late_count: u16) {
     raw[HEADER_SIZE + fixed - 2..HEADER_SIZE + fixed].copy_from_slice(&late_count.to_le_bytes());
 }
 
-/// AC3/AC11 — a slot whose payload does not frame coherently is skipped, not
-/// fatal: one bad slot must not cost the node its chain. The fixture is an
-/// approval block (Story 6.6 AC2) whose `late_count` frames it far beyond
-/// the slot, so `content_length` refuses rather than guesses.
-#[test]
-fn fr59_restart_skips_a_slot_whose_length_cannot_be_recovered() {
-    let (_, mut storage, _) = test_backends();
-    let genesis = genesis_zero_block(1_000);
-    storage.save_block(0, &genesis, false).ok().expect("save");
-
+/// An approval block (Story 6.6 AC2) whose `late_count` frames it far beyond
+/// the slot, so its length cannot be recovered.
+pub(super) fn unmeasurable() -> Block {
     const FIXED: usize = moonblokz_chain_types::approval_fixed_size(1, 1);
     let fixed = FIXED;
     let mut raw = [0u8; HEADER_SIZE + FIXED];
@@ -387,6 +381,18 @@ fn fr59_restart_skips_a_slot_whose_length_cannot_be_recovered() {
         None,
         "the late count overruns it"
     );
+    undecodable
+}
+
+/// AC3/AC11 — a slot whose payload does not frame coherently is skipped, not
+/// fatal: one bad slot must not cost the node its chain.
+#[test]
+fn fr59_restart_skips_a_slot_whose_length_cannot_be_recovered() {
+    let (_, mut storage, _) = test_backends();
+    let genesis = genesis_zero_block(1_000);
+    storage.save_block(0, &genesis, false).ok().expect("save");
+
+    let undecodable = unmeasurable();
     storage
         .save_block(1, &undecodable, false)
         .ok()
@@ -402,7 +408,15 @@ fn fr59_restart_skips_a_slot_whose_length_cannot_be_recovered() {
         5,
         0,
     );
+    logging::listen();
     let (_, _) = bc.initialize_from_storage(500);
+    logging::said(
+        &["boot"],
+        &[
+            "INFO boot blocks=1 skipped=1 first=1 cause=unparsable unlinked=0 config=none w=none \
+             h=none",
+        ],
+    );
 
     assert_eq!(bc.blocks.len(), 1, "the unmeasurable slot is skipped");
     assert!(
@@ -443,28 +457,130 @@ fn fr59_restart_rejects_a_populated_store_with_an_unreadable_control_plane() {
     assert_eq!(bc.blocks.len(), 0, "nothing was rebuilt");
 }
 
-/// The same unreadable control plane with an *empty* store is not an error:
-/// that is exactly what a fresh node looks like, and Story 5.1's join path
-/// must keep working.
+/// DEC-646: without a readable control plane the node is not initialized,
+/// whatever the cause and whatever the slots hold, and no slot is read. It
+/// takes no block afterwards, so it cannot write over what it could not read.
 #[test]
-fn fr59_an_empty_store_is_a_fresh_join_even_without_a_control_plane() {
-    let storage = MemoryBackend::<{ 8 * MAX_BLOCK_SIZE + 8000 }>::new();
-    let crypto = Crypto::new([1u8; PRIVATE_KEY_SIZE])
-        .ok()
-        .expect("test private key");
-    let mut bc = new_chain(
-        crypto,
-        storage,
-        empty_chain_config(TestChain::BUILD_LIMITS),
-        5,
-        0,
-    );
+fn fr59_without_a_control_plane_no_node_starts() {
+    let faults: [fn() -> StorageError; 3] = [
+        || StorageError::ControlPlaneUninitialized,
+        || StorageError::ControlPlaneCorrupted,
+        || StorageError::BackendIo { code: 210 },
+    ];
+    let block = genesis_zero_block(1_000);
+    for fault in faults {
+        for held in [false, true] {
+            let mut storage = slots();
+            storage.control_fault = Some(fault);
+            if held {
+                storage
+                    .inner
+                    .save_block(0, &block, false)
+                    .ok()
+                    .expect("save");
+            }
+            let mut bc = local_node(5, storage);
+            let (outcome, next) = bc.initialize_from_storage(500);
+            assert_eq!(
+                outcome,
+                InitOutcome::Rejected(RestartRejectReason::ControlPlaneUnreadable)
+            );
+            assert!(matches!(next, NextCall::Idle));
+            assert_eq!((bc.blocks.len(), bc.storage.reads.get()), (0, 0));
+            assert_eq!(
+                bc.receive_block(block.view(), 1_000).0,
+                ReceiveBlockOutcome::Rejected(RejectReason::Unstorable)
+            );
+        }
+    }
+}
 
+/// A new node has written its control plane and holds no block: it starts.
+#[test]
+fn fr59_an_initialized_empty_store_is_a_fresh_join() {
+    let mut bc = local_node(5, slots());
     let (outcome, next) = bc.initialize_from_storage(500);
-
     assert_eq!(outcome, InitOutcome::StartedCollecting);
     assert!(matches!(next, NextCall::Idle));
     assert_eq!(bc.current_phase(), LifecyclePhase::Collecting);
+}
+
+/// A store of `blocks`, slot by slot, whose slot 0 fails one read after
+/// `reads_left` good ones, restarted.
+fn restarted_with_one_failed_read(
+    blocks: &[&Block],
+    reads_left: u32,
+) -> Chain16<FailingReadStorage> {
+    let mut inner = initialized_storage([1u8; PRIVATE_KEY_SIZE]);
+    for (idx, block) in blocks.iter().enumerate() {
+        inner
+            .save_block(idx as u32, block, false)
+            .ok()
+            .expect("save");
+    }
+    // A configuration is held: without one the node asks for no parent.
+    let crypto = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("key");
+    let chain_config = locked_chain_config(&crypto, TestChain::BUILD_LIMITS);
+    let node_zero = *crypto.public_key().serialize();
+    let storage = FailingReadStorage {
+        inner,
+        failing_slot: 0,
+        reads_left: core::cell::Cell::new(reads_left),
+        failures_left: core::cell::Cell::new(1),
+        attempts: core::cell::Cell::new(0),
+        reads: core::cell::Cell::new(0),
+    };
+    let mut slot = core::mem::MaybeUninit::uninit();
+    let seed = crate::test_seed(0);
+    Blockchain::init(&mut slot, crypto, storage, chain_config, 5, node_zero, seed);
+    // SAFETY: `init` returned, so every field of `slot` is initialized.
+    let mut bc: Chain16<FailingReadStorage> = unsafe { slot.assume_init() };
+    bc.initialize_from_storage(500);
+    assert_eq!(bc.storage.failures_left.get(), 0, "the read failed");
+    consistent(&bc);
+    bc
+}
+
+/// DEC-647: a block whose later read fails at the restart is left out, as one
+/// whose first read fails, and the branch is whole again once the blocks
+/// arrive. The restart reads slot 0 for the tree, for the link and, while the
+/// parent is missing, for the parent's hash.
+#[test]
+fn fr59_a_failed_later_read_leaves_the_block_out() {
+    let parent = linked_transfer_block(6, [8u8; 32]);
+    let child = linked_transfer_block(7, parent.view().hash());
+    let above = linked_transfer_block(8, child.view().hash());
+    let whole = |bc: &Chain16<FailingReadStorage>| {
+        let find = |block: &Block| {
+            bc.blocks
+                .find(block.view().sequence(), &block.view().hash())
+        };
+        let parent_of = |block| {
+            bc.blocks
+                .get(find(block).expect("held"))
+                .map(|e| e.parent_ref())
+        };
+        parent_of(&above) == find(&child) && parent_of(&child) == find(&parent)
+    };
+    // The parent is held.
+    for reads_left in [0, 1] {
+        let mut bc = restarted_with_one_failed_read(&[&child, &parent, &above], reads_left);
+        assert_eq!(bc.blocks.len(), 2, "reads_left={reads_left}");
+        receive(&mut bc, &child);
+        assert!(whole(&bc), "reads_left={reads_left}");
+    }
+    // The parent is missing: the node asks for a hash somebody has.
+    for reads_left in [0, 1, 2] {
+        let mut bc = restarted_with_one_failed_read(&[&child, &above], reads_left);
+        assert_eq!(bc.blocks.len(), 1, "reads_left={reads_left}");
+        let TickOutcome::SendParentRecoveryRequest(request) = bc.on_tick(10_000_000).0 else {
+            panic!("a parent is missing");
+        };
+        assert_eq!(request.missing_parent_hash(), &child.view().hash());
+        receive(&mut bc, &child);
+        receive(&mut bc, &parent);
+        assert!(whole(&bc), "reads_left={reads_left}");
+    }
 }
 
 /// FR8's tentative phase is not durable, so a node that shut down before the
@@ -483,7 +599,15 @@ fn fr59_restart_reestablishes_a_tentative_when_nothing_was_locked() {
         "precondition: the configuration is only tentative"
     );
     let mut restarted = restart(bc);
+    logging::listen();
     let (_, _) = restarted.initialize_from_storage(500);
+    logging::said(
+        &["boot"],
+        &[std::format!(
+            "INFO boot blocks=1 skipped=0 first=none cause=none unlinked=0 config=loaded \
+             w={TEST_W} h={TEST_H}"
+        )],
+    );
 
     assert!(
         !restarted.chain_config.is_durable_locked(),

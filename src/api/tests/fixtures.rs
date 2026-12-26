@@ -4067,5 +4067,9 @@ pub(super) fn consistent<
         assert_eq!(tip.view().creator(), bc.local_node_id, "the run's own tip");
     }
 
-    assert_eq!(bc.corrupt_slot.get(), NONE_REF, "released by the call");
+    assert_eq!(
+        bc.slot_faults.corrupt.get(),
+        NONE_REF,
+        "released by the call"
+    );
 }

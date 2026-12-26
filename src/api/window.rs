@@ -53,8 +53,9 @@ impl<
     /// configuration not held, an empty slot or a failed read is the node's
     /// own failure too ([`TailUnreadable`]).
     pub(super) fn tail_obligation(&self, dropped: u32) -> Result<TailObligation, TailUnreadable> {
-        self.tail_judgement(dropped, true, false, None)?
-            .0
+        self.tail_judgement(dropped, true, false, None)
+            .ok()
+            .and_then(|(obligation, ..)| obligation)
             .ok_or(TailUnreadable)
     }
 
@@ -84,15 +85,16 @@ impl<
         served: bool,
         want_sum: bool,
         extension: Option<&BlockView>,
-    ) -> Result<(Option<TailObligation>, u128, bool), TailUnreadable> {
-        let class = classify_tail_drop(&self.blocks, &self.node_info, dropped)?;
+    ) -> Result<(Option<TailObligation>, u128, bool), ProcessingError> {
+        let class = classify_tail_drop(&self.blocks, &self.node_info, dropped)
+            .map_err(|TailUnreadable| ProcessingError::MissingBlock)?;
         let mut fee = None;
         if class == TailObligation::Utxo {
             let source = self.projection_chain_info(served);
             let resolved = self
                 .chain_config
                 .active_configuration()
-                .ok_or(TailUnreadable)?
+                .ok_or(ProcessingError::Vote(VoteEngineError::NotParameterized))?
                 .with_chain_info(&source)
                 .custodian_fee();
             if !source.declined() {
@@ -104,7 +106,7 @@ impl<
             && self
                 .blocks
                 .has_available_utxo(dropped)
-                .ok_or(TailUnreadable)?;
+                .ok_or(ProcessingError::MissingBlock)?;
         let carry = extension.and_then(carry_forward_of);
         let (above, unspent, matches) = if fee.is_some() || sums {
             self.scan_dropping_block(dropped, fee, carry.as_ref())?
@@ -124,8 +126,12 @@ impl<
 
     /// Story 7.6 (DEC-384): the available UTXO amounts of the block at `idx` —
     /// 0 without a read when no bit is set, else one read in its own frame.
-    pub(super) fn unspent_of(&self, idx: u32) -> Result<u128, TailUnreadable> {
-        if !self.blocks.has_available_utxo(idx).ok_or(TailUnreadable)? {
+    pub(super) fn unspent_of(&self, idx: u32) -> Result<u128, ProcessingError> {
+        if !self
+            .blocks
+            .has_available_utxo(idx)
+            .ok_or(ProcessingError::MissingBlock)?
+        {
             return Ok(0);
         }
         self.scan_dropping_block(idx, None, None)
@@ -138,15 +144,19 @@ impl<
     /// — the same block `dropped_by_extension` and the FR3 pass judge. The
     /// undo and the below-head walk read it here; a missing ancestor or a
     /// failed read is local.
-    pub(super) fn dropped_unspent_of(&self, idx: u32, seq: u32) -> Result<u128, ()> {
+    pub(super) fn dropped_unspent_of(&self, idx: u32, seq: u32) -> Result<u128, ProcessingError> {
         let Some(w) = self.active_chain_length() else {
-            return Err(());
+            return Err(ProcessingError::Vote(VoteEngineError::NotParameterized));
         };
         let Some(target) = seq.checked_sub(w) else {
             return Ok(0);
         };
-        let dropped = self.ancestor_at(idx, target).ok().flatten().ok_or(())?;
-        self.unspent_of(dropped).map_err(|_| ())
+        let dropped = self
+            .ancestor_at(idx, target)
+            .ok()
+            .flatten()
+            .ok_or(ProcessingError::MissingBlock)?;
+        self.unspent_of(dropped)
     }
 
     /// The read half of [`Self::tail_judgement`]: one read of the block at
@@ -162,19 +172,22 @@ impl<
         idx: u32,
         fee: Option<u64>,
         carry: Option<&ComplexTransactionView>,
-    ) -> Result<(bool, u128, bool), TailUnreadable> {
+    ) -> Result<(bool, u128, bool), ProcessingError> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
-        let view = self.view_retained(idx, &mut buf).ok_or(TailUnreadable)?;
+        let view = self
+            .view_retained(idx, &mut buf)
+            .ok_or(ProcessingError::StorageRead)?;
         let available = |bit| self.blocks.utxo_available(idx, bit) == Some(true);
         let above = match fee {
-            Some(fee) => carries_output_above(&view, available, fee).ok_or(TailUnreadable)?,
+            Some(fee) => {
+                carries_output_above(&view, available, fee).ok_or(ProcessingError::StorageRead)?
+            }
             None => false,
         };
-        let unspent = unspent_sum(&view, available).ok_or(TailUnreadable)?;
+        let unspent = unspent_sum(&view, available).ok_or(ProcessingError::StorageRead)?;
         let matches = match (fee, carry) {
-            (Some(fee), Some(carry)) => {
-                carry_forward_matches(&view, available, fee, carry).ok_or(TailUnreadable)?
-            }
+            (Some(fee), Some(carry)) => carry_forward_matches(&view, available, fee, carry)
+                .ok_or(ProcessingError::StorageRead)?,
             _ => true,
         };
         Ok((above, unspent, matches))
@@ -562,7 +575,7 @@ impl<
                 .get(tail_point)
                 .is_some_and(|entry| entry.sequence() <= limit)
             {
-                self.delete_subtree_with_followup(tail_point);
+                self.delete_subtree(tail_point, logging::cause("out-of-reach"));
             }
         }
     }
@@ -576,7 +589,7 @@ impl<
                 .get(idx)
                 .is_some_and(|child| child.parent_ref() == block && !child.is_on_active_chain())
             {
-                self.delete_subtree_with_followup(idx);
+                self.delete_subtree(idx, logging::cause("out-of-reach"));
             }
         }
     }
@@ -674,12 +687,12 @@ impl<
             let Some(successor) = self.tail_successor(root) else {
                 return;
             };
+            let config = self.config_source();
             self.blocks.set_on_active_chain(root, false);
             self.blocks.delete(root);
             self.node_info.release_seed_source(root);
             if self.tentative_config_block_idx == root {
-                self.tentative_config_block_idx = NONE_REF;
-                self.chain_config.discard_tentative();
+                self.drop_tentative_config(config, "released");
             }
             self.blocks.set_parent_ref(successor, NONE_REF);
             root = successor;

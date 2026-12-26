@@ -43,6 +43,7 @@ pub(crate) mod reconciliation;
 pub(crate) mod snake_chain;
 pub(crate) mod staged_validation;
 pub(crate) mod uninit;
+pub(crate) mod why;
 
 pub use api::{
     AddressUtxo, BalanceQueryError, BlockQueryError, Blockchain, CallResult, GenesisBlocks,

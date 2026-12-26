@@ -305,7 +305,7 @@ fn a_twin_disputes_the_blocks_from_its_own_up() {
         );
     }
     let gone = slot(&bc, &y9);
-    bc.delete_offender(gone, None);
+    bc.delete_offender(gone, None, crate::logging::cause("forged"));
     assert_eq!(ask(&bc, &tx_at(&bc, 10)), confirmed(2, false, false));
 }
 
@@ -561,9 +561,13 @@ fn a_twin_pair_ahead_of_its_parent_is_settled() {
             assert_eq!(verified(&bc, block), Some(false), "not judged yet");
         }
         receive(&mut bc, &a4);
+        logging::listen();
         assert_eq!(release_held(&mut bc), 1, "the pacing release (FR9)");
         assert_eq!(head_of(&bc), (5, x.view().hash()));
         assert_eq!(verified(&bc, &y), settled);
+        if settled.is_none() {
+            logging::deletes(&y, "forged");
+        }
         assert_eq!(
             ask(&bc, &first_tx(&x)),
             confirmed(0, settled.is_some(), false)
@@ -1025,7 +1029,7 @@ fn a_corrupt_block_is_released_after_the_query() {
         utxos(&bc, &address()),
         (entries, Err(UtxoQueryError::Unreadable))
     );
-    assert_eq!(bc.corrupt_slot.get(), six);
+    assert_eq!(bc.slot_faults.corrupt.get(), six);
     assert!(bc.blocks.get(six).is_some(), "not released by the query");
     let now = unpaced_now(&mut bc);
     bc.on_tick(now);
@@ -1231,7 +1235,7 @@ fn a_block_that_cannot_be_read_is_unreadable() {
     );
     assert_eq!(by_sequence(&bc, 7), Ok(bytes_of(&seven)));
     assert_eq!(by_hash(&bc, &seven.view().hash()), Ok(bytes_of(&seven)));
-    assert_eq!(bc.corrupt_slot.get(), NONE_REF);
+    assert_eq!(bc.slot_faults.corrupt.get(), NONE_REF);
     bc.storage.failing_slot = NONE_REF;
     assert_eq!(by_sequence(&bc, 6), Ok(bytes_of(&six)));
 }
@@ -1253,7 +1257,7 @@ fn a_corrupt_block_is_unreadable_until_it_is_released() {
         let idx = active_at(&bc, 6);
         bc.storage.failing_read_slot = idx;
         assert_eq!(ask(&bc, &six), Err(BlockQueryError::Unreadable));
-        assert_eq!(bc.corrupt_slot.get(), idx);
+        assert_eq!(bc.slot_faults.corrupt.get(), idx);
         assert!(bc.blocks.get(idx).is_some(), "not released by the query");
         assert!(bc.is_ready());
         let now = unpaced_now(&mut bc);
@@ -1344,5 +1348,5 @@ fn the_blocks_served_are_deterministic() {
     assert_eq!(served, all(&silent));
     assert_eq!(served.iter().filter(|block| block.is_ok()).count(), 22);
     assert_eq!(head_of(&asked), head_of(&silent));
-    assert_eq!(asked.corrupt_slot.get(), NONE_REF);
+    assert_eq!(asked.slot_faults.corrupt.get(), NONE_REF);
 }

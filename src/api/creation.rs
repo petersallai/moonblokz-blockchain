@@ -45,6 +45,22 @@ pub(super) enum Creation {
     Refused,
 }
 
+/// Which gate keeps the local node from creating the next block.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) enum GateClosed {
+    NotReady,
+    /// The essential-state obligation of the next block could not be computed.
+    ObligationUnknown,
+    /// A deviation run is open at the head.
+    OpenRun,
+    SequenceCeiling,
+    /// The local node is not registered with the key it signs with.
+    KeyNotRegistered,
+    /// The head has a stored child the local node created, or one that cannot
+    /// be read.
+    OwnChild,
+}
+
 /// Trigger (a): the payload (`2 + Σ len`, FR9's "actually-included payload
 /// size") reaches `percent` (ID 20) of the block-size limit.
 pub(super) fn reaches_threshold(payload: usize, limit: usize, percent: u8) -> bool {
@@ -150,13 +166,17 @@ impl<
     /// twin scan, the replay at `s` and a due fact block at `s + 1`. The
     /// scan is the root's one (`scan`, DEC-532; the gate's head is the
     /// active head).
-    pub(super) fn creation_instant(
+    ///
+    /// `s` and `rank` are what the open gate gave: the caller asks it once,
+    /// because the gate reads the storage.
+    pub(super) fn creation_instant_at(
         &self,
+        s: u32,
+        rank: u32,
         now: u64,
         creation: Creation,
         scan: &mut Option<TwinScan>,
     ) -> Option<u64> {
-        let (_, s, rank) = self.creation_gate_open()?;
         let earliest = match rank {
             0 => 0,
             _ => self.rank_instant(rank)?,
@@ -176,6 +196,18 @@ impl<
             self.t_accept.saturating_add(u64::from(interval))
         };
         Some(trigger.max(earliest))
+    }
+
+    /// [`Self::creation_instant_at`] behind its gate.
+    #[cfg(test)]
+    pub(super) fn creation_instant(
+        &self,
+        now: u64,
+        creation: Creation,
+        scan: &mut Option<TwinScan>,
+    ) -> Option<u64> {
+        let (_, s, rank) = self.creation_gate_open().ok()?;
+        self.creation_instant_at(s, rank, now, creation, scan)
     }
 
     /// DEC-448: the essential-state obligation the next block on the active
@@ -212,14 +244,26 @@ impl<
     /// rank)` when all hold, `rank` the local node's in the head's creator
     /// order (DEC-440; ranks from 0, the top); the grace admission is
     /// [`Self::creation_gate`]'s.
-    pub(super) fn creation_gate_open(&self) -> Option<(u32, u32, u32)> {
-        if !self.is_ready() || self.next_obligation.is_none() || self.active_open_run != NO_OPEN_RUN
-        {
-            return None;
+    pub(super) fn creation_gate_open(&self) -> Result<(u32, u32, u32), GateClosed> {
+        if !self.is_ready() {
+            return Err(GateClosed::NotReady);
         }
-        let (head, _, s) = self.next_block().ok()?;
-        (self.signs_with_registered_key() && !self.holds_own_child(head))
-            .then(|| (head, s, rank_of(&self.vote_engine, self.local_node_id)))
+        if self.next_obligation.is_none() {
+            return Err(GateClosed::ObligationUnknown);
+        }
+        if self.active_open_run != NO_OPEN_RUN {
+            return Err(GateClosed::OpenRun);
+        }
+        let Ok((head, _, s)) = self.next_block() else {
+            return Err(GateClosed::SequenceCeiling);
+        };
+        if !self.signs_with_registered_key() {
+            return Err(GateClosed::KeyNotRegistered);
+        }
+        if self.holds_own_child(head) {
+            return Err(GateClosed::OwnChild);
+        }
+        Ok((head, s, rank_of(&self.vote_engine, self.local_node_id)))
     }
 
     /// Whether the next block on the active head owes a replay this build
@@ -264,6 +308,7 @@ impl<
     /// always, a lower rank once `k(now)` reaches it (Story 8.5 AC5).
     pub(super) fn creation_gate(&self, now: u64) -> Option<(u32, u32, u32)> {
         self.creation_gate_open()
+            .ok()
             .filter(|&(_, _, rank)| rank <= self.grace_rank(now))
     }
 
@@ -382,7 +427,10 @@ impl<
             Ok(_) => Err(Creation::Refused),
             Err(err) => {
                 debug_assert!(
-                    !matches!(err, AdmitError::Rejected(_) | AdmitError::InvalidExtension),
+                    !matches!(
+                        err,
+                        AdmitError::Rejected(_) | AdmitError::InvalidExtension(_)
+                    ),
                     "a created block was refused"
                 );
                 Err(Creation::Refused)

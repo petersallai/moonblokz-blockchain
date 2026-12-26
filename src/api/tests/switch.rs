@@ -1850,7 +1850,18 @@ fn fr23_local_failures_keep_the_candidate() {
     let s3 = alt(3, a2.view().hash(), 1, 1, 0, 8, false);
     bc.storage.failing_slot = slot(&bc, &z3);
     bc.storage.reads_left.set(1);
+    logging::listen();
     assert_eq!(receive(&mut bc, &s3), ReceiveBlockOutcome::AcceptedSilently);
+    logging::said(
+        &["switch-end"],
+        &[std::format!(
+            "WARN switch-end from={} to={} ancestor={} undone=0 applied=0 result=abandoned \
+             cause=storage-read",
+            logging::name(&z3),
+            logging::name(&s3),
+            logging::name(&a2)
+        )],
+    );
     assert_eq!(head_of(&bc), (3, z3.view().hash()));
     assert_eq!(status_of(&bc, &s3), Some(BlockStatus::Connected), "kept");
     assert_eq!(bc.storage.attempts.get(), 2, "valued, then the undo failed");
@@ -2000,6 +2011,7 @@ fn fr23_restore_failure_reenters_collecting() {
             bc.storage
                 .failures_left
                 .set(if transient { 1 } else { u32::MAX });
+            logging::listen();
             assert_eq!(
                 receive(&mut bc, &forged),
                 ReceiveBlockOutcome::AcceptedSilently
@@ -2009,6 +2021,19 @@ fn fr23_restore_failure_reenters_collecting() {
                 None,
                 "the offender is still deleted"
             );
+            logging::said(
+                &["switch-end"],
+                &[std::format!(
+                    "WARN switch-end from={} to={} ancestor={} undone=1 applied=0 \
+                     result=restore-failed cause=vote-header-mismatch",
+                    logging::name(&a23),
+                    logging::name(&forged),
+                    logging::name(&blocks[22])
+                )],
+            );
+            assert!(logging::heard_of(
+                "phase from=ready to=collecting cause=switch-restore"
+            ));
             if transient {
                 // `a23`'s third read (no fourth in the switch) failed.
                 assert_eq!(bc.storage.failures_left.get(), 0, "the fault fired");
@@ -2310,11 +2335,21 @@ fn fr23_signature_prepass() {
     );
     bc.storage.failing_slot = slot(&bc, &a3);
     bc.storage.reads_left.set(0);
+    logging::listen();
     assert_eq!(
         receive(&mut bc, &bad),
         ReceiveBlockOutcome::AcceptedSilently
     );
     assert_eq!(status_of(&bc, &bad), None, "deleted by the pre-pass");
+    // Found before the walk: no switch began.
+    logging::said(
+        &["switch", "switch-end", "deleted"],
+        &[std::format!(
+            "DEBUG deleted first={} count=1 cause=forged",
+            logging::name(&bad)
+        )],
+    );
+    assert!(logging::heard_of("result=forged"));
     assert_eq!(head_of(&bc), (3, a3.view().hash()));
     assert_eq!(
         bc.storage.attempts.get(),
@@ -2446,9 +2481,35 @@ fn fr23_restore_failure_on_the_new_branch_reenters_collecting() {
             (3, a3.view().hash()),
             "the replica restored fully"
         );
-        assert!(
-            logging::heard().is_empty(),
-            "an undone switch names no head"
+        // An undone switch names no head; `x3` is in the new branch, `x4`
+        // is what it failed on.
+        logging::said::<&str>(&["head"], &[]);
+        let names = std::format!(
+            "from={} to={} ancestor={}",
+            logging::name(&a3),
+            logging::name(&x4),
+            logging::name(&a2)
+        );
+        logging::said(
+            &["compare", "switch", "deleted", "switch-end"],
+            &[
+                std::format!(
+                    "DEBUG compare tip={} value=2000 active=0 result=taken",
+                    logging::name(&x4)
+                ),
+                std::format!("INFO switch {names}"),
+                std::format!(
+                    "DEBUG deleted first={} count=1 cause=invalid:vote-header-mismatch",
+                    logging::name(&x4)
+                ),
+                std::format!(
+                    "WARN switch-end {names} undone=1 applied=1 result=abandoned cause=vote-header-mismatch"
+                ),
+                std::format!(
+                    "DEBUG compare tip={} value=0 active=0 result=lower",
+                    logging::name(&x3)
+                ),
+            ],
         );
         replica.storage.attempts.get()
     };

@@ -5,6 +5,17 @@ use super::forward::binding_reason;
 use super::head_mark::MarkedTop;
 use super::*;
 
+/// The continuous blocks below a tip.
+struct Segment {
+    earliest: u32,
+    len: u32,
+    /// It ends at a block without a held parent, not at a lost link.
+    whole: bool,
+}
+
+/// The full check writes its progress once per this many blocks.
+const CHECK_PROGRESS: usize = 64;
+
 impl<
     Crypto: CryptoTrait,
     Storage: StorageTrait,
@@ -151,23 +162,75 @@ impl<
     /// than its own chain's `W` (block #0 alone, or a held configuration of
     /// another chain). A later admission re-evaluates.
     fn is_acquisition_candidate(&self, tip: u32, required: Option<u32>) -> bool {
-        let Some(tip_seq) = self.blocks.get(tip).map(|entry| entry.sequence()) else {
-            return false;
-        };
-        let mut earliest_seq = tip_seq;
+        self.segment(tip).is_some_and(|segment| {
+            (segment.earliest == 0 || required.is_some_and(|required| segment.len >= required))
+                && self.scan_candidate_chain_config(tip, NONE_REF).0 != NONE_REF
+        })
+    }
+
+    /// The continuous blocks from `tip` down. RAM only.
+    fn segment(&self, tip: u32) -> Option<Segment> {
+        let tip_seq = self.blocks.get(tip)?.sequence();
+        let mut earliest = tip_seq;
         let mut cur = tip;
         for _ in 0..MAX_BLOCKS {
             let Some(entry) = self.blocks.get(cur) else {
                 break;
             };
-            earliest_seq = entry.sequence();
+            earliest = entry.sequence();
             cur = entry.parent_ref();
         }
-        // `saturating_add(1)` keeps the reserved `u32::MAX` sequence sentinel
-        // (rejected at intake per FR53) from ever overflowing.
-        let segment_len = tip_seq.saturating_sub(earliest_seq).saturating_add(1);
-        (earliest_seq == 0 || required.is_some_and(|len| segment_len >= len))
-            && self.scan_candidate_chain_config(tip, NONE_REF).0 != NONE_REF
+        Some(Segment {
+            earliest,
+            // `saturating_add(1)` keeps the reserved `u32::MAX` sequence
+            // sentinel (rejected at intake per FR53) from ever overflowing.
+            len: tip_seq.saturating_sub(earliest).saturating_add(1),
+            whole: cur == NONE_REF,
+        })
+    }
+
+    /// Record 3: FR2 has no candidate. Names the longest segment, one that only
+    /// the head marks exclude before any other. Reads the tree only.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn record_collecting(&self) {
+        if !logging::ON {
+            return;
+        }
+        let required = self
+            .active_chain_length()
+            .zip(self.verification_horizon())
+            .map(|(w, h)| w + h);
+        let tips = self.tips();
+        let best = (0..MAX_BLOCKS as u32)
+            .filter(|idx| tips[*idx as usize])
+            .filter_map(|idx| {
+                let segment = self.segment(idx)?;
+                Some((self.is_acquisition_candidate(idx, required), segment, idx))
+            })
+            .max_by_key(|(fits, segment, _)| (*fits, segment.len));
+        let Some((fits, segment, tip)) = best else {
+            return;
+        };
+        let reason = if self.chain_config.active_configuration().is_none() {
+            "no-configuration"
+        } else if fits {
+            "excluded-by-marks"
+        } else if !segment.whole {
+            "broken-link"
+        } else if segment.earliest != 0 && required.is_none_or(|required| segment.len < required) {
+            "too-short"
+        } else {
+            "no-configuration"
+        };
+        record!(
+            debug,
+            "collecting tip={} length={} needed={} reason={}",
+            logging::name(self.blocks.get(tip)),
+            segment.len,
+            logging::OrNone(required),
+            reason
+        );
     }
 
     /// The highest block both `a` and `b` descend from (or are), `None` when
@@ -246,7 +309,9 @@ impl<
     /// configuration is loaded (Story 5.8 — an unconfigured pass would refuse at
     /// the first FR37 vote effect and the FR5 fallback would then delete a valid
     /// block for the node's own missing configuration).
-    pub(crate) fn drive_dominant_chain_acquisition(&mut self) {
+    ///
+    /// Returns whether it ended for want of a candidate, which record 3 tells.
+    pub(crate) fn drive_dominant_chain_acquisition(&mut self) -> bool {
         debug_assert!(
             matches!(self.lifecycle_phase, LifecyclePhase::Collecting),
             "acquisition must be entered from Collecting"
@@ -275,10 +340,11 @@ impl<
         let mut adopt_retries_left = 1u8;
         while let Some(candidate_tip_idx) = self.evaluate_stopping_condition() {
             self.enter_phase(LifecyclePhase::Processing);
+            self.check_fault.begin();
             // No head in Collecting: the record names the tip of the chain that
             // is checked (DEC-641).
             record!(
-                info,
+                self.check_fault.repeats() => Info,
                 "phase from=collecting to=processing cause=candidate tip={}",
                 logging::name(self.blocks.get(candidate_tip_idx))
             );
@@ -286,6 +352,7 @@ impl<
             // derived projection for the FR2 candidate in one forward pass. A
             // bootstrap-anchored genesis's `active_chain_head_idx` is a placeholder
             // the Ready transition below overwrites; it does not pre-empt selection.
+            let length = Note::new(|| self.segment(candidate_tip_idx).map_or(0, |s| s.len));
             match self.run_processing_pass(candidate_tip_idx) {
                 Ok(window_value) => {
                     // FR8 durable set-once lock (Story 5.9, AC4). The pass has
@@ -339,7 +406,15 @@ impl<
                                 },
                                 candidate_tip_idx,
                             );
-                            break;
+                            return self.chain_config.active_configuration().is_none();
+                        }
+                        self.record_checked(candidate_tip_idx, length, "valid");
+                        if first_config_idx == NONE_REF {
+                            record!(
+                                error,
+                                "impossible site=check-without-configuration tip={}",
+                                logging::name(self.blocks.get(candidate_tip_idx))
+                            );
                         }
                         if first_config_idx == NONE_REF
                             || self.commit_durable_chain_config(first_config_idx).is_err()
@@ -363,7 +438,7 @@ impl<
                                 LifecyclePhase::Collecting,
                                 logging::cause("lock-failed"),
                             );
-                            break;
+                            return false;
                         }
                         // FR6 passed over the full candidate → FR4 Ready
                         // transition: atomically promote every candidate block
@@ -380,14 +455,16 @@ impl<
                         // that are not on the chain just adopted.
                         self.reevaluate_retained_blocks_against_lock();
                     } else {
+                        self.record_checked(candidate_tip_idx, length, "valid");
                         self.promote_candidate_active(candidate_tip_idx, window_value);
                     }
                     // Processing→Ready. The FR40-series ready-only surface
                     // becomes live.
+                    self.check_fault.settle();
                     self.set_lifecycle_phase(LifecyclePhase::Ready, logging::cause("valid"));
                     // Side branches retained while Collecting are connected by
                     // the caller, after every cleanup (Story 6.1 AC3).
-                    break;
+                    return false;
                 }
                 Err(err) => {
                     // FR8 mismatch path (Story 5.9, AC6) — evaluated **before**
@@ -424,6 +501,7 @@ impl<
                                 .is_ok()
                         {
                             adopt_retries_left -= 1;
+                            self.record_checked(candidate_tip_idx, length, "config-adopted");
                             // Re-run over the same candidate, in the same
                             // call. Reverting to Collecting first is what
                             // makes that safe rather than merely convenient:
@@ -509,16 +587,17 @@ impl<
                     // candidate **head** — punishing a valid block for the
                     // node's own missing configuration, which is precisely
                     // what Story 5.8 put that gate there to prevent.
-                    if !retryable
-                        || retries_left == 0
-                        || self.chain_config.active_configuration().is_none()
-                    {
-                        break;
+                    if self.chain_config.active_configuration().is_none() {
+                        return true;
+                    }
+                    if !retryable || retries_left == 0 {
+                        return false;
                     }
                     retries_left -= 1;
                 }
             }
         }
+        true
     }
 
     /// Brings the vote registry into the state the current chain configuration
@@ -590,7 +669,7 @@ impl<
     /// arithmetic `Vote(_)` pins no specific block, so the target is the
     /// candidate head — FR5's explicit "delete exactly one block, the
     /// candidate chain's head" fallback. `ValidationReason` is diagnostic
-    /// only (the FR64 log, Epic 11) and is never a selection input.
+    /// only (records 4 and 6 of FR64) and is never a selection input.
     ///
     /// **Step 3 — transitive deletion** (FR5): the target and every transitive
     /// descendant are freed via `BlockTable::delete`; sibling subtrees whose
@@ -676,17 +755,61 @@ impl<
         err: ProcessingError,
         candidate_tip_idx: u32,
     ) {
-        if self.roll_back_failed_pass(err, candidate_tip_idx) {
+        let tip = logging::name(self.blocks.get(candidate_tip_idx));
+        let length = Note::new(|| self.segment(candidate_tip_idx).map_or(0, |s| s.len));
+        let cause = logging::why(&err);
+        // The block that is deleted: the offender, or the tip where the vote
+        // engine refused.
+        let (result, block) = if is_evidence(&err) {
+            self.check_fault.settle();
+            let block = match err {
+                ProcessingError::Invalid { block_idx, .. } => {
+                    logging::name(self.blocks.get(block_idx))
+                }
+                _ => tip,
+            };
+            ("invalid", block)
+        } else {
+            self.check_fault.fail(cause);
+            ("local", logging::no_name())
+        };
+        let (deleted, marked) = self.roll_back_failed_pass(err, candidate_tip_idx);
+        record!(
+            self.check_fault.repeats() => Warn,
+            "check-end tip={} length={} result={} block={} cause={} deleted={}",
+            tip,
+            length,
+            result,
+            block,
+            cause,
+            deleted
+        );
+        if marked {
             self.clear_marks();
         }
     }
 
-    /// [`Self::recover_from_failed_pass`] without the marks; returns whether a
-    /// marked block was deleted.
+    /// Record 4's end for a pass that did not fail.
+    fn record_checked(&self, tip: u32, length: Note<u32>, result: &'static str) {
+        record!(
+            self.check_fault.repeats() => Info,
+            "check-end tip={} length={} result={}",
+            logging::name(self.blocks.get(tip)),
+            length,
+            result
+        );
+    }
+
+    /// [`Self::recover_from_failed_pass`] without the marks; returns how many
+    /// blocks were deleted, and whether a marked one was.
     // Its own frame: the 2.6 KB delete-set never merges with the pass's
     // buffers into the acquisition loop's frame (stack budget, DEC-136).
     #[inline(never)]
-    fn roll_back_failed_pass(&mut self, err: ProcessingError, candidate_tip_idx: u32) -> bool {
+    fn roll_back_failed_pass(
+        &mut self,
+        err: ProcessingError,
+        candidate_tip_idx: u32,
+    ) -> (usize, bool) {
         // Entry contract: the only caller today is the `Processing` seam, and
         // step 5's reversion target assumes it. A future reuse (Story 5.10, Epic
         // 6) entering from another phase would be silently downgraded to
@@ -713,9 +836,12 @@ impl<
         let target = match err {
             ProcessingError::Invalid { block_idx, .. } => block_idx,
             ProcessingError::StorageRead
+            | ProcessingError::VoteFault
+            | ProcessingError::UndoMismatch
             | ProcessingError::MarkOverflow
             | ProcessingError::MissingBlock
             | ProcessingError::MissingSeedKey
+            | ProcessingError::CurrencyOutOfRange
             | ProcessingError::Vote(VoteEngineError::NotParameterized) => NONE_REF,
             ProcessingError::Vote(_) => candidate_tip_idx,
         };
@@ -733,6 +859,7 @@ impl<
         // must be re-checked if the recovery call ever moves inside the pass.
         let mut delete_set = [NONE_REF; MAX_BLOCKS];
         let deleted_count = self.blocks.mark_subtree(target, &mut delete_set);
+        let config = self.config_source();
         // Captured before the deletion: the target's parent survives (the
         // delete-set is closed under the child relation) and becomes a childless
         // tip, which event (iv) re-tracks so the shortened branch stays visible
@@ -767,8 +894,7 @@ impl<
         let lost_configuration = self.tentative_config_block_idx != NONE_REF
             && delete_set[..deleted_count].contains(&self.tentative_config_block_idx);
         if lost_configuration {
-            self.tentative_config_block_idx = NONE_REF;
-            self.chain_config.discard_tentative();
+            self.drop_tentative_config(config, "check-failed");
             self.reset_vote_engine();
         }
 
@@ -858,7 +984,7 @@ impl<
 
         // Step 6 — revert. The caller re-evaluates FR2 (see step 6 in the doc).
         self.set_lifecycle_phase(LifecyclePhase::Collecting, logging::cause("pass-failed"));
-        self.any_marked(&delete_set[..deleted_count])
+        (deleted_count, self.any_marked(&delete_set[..deleted_count]))
     }
 
     /// FR3 processing-pass forward state reconstruction (Story 5.3).
@@ -922,6 +1048,12 @@ impl<
         let mut first_config_idx = NONE_REF;
         loop {
             if count >= MAX_BLOCKS {
+                record!(
+                    error,
+                    "impossible site=ancestry-cycle tip={} blocks={}",
+                    logging::name(self.blocks.get(candidate_tip_idx)),
+                    count
+                );
                 return Err(ProcessingError::MarkOverflow);
             }
             marked[count] = cur;
@@ -1153,6 +1285,16 @@ impl<
             // out of the circulating currency (a complete pass only).
             let mut dropped_unspent = 0u128;
             let idx = marked[i];
+            let position = count - i;
+            if position.is_multiple_of(CHECK_PROGRESS) && i > 0 {
+                record!(
+                    info,
+                    "check tip={} position={} length={}",
+                    logging::name(self.blocks.get(candidate_tip_idx)),
+                    position,
+                    count
+                );
+            }
             // The exact stored length, so the byte-exact FR6 checks
             // (block-creator signature, chain-config content-identity, hash
             // linkage) see the bytes originally signed (Story 5.4).
@@ -1204,8 +1346,8 @@ impl<
                 match self.tail_judgement(*dropped, projection.complete, true, Some(&view)) {
                     // An empty slot or a failed read of the dropping block
                     // (DEC-330) is the node's own failure: local.
-                    Err(_) => {
-                        result = Err(ProcessingError::MissingBlock);
+                    Err(err) => {
+                        result = Err(err);
                         break;
                     }
                     // DEC-545: a drop the incomplete pass cannot judge (a

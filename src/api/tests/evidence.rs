@@ -646,7 +646,7 @@ fn walk_reads<const N: usize>(
     idx: u32,
 ) -> (Result<Option<(u32, u32)>, ()>, u32) {
     let reads = bc.storage.reads.get();
-    let run = bc.deviation_run_at(idx);
+    let run = bc.deviation_run_at(idx).map_err(|_| ());
     (run, bc.storage.reads.get() - reads)
 }
 
@@ -2807,7 +2807,9 @@ fn a_tentative_intake_judges_only_rules_one_to_three() {
     assert!(entry_of(&c, &unclean).is_some());
     assert_eq!(
         c.tier1_admit(&foreign.view(), &foreign.view().hash()),
-        Err(AdmitError::Rejected(Tier1Failure::DeviationRun))
+        Err(AdmitError::Rejected(Tier1Failure::DeviationRun(
+            ValidationReason::RunCreator
+        )))
     );
     assert_eq!(
         receive(&mut c, &foreign),

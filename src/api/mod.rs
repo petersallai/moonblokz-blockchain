@@ -52,7 +52,7 @@ use crate::branch_value::{Rank, block_value, value_cap};
 use crate::chain_heads::ChainHeadsTable;
 use crate::intake::classify_block;
 use crate::lifecycle::is_legal_transition;
-use crate::logging::{self, Cause, HeadFacts, Note, record};
+use crate::logging::{self, Cause, HeadFacts, Name, Note, record};
 use crate::node_info::{NodeInfoState, SEED_SOURCE_RELEASED};
 use crate::snake_chain::{
     TailBinding, TailObligation, TailUnreadable, carry_forward_of, classify_tail_drop,
@@ -108,8 +108,11 @@ mod transaction_intake;
 mod twin;
 mod window;
 
+pub(crate) use chain_config::LockFailure;
+pub(crate) use creation::GateClosed;
 use evidence::{deviation_sum, is_late, late_room, run_after, run_before, run_rules, slot_rule};
 use exchange::RecentAnswers;
+use fact::{Op, SlotFaults};
 pub use outcomes::{
     AddressUtxo, BalanceQueryError, BlockQueryError, CallResult, GenesisBlocks,
     GenesisRejectReason, HeldReason, InitOutcome, LocalRejectReason, LocalTransactionOutcome,
@@ -140,8 +143,6 @@ pub(crate) enum SnakeChainWindowError {
 /// dispatcher (`classify_block`) which classifies a known block as
 /// `DuplicateKnown` *before* calling `admit_inbound`, so admission never sees a
 /// duplicate.
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
 pub(crate) enum AdmitError {
     /// FR16 exact evidence of invalidity — the block is not stored.
     Rejected(Tier1Failure),
@@ -154,13 +155,20 @@ pub(crate) enum AdmitError {
     /// D4) — exact evidence; the block is not stored. One residual (DEC-138): a vote-arithmetic refusal
     /// comes after the durable write, so the block is written and then
     /// deleted before anything links to it, its bytes left in the freed slot.
-    InvalidExtension,
+    InvalidExtension(ProcessingError),
     /// The block passed Tier 1 but could not be persisted through the storage
     /// seam — it is not inserted into the tree (storage-first admission).
     /// No retry state (Story 8.4 D10, DEC-463): the module holds no copy of
     /// the block, which is re-obtained by relay or by parent recovery once a
     /// descendant names it.
-    StorageSaveFailed,
+    StorageSaveFailed(SaveFailure),
+}
+
+/// Why a block was not saved.
+pub(crate) enum SaveFailure {
+    /// The view does not convert to an owned block. Impossible: it parsed.
+    Unparsable,
+    Storage(StorageError),
 }
 
 /// What lies on the active chain above a deviation `d` at `p`, from the head
@@ -229,6 +237,16 @@ pub(crate) enum ProcessingError {
     MissingSeedKey,
     /// A candidate block's payload could not be read from durable storage.
     StorageRead,
+    /// A read failed inside the vote engine's step, so its state cannot be
+    /// trusted (DEC-280). A local fault.
+    VoteFault,
+    /// A block to be undone does not match the state its apply left (Story 6.3
+    /// AC2). A local fault.
+    UndoMismatch,
+    /// The circulating currency would leave its range (DEC-384, DEC-387).
+    /// Impossible: a complete projection never removes more than it holds. A
+    /// local fault, never evidence.
+    CurrencyOutOfRange,
     /// The vote engine rejected a block (FR37 checked-arithmetic over/underflow).
     Vote(VoteEngineError),
     /// FR6 full-chain validation (Story 5.4) found an invariant violation. The
@@ -535,9 +553,9 @@ enum Extension {
         derivation: BlockDerivation,
     },
     /// Exact evidence of invalidity (Tier 2 / Tier 3, or the FR48 binding).
-    Invalid,
+    Invalid(ProcessingError),
     /// A local failure — no evidence against the block (FR16, AC6).
-    Local,
+    Local(ProcessingError),
 }
 
 /// What the continuation does with a stored child of the head after the
@@ -553,9 +571,9 @@ enum ChildStep {
         facts: Note<HeadFacts>,
     },
     /// Exact evidence: delete it with its descendants.
-    Invalid,
+    Invalid(ProcessingError),
     /// A local failure: leave it Stored for a later retry.
-    Local,
+    Local(ProcessingError),
 }
 
 /// What an FR23 chain switch did (Story 6.3 AC6). `switch_with_retry` reads
@@ -589,7 +607,7 @@ enum PrePass {
     /// value from the switch target down to it, inclusive.
     Invalid { block: u32, through: u64 },
     /// A read failed: no switch, no evidence.
-    Local,
+    Local(ProcessingError),
 }
 
 /// [`Blockchain`]'s `active_open_run` when the applied head is not inside an
@@ -609,8 +627,11 @@ fn is_evidence(err: &ProcessingError) -> bool {
             VoteEngineError::NotParameterized | VoteEngineError::HoldCountOutOfRange
         ),
         ProcessingError::StorageRead
+        | ProcessingError::VoteFault
+        | ProcessingError::UndoMismatch
         | ProcessingError::MissingBlock
         | ProcessingError::MissingSeedKey
+        | ProcessingError::CurrencyOutOfRange
         | ProcessingError::MarkOverflow => false,
     }
 }
@@ -904,8 +925,15 @@ pub struct Blockchain<
     // DEC-320 / DEC-584 (Story 9.9): the slot a read found corrupt or empty
     // (DEC-616), or `NONE_REF`; the root releases its block at the end of
     // the call. A `Cell`, as reads take `&self`; one noted by a query waits for
-    // the next state-changing call. 4 B.
-    corrupt_slot: core::cell::Cell<u32>,
+    // the next state-changing call. 4 B, and with the `logging` feature the
+    // last storage error written (FR64, DEC-645).
+    slot_faults: SlotFaults,
+    // FR64: the next block whose failed judgement was written last (DEC-645):
+    // its slot and the start of its hash. No size without `logging`.
+    stalled: logging::Told<(u32, u32)>,
+    // FR64: how the last full check failed by this node's fault (DEC-650). No
+    // size without `logging`.
+    check_fault: logging::CheckFault,
     // FR15 (Story 7.5, DEC-371): FR32 step (3) ran in this call, so the root
     // re-judges every Deferred mempool entry once, before support and FR13.
     // Set by `expire_mempool`, cleared by a re-entry to collecting. 1 B.
@@ -1082,7 +1110,24 @@ impl<
     /// in-memory slot frees the durable one and the bytes are overwritten by the
     /// next `save_block(i, …)`; ratified in Story 4.4).
     ///
-    /// Returns the number of blocks deleted.
+    /// `cause` is for the record, which is written after the deletion, when its
+    /// buffer is gone. Returns the number of blocks deleted.
+    fn delete_subtree(&mut self, target: u32, cause: Cause) -> usize {
+        let first = logging::name(self.blocks.get(target));
+        let count = self.delete_subtree_with_followup(target);
+        if count > 0 {
+            record!(
+                debug,
+                "deleted first={} count={} cause={}",
+                first,
+                count,
+                cause
+            );
+        }
+        count
+    }
+
+    /// [`Self::delete_subtree`] without its record.
     fn delete_subtree_with_followup(&mut self, target: u32) -> usize {
         // Collect before deleting, so every ancestry walk runs against the
         // pre-deletion tree. Stack: `[u32; MAX_BLOCKS]` is 2.6 KB at the default
@@ -1092,6 +1137,7 @@ impl<
         // from Story 6.0, from the head extension) — so its equally-sized
         // `marked` buffer is already released, the same budget the FR5 recovery
         // reasons about, and never live at the same time as it.
+        let config = self.config_source();
         let mut delete_set = [NONE_REF; MAX_BLOCKS];
         let deleted_count = self.blocks.mark_subtree(target, &mut delete_set);
         if deleted_count == 0 {
@@ -1128,8 +1174,7 @@ impl<
             // FR8/AC8, in the general case: the tentative's justification is the
             // block that carried it. `discard_tentative` is a no-op once durable,
             // so the irrevocable lock cannot be undone through here.
-            self.tentative_config_block_idx = NONE_REF;
-            self.chain_config.discard_tentative();
+            self.drop_tentative_config(config, "deleted");
         }
         self.chain_heads
             .on_blocks_deleted(&mut self.blocks, deleted, parent_of_target);

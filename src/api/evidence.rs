@@ -650,14 +650,14 @@ impl<
     /// parent is neither the active head nor Connected / Active in Ready use it
     /// (outside Ready, or a Stored parent in Ready); the active head reads
     /// `active_open_run`.
-    pub(super) fn deviation_run_at(&self, q: u32) -> Result<Option<(u32, u32)>, ()> {
+    pub(super) fn deviation_run_at(&self, q: u32) -> Result<Option<(u32, u32)>, ProcessingError> {
         let steps = self
             .verification_horizon()
             .map_or(MAX_BLOCKS as u32, |h| h + 1);
         let mut cur = q;
         let mut creator = None;
         for _ in 0..steps {
-            let entry = self.blocks.get(cur).ok_or(())?;
+            let entry = self.blocks.get(cur).ok_or(ProcessingError::MissingBlock)?;
             if entry.payload_type() == PAYLOAD_TYPE_APPROVAL {
                 return Ok(None);
             }
@@ -665,7 +665,9 @@ impl<
             if sequence == 0 {
                 return Ok(None);
             }
-            let (c, first_voted, consumed) = self.header_votes_at(cur).ok_or(())?;
+            let (c, first_voted, consumed) = self
+                .header_votes_at(cur)
+                .ok_or(ProcessingError::StorageRead)?;
             if creator.is_some_and(|run_creator| run_creator != c) {
                 return Ok(None);
             }
@@ -676,7 +678,7 @@ impl<
                 return Ok(None);
             }
             if parent == NONE_REF {
-                return Err(());
+                return Err(ProcessingError::MissingBlock);
             }
             creator = Some(c);
             cur = parent;
@@ -691,7 +693,7 @@ impl<
     /// 1–4 are trusted and a deviation-form or evidence block settles it; the
     /// slot rule always applies. A failed read of the deviation's header is a
     /// local fault, never evidence and never acceptance: the step gives no
-    /// verdict (`StorageRead`), so the block is not applied.
+    /// verdict, only the read's own error, so the block is not applied.
     ///
     /// I-10 (FR44, Story 8.2, DEC-437): with no open run at the parent, a
     /// normal-form block is valid only from the FR38 top of the parent's vote

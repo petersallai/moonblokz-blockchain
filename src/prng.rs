@@ -21,7 +21,7 @@
 //! of its request keys, DEC-618). Consensus never reads a
 //! seed: the ADR-015 subgroup, the FR38 creator order, the FR50 replay order
 //! (DEC-201), the FR45 assembly order and signing are deterministic. The seed
-//! is never logged: its FR64 record (Story 11.2) carries a fingerprint only.
+//! is never logged: its FR64 record carries a fingerprint only (DEC-630).
 
 use moonblokz_chain_types::calculate_hash;
 
@@ -48,6 +48,20 @@ pub(crate) fn derive_subseed(node_seed: &[u8; 32], label: &[u8]) -> [u8; 32] {
     rest[..32].copy_from_slice(node_seed);
     rest[32..32 + label.len()].copy_from_slice(label);
     calculate_hash(&preimage[..SUBSEED_DOMAIN.len() + 32 + label.len()])
+}
+
+/// The domain of the fingerprint, apart from every sub-seed's.
+const FINGERPRINT_DOMAIN: &[u8] = b"MoonBlokz/seed-fingerprint/v1";
+
+/// Tells two boots' seeds apart in the log (DEC-630): the first bytes of
+/// `SHA-256(FINGERPRINT_DOMAIN ‖ node_seed)`, which reveal nothing of the seed.
+pub(crate) fn seed_fingerprint(node_seed: &[u8; 32]) -> [u8; 8] {
+    let mut preimage = [0u8; FINGERPRINT_DOMAIN.len() + 32];
+    let (domain, seed) = preimage.split_at_mut(FINGERPRINT_DOMAIN.len());
+    domain.copy_from_slice(FINGERPRINT_DOMAIN);
+    seed.copy_from_slice(node_seed);
+    let hash = calculate_hash(&preimage);
+    core::array::from_fn(|i| hash[i])
 }
 
 #[cfg(test)]
@@ -112,5 +126,19 @@ mod tests {
         assert!(l != m && l != d && l != r && l != p && l != e);
         assert_eq!(m, derive_subseed(&seed, b"mempool"));
         assert_ne!(m, derive_subseed(&[8u8; 32], b"mempool"));
+    }
+
+    /// The fingerprint is pinned: two logs of one seed must agree, and the
+    /// domain keeps it apart from every sub-seed.
+    #[test]
+    fn the_seed_fingerprint_is_pinned() {
+        let seed: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let mut preimage = std::vec::Vec::from(*b"MoonBlokz/seed-fingerprint/v1");
+        preimage.extend(seed);
+        assert_eq!(seed_fingerprint(&seed), calculate_hash(&preimage)[..8]);
+        assert_eq!(
+            seed_fingerprint(&seed),
+            [148, 88, 60, 88, 89, 139, 157, 182]
+        );
     }
 }

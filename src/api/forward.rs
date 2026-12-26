@@ -5,7 +5,7 @@ use super::*;
 
 /// What [`Blockchain::walk_side_branch`] found on one side branch (Story 6.1
 /// AC6): the FR21 sums it read and the lowest block whose Tier 2 failed.
-struct SideWalk {
+pub(super) struct SideWalk {
     /// The values of the active-chain blocks strictly above the connection
     /// point.
     active: u64,
@@ -13,8 +13,8 @@ struct SideWalk {
     /// up to the head.
     branch: u64,
     /// The lowest-sequence block whose Tier 2 failed, and the sum of the
-    /// values from the head down to it, inclusive.
-    failing: Option<(u32, u64)>,
+    /// values from the head down to it, inclusive, and the rule it broke.
+    failing: Option<(u32, u64, ProcessingError)>,
 }
 
 impl<
@@ -86,9 +86,9 @@ impl<
         }
         match self.deviation_run_at(parent_idx) {
             Ok(run) => run_rules(view, run, h).map_err(invalid)?,
-            Err(()) => {
+            Err(err) => {
                 slot_rule(view, h).map_err(invalid)?;
-                return Err(ProcessingError::StorageRead);
+                return Err(err);
             }
         }
         // DEC-515: a chain-config drop binds the kind here, RAM only (the
@@ -191,8 +191,14 @@ impl<
         tail: u32,
         own_aggregate: bool,
     ) -> Extension {
+        let invalid = |reason| {
+            Extension::Invalid(ProcessingError::Invalid {
+                block_idx: idx,
+                reason,
+            })
+        };
         let Some(head_hash) = self.blocks.get(head).map(|entry| *entry.hash()) else {
-            return Extension::Local;
+            return Extension::Local(ProcessingError::MissingBlock);
         };
         // FR48 window gate (9.1): an extension that would make the active
         // chain longer than `W`, measured from `tail`, drops `tail`, which its
@@ -209,7 +215,7 @@ impl<
             let (Some(tail_entry), Some(head_entry)) =
                 (self.blocks.get(tail), self.blocks.get(head))
             else {
-                return Extension::Local;
+                return Extension::Local(ProcessingError::MissingBlock);
             };
             // New length `S_head + 1 − S_tail + 1` exceeds `W`.
             let full = (head_entry.sequence() + 1).saturating_sub(tail_entry.sequence()) >= w;
@@ -220,50 +226,57 @@ impl<
                 Ok(Some(dropped)) => {
                     // Served: the drop is always judged (DEC-545's `None` is
                     // the incomplete pass's).
-                    let Ok((Some(obligation), unspent, carry_matches)) =
-                        self.tail_judgement(dropped, true, true, Some(view))
-                    else {
-                        return Extension::Local;
+                    let (obligation, unspent, carry_matches) =
+                        match self.tail_judgement(dropped, true, true, Some(view)) {
+                            Ok(judged) => judged,
+                            Err(err) => return Extension::Local(err),
+                        };
+                    let Some(obligation) = obligation else {
+                        return Extension::Local(ProcessingError::Vote(
+                            VoteEngineError::NotParameterized,
+                        ));
                     };
                     // DEC-544: where the drop owes nothing, FR50 trigger 2 may
                     // owe a balance block at this position.
                     let Some(obligation) = self.with_spacing(head, obligation) else {
-                        return Extension::Local;
+                        return Extension::Local(ProcessingError::MissingBlock);
                     };
                     dropped_unspent = unspent;
                     run_obligated = Some(obligation != TailObligation::None);
-                    if tail_drop_binding(obligation, view) != TailBinding::Advance {
-                        return Extension::Invalid;
+                    if let Some(reason) = binding_reason(tail_drop_binding(obligation, view)) {
+                        return invalid(reason);
                     }
                     // FR51 (iii)–(v) (DEC-520): the carry-forward's content,
                     // checked in the drop's single read.
                     if !carry_matches {
-                        return Extension::Invalid;
+                        return invalid(ValidationReason::CarryForwardMismatch);
                     }
                 }
                 // DEC-519: nothing drops below `W`, so nothing is owed — a
                 // balance block or a carry-forward there is invalid by the
                 // same binding (FR51, DEC-392).
                 Ok(None) => {
-                    if tail_drop_binding(TailObligation::None, view) != TailBinding::Advance {
-                        return Extension::Invalid;
+                    if let Some(reason) =
+                        binding_reason(tail_drop_binding(TailObligation::None, view))
+                    {
+                        return invalid(reason);
                     }
                 }
-                Err(()) => return Extension::Local,
+                Err(()) => return Extension::Local(ProcessingError::MissingBlock),
             }
             if full {
                 // FR21 (iii): the block that becomes `S_tail` leaves every
                 // sum; its value is read now, before anything is mutated, so
                 // a failed read is a local failure (Story 6.1 D1).
                 let Some(step) = self.new_tail_step(tail) else {
-                    return Extension::Local;
+                    return Extension::Local(ProcessingError::StorageRead);
                 };
                 advance = Some(step);
             }
         }
         // The counter's tail: without it the evidence check has no `A'`.
         let Some(counter_tail) = self.blocks.get(tail).map(|e| e.sequence()) else {
-            return Extension::Local;
+            return Extension::Local(ProcessingError::MissingBlock);
         };
         let mut projection = Projection {
             counter_tail,
@@ -288,8 +301,8 @@ impl<
                     derivation,
                 }
             }
-            Err(err) if is_evidence(&err) => Extension::Invalid,
-            Err(_) => Extension::Local,
+            Err(err) if is_evidence(&err) => Extension::Invalid(err),
+            Err(err) => Extension::Local(err),
         }
     }
 
@@ -354,13 +367,21 @@ impl<
         self.chain_heads.refresh_head(&self.blocks, idx);
         self.active_branch_value += value;
         self.active_set.add(creator);
-        if let Some(step) = advance
-            && self.advance_snake_chain_tail()
-        {
-            self.active_branch_value = self.active_branch_value.saturating_sub(step.value);
-            self.chain_heads
-                .subtract_branch_value(&self.blocks, step.value);
-            self.active_set.advance_tail(step.creator);
+        self.stalled.forget();
+        if let Some(step) = advance {
+            if self.advance_snake_chain_tail() {
+                self.active_branch_value = self.active_branch_value.saturating_sub(step.value);
+                self.chain_heads
+                    .subtract_branch_value(&self.blocks, step.value);
+                self.active_set.advance_tail(step.creator);
+            } else {
+                record!(
+                    error,
+                    "impossible site=extension-tail head={} tail={}",
+                    logging::name(self.blocks.get(idx)),
+                    logging::name(self.blocks.get(self.snake_chain_tail_idx))
+                );
+            }
         }
         // FR58 reclamation (DEC-208): the active block at `S_head − H − 1` has
         // just left the switch bound, and its forks with it.
@@ -403,8 +424,13 @@ impl<
             if self.reentry_due {
                 return;
             }
-            let Some(child) = self.best_stored_child(false) else {
-                return;
+            let child = match self.best_stored_child(false) {
+                Ok(Some(child)) => child,
+                Ok(None) => return,
+                Err(unread) => {
+                    self.record_stalled(unread, &ProcessingError::StorageRead);
+                    return;
+                }
             };
             // The child's read copy lives in its own frame, gone before any
             // deletion or tail advance, whose delete-set buffer (2.6 KB) must
@@ -419,14 +445,15 @@ impl<
                     self.promote_head_extension(child, value, creator, advance, facts);
                 }
                 // A local failure: the child stays Stored for a later retry.
-                ChildStep::Local => return,
+                ChildStep::Local(err) => {
+                    self.record_stalled(child, &err);
+                    return;
+                }
                 // AC5: no derived state was touched (D1), the head stays, and
                 // the node stays Ready — never the FR5 recovery.
                 //
-                // FR64 (Stories 11.2, 11.6): emit the deletion event carrying
-                // the child's hash. Deferred — see deferred-work.md.
-                ChildStep::Invalid => {
-                    self.delete_subtree_with_followup(child);
+                ChildStep::Invalid(err) => {
+                    self.delete_subtree(child, logging::because("invalid", &err));
                 }
             }
         }
@@ -477,23 +504,19 @@ impl<
                 progressed = true;
                 match walk.failing {
                     None => {
-                        // FR64 (Stories 11.2, 11.6): emit the connect event.
-                        // Deferred — see deferred-work.md.
                         self.mark_connected(head);
                         let value = self.side_value(walk.active, walk.branch);
                         self.chain_heads.set_branch_value(head, value);
+                        self.record_joined(head, value);
                         self.consider(&mut best, head);
                     }
-                    Some((failing, through)) => {
+                    Some((failing, through, err)) => {
                         let parent = self
                             .blocks
                             .get(failing)
                             .map_or(NONE_REF, |entry| entry.parent_ref());
                         self.mark_connected(parent);
-                        // FR64 (Stories 11.2, 11.6): emit the deletion event
-                        // carrying the block's hash. Deferred — see
-                        // deferred-work.md.
-                        self.delete_subtree_with_followup(failing);
+                        self.delete_subtree(failing, logging::because("invalid", &err));
                         if self
                             .blocks
                             .get(parent)
@@ -501,6 +524,7 @@ impl<
                         {
                             let value = self.side_value(walk.active, walk.branch - through);
                             self.chain_heads.set_branch_value(parent, value);
+                            self.record_joined(parent, value);
                             self.consider(&mut best, parent);
                         }
                         break;
@@ -540,7 +564,7 @@ impl<
     /// reported. `Err` on a local failure — nothing is changed. The read copy lives only in this
     /// frame (DEC-136), gone before the caller deletes anything.
     #[inline(never)]
-    fn walk_side_branch(&self, head: u32) -> Result<SideWalk, ()> {
+    pub(super) fn walk_side_branch(&self, head: u32) -> Result<SideWalk, ProcessingError> {
         // Every FR21 sum adds at most `MAX_BLOCKS` values, each at most
         // `value_cap` (an evidence block's clamp, Story 6.7 D7, DEC-264; any
         // other block's `u32` header value is below it), so plain `u64`
@@ -553,26 +577,31 @@ impl<
         let mut cur = head;
         let mut connection = NONE_REF;
         for _ in 0..MAX_BLOCKS {
-            let entry = self.blocks.get(cur).ok_or(())?;
+            let entry = self
+                .blocks
+                .get(cur)
+                .ok_or_else(|| self.lost_side_block(head))?;
             if entry.is_on_active_chain() {
                 connection = cur;
                 break;
             }
             let (stored, parent) = (entry.status() == BlockStatus::Stored, entry.parent_ref());
-            let view = self.view_retained(cur, &mut buf).ok_or(())?;
+            let view = self
+                .view_retained(cur, &mut buf)
+                .ok_or(ProcessingError::StorageRead)?;
             branch += block_value::<MAX_NODES>(&view);
             if stored {
                 match self.tier2_check(&view, cur, parent) {
                     Ok(()) => {}
                     // Walking down, a later failure is a lower one.
-                    Err(err) if is_evidence(&err) => failing = Some((cur, branch)),
-                    Err(_) => return Err(()),
+                    Err(err) if is_evidence(&err) => failing = Some((cur, branch, err)),
+                    Err(err) => return Err(err),
                 }
             }
             cur = parent;
         }
         if connection == NONE_REF {
-            return Err(());
+            return Err(self.lost_side_block(head));
         }
         let mut active = 0u64;
         let mut cur = self.active_chain_head_idx;
@@ -584,11 +613,33 @@ impl<
                     failing,
                 });
             }
-            let parent = self.blocks.get(cur).ok_or(())?.parent_ref();
-            active += block_value::<MAX_NODES>(&self.view_retained(cur, &mut buf).ok_or(())?);
+            let parent = self
+                .blocks
+                .get(cur)
+                .ok_or_else(|| self.lost_side_block(head))?
+                .parent_ref();
+            active += block_value::<MAX_NODES>(
+                &self
+                    .view_retained(cur, &mut buf)
+                    .ok_or(ProcessingError::StorageRead)?,
+            );
             cur = parent;
         }
-        Err(())
+        Err(self.lost_side_block(head))
+    }
+
+    /// Record 32: the block table, all in RAM, has no way from the connected
+    /// side head `tip` to the active chain.
+    #[cold]
+    #[inline(never)]
+    fn lost_side_block(&self, tip: u32) -> ProcessingError {
+        record!(
+            error,
+            "impossible site=side-walk tip={} head={}",
+            logging::name(self.blocks.get(tip)),
+            self.head_name()
+        );
+        ProcessingError::MissingBlock
     }
 
     /// FR21 (ii): a side head's value from the walk's sums. Exact: the active
@@ -613,6 +664,39 @@ impl<
         }
     }
 
+    /// Record 14: the side branch up to `tip` is valid and has a value.
+    fn record_joined(&self, tip: u32, value: u64) {
+        record!(
+            debug,
+            "joined tip={} value={} active={}",
+            logging::name(self.blocks.get(tip)),
+            value,
+            self.active_branch_value
+        );
+    }
+
+    /// Record 10: the head has a next block, `child`, and a fault of this node
+    /// keeps it from being judged. Once, until the head or that block changes.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn record_stalled(&self, child: u32, err: &ProcessingError) {
+        let Some(entry) = self.blocks.get(child).filter(|_| logging::ON) else {
+            return;
+        };
+        let start = entry
+            .hash()
+            .first_chunk()
+            .map_or(0, |b| u32::from_le_bytes(*b));
+        if self.stalled.changes_to((child, start)) {
+            record!(
+                warn,
+                "stalled block={} cause={}",
+                logging::name(Some(entry)),
+                logging::why(err)
+            );
+        }
+    }
+
     /// Story 6.1 D4 — connects a side block judged at Tier 2 before its write,
     /// once `chain_heads` has seen it: interior after a merge (the surviving
     /// orphan head is the driver's); the extension of a Connected side head,
@@ -627,20 +711,22 @@ impl<
         parent: u32,
         value: u64,
         parent_value: Option<u64>,
-    ) {
+    ) -> Result<(), ProcessingError> {
         if self.chain_heads.branch_value_of(idx).is_none() {
             self.blocks.set_status(idx, BlockStatus::Connected);
-            return;
+            return Ok(());
         }
         let value = match parent_value {
             Some(parent_value) => parent_value + value,
-            None => match self.walk_side_branch(parent) {
-                Ok(walk) => self.side_value(walk.active, walk.branch + value),
-                Err(()) => return,
-            },
+            None => {
+                let walk = self.walk_side_branch(parent)?;
+                self.side_value(walk.active, walk.branch + value)
+            }
         };
         self.blocks.set_status(idx, BlockStatus::Connected);
         self.chain_heads.set_branch_value(idx, value);
+        self.record_joined(idx, value);
+        Ok(())
     }
 
     /// The Stored child of the active head the continuation takes next: the
@@ -655,7 +741,7 @@ impl<
     /// `held` picks among the children FR9 pacing holds (the tick's release,
     /// Story 8.4) or among the others (the continuation, which never releases
     /// a held child, DEC-456).
-    pub(super) fn best_stored_child(&self, held: bool) -> Option<u32> {
+    pub(super) fn best_stored_child(&self, held: bool) -> Result<Option<u32>, u32> {
         let head = self.active_chain_head_idx;
         let pacing = self.pacing();
         let is_candidate = |idx: u32| {
@@ -664,18 +750,20 @@ impl<
             }) && pacing.is_some_and(|pacing| self.is_held_child(idx, pacing)) == held
         };
         let mut candidates = (0..MAX_BLOCKS as u32).filter(|idx| is_candidate(*idx));
-        let first = candidates.next()?;
+        let Some(first) = candidates.next() else {
+            return Ok(None);
+        };
         if candidates.next().is_none() {
-            return Some(first);
+            return Ok(Some(first));
         }
         let mut best: Option<(u32, Rank)> = None;
         for idx in (0..MAX_BLOCKS as u32).filter(|idx| is_candidate(*idx)) {
-            let rank = self.child_rank(idx)?;
+            let rank = self.child_rank(idx).ok_or(idx)?;
             if best.as_ref().is_none_or(|(_, top)| rank.outranks(top)) {
                 best = Some((idx, rank));
             }
         }
-        best.map(|(idx, _)| idx)
+        Ok(best.map(|(idx, _)| idx))
     }
 
     /// The FR21 rank of a stored child of the head: its value from one read,
@@ -701,7 +789,7 @@ impl<
     pub(super) fn apply_stored_child(&mut self, child: u32, tail: u32) -> ChildStep {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let Some(view) = self.view_retained(child, &mut buf) else {
-            return ChildStep::Local;
+            return ChildStep::Local(ProcessingError::StorageRead);
         };
         match self.judge_head_extension(&view, child, tail, false) {
             Extension::Valid {
@@ -714,11 +802,11 @@ impl<
                     creator: view.creator(),
                     facts: logging::head_facts(&view),
                 },
-                Err(err) if is_evidence(&err) => ChildStep::Invalid,
-                Err(_) => ChildStep::Local,
+                Err(err) if is_evidence(&err) => ChildStep::Invalid(err),
+                Err(err) => ChildStep::Local(err),
             },
-            Extension::Invalid => ChildStep::Invalid,
-            Extension::Local => ChildStep::Local,
+            Extension::Invalid(err) => ChildStep::Invalid(err),
+            Extension::Local(err) => ChildStep::Local(err),
         }
     }
 }

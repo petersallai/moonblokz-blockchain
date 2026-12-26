@@ -47,13 +47,16 @@ impl<
     pub(super) fn mark_active_head(&mut self) {
         let head = self.active_chain_head_idx;
         if self.is_ready() && !self.is_marked(head) {
-            let _ = self.storage.mark_block(head);
+            let marked = self.storage.mark_block(head);
+            self.slot_faults.tell(head, Op::Mark, &marked);
         }
     }
 
     /// A failed read counts as unmarked.
     fn is_marked(&self, idx: u32) -> bool {
-        self.storage.is_marked(idx).unwrap_or(false)
+        let marked = self.storage.is_marked(idx);
+        self.slot_faults.tell(idx, Op::ReadMark, &marked);
+        marked.unwrap_or(false)
     }
 
     /// The held blocks marked at `sequence`: more than one after a switch
@@ -138,6 +141,7 @@ impl<
         for (idx, excluded) in excluded.iter_mut().enumerate() {
             *excluded = self.forks_below_root(idx as u32, top.root);
         }
+        self.record_excluded(&excluded);
         for (idx, _) in excluded.iter().enumerate().filter(|(_, x)| **x) {
             self.blocks.delete(idx as u32);
         }
@@ -204,7 +208,7 @@ impl<
         idx: u32,
         buf: &mut [u8; MAX_BLOCK_SIZE],
     ) -> Result<bool, StorageError> {
-        fact::read_noting(&self.storage, &self.corrupt_slot, idx, buf)
+        fact::read_noting(&self.storage, &self.slot_faults, idx, buf)
     }
 
     /// Releases the block of the slot noted as corrupt, to be fetched again
@@ -219,22 +223,22 @@ impl<
     /// the active head and the tail, reset with the active chain; and
     /// `run_obligation_tip`, which the slot's next admission clears.
     pub(super) fn release_corrupt_slot(&mut self) -> bool {
-        let idx = self.corrupt_slot.replace(NONE_REF);
+        let idx = self.slot_faults.corrupt.replace(NONE_REF);
         let Some(active) = self.blocks.get(idx).map(BlockEntry::is_on_active_chain) else {
             return false;
         };
         let given_up = self.head_name();
-        self.blocks.delete(idx);
-        for child in 0..MAX_BLOCKS as u32 {
-            if self
-                .blocks
-                .get(child)
-                .is_some_and(|entry| entry.parent_ref() == idx)
-            {
-                self.blocks.set_parent_ref(child, NONE_REF);
-            }
-        }
-        self.reload_lost_configuration();
+        let config = self.config_source();
+        let block = logging::name(self.blocks.get(idx));
+        self.delete_alone(idx);
+        record!(
+            error,
+            "slot-released slot={} block={} active={}",
+            idx,
+            block,
+            active
+        );
+        self.reload_lost_configuration(config, "corrupt-slot");
         if self.is_ready() && active {
             self.name_reentry(logging::cause("corrupt-slot"));
             self.leave_ready(given_up);
@@ -256,5 +260,59 @@ impl<
         }
         self.rebuild_chain_heads();
         true
+    }
+
+    /// Record 11 for the blocks the marks exclude, one per subtree. Whatever
+    /// stands on an excluded block is excluded too, so a subtree starts where
+    /// the parent is not. Written before the deletion, which cannot fail.
+    fn record_excluded(&self, excluded: &[bool; MAX_BLOCKS]) {
+        if !logging::ON {
+            return;
+        }
+        let is_out = |idx: u32| excluded.get(idx as usize).copied().unwrap_or(false);
+        let parent = |idx: u32| {
+            self.blocks
+                .get(idx)
+                .map_or(NONE_REF, BlockEntry::parent_ref)
+        };
+        let first_of = |idx: u32| {
+            let mut first = idx;
+            for _ in 0..MAX_BLOCKS {
+                if !is_out(parent(first)) {
+                    break;
+                }
+                first = parent(first);
+            }
+            first
+        };
+        for first in (0..MAX_BLOCKS as u32).filter(|idx| is_out(*idx) && !is_out(parent(*idx))) {
+            let count = (0..MAX_BLOCKS as u32)
+                .filter(|idx| is_out(*idx) && first_of(*idx) == first)
+                .count();
+            record!(
+                debug,
+                "deleted first={} count={} cause=head-marks",
+                logging::name(self.blocks.get(first)),
+                count
+            );
+        }
+    }
+
+    /// Deletes the block at `idx` and unlinks its children, which stay as
+    /// fragments. Returns how many there were. The caller renews the rest.
+    pub(super) fn delete_alone(&mut self, idx: u32) -> usize {
+        self.blocks.delete(idx);
+        let mut unlinked = 0;
+        for child in 0..MAX_BLOCKS as u32 {
+            if self
+                .blocks
+                .get(child)
+                .is_some_and(|entry| entry.parent_ref() == idx)
+            {
+                self.blocks.set_parent_ref(child, NONE_REF);
+                unlinked += 1;
+            }
+        }
+        unlinked
     }
 }

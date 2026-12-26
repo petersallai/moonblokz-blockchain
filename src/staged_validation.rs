@@ -36,10 +36,12 @@ use moonblokz_chain_types::{
     PAYLOAD_TYPE_CHAIN_CONFIG, PAYLOAD_TYPE_TRANSACTION, PAYLOAD_TYPE_TWIN_FACT, TransactionView,
     TwinFactView,
 };
+use moonblokz_configuration::ChainConfigError;
 use moonblokz_crypto::{
     CryptoTrait, PUBLIC_KEY_SIZE, PublicKey, PublicKeyTrait, Signature, SignatureTrait,
 };
 
+use crate::api::ValidationReason;
 use crate::snake_chain::SEQUENCE_CEILING;
 
 /// The only block header `version` the MVP supports (FR9 Tier 1). chain-types
@@ -101,8 +103,6 @@ pub(crate) fn is_legal_transition(from: BlockStatus, to: BlockStatus) -> bool {
 /// Tier 1). Story 4.3 maps each to a `ReceiveBlockOutcome::Rejected(RejectReason)`
 /// discriminant. This is the caller-visible "failing exact-evidence form" of
 /// AC5.
-#[cfg_attr(test, derive(Debug))]
-#[derive(Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)] // some variants are produced only once later stories exercise their paths.
 pub(crate) enum Tier1Failure {
     /// Header `version` outside the supported set.
@@ -209,7 +209,7 @@ pub(crate) enum Tier1Failure {
     /// through the module's pure acceptance pass, because FR8 says a bound
     /// violation "shall not enter durable storage" without qualification, and
     /// because storing it otherwise would make retention depend on arrival order.
-    ChainConfigContentRejected,
+    ChainConfigContentRejected(ChainConfigError),
     /// Story 5.1 single-genesis guard: a distinct `sequence == 0` block arrived
     /// while the active chain is already anchored (`active_chain_head_idx !=
     /// NONE_REF`). There is structurally exactly one genesis anchor, so a later
@@ -233,7 +233,7 @@ pub(crate) enum Tier1Failure {
     /// configuration is locked (the slot rule also when the ancestry cannot be
     /// read). Produced in `tier1_admit_at` from the block and its ancestry, before
     /// the write.
-    DeviationRun,
+    DeviationRun(ValidationReason),
 }
 
 // ---------------------------------------------------------------------------

@@ -148,6 +148,7 @@ where
     //    retained).
     let hash = block.hash();
     if bc.block_tree_contains(block.sequence(), &hash) {
+        bc.record_block(block, Some(&hash), "known", "none");
         return (ReceiveBlockOutcome::DuplicateKnown, None);
     }
 
@@ -164,27 +165,26 @@ where
         window.is_none() || bc.active_chain_length().is_some(),
         "a window exists only in Ready, and Ready holds a configuration"
     );
-    if let Some((_, s_head)) = window
+    if let Some((s_tail, s_head)) = window
         && let Some(w) = bc.active_chain_length()
         && let Some(h) = bc.verification_horizon()
     {
-        match snake_chain_window_verdict(block.sequence(), s_head, w, h) {
-            WindowVerdict::TooFarAhead => {
-                // FR64 (Stories 11.2, 11.6): emit `long-disconnect-detected`
-                // carrying S_new = block.sequence(), the incoming block hash,
-                // and the local (S_tail, S_head). Deferred — see deferred-work.md.
-                return (
-                    ReceiveBlockOutcome::Rejected(RejectReason::OutOfWindow),
-                    None,
-                );
-            }
-            WindowVerdict::BelowBound => {
-                return (
-                    ReceiveBlockOutcome::Rejected(RejectReason::OutOfWindow),
-                    None,
-                );
-            }
-            WindowVerdict::InWindow => {}
+        let cause = match snake_chain_window_verdict(block.sequence(), s_head, w, h) {
+            WindowVerdict::TooFarAhead => Some("long-disconnect-detected"),
+            WindowVerdict::BelowBound => Some("below-bound"),
+            WindowVerdict::InWindow => None,
+        };
+        if let Some(cause) = cause {
+            bc.record_block(
+                block,
+                Some(&hash),
+                "refused",
+                format_args!("{cause} window={s_tail}..{s_head}"),
+            );
+            return (
+                ReceiveBlockOutcome::Rejected(RejectReason::OutOfWindow),
+                None,
+            );
         }
     }
 
@@ -199,9 +199,12 @@ where
         && let Some(locked_content) = bc.durable_chain_config_content()
         && !chain_config_content_matches(block, locked_content)
     {
-        // FR64 (Stories 11.2, 11.6): emit `chain-config-mismatch-discarded`
-        // carrying the discarded block hash, block.sequence(), and
-        // block.creator(). Deferred — see deferred-work.md.
+        bc.record_block(
+            block,
+            Some(&hash),
+            "refused",
+            "chain-config-mismatch-discarded",
+        );
         return (
             ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence),
             None,
@@ -214,26 +217,35 @@ where
     //    runs the Story 4.4 FR19 chain_heads mutation events (parent-recovery
     //    scheduling).
     match bc.admit_inbound(block, &hash, now) {
-        Ok((idx, None)) => (ReceiveBlockOutcome::AcceptedSilently, Some(idx)),
-        // FR9 pacing (DEC-455): stored and held, not an acceptance — no
-        // later gate of the root runs on it.
-        Ok((_, Some(remaining_wait_time_ms))) => (
-            ReceiveBlockOutcome::Deferred {
-                remaining_wait_time_ms,
-            },
-            None,
-        ),
-        Err(AdmitError::Rejected(_)) | Err(AdmitError::InvalidExtension) => (
-            ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence),
-            None,
-        ),
-        // Operational (capacity/persistence) refusal — NOT an FR10 validity
-        // classification. `TableFull`: both tables bound the tree and no branch
-        // may go for this block (FR57).
-        Err(AdmitError::TableFull) | Err(AdmitError::StorageSaveFailed) => (
-            ReceiveBlockOutcome::Rejected(RejectReason::Unstorable),
-            None,
-        ),
+        Ok(admitted) => {
+            bc.record_stored(block, &hash, &admitted);
+            match admitted.wait {
+                None => (ReceiveBlockOutcome::AcceptedSilently, Some(admitted.idx)),
+                // FR9 pacing (DEC-455): stored and held, not an acceptance — no
+                // later gate of the root runs on it.
+                Some(remaining_wait_time_ms) => (
+                    ReceiveBlockOutcome::Deferred {
+                        remaining_wait_time_ms,
+                    },
+                    None,
+                ),
+            }
+        }
+        Err(err) => {
+            bc.record_block(block, Some(&hash), "refused", crate::logging::why(&err));
+            let reason = match err {
+                AdmitError::Rejected(_) | AdmitError::InvalidExtension(_) => {
+                    RejectReason::InvalidEvidence
+                }
+                // Operational (capacity/persistence) refusal — NOT an FR10
+                // validity classification. `TableFull`: both tables bound the
+                // tree and no branch may go for this block (FR57).
+                AdmitError::TableFull | AdmitError::StorageSaveFailed(_) => {
+                    RejectReason::Unstorable
+                }
+            };
+            (ReceiveBlockOutcome::Rejected(reason), None)
+        }
     }
 }
 
@@ -448,7 +460,7 @@ mod tests {
     /// payload as everything after `HEADER_SIZE`. The block signature is
     /// irrelevant — the FR17 discard fires before any signature check, and
     /// `from_bytes` validates only `len ∈ [122, MAX_BLOCK_SIZE]` and `version != 0`.
-    /// Creator stays 0 (only read by the deferred FR64 log).
+    /// Creator stays 0 (only the log reads it).
     // Fixed buffer + used length (const-generic `HEADER_SIZE + P` array sizing
     // would need the unstable `generic_const_exprs`). Callers parse `&buf[..len]`.
     /// A framed chain-config payload: a small content region plus the

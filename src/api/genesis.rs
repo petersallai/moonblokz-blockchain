@@ -2,7 +2,7 @@
 //! bootstrap and the lifecycle phase helpers (Stories 1.4, 5.1).
 
 use super::*;
-use crate::prng::derive_subseed;
+use crate::prng::{derive_subseed, seed_fingerprint};
 use moonblokz_chain_types::MAX_COMPLEX_OUTPUTS;
 use rand_xoshiro::rand_core::SeedableRng;
 
@@ -279,7 +279,9 @@ impl<
             (&raw mut (*p).active_open_run).write(NO_OPEN_RUN);
             (&raw mut (*p).reentry_due).write(false);
             (&raw mut (*p).reentry_cause).write(logging::cause("none"));
-            (&raw mut (*p).corrupt_slot).write(core::cell::Cell::new(NONE_REF));
+            (&raw mut (*p).slot_faults).write(SlotFaults::new());
+            (&raw mut (*p).stalled).write(logging::Told::new());
+            (&raw mut (*p).check_fault).write(logging::CheckFault::new());
             (&raw mut (*p).reevaluation_due).write(false);
             Mempool::init(
                 field_slot(&raw mut (*p).mempool),
@@ -298,6 +300,11 @@ impl<
             )));
             (&raw mut (*p).recent_answers).write(RecentAnswers::new(exchange_salt(&node_seed)));
         }
+        record!(
+            info,
+            "seed fingerprint={}",
+            logging::Hex(seed_fingerprint(&node_seed))
+        );
         // SAFETY: every field of `Self` was written above.
         unsafe { slot.assume_init_mut() }
     }
@@ -353,7 +360,9 @@ impl<
             active_open_run: NO_OPEN_RUN,
             reentry_due: false,
             reentry_cause: logging::cause("none"),
-            corrupt_slot: core::cell::Cell::new(NONE_REF),
+            slot_faults: SlotFaults::new(),
+            stalled: logging::Told::new(),
+            check_fault: logging::CheckFault::new(),
             reevaluation_due: false,
             mempool: {
                 // The crate's by-value constructors are its own tests'; its
@@ -467,7 +476,7 @@ impl<
         // without the probe an uninitialized backend persists both blocks, then
         // refuses the configuration, and every retry is turned away by the
         // non-empty-chain guard above — a node that can never bootstrap.
-        if self.storage.load_control_data().is_err() {
+        if self.load_control_data().is_err() {
             return Err(GenesisRejectReason::StorageNotInitialized);
         }
 
@@ -579,9 +588,9 @@ impl<
         // the step above judged them (DEC-420).
 
         // Block #0 — active-chain anchor (no parent).
-        self.storage
-            .save_block(0, &blocks.block_zero, true)
-            .map_err(|_| self.abandon_genesis(GenesisRejectReason::StorageSaveFailed))?;
+        let saved = self.storage.save_block(0, &blocks.block_zero, true);
+        self.slot_faults.tell(0, Op::Save, &saved);
+        saved.map_err(|_| self.abandon_genesis(GenesisRejectReason::StorageSaveFailed))?;
         let mut entry_0 = BlockEntry::new(blocks.block_zero.hash(), NONE_REF, 0);
         entry_0.set_status(BlockStatus::Active);
         entry_0.set_on_active_chain(true);
@@ -593,15 +602,15 @@ impl<
             .on_block_admitted(&mut self.blocks, 0, None, [0u8; 32]);
 
         // Block #1 — chain-config, chained to Block #0; becomes the active tip.
-        self.storage
-            .save_block(1, &blocks.block_one, true)
-            .map_err(|_| self.abandon_genesis(GenesisRejectReason::StorageSaveFailed))?;
+        let saved = self.storage.save_block(1, &blocks.block_one, true);
+        self.slot_faults.tell(1, Op::Save, &saved);
+        saved.map_err(|_| self.abandon_genesis(GenesisRejectReason::StorageSaveFailed))?;
         // The durable chain-configuration seam (FR54): the blockchain owns the
         // storage handle, so the durable commit is made here rather than by the
         // configuration module (configuration specification §8.2).
-        self.storage
-            .set_chain_configuration(&blocks.block_one)
-            .map_err(|_| self.abandon_genesis(GenesisRejectReason::StorageSaveFailed))?;
+        let written = self.storage.set_chain_configuration(&blocks.block_one);
+        self.slot_faults.tell(NONE_REF, Op::ControlWrite, &written);
+        written.map_err(|_| self.abandon_genesis(GenesisRejectReason::StorageSaveFailed))?;
         // Every durable write has succeeded: promote the tentative to FR54's
         // set-once lock. `promote_durable` can only fail with `NotLoaded` or
         // `DurableLocked`, and the load above plus the guard at the top of this
@@ -634,6 +643,7 @@ impl<
         // runtime `Collecting→Ready` transition (which is illegal, Story 5.1) —
         // genesis therefore writes the field directly rather than through the
         // guarded `set_lifecycle_phase`.
+        self.record_config("locked", self.head_name(), "genesis");
         let from = logging::phase(&self.lifecycle_phase);
         self.lifecycle_phase = LifecyclePhase::Ready;
         record!(
@@ -749,7 +759,7 @@ impl<
         let from = logging::phase(&self.lifecycle_phase);
         self.enter_phase(to);
         record!(
-            info,
+            self.check_fault.repeats() => Info,
             "phase from={} to={} cause={} head={}",
             from,
             logging::phase(&self.lifecycle_phase),
