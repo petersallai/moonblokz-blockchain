@@ -274,7 +274,14 @@ impl<
         let mut retries_left = 1u8;
         let mut adopt_retries_left = 1u8;
         while let Some(candidate_tip_idx) = self.evaluate_stopping_condition() {
-            self.set_lifecycle_phase(LifecyclePhase::Processing, logging::cause("candidate"));
+            self.enter_phase(LifecyclePhase::Processing);
+            // No head in Collecting: the record names the tip of the chain that
+            // is checked (DEC-641).
+            record!(
+                info,
+                "phase from=collecting to=processing cause=candidate tip={}",
+                logging::name(self.blocks.get(candidate_tip_idx))
+            );
             // Story 5.3 (FR3) + Story 5.4 (FR6/FR4): reconstruct AND validate the
             // derived projection for the FR2 candidate in one forward pass. A
             // bootstrap-anchored genesis's `active_chain_head_idx` is a placeholder

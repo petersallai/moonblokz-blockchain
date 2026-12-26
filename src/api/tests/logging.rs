@@ -98,9 +98,11 @@ fn a_joining_node_says_how_it_became_ready() {
     for block in a.iter().chain(&r) {
         take(&mut bc, block);
     }
-    let anchor = name(&a[0]);
     let mut want = std::vec![
-        phase("collecting", "processing", "candidate", &anchor),
+        std::format!(
+            "INFO phase from=collecting to=processing cause=candidate tip={}",
+            name(&a[1])
+        ),
         phase("processing", "ready", "valid", &name(&a[1])),
     ];
     want.extend(a[2..].iter().map(|block| {

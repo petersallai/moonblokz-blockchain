@@ -743,8 +743,8 @@ impl<
     // First runtime caller is the Story 5.2 FR2 dominant-chain acquisition hook in
     // `receive_block` (Collecting→Processing); Stories 5.4/5.5 add the other edges.
     //
-    // The FR64 record of the change; leaving Ready says more
-    // ([`Self::leave_ready`]).
+    // The FR64 record of the change. Leaving Ready says more
+    // ([`Self::leave_ready`]), and Processing names the tip that is checked.
     pub(crate) fn set_lifecycle_phase(&mut self, to: LifecyclePhase, cause: Cause) {
         let from = logging::phase(&self.lifecycle_phase);
         self.enter_phase(to);
