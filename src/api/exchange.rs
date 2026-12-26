@@ -97,6 +97,15 @@ impl RecentAnswers {
     }
 }
 
+/// Why a request got no transaction.
+pub(crate) enum NotAnswered {
+    NotReady,
+    TooSoon,
+    NoConfiguration,
+    NoNextBlock,
+    NothingToSend,
+}
+
 impl<
     Crypto: CryptoTrait,
     Storage: StorageTrait,
@@ -153,14 +162,27 @@ impl<
         now: u64,
     ) -> CallResult<ReplenishmentRequestOutcome> {
         let before = self.begin_call(now);
-        let outcome = if self.is_ready() {
+        let answer = if self.is_ready() {
             self.answer_request(requester, snapshot_hash_crc32s, now)
-                .map_or(
-                    ReplenishmentRequestOutcome::Nothing,
-                    ReplenishmentRequestOutcome::SendTransaction,
-                )
         } else {
-            ReplenishmentRequestOutcome::NotReady
+            Err(NotAnswered::NotReady)
+        };
+        match &answer {
+            Ok(hash) => record!(
+                debug,
+                "exchange state=answered requester={requester} tx={}",
+                logging::Hex(*hash)
+            ),
+            Err(not) => record!(
+                debug,
+                "exchange state=not-answered requester={requester} cause={}",
+                logging::why(not)
+            ),
+        }
+        let outcome = match answer {
+            Ok(hash) => ReplenishmentRequestOutcome::SendTransaction(hash),
+            Err(NotAnswered::NotReady) => ReplenishmentRequestOutcome::NotReady,
+            Err(_) => ReplenishmentRequestOutcome::Nothing,
         };
         (
             outcome,
@@ -176,14 +198,23 @@ impl<
     /// node's entries `known` names, Deferred ones included: the requester
     /// holds them as includable. The loop does not move it: an entry it marks
     /// is not in `known`.
-    fn answer_request(&mut self, requester: u32, known: &[u32], now: u64) -> Option<[u8; 32]> {
+    fn answer_request(
+        &mut self,
+        requester: u32,
+        known: &[u32],
+        now: u64,
+    ) -> Result<[u8; 32], NotAnswered> {
         let key = self.recent_answers.key(requester, known);
         if self.recent_answers.waits(key, now) {
-            return None;
+            return Err(NotAnswered::TooSoon);
         }
-        let interval = self.replenishment_interval()?;
-        let (_, _, s) = self.next_block().ok()?;
-        let w = self.active_chain_length()?;
+        let interval = self
+            .replenishment_interval()
+            .ok_or(NotAnswered::NoConfiguration)?;
+        let (_, _, s) = self.next_block().map_err(|_| NotAnswered::NoNextBlock)?;
+        let w = self
+            .active_chain_length()
+            .ok_or(NotAnswered::NoConfiguration)?;
         let clean_slot = is_clean_slot(s, self.verification_horizon());
         let floor = self
             .mempool
@@ -205,9 +236,10 @@ impl<
             };
             let chosen = choose(floor).or_else(|| choose(None))?;
             copy_bytes(chosen, copy)
-        })?;
+        });
+        let hash = hash.ok_or(NotAnswered::NothingToSend)?;
         self.recent_answers
             .record(key, now.saturating_add(u64::from(interval)));
-        Some(hash)
+        Ok(hash)
     }
 }

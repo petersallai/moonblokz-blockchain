@@ -63,7 +63,7 @@ pub(super) const PARKED: u64 = u64::MAX - 1;
 
 /// [`creator_chain`] at ID 20's default (80 %): one or two transfers never
 /// reach it, so creation waits for trigger (b).
-fn creator(local: u32) -> SupportChain {
+pub(super) fn creator(local: u32) -> SupportChain {
     creator_chain(local, 80).1
 }
 
@@ -461,7 +461,7 @@ pub(super) fn registration_by(
 /// A complex transaction of `initializer`'s balance (anchored at `seq − 1`)
 /// into `outputs`, voting for `vote`, paying exactly `fee_per_byte` per byte, signed with the
 /// initializer's fixture key.
-fn complex_at(
+pub(super) fn complex_at(
     seq: u32,
     initializer: u32,
     vote: u32,
@@ -490,7 +490,7 @@ fn complex_at(
 
 /// A node-#0 genesis node on `config` (node #0 alone: always the top), Ready
 /// at #1.
-fn founder_on(config: &ChainConfigPayloadBuilder) -> TestChain {
+pub(super) fn founder_on(config: &ChainConfigPayloadBuilder) -> TestChain {
     let (crypto, storage, chain_config) = test_backends();
     let mut bc = new_chain(crypto, storage, chain_config, 0, 0);
     bc.process_genesis(CURRENCY, config.content())
@@ -987,8 +987,13 @@ fn a_stored_own_child_blocks_a_second_child() {
 
     bc.storage.failing_read_slot = a2;
     now += INTERVAL;
+    super::logging::listen();
     let (outcome, next) = bc.on_tick(now);
     assert_eq!(outcome, TickOutcome::Idle, "not emitted");
+    super::logging::said(
+        &["created", "not-created"],
+        &["WARN not-created kind=ordinary seq=6 step=not-head cause=stored"],
+    );
     // No creation call after a refused block; the stored child is small, so
     // its FR9 release is armed (Story 8.4), at once.
     assert_eq!(at(next), Some(now), "the release, no creation call");

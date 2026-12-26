@@ -1,6 +1,8 @@
 //! Tests of `api/proposer.rs`.
 
 use super::*;
+use crate::api::NotOpened;
+use crate::api::creation::{CreationError, CreationFault, unbuilt_block};
 
 // ---- Story 6.6: proposer-side accumulation and the evidence block ----
 
@@ -83,7 +85,7 @@ fn node_four_evidence() -> Block {
 #[test]
 fn open_ranks_the_subgroup_in_every_case() {
     let (_, mut l, _, _, d_idx) = proposer_chain(5);
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     let currency = seed_currency(&l, d_idx);
     assert_eq!(
         l.approval.members(),
@@ -92,20 +94,34 @@ fn open_ranks_the_subgroup_in_every_case() {
     assert_eq!(l.approval.counts(), (3, 2, 0));
 
     let (_, mut l, _, _, d_idx, _) = sibling_proposer();
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     let currency = seed_currency(&l, d_idx);
     assert_eq!(
         l.approval.members(),
         &expected_members(2, &[0, 3, 4], currency)[..]
     );
     let (_, mut direct, _, _, direct_idx) = proposer_chain(2);
-    assert!(direct.open_approval(direct_idx));
+    assert!(direct.open_approval(direct_idx).is_ok());
     assert_eq!(l.approval.members(), direct.approval.members());
 }
 
 /// AC9 test 1 — a refusal of AC4 returns `false` and changes nothing.
-fn assert_refused<S: StorageTrait>(bc: &mut Chain16<S>, idx: u32, what: &str) {
-    assert!(!bc.open_approval(idx), "{what}");
+fn assert_refused<S: StorageTrait>(
+    bc: &mut Chain16<S>,
+    idx: u32,
+    what: &str,
+    cause: crate::api::NotOpened,
+) {
+    use crate::why::Explain;
+    super::logging::listen();
+    bc.open_own_approval(idx);
+    let line = std::format!(
+        "WARN approval state=not-opened block={} cause={}",
+        crate::logging::name(bc.blocks.get(idx)),
+        cause.word()
+    );
+    super::logging::said(&["approval"], &[line]);
+    assert_eq!(bc.open_approval(idx), Err(cause), "{what}");
     assert!(bc.approval.deviation().is_none(), "{what}: nothing changed");
 }
 
@@ -114,7 +130,7 @@ fn open_refuses_while_not_ready_or_for_a_foreign_block() {
     // Not ready, all else as for a passing open.
     let (_, mut l, _, _, d_idx) = proposer_chain(5);
     l.lifecycle_phase = LifecyclePhase::Collecting;
-    assert_refused(&mut l, d_idx, "not ready");
+    assert_refused(&mut l, d_idx, "not ready", NotOpened::NotReady);
     let (g, mut l, blocks) = support_chain(5);
     let foreign = deviation_after(&g, &blocks[5], 4, 1);
     assert_eq!(
@@ -122,7 +138,12 @@ fn open_refuses_while_not_ready_or_for_a_foreign_block() {
         ReceiveBlockOutcome::AcceptedSilently
     );
     let idx = l.blocks.find(6, &foreign.view().hash()).expect("held");
-    assert_refused(&mut l, idx, "another node's deviation");
+    assert_refused(
+        &mut l,
+        idx,
+        "another node's deviation",
+        NotOpened::NoDeviation,
+    );
 }
 
 #[test]
@@ -141,20 +162,33 @@ fn open_refuses_a_normal_form_block() {
         ReceiveBlockOutcome::AcceptedSilently
     );
     let idx = l.blocks.find(7, &normal.view().hash()).expect("held");
-    assert_refused(&mut l, idx, "normal form");
+    assert_refused(&mut l, idx, "normal form", NotOpened::NoDeviation);
 }
 
 #[test]
-fn open_refuses_at_or_below_the_floor_or_without_an_active_set() {
+pub(super) fn open_refuses_at_or_below_the_floor_or_without_an_active_set() {
     let (_, mut l, _, _, d_idx) = proposer_chain(5);
     l.non_conflict.raise_floor(5);
-    assert!(l.open_approval(d_idx), "p = F + 1 opens");
+    assert!(l.open_approval(d_idx).is_ok(), "p = F + 1 opens");
     l.approval.clear();
     l.non_conflict.raise_floor(6);
-    assert_refused(&mut l, d_idx, "p ≤ F");
+    assert_refused(&mut l, d_idx, "p ≤ F", NotOpened::BelowFloor);
     let (_, mut l, _, _, d_idx) = proposer_chain(5);
-    l.active_set.invalidate();
-    assert_refused(&mut l, d_idx, "no valid active set");
+    let parent = l.blocks.get(d_idx).expect("d").parent_ref();
+    l.blocks.set_on_active_chain(parent, false);
+    assert_refused(&mut l, d_idx, "off the chain", NotOpened::ParentNotActive);
+    let (_, mut l, _, _, d_idx) = proposer_chain(5);
+    assert!(l.blocks.delete(d_idx));
+    l.active_chain_head_idx = NONE_REF;
+    assert_refused(&mut l, d_idx, "d is gone", NotOpened::MissingBlock);
+    let (_, mut l, _, _, d_idx) = proposer_chain(5);
+    l.active_set.invalidate(crate::logging::cause("test"));
+    assert_refused(
+        &mut l,
+        d_idx,
+        "no valid active set",
+        NotOpened::ActiveSetOff,
+    );
 }
 
 /// Converted by Story 6.7 D4 (it pinned that the open refuses with
@@ -174,7 +208,10 @@ fn a_refused_foreign_creator_leaves_the_open_possible() {
         ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
     );
     assert_eq!(head_of(&l), (6, d.view().hash()));
-    assert!(l.open_approval(d_idx), "nothing foreign above p − 1");
+    assert!(
+        l.open_approval(d_idx).is_ok(),
+        "nothing foreign above p − 1"
+    );
 }
 
 /// The run bound refuses the open: the head reaches `p + H` only through
@@ -205,7 +242,7 @@ fn open_refuses_past_the_horizon() {
         // Head #26: `p + H = 27 > 26`, the last head that opens.
         assert_eq!(head_of(&l).0, CONFIG_RUN_P + SHORT_H - 1);
         l.approval.clear();
-        assert!(l.open_approval(d_idx), "the boundary control");
+        assert!(l.open_approval(d_idx).is_ok(), "the boundary control");
         l.approval.clear();
         assert_eq!(
             receive(&mut l, &evidence),
@@ -214,7 +251,7 @@ fn open_refuses_past_the_horizon() {
         assert_eq!(head_of(&l).0, CONFIG_RUN_P + SHORT_H);
         // `F` followed `S_head − H` to `p`: reset it, so only the bound refuses.
         l.non_conflict = NonConflictRing::new();
-        assert_refused(&mut l, d_idx, "p + H ≤ S_head");
+        assert_refused(&mut l, d_idx, "p + H ≤ S_head", NotOpened::RunBound);
     });
 }
 
@@ -223,7 +260,7 @@ fn open_refuses_past_the_horizon() {
 /// The second deviation follows the evidence: inside `d`'s open run only
 /// override-form blocks by its creator may follow it (Story 6.7 D4).
 #[test]
-fn a_second_open_replaces_the_first() {
+pub(super) fn a_second_open_replaces_the_first() {
     let (mut g, mut l, _, d, d_idx) = proposer_chain(5);
     accumulate(&mut l, &d, d_idx, 2);
     let evidence = l.build_evidence_block(d_idx).expect("complete");
@@ -241,7 +278,7 @@ fn a_second_open_replaces_the_first() {
         ReceiveBlockOutcome::AcceptedSilently
     );
     let second_idx = l.blocks.find(8, &second.view().hash()).expect("held");
-    assert!(l.open_approval(second_idx));
+    assert!(l.open_approval(second_idx).is_ok());
     assert_eq!(l.approval.deviation(), Some((8, &second.view().hash())));
     assert_eq!(
         l.approval.counts().2,
@@ -249,7 +286,7 @@ fn a_second_open_replaces_the_first() {
         "the first one's supports do not carry over"
     );
     l.non_conflict.raise_floor(6);
-    assert!(!l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_err());
     assert_eq!(
         l.approval.deviation(),
         Some((8, &second.view().hash())),
@@ -265,41 +302,69 @@ fn a_second_open_replaces_the_first() {
 #[test]
 fn accumulation_keeps_the_first_support_of_each_rank() {
     let (_, mut l, _, d, d_idx) = proposer_chain(5);
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     let h = d.view().hash();
     let members: std::vec::Vec<u32> = l.approval.members().to_vec();
     let (verifications, subgroup_evals) = (counted(&VERIFICATIONS), counted(&SUBGROUP_EVALS));
     for non_member in [1, 2] {
+        super::logging::listen();
         assert_eq!(
             intake(&mut l, &support_by(non_member, 5, 6, h)),
             ReceiveSupportOutcome::Rejected
         );
+        assert!(super::logging::heard_of("result=refused cause=not-member"));
     }
     assert_eq!(held(&l), 0);
+    super::logging::listen();
     assert_eq!(
         intake(&mut l, &support_by(members[0], 5, 6, h)),
         ReceiveSupportOutcome::Accepted
+    );
+    super::logging::said(
+        &["support-received"],
+        &[std::format!(
+            "DEBUG support-received supporter={} block={} result=counted held=1 needed=2",
+            members[0],
+            super::logging::name(&d)
+        )],
     );
     assert_eq!(held(&l), 1);
     assert_eq!(counted(&VERIFICATIONS) - verifications, 3, "once each");
     assert_eq!(counted(&SUBGROUP_EVALS), subgroup_evals, "(iv-b) skipped");
     // A copy past the dedupe cache: the rank is held.
     l.support_dedupe = SupportDedupe::new(7);
+    super::logging::listen();
     assert_eq!(
         intake(&mut l, &support_by(members[0], 5, 6, h)),
         ReceiveSupportOutcome::Accepted
     );
+    super::logging::told_once(
+        "DEBUG support-received",
+        &d,
+        "result=relayed cause=held-already",
+    );
     assert_eq!(held(&l), 1);
+    super::logging::listen();
     assert_eq!(
         intake(&mut l, &support_by(members[1], 5, 6, h)),
         ReceiveSupportOutcome::Accepted
     );
+    super::logging::said(
+        &["support-received"],
+        &[std::format!(
+            "DEBUG support-received supporter={} block={} result=counted held=2 needed=2",
+            members[1],
+            super::logging::name(&d)
+        )],
+    );
     assert_eq!(held(&l), 2);
+    super::logging::listen();
     assert_eq!(
         intake(&mut l, &support_by(members[2], 5, 6, h)),
         ReceiveSupportOutcome::Accepted,
         "past r_eff"
     );
+    super::logging::told_once("DEBUG support-received", &d, "result=relayed cause=surplus");
     assert_eq!(held(&l), 2);
     assert_eq!(
         intake(&mut l, &support_by(3, 4, 6, [0x5A; 32])),
@@ -315,7 +380,7 @@ fn accumulation_keeps_the_first_support_of_each_rank() {
 #[test]
 fn sibling_supports_are_verified_by_the_accumulator() {
     let (_, mut l, _, d, d_idx, _) = sibling_proposer();
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     let h = d.view().hash();
     // A member other than node #0, whose key is always derivable: its key
     // was registered at #2, above `S_tail`, so FR26 defers (ii).
@@ -362,6 +427,7 @@ fn sibling_supports_are_verified_by_the_accumulator() {
 fn a_dead_accumulator_is_cleared() {
     let at_intake = |l: &mut SupportChain, d: &Block| {
         assert!(l.approval.deviation().is_some(), "open until the intake");
+        super::logging::listen();
         let member = l.approval.members()[0];
         assert_eq!(
             intake(l, &support_by(member, 5, 6, d.view().hash())),
@@ -371,20 +437,37 @@ fn a_dead_accumulator_is_cleared() {
         l.approval.deviation().is_none()
     };
     let (_, mut l, _, d, d_idx) = proposer_chain(5);
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     l.non_conflict.raise_floor(6);
     assert!(at_intake(&mut l, &d), "p ≤ F while incomplete");
+    super::logging::told_once("WARN approval state=given-up", &d, "cause=below-floor");
+    super::logging::told_once(
+        "DEBUG support-received",
+        &d,
+        "result=relayed cause=approval-over",
+    );
 
     let (_, mut l, _, d, d_idx) = proposer_chain(5);
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     let parent = l.blocks.get(d_idx).expect("d").parent_ref();
     l.blocks.set_on_active_chain(parent, false);
-    assert!(!l.approval_live());
+    assert!(l.approval_live().is_err());
     assert!(at_intake(&mut l, &d), "p − 1 left the active chain");
+    super::logging::told_once(
+        "WARN approval state=given-up",
+        &d,
+        "cause=parent-not-active",
+    );
+    super::logging::told_once(
+        "DEBUG support-received",
+        &d,
+        "result=relayed cause=approval-over",
+    );
 
     let (_, mut l, _, d, d_idx, _) = sibling_proposer();
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     l.blocks.delete(d_idx);
+    super::logging::listen();
     assert!(l.approval.deviation().is_some());
     let member = l.approval.members()[0];
     assert_eq!(
@@ -392,11 +475,15 @@ fn a_dead_accumulator_is_cleared() {
         ReceiveSupportOutcome::Accepted
     );
     assert!(l.approval.deviation().is_none(), "d deleted");
+    super::logging::told_once("WARN approval state=given-up", &d, "cause=block-deleted");
 
     let (_, mut l, _, _, d_idx) = proposer_chain(5);
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
+    super::logging::listen();
     l.reenter_collecting();
     assert!(l.approval.deviation().is_none(), "re-entry to collecting");
+    // Record 2 tells it.
+    super::logging::said::<&str>(&["approval", "support-off"], &[]);
 }
 
 /// AC9 test 3 — validated blocks stop the proposer, unverified ones do
@@ -406,16 +493,16 @@ fn a_dead_accumulator_is_cleared() {
 #[test]
 fn only_validated_blocks_stop_the_accumulator() {
     let (_, mut l, blocks, d, d_idx) = proposer_chain(5);
-    assert!(l.open_approval(d_idx));
-    assert!(l.approval_live());
+    assert!(l.open_approval(d_idx).is_ok());
+    assert!(l.approval_live().is_ok());
     let u = u_block(&blocks, &[&d]);
     assert_eq!(receive(&mut l, &u), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(verified(&l, &u), Some(true));
-    assert!(!l.approval_live(), "a validated u-block");
+    assert!(l.approval_live().is_err(), "a validated u-block");
 
     let (_, mut l, _, _, d_idx, _) = sibling_proposer();
-    assert!(l.open_approval(d_idx));
-    assert!(l.approval_live(), "the heavier sibling keeps it");
+    assert!(l.open_approval(d_idx).is_ok());
+    assert!(l.approval_live().is_ok(), "the heavier sibling keeps it");
 }
 
 /// AC9 test 3, Story 6.7 D3 (AR-025 closed): only an active evidence at
@@ -445,13 +532,13 @@ fn only_an_active_evidence_stops_the_accumulator() {
 fn evidence_stop_case(on_chain: bool, verified: bool, stored: bool, live: bool, why: &str) {
     let evidence = node_four_evidence();
     let (_, mut l, _, _, d_idx) = proposer_chain(5);
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     if on_chain {
         plant_on_chain(&mut l, &evidence, stored);
     } else {
         plant(&mut l, &evidence, verified, stored);
     }
-    assert_eq!(l.approval_live(), live, "{why}");
+    assert_eq!(l.approval_live().is_ok(), live, "{why}");
 }
 
 /// AC9 test 3 — an unverified `u`-block (the 6.5 fixture: node 5's
@@ -469,11 +556,11 @@ fn unverified_u_block_does_not_stop_the_accumulator() {
     let d = balance_deviation(&g, &blocks[15], 5);
     assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
     let d_idx = l.blocks.find(16, &d.view().hash()).expect("held");
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     let u = u_block_on(&blocks[15], &[&d]);
     assert_eq!(receive(&mut l, &u), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(verified(&l, &u), Some(false));
-    assert!(l.approval_live());
+    assert!(l.approval_live().is_ok());
 }
 
 /// AC9 test 3 — the proposer's own evidence, admitted, releases it.
@@ -482,10 +569,10 @@ fn the_own_evidence_releases_the_accumulator() {
     let (_, mut l, _, d, d_idx) = proposer_chain(5);
     accumulate(&mut l, &d, d_idx, 2);
     let e = l.build_evidence_block(d_idx).expect("evidence");
-    assert!(l.approval_live(), "building releases nothing");
+    assert!(l.approval_live().is_ok(), "building releases nothing");
     assert_eq!(receive(&mut l, &e), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&l), (7, e.view().hash()));
-    assert!(!l.approval_live(), "released");
+    assert!(l.approval_live().is_err(), "released");
     assert_eq!(
         l.approval_step(7, Ok(TailObligation::None), 0, 0),
         ApprovalStep::Hold
@@ -513,11 +600,20 @@ fn the_evidence_half_stops_emission() {
             plant(&mut l, &evidence, verified, stored);
         }
         let x = deviation_after(&g, &blocks[5], 4, 1);
+        super::logging::listen();
         assert_eq!(
             support_for(&mut l, &x).is_some(),
             endorsed,
             "on chain {on_chain}, verified {verified}, stored {stored}"
         );
+        if !endorsed {
+            let cause = if stored {
+                "cause=evidence-held"
+            } else {
+                "cause=unreadable"
+            };
+            super::logging::told_once("DEBUG support state=withheld", &x, cause);
+        }
     }
     set_grace_admits(false);
 }
@@ -607,7 +703,7 @@ fn the_evidence_block_carries_the_approval() {
     let d = deviation_after(&g, &a6, 2, 1);
     assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
     let d_idx = l.blocks.find(7, &d.view().hash()).expect("d");
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     let h = d.view().hash();
     let members: std::vec::Vec<u32> = l.approval.members().to_vec();
     assert_eq!(
@@ -761,8 +857,12 @@ fn the_late_list_is_truncated_to_the_room() {
     let none = with_room(&mut l, fixed).expect("no room for a late entry");
     assert!(evidence_of(&none, 2).late.is_empty());
     assert_eq!(none.view().payload().len(), fixed);
-    assert!(
-        with_room(&mut l, fixed - 1).is_none(),
+    crate::approval::test_seams::PAYLOAD_ROOM.with(|cell| cell.set(fixed - 1));
+    let refused = l.build_evidence_into(d_idx, &mut unbuilt_block());
+    crate::approval::test_seams::PAYLOAD_ROOM.with(|cell| cell.set(usize::MAX));
+    assert_eq!(
+        refused,
+        Err(CreationError::Build(CreationFault::NoRoom)),
         "the fixed part does not fit"
     );
 }
@@ -926,7 +1026,7 @@ fn a_run_ends_by_the_bound_complete_or_not() {
                 );
             }
             assert_eq!(head_of(&l).0, last);
-            assert!(l.approval_live(), "still inside the bound");
+            assert!(l.approval_live().is_ok(), "still inside the bound");
             let tip = l.active_chain_head_idx;
             let evidence = l.build_evidence_block(tip);
             assert_eq!(evidence.is_some(), complete);
@@ -1042,7 +1142,10 @@ fn the_rewind_restores_or_reenters_collecting() {
         let (mut l, _, tip) = failing_proposer();
         l.storage.failing_slot = tip;
         l.storage.reads_left.set(1);
-        assert!(l.build_evidence_block(tip).is_none());
+        assert_eq!(
+            l.build_evidence_into(tip, &mut unbuilt_block()),
+            Err(CreationError::Restore)
+        );
         assert!(!l.is_ready(), "re-entered collecting");
         assert!(l.approval.deviation().is_none());
 
@@ -1093,7 +1196,7 @@ fn a_failed_sibling_application_restores_the_engine() {
 fn the_evidence_is_replay_deterministic() {
     fn run() -> (std::vec::Vec<u8>, [ApprovalStep; 3]) {
         let (_, mut l, _, d, d_idx) = proposer_chain(2);
-        assert!(l.open_approval(d_idx));
+        assert!(l.open_approval(d_idx).is_ok());
         let h = d.view().hash();
         let members: std::vec::Vec<u32> = l.approval.members().to_vec();
         let stream = [
@@ -1188,7 +1291,7 @@ fn a_block_with_bytes_after_its_payload_is_refused() {
 #[test]
 fn a_dead_accumulator_does_not_skip_the_subgroup_check() {
     let (_, mut l, _, d, d_idx) = proposer_chain(5);
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     l.non_conflict.raise_floor(6);
     let evals = counted(&SUBGROUP_EVALS);
     assert_eq!(
@@ -1310,6 +1413,7 @@ fn open_refuses_a_twin_as_the_sibling() {
         &mut l,
         idx,
         "the active block at p is the proposer's own twin",
+        NotOpened::OtherBlockActive,
     );
 }
 
@@ -1326,7 +1430,7 @@ fn the_subgroup_keeps_the_m_smallest_node_values() {
     let d = deviation_after(&g, &blocks[5], 5, 1);
     assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
     let d_idx = l.blocks.find(6, &d.view().hash()).expect("d");
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     let expected = expected_members_rs(6, 5, &[0, 3, 4], 1, seed_currency(&l, d_idx));
     assert_eq!(expected.len(), 1);
     assert_eq!(l.approval.members(), &expected[..]);
@@ -1359,11 +1463,11 @@ fn a_heavier_sibling_after_the_open_keeps_the_accumulator() {
     let d = deviation_after(&g, &blocks[5], 2, 1);
     assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);
     let d_idx = l.blocks.find(6, &d.view().hash()).expect("d");
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     let y = deviation_after(&g, &blocks[5], 5, 4);
     assert_eq!(receive(&mut l, &y), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&l), (6, y.view().hash()), "demoted by FR22");
-    assert!(l.approval_live());
+    assert!(l.approval_live().is_ok());
     assert_eq!(l.approval.deviation(), Some((6, &d.view().hash())));
 }
 
@@ -1371,7 +1475,7 @@ fn a_heavier_sibling_after_the_open_keeps_the_accumulator() {
 #[test]
 fn the_fr5_recovery_clears_the_accumulator() {
     let (_, mut l, _, _, d_idx) = proposer_chain(5);
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     l.lifecycle_phase = LifecyclePhase::Processing;
     l.recover_from_failed_pass(ProcessingError::StorageRead, NONE_REF);
     assert!(l.approval.deviation().is_none());
@@ -1402,7 +1506,7 @@ fn a_deferred_support_after_a_validated_evidence_clears_it() {
     assert_eq!(head_of(&l), (6, y.view().hash()), "the heavier sibling");
     let d_idx = l.blocks.find(6, &d.view().hash()).expect("d held");
     let y_idx = l.blocks.find(6, &y.view().hash()).expect("y held");
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     plant_on_chain(&mut l, &evidence, true);
     let member = *l
         .approval
@@ -1411,6 +1515,7 @@ fn a_deferred_support_after_a_validated_evidence_clears_it() {
         .find(|&&n| n != 0)
         .expect("a member");
     l.storage.failing_slot = y_idx;
+    super::logging::listen();
     l.storage.failures_left.set(u32::MAX);
     assert_eq!(
         intake(&mut l, &support_by(member, 2, 6, d.view().hash())),
@@ -1419,6 +1524,7 @@ fn a_deferred_support_after_a_validated_evidence_clears_it() {
     assert!(l.storage.attempts.get() > 0, "the watermark read failed");
     assert!(l.approval.deviation().is_none());
     assert_eq!(held(&l), 0);
+    super::logging::told_once("WARN approval state=given-up", &d, "cause=other-evidence");
 }
 
 /// Story 8.5 AC8 (DEC-329) — with the watermark at `p − 1` derivable the
@@ -1429,7 +1535,7 @@ fn a_deferred_support_after_a_validated_evidence_clears_it() {
 fn a_verified_sibling_support_skips_the_read_half() {
     let evidence = node_four_evidence();
     let (_, mut l, _, d, d_idx, _) = sibling_proposer();
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     plant_on_chain(&mut l, &evidence, true);
     let member = *l
         .approval
@@ -1444,7 +1550,10 @@ fn a_verified_sibling_support_skips_the_read_half() {
         ReceiveSupportOutcome::Accepted
     );
     assert_eq!(counted(&VERIFICATIONS), before + 1, "verified at intake");
-    assert!(!l.approval_live(), "dead at the next liveness check");
+    assert!(
+        l.approval_live().is_err(),
+        "dead at the next liveness check"
+    );
 }
 
 /// AC6 — local I/O never discards: `d`'s header unreadable leaves the
@@ -1467,37 +1576,43 @@ fn local_read_failures_and_other_sequences_never_discard() {
         let (mut l, d_idx, _) = failing_proposer();
         l.storage.failing_slot = d_idx;
         assert!(
-            l.approval_live(),
+            l.approval_live().is_ok(),
             "d unreadable: only the evidence half runs"
         );
         plant_on_chain(&mut l, &evidence, true);
         assert!(
-            !l.approval_live(),
+            l.approval_live().is_err(),
             "which still stops at an active evidence"
         );
     });
 
     let (_, mut l, blocks, d, d_idx) = proposer_chain(5);
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     let parent = l.blocks.get(d_idx).expect("d").parent_ref();
     let u = u_block(&blocks, &[&d]);
     plant_child(&mut l, &u, parent, true, false);
     assert!(
-        l.approval_live(),
+        l.approval_live().is_ok(),
         "an unreadable u-candidate does not count"
     );
     let (_, mut l, blocks, d, d_idx) = proposer_chain(5);
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     let parent = l.blocks.get(d_idx).expect("d").parent_ref();
     let u = u_block(&blocks, &[&d]);
     plant_child(&mut l, &u, parent, true, true);
-    assert!(!l.approval_live(), "the control: a readable one does");
+    assert!(
+        l.approval_live().is_err(),
+        "the control: a readable one does"
+    );
 
     let seven = evidence_naming_seven();
     let (_, mut l, _, _, d_idx) = proposer_chain(5);
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     plant_on_chain(&mut l, &seven, true);
-    assert!(l.approval_live(), "evidence for the deviation at 7, not 6");
+    assert!(
+        l.approval_live().is_ok(),
+        "evidence for the deviation at 7, not 6"
+    );
 }
 
 /// AC7 — the builder refuses: a validated `u`-block at `p` although the

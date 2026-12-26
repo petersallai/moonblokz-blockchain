@@ -503,7 +503,10 @@ fn w8_supports(blocks: &[Block]) -> (Vec<SupportMessage>, SupportMessage) {
     }
     let d = &blocks[W8_DEVIATION];
     let d_idx = proposer.active_chain_head_idx;
-    assert!(proposer.open_approval(d_idx), "node 5's accumulator opens");
+    assert!(
+        proposer.open_approval(d_idx).is_ok(),
+        "node 5's accumulator opens"
+    );
     let members = proposer.approval.members().to_vec();
     let r_eff = crate::approval::required_signers(members.len());
     let (p, hash) = (d.view().sequence(), d.view().hash());
@@ -827,7 +830,10 @@ fn approval_chain(
         );
     }
     let d_idx = l.active_chain_head_idx;
-    assert!(l.open_approval(d_idx), "the proposer's accumulator opens");
+    assert!(
+        l.open_approval(d_idx).is_ok(),
+        "the proposer's accumulator opens"
+    );
     let r_eff = crate::approval::required_signers(l.approval.members().len());
     accumulate(&mut l, blocks.last().expect("d"), d_idx, r_eff);
     let e = l.build_evidence_block(d_idx).expect("evidence");
@@ -1645,7 +1651,10 @@ fn subgroup_of(blocks: &[Block; 6], d: &Block) -> Vec<u32> {
         );
     }
     let d_idx = proposer.blocks.find(6, &d.view().hash()).expect("d held");
-    assert!(proposer.open_approval(d_idx), "node 5's accumulator opens");
+    assert!(
+        proposer.open_approval(d_idx).is_ok(),
+        "node 5's accumulator opens"
+    );
     proposer.approval.members().to_vec()
 }
 

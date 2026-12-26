@@ -384,11 +384,15 @@ fn tier1_frames_the_fixed_payload() {
 fn a_fact_block_is_accepted_silently_and_resets_the_equivocator() {
     let (mut bc, _, a3, y) = twin_chain();
     let e = fact_on(&bc, &a3, &y);
+    let votes = TwinFactView::from_payload(e.view().payload())
+        .expect("frames")
+        .snapshot();
     assert_eq!(
         e.view().creator(),
         e.view().first_voted_node(),
         "normal form"
     );
+    super::logging::listen();
     assert_eq!(receive(&mut bc, &e), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&bc), (4, e.view().hash()));
     assert_eq!(bc.vote_engine.accumulated_vote_of(1), 0, "c's twin reset");
@@ -396,6 +400,13 @@ fn a_fact_block_is_accepted_silently_and_resets_the_equivocator() {
     assert_eq!(entry.payload_type(), PAYLOAD_TYPE_TWIN_FACT);
     assert_eq!(entry.equivocator_filter(), Some(1));
     assert_eq!(bc.active_open_run, NO_OPEN_RUN, "no run");
+    super::logging::said(
+        &["credit-drop"],
+        &[std::format!(
+            "INFO credit-drop state=starts creator=1 fact={} votes={votes}",
+            super::logging::name(&e)
+        )],
+    );
 }
 
 /// AC3 — I-43 rules 1, 2, 3 and 7, each refused with its reason (the round
@@ -534,6 +545,38 @@ fn a_fact_block_is_clean_at_a_slot_and_opens_a_run_only_as_a_deviation() {
 }
 
 // --- FR72: the credit drop -------------------------------------------------
+
+/// Record 25: the drop ends with the block `H` above the fact block, the last
+/// one it reaches (DEC-279), neither one earlier nor one later.
+#[test]
+pub(super) fn a_credit_drop_is_told_until_it_ends() {
+    let (mut bc, a2, head) = long_chain(3);
+    let y = twin_y(&a2);
+    receive(&mut bc, &y);
+    let e = fact_at(&bc, 3, head, &y);
+    receive(&mut bc, &e);
+    let h = bc.verification_horizon().expect("configured");
+    let mut prev = e.view().hash();
+    super::logging::listen();
+    for seq in 5..=4 + h + 1 {
+        super::logging::said::<&str>(&["credit-drop"], &[]);
+        let next = by_top(&bc, &alt(seq, prev, 0, 0, 2, 31, false));
+        receive(&mut bc, &next);
+        assert_eq!(head_of(&bc), (seq, next.view().hash()));
+        prev = next.view().hash();
+        if seq == 4 + h {
+            super::logging::said(
+                &["credit-drop"],
+                &[std::format!(
+                    "INFO credit-drop state=ends creator=1 fact={} cause=passed",
+                    super::logging::name(&e)
+                )],
+            );
+            super::logging::listen();
+        }
+    }
+    super::logging::said::<&str>(&["credit-drop"], &[]);
+}
 
 #[test]
 fn credits_to_the_equivocator_are_dropped_inside_the_horizon() {
@@ -899,7 +942,10 @@ fn a_penalty_only_fact_block_in_deviation_form_is_an_ordinary_deviation() {
     let (mut g, mut l, run, d, _) = deviation_fact_world();
     let proposer = d.view().creator();
     let d_idx = slot(&l, &d);
-    assert!(l.open_approval(d_idx), "the deviation's accumulator opens");
+    assert!(
+        l.open_approval(d_idx).is_ok(),
+        "the deviation's accumulator opens"
+    );
     let members = l.approval.members().to_vec();
     let r_eff = members.len() / 2 + 1;
     for &member in &members[..r_eff] {
@@ -939,9 +985,9 @@ fn a_penalty_only_fact_block_in_deviation_form_is_an_ordinary_deviation() {
 fn a_deviation_form_fact_block_gets_the_ordinary_u_stop() {
     let (g, mut l, run, d, top) = deviation_fact_world();
     let d_idx = slot(&l, &d);
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     assert!(
-        l.approval_live_reads_with(d_idx, Some(top)),
+        l.approval_live_reads_with(d_idx, Some(top)).is_ok(),
         "live before u's block"
     );
     let u_block = normal_after(&g, run.last().expect("12"), top, 777);
@@ -951,7 +997,7 @@ fn a_deviation_form_fact_block_gets_the_ordinary_u_stop() {
     ));
     assert_eq!(verified(&l, &u_block), Some(true), "validated");
     assert!(
-        !l.approval_live_reads_with(d_idx, Some(top)),
+        l.approval_live_reads_with(d_idx, Some(top)).is_err(),
         "u's block at p stops it"
     );
 }

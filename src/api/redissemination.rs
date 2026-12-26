@@ -15,6 +15,7 @@
 use super::duplicate::inclusion_floor;
 use super::evidence::{is_clean_slot, is_clean_transaction};
 use super::step::transaction_fee;
+use super::transaction_intake::cause_of;
 use super::*;
 use moonblokz_chain_types::TransactionBlockPayloadView;
 use rand_xoshiro::rand_core::RngCore;
@@ -267,7 +268,12 @@ impl<
             }
             // The chosen entry was ordinary, so the mark always lands and the
             // candidates shrink: the loop ends within the pool's size.
-            if self.mempool.defer_where(|entry| entry.as_bytes() == bytes) == 0 {
+            let marked = self.mempool.defer_where(|entry| {
+                let chosen = entry.as_bytes() == bytes;
+                let cause = cause_of(judgment.cause.as_ref());
+                logging::changed(chosen, entry, "deferred", cause, logging::no_name())
+            });
+            if marked == 0 {
                 return None;
             }
         }

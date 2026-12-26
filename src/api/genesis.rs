@@ -281,6 +281,12 @@ impl<
             (&raw mut (*p).reentry_cause).write(logging::cause("none"));
             (&raw mut (*p).slot_faults).write(SlotFaults::new());
             (&raw mut (*p).stalled).write(logging::Told::new());
+            (&raw mut (*p).creation_told).write(logging::Told::new());
+            (&raw mut (*p).approval_told).write(logging::Told::new());
+            (&raw mut (*p).support_off_told).write(logging::Told::new());
+            (&raw mut (*p).grace_told).write(logging::Told::new());
+            (&raw mut (*p).twins_told).write(logging::Seen::new());
+            (&raw mut (*p).parent_told).write(logging::Told::new());
             (&raw mut (*p).check_fault).write(logging::CheckFault::new());
             (&raw mut (*p).reevaluation_due).write(false);
             Mempool::init(
@@ -362,6 +368,12 @@ impl<
             reentry_cause: logging::cause("none"),
             slot_faults: SlotFaults::new(),
             stalled: logging::Told::new(),
+            creation_told: logging::Told::new(),
+            approval_told: logging::Told::new(),
+            support_off_told: logging::Told::new(),
+            grace_told: logging::Told::new(),
+            twins_told: logging::Seen::new(),
+            parent_told: logging::Told::new(),
             check_fault: logging::CheckFault::new(),
             reevaluation_due: false,
             mempool: {
@@ -643,6 +655,13 @@ impl<
         // runtime `Collecting→Ready` transition (which is illegal, Story 5.1) —
         // genesis therefore writes the field directly rather than through the
         // guarded `set_lifecycle_phase`.
+        if logging::ON {
+            for block in [&blocks.block_zero, &blocks.block_one] {
+                let view = block.view();
+                let kind = logging::kind(view.payload_type());
+                self.record_created(kind, &view, &block.hash(), None);
+            }
+        }
         self.record_config("locked", self.head_name(), "genesis");
         let from = logging::phase(&self.lifecycle_phase);
         self.lifecycle_phase = LifecyclePhase::Ready;

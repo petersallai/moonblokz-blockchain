@@ -185,13 +185,17 @@ fn a_failed_restore_re_enters_collecting() {
             logging::listen();
             let (outcome, _) = l.on_tick(due);
             assert!(!l.reentry_due, "consumed at the root");
-            let restore_failed =
-                logging::heard_of("from=ready to=collecting cause=projection-restore head=");
+            let lines = logging::heard();
+            let told = |text: &str| {
+                !cfg!(feature = "logging") || lines.iter().any(|line| line.contains(text))
+            };
+            let restore_failed = told("from=ready to=collecting cause=projection-restore head=");
             if counted(&READY_EXITS) == exits {
                 continue;
             }
             reentered += 1;
             assert!(restore_failed, "reads {reads}");
+            assert!(told("kind=chain-config seq=24 step=restore cause=re-entry"));
             assert_eq!(l.storage.failures_left.get(), 0, "the fault was hit");
             assert!(
                 !matches!(outcome, TickOutcome::SendCreatedBlock(_)),

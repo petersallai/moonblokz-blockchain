@@ -1706,7 +1706,7 @@ const CEILING_BASE: u32 = u32::MAX - 11;
 /// FR48 replay, [`w6_extension_at`], and a tail drop) to the head `head`.
 /// Every step runs under the test build's overflow checks. `head` is at
 /// least `CEILING_BASE + 6`; returns the node and the head block.
-fn w6_extended_to(head: u32) -> (W6Chain, Block) {
+pub(super) fn w6_extended_to(head: u32) -> (W6Chain, Block) {
     w6_extended_to_as(5, head)
 }
 
@@ -1728,7 +1728,7 @@ pub(super) fn w6_extended_to_as(local: u32, head: u32) -> (W6Chain, Block) {
 /// Node #0's self-transfer of nothing voting for node #1, anchored at
 /// `anchor` at `fee`: evaluable on the ceiling chain's post-state (node #0 is
 /// seeded and pays it), so whatever stops it below is the ceiling.
-fn ceiling_transfer(anchor: u32, fee: u32) -> NodeTransfer {
+pub(super) fn ceiling_transfer(anchor: u32, fee: u32) -> NodeTransfer {
     let signer = Crypto::new([1u8; PRIVATE_KEY_SIZE]).ok().expect("test key");
     NodeTransfer::new_signed(1, anchor, 0, 0, 0, fee, 0, &signer)
 }

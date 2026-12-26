@@ -12,7 +12,7 @@
 //! the accumulator and is handed out even while it stays lighter (DEC-494).
 //! The top creates nothing at `p` (DEC-496).
 
-use super::creation::unbuilt_block;
+use super::creation::{CreationError, CreationFault, NotCreated, unbuilt_block};
 use super::step::fees_and_utxo_outputs;
 use super::*;
 use crate::creator::rank_of;
@@ -45,11 +45,11 @@ impl<
 {
     /// DEC-493 / DEC-494 — builds, admits and hands out the sibling when
     /// [`Self::sibling_due`] holds; `None` when it does not (the caller goes
-    /// on), else the creation's result. A local failure is
-    /// [`Creation::Refused`] (DEC-452).
+    /// on), else the creation's result.
     pub(super) fn create_sibling(&mut self, now: u64) -> Option<Result<StoredBlock, Creation>> {
-        let (d1, anchor, consumed_votes) = self.sibling_due(now)?;
-        Some(self.emit_sibling(d1, anchor, consumed_votes, now))
+        let (d1, anchor, consumed_votes, rank) = self.sibling_due(now)?;
+        let made = self.emit_sibling(d1, anchor, consumed_votes, rank, now);
+        Some(self.conclude_creation(logging::word("sibling"), anchor, false, made))
     }
 
     /// Builds the sibling into the one block slot, admits it under `p − 1`
@@ -63,29 +63,30 @@ impl<
         d1: u32,
         anchor: u32,
         consumed_votes: u32,
+        rank: u32,
         now: u64,
-    ) -> Result<StoredBlock, Creation> {
+    ) -> Result<StoredBlock, NotCreated> {
         let mut block = unbuilt_block();
-        self.build_sibling_into(d1, consumed_votes, &mut block)
-            .ok_or(Creation::Refused)?;
+        self.build_sibling_into(d1, consumed_votes, &mut block)?;
         let view = block.view();
         let hash = view.hash();
         let idx = self
             .admit_created(&view, &hash, anchor)
-            .map_err(|_| Creation::Refused)?;
+            .map_err(CreationError::Admit)?;
         // FR22 for a side block, as the own evidence in DEC-200's case.
         if !self.reentry_due && idx != self.active_chain_head_idx {
             self.compare_and_switch([Some(idx), None]);
         }
         if self.reentry_due {
-            return Err(Creation::Refused);
+            return Err(CreationError::Restore.into());
         }
-        self.open_approval(idx);
+        self.open_own_approval(idx);
         self.last_emit_ms = now;
         self.record_run_obligation(idx);
         if self.reentry_due {
-            return Err(Creation::Refused);
+            return Err(CreationError::Restore.into());
         }
+        self.record_created(logging::word("sibling"), &view, &hash, Some(rank));
         Ok(StoredBlock { idx, hash })
     }
 
@@ -95,9 +96,9 @@ impl<
     /// deviation, a twin fact block in deviation form included (DEC-501 (b),
     /// DEC-505); the local node signs with its registered key, holds no own
     /// child of `p − 1` (DEC-451) and, by the order at `p − 1`, is below the
-    /// top (DEC-496) within `k(now)`. `(d1, p − 1, consumed_votes)`. RAM
+    /// top (DEC-496) within `k(now)`. `(d1, p − 1, consumed_votes, rank)`. RAM
     /// first, then one header read, then one rewind of `d1 ..= head`.
-    fn sibling_due(&mut self, now: u64) -> Option<(u32, u32, u32)> {
+    fn sibling_due(&mut self, now: u64) -> Option<(u32, u32, u32, u32)> {
         let (p, head) = (self.active_open_run, self.active_chain_head_idx);
         if !self.is_ready() || p == NO_OPEN_RUN {
             return None;
@@ -136,11 +137,11 @@ impl<
             }
         }
         let (rank, consumed_votes) = at_parent?;
-        (rank > 0 && rank <= k).then_some((d1, anchor, consumed_votes?))
+        (rank > 0 && rank <= k).then_some((d1, anchor, consumed_votes?, rank))
     }
 
     /// DEC-493 — `d1`'s payload under `d1`'s header with `creator`,
-    /// `consumed_votes` and the signature replaced, signed into `out`; `None`
+    /// `consumed_votes` and the signature replaced, signed into `out`; an error
     /// on a failed read, an unsupported payload or FR36's credit overflow
     /// (the local balance after `d1`'s payload plus the block's credit).
     /// The balance is read at the head, also past the opener (DEC-534): the
@@ -155,15 +156,20 @@ impl<
         d1: u32,
         consumed_votes: u32,
         out: &mut Block,
-    ) -> Option<()> {
+    ) -> Result<(), CreationError> {
+        let build = CreationError::Build;
+        let content = || build(CreationFault::Content);
         let mut buf = [0u8; MAX_BLOCK_SIZE];
-        let view = self.view_retained(d1, &mut buf)?;
+        let view = self
+            .view_retained(d1, &mut buf)
+            .ok_or(build(CreationFault::Unreadable))?;
         let local = self.local_node_id;
         self.own_credit_fits(
             view.mined_amount(),
             fees_and_utxo_outputs(&view).0,
             replay_reward(&self.chain_config, &view),
-        )?;
+        )
+        .ok_or(build(CreationFault::CreditOverflow))?;
         let mut builder = BlockBuilder::new().header(BlockHeader {
             version: view.version(),
             sequence: view.sequence(),
@@ -173,39 +179,47 @@ impl<
             consumed_votes,
             first_voted_node: view.first_voted_node(),
             consumed_votes_from_first_voted_node: view.consumed_votes_from_first_voted_node(),
-            previous_hash: view.previous_hash().try_into().ok()?,
+            previous_hash: view.previous_hash().try_into().map_err(|_| content())?,
             signature: [0; SIGNATURE_SIZE],
         });
         match view.payload_type() {
             PAYLOAD_TYPE_TRANSACTION => {
-                for tx in view.transactions()?.iter() {
-                    builder.add_transaction_bytes(tx.as_bytes()).ok()?;
+                for tx in view.transactions().ok_or_else(content)?.iter() {
+                    builder
+                        .add_transaction_bytes(tx.as_bytes())
+                        .map_err(|_| content())?;
                 }
             }
             PAYLOAD_TYPE_CHAIN_CONFIG => {
-                builder.set_chain_config_payload(view.payload()).ok()?;
+                builder
+                    .set_chain_config_payload(view.payload())
+                    .map_err(|_| content())?;
             }
             PAYLOAD_TYPE_BALANCE => {
-                let balances = view.balances()?;
+                let balances = view.balances().ok_or_else(content)?;
                 for entry in balances.iter() {
-                    let key = entry.public_key().try_into().ok()?;
+                    let key = entry.public_key().try_into().map_err(|_| content())?;
                     let info =
                         NodeInfo::new(entry.owner(), entry.balance(), entry.vote_count(), key);
-                    builder.add_node_info(&info).ok()?;
+                    builder.add_node_info(&info).map_err(|_| content())?;
                 }
-                builder.set_max_node_id(balances.max_node_id()).ok()?;
+                builder
+                    .set_max_node_id(balances.max_node_id())
+                    .map_err(|_| content())?;
             }
             // DEC-501 (b), DEC-505: a fact block, byte-equal (its proof and
             // `c`'s snapshot rest on the shared parent).
             PAYLOAD_TYPE_TWIN_FACT => {
                 builder
                     .twin_fact_payload_mut(view.payload().len())
-                    .ok()?
+                    .map_err(|_| content())?
                     .copy_from_slice(view.payload());
             }
-            _ => return None,
+            _ => return Err(build(CreationFault::WrongKind)),
         }
-        builder.build_signed_into(&self.crypto, out).ok()
+        builder
+            .build_signed_into(&self.crypto, out)
+            .map_err(|_| CreationError::Sign)
     }
 
     /// DEC-493 — FR36's pre-sign overflow check of a block the local node

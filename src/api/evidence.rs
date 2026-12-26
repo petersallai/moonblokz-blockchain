@@ -593,7 +593,7 @@ impl<
             out,
         );
         if in_pass {
-            self.active_set.invalidate();
+            self.active_set.invalidate(logging::cause("full-check"));
         }
         m
     }

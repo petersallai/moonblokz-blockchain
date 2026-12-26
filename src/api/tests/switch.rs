@@ -2398,11 +2398,16 @@ fn fr23_signature_prepass() {
         vote_snapshot(1000),
         0x66,
     );
+    logging::listen();
     for blk in [&n5, &k4] {
         assert_eq!(receive(&mut bc, blk), ReceiveBlockOutcome::AcceptedSilently);
     }
     assert_eq!(head_of(&bc), (4, a4.view().hash()));
     assert_eq!(status_of(&bc, &n5), None, "refused by the replay");
+    assert!(logging::heard_of(&std::format!(
+        "support state=withheld block={} cause=unverified",
+        logging::name(&n5)
+    )));
     let k4i = slot(&bc, &k4);
     assert!(
         bc.blocks

@@ -229,10 +229,10 @@ fn no_support_when_local_is_u() {
 fn no_support_when_local_is_outside_the_window() {
     set_grace_admits(true);
     let (g, mut l, blocks) = support_chain(2);
-    assert_eq!(
-        support_for(&mut l, &deviation_after(&g, &blocks[5], 4, 1)),
-        None
-    );
+    let x = deviation_after(&g, &blocks[5], 4, 1);
+    super::logging::listen();
+    assert_eq!(support_for(&mut l, &x), None);
+    super::logging::told_once("DEBUG support state=withheld", &x, "cause=not-member");
     set_grace_admits(false);
 }
 
@@ -256,10 +256,10 @@ fn no_support_for_a_conflicting_candidate() {
     let (g, mut l, blocks) = support_chain(3);
     assert!(support_for(&mut l, &deviation_after(&g, &blocks[5], 5, 1)).is_some());
     assert!(support_for(&mut l, &deviation_after(&g, &blocks[5], 2, 2)).is_some());
-    assert_eq!(
-        support_for(&mut l, &deviation_after(&g, &blocks[5], 2, 3)),
-        None
-    );
+    let x = deviation_after(&g, &blocks[5], 2, 3);
+    super::logging::listen();
+    assert_eq!(support_for(&mut l, &x), None);
+    super::logging::told_once("DEBUG support state=withheld", &x, "cause=other-supported");
     set_grace_admits(false);
 }
 
@@ -276,10 +276,10 @@ fn no_support_once_us_block_is_held() {
         receive(&mut l, &u_block),
         ReceiveBlockOutcome::AcceptedSilently
     );
-    assert_eq!(
-        support_for(&mut l, &deviation_after(&g, &blocks[5], 2, 2)),
-        None
-    );
+    let x = deviation_after(&g, &blocks[5], 2, 2);
+    super::logging::listen();
+    assert_eq!(support_for(&mut l, &x), None);
+    super::logging::told_once("DEBUG support state=withheld", &x, "cause=regular-block");
     set_grace_admits(false);
 }
 
@@ -317,10 +317,10 @@ fn no_support_with_a_full_ring() {
     for i in 0..16 {
         assert!(l.non_conflict.insert(9, 7 + i, i));
     }
-    assert_eq!(
-        support_for(&mut l, &deviation_after(&g, &blocks[5], 4, 1)),
-        None
-    );
+    let x = deviation_after(&g, &blocks[5], 4, 1);
+    super::logging::listen();
+    assert_eq!(support_for(&mut l, &x), None);
+    super::logging::told_once("DEBUG support state=withheld", &x, "cause=ring-full");
     set_grace_admits(false);
 }
 
@@ -450,7 +450,7 @@ fn no_support_after_the_head_advanced_past_the_horizon() {
 /// ready-entry head (DEC-198), so the sibling it would have endorsed
 /// (test 2) is refused.
 #[test]
-fn no_support_at_or_below_the_restart_floor() {
+pub(super) fn no_support_at_or_below_the_restart_floor() {
     set_grace_admits(true);
     let (g, mut l, blocks) = support_chain(3);
     let d = deviation_after(&g, &blocks[5], 5, 1);
@@ -460,10 +460,10 @@ fn no_support_at_or_below_the_restart_floor() {
     assert!(restarted.is_ready());
     assert_eq!(restarted.non_conflict.floor(), 6);
     assert_active_set_matches(&restarted, "after the restart");
-    assert_eq!(
-        support_for(&mut restarted, &deviation_after(&g, &blocks[5], 2, 2)),
-        None
-    );
+    let x = deviation_after(&g, &blocks[5], 2, 2);
+    super::logging::listen();
+    assert_eq!(support_for(&mut restarted, &x), None);
+    super::logging::told_once("DEBUG support state=withheld", &x, "cause=below-floor");
     set_grace_admits(false);
 }
 
@@ -538,13 +538,13 @@ fn an_evaluation_in_production_reads_nothing() {
     let before = l.storage.reads.get();
     assert_eq!(
         l.evaluate_support(x_idx, 2, first_voted, GraceCheck::At(0)),
-        None
+        Err(Withheld::NotAdmitted)
     );
     assert_eq!(l.storage.reads.get(), before, "no read in production");
     set_grace_admits(true);
     assert!(
         l.evaluate_support(x_idx, 2, first_voted, GraceCheck::At(0))
-            .is_some()
+            .is_ok()
     );
     assert!(
         l.storage.reads.get() > before,
@@ -768,11 +768,19 @@ fn on_chain_receiver() -> (SupportChain, SupportChain, [Block; 6], Block) {
 /// chain, and a second copy is a duplicate. The relay sender is not part
 /// of the body, so transport independence holds by construction.
 #[test]
-fn an_endorsement_of_an_on_chain_deviation_is_accepted_once() {
+pub(super) fn an_endorsement_of_an_on_chain_deviation_is_accepted_once() {
     set_grace_admits(true);
     let (g3, mut l3, blocks3) = support_chain(3);
     let x3 = deviation_after(&g3, &blocks3[5], 4, 1);
+    super::logging::listen();
     let message = support_for(&mut l3, &x3).expect("node 3 endorses");
+    super::logging::said(
+        &["support"],
+        &[std::format!(
+            "DEBUG support state=sent block={}",
+            super::logging::name(&x3)
+        )],
+    );
     set_grace_admits(false);
     let (_, mut r, _, x) = on_chain_receiver();
     assert_eq!(
@@ -780,8 +788,20 @@ fn an_endorsement_of_an_on_chain_deviation_is_accepted_once() {
         x3.view().hash(),
         "the same deterministic chain"
     );
+    super::logging::listen();
     assert_eq!(intake(&mut r, &message), ReceiveSupportOutcome::Accepted);
+    super::logging::told_once(
+        "DEBUG support-received",
+        &x,
+        "result=relayed cause=verified",
+    );
+    super::logging::listen();
     assert_eq!(intake(&mut r, &message), ReceiveSupportOutcome::Rejected);
+    super::logging::told_once(
+        "DEBUG support-received",
+        &x,
+        "result=refused cause=duplicate",
+    );
 }
 
 /// AC7 test 2 — on the active chain, a bad signature from a derivable
@@ -790,9 +810,15 @@ fn an_endorsement_of_an_on_chain_deviation_is_accepted_once() {
 fn an_on_chain_support_with_a_bad_signature_is_rejected() {
     let (_, mut r, _, x) = on_chain_receiver();
     let h = x.view().hash();
+    super::logging::listen();
     assert_eq!(
         intake(&mut r, &forged(support_by(3, 4, 6, h))),
         ReceiveSupportOutcome::Rejected
+    );
+    super::logging::told_once(
+        "DEBUG support-received",
+        &x,
+        "result=refused cause=signature-invalid",
     );
     assert_eq!(
         intake(&mut r, &support_by(3, 4, 6, h)),
@@ -805,9 +831,15 @@ fn an_on_chain_support_with_a_bad_signature_is_rejected() {
 fn an_on_chain_support_naming_another_proposer_is_rejected() {
     let (_, mut r, _, x) = on_chain_receiver();
     let h = x.view().hash();
+    super::logging::listen();
     assert_eq!(
         intake(&mut r, &support_by(3, 5, 6, h)),
         ReceiveSupportOutcome::Rejected
+    );
+    super::logging::told_once(
+        "DEBUG support-received",
+        &x,
+        "result=refused cause=wrong-proposer",
     );
     assert_eq!(
         intake(&mut r, &support_by(3, 4, 6, h)),
@@ -835,10 +867,16 @@ fn an_on_chain_support_from_outside_the_subgroup_is_rejected() {
     let (_, mut r, _, x) = on_chain_receiver();
     let h = x.view().hash();
     for outsider in [4, 1, 2] {
+        super::logging::listen();
         assert_eq!(
             intake(&mut r, &support_by(outsider, 4, 6, h)),
             ReceiveSupportOutcome::Rejected,
             "node {outsider}"
+        );
+        super::logging::told_once(
+            "DEBUG support-received",
+            &x,
+            "result=refused cause=not-member",
         );
     }
     assert_eq!(
@@ -855,10 +893,16 @@ fn an_on_chain_support_from_an_unknown_id_is_rejected() {
     let h = x.view().hash();
     assert_eq!(r.node_info.max_known_node_id(), 5);
     for unknown in [9, 20] {
+        super::logging::listen();
         assert_eq!(
             intake(&mut r, &support_by(unknown, 4, 6, h)),
             ReceiveSupportOutcome::Rejected,
             "node {unknown}"
+        );
+        super::logging::told_once(
+            "DEBUG support-received",
+            &x,
+            "result=refused cause=unknown-node",
         );
     }
 }
@@ -934,9 +978,15 @@ fn a_node_that_refused_its_restart_rejects_supports() {
     let (_, mut r, _, x) = on_chain_receiver();
     r.restart_refused = true;
     let body = body_of(&support_by(3, 4, 6, x.view().hash()));
+    super::logging::listen();
     let (outcome, next) = r.receive_support(SupportView::from_bytes(&body).expect("one body"), 0);
     assert_eq!(outcome, ReceiveSupportOutcome::Rejected);
     assert!(matches!(next, NextCall::Idle));
+    super::logging::told_once(
+        "DEBUG support-received",
+        &x,
+        "result=refused cause=restart-refused",
+    );
 }
 
 /// AC7 test 3 — collecting: only node #0's key is derivable, so any other
@@ -974,10 +1024,12 @@ fn a_ready_node_checks_a_derivable_key_off_the_active_chain() {
         intake(&mut r, &forged(support_by(0, 4, 6, h))),
         ReceiveSupportOutcome::Rejected
     );
+    super::logging::listen();
     assert_eq!(
         intake(&mut r, &forged(support_by(3, 4, 6, h))),
         ReceiveSupportOutcome::Accepted
     );
+    assert!(super::logging::heard_of(" result=relayed cause=unverified"));
 }
 
 /// AC7 test 3 — a support for 6.4's shape-(b) sibling, held as a side
@@ -1077,10 +1129,14 @@ fn a_run_ends_before_the_subgroup_half_defers() {
         }
         let y_idx = slot(&r, &replays[0]);
         r.blocks.stamp_payload_type(y_idx, PAYLOAD_TYPE_APPROVAL);
+        super::logging::listen();
         assert_eq!(
             intake(&mut r, &support_by(5, 4, p, h)),
             ReceiveSupportOutcome::Rejected
         );
+        assert!(super::logging::heard_of(
+            "result=refused cause=evidence-held"
+        ));
     });
 }
 
@@ -1114,7 +1170,7 @@ fn a_refused_foreign_creator_leaves_the_subgroup_half_running() {
 #[test]
 fn an_invalid_counter_defers_the_subgroup_half() {
     let (_, mut r, _, x) = on_chain_receiver();
-    r.active_set.invalidate();
+    r.active_set.invalidate(crate::logging::cause("test"));
     assert_eq!(
         intake(&mut r, &support_by(2, 4, 6, x.view().hash())),
         ReceiveSupportOutcome::Accepted
@@ -1170,9 +1226,15 @@ fn a_verified_u_block_beside_an_on_chain_deviation_stops_the_relay() {
     assert_eq!(receive(&mut r, &u), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(verified(&r, &u), Some(true));
     assert_eq!(head_of(&r), (6, h), "d stays active");
+    super::logging::listen();
     assert_eq!(
         intake(&mut r, &support_by(3, 4, 6, h)),
         ReceiveSupportOutcome::Rejected
+    );
+    super::logging::told_once(
+        "DEBUG support-received",
+        &x,
+        "result=refused cause=regular-block",
     );
 }
 
@@ -1253,10 +1315,14 @@ fn a_u_block_stops_the_relay_for_an_unheld_deviation() {
     );
     let u = u_block(&blocks, &[&d]);
     assert_eq!(receive(&mut r, &u), ReceiveBlockOutcome::AcceptedSilently);
+    super::logging::listen();
     assert_eq!(
         intake(&mut r, &support_by(3, 2, 6, unknown)),
         ReceiveSupportOutcome::Rejected
     );
+    assert!(super::logging::heard_of(
+        "result=refused cause=regular-block"
+    ));
 }
 
 /// AC7 test 3b, case (d) — the deviation is not held and the active block
@@ -1457,10 +1523,14 @@ fn an_active_u_block_stops_the_relay_for_a_held_deviation() {
     let x = deviation_after(&g, &blocks[5], 4, 1);
     assert_eq!(receive(&mut r, &x), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&r), (6, n.view().hash()), "u's block stays active");
+    super::logging::listen();
     assert_eq!(
         intake(&mut r, &support_by(3, 4, 6, x.view().hash())),
         ReceiveSupportOutcome::Rejected
     );
+    assert!(super::logging::heard_of(
+        "result=refused cause=regular-block"
+    ));
 }
 
 /// Review patch (AC7 test 4, D2) — a copy with only the proposer changed
@@ -1542,10 +1612,14 @@ fn a_forged_support_for_a_held_sibling_is_rejected() {
     assert_eq!(receive(&mut r, &x), ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(head_of(&r), (6, d.view().hash()), "x is a side block");
     let h = x.view().hash();
+    super::logging::listen();
     assert_eq!(
         intake(&mut r, &forged(support_by(3, 2, 6, h))),
         ReceiveSupportOutcome::Rejected
     );
+    assert!(super::logging::heard_of(
+        "result=refused cause=signature-invalid"
+    ));
     let before = counted(&VERIFICATIONS);
     assert_eq!(
         intake(&mut r, &support_by(3, 2, 6, h)),
@@ -1568,10 +1642,14 @@ fn a_support_for_a_normal_form_held_sibling_is_rejected() {
         !r.blocks.get(n_idx).expect("n").is_on_active_chain(),
         "n is a side block"
     );
+    super::logging::listen();
     assert_eq!(
         intake(&mut r, &support_by(3, 4, 6, n.view().hash())),
         ReceiveSupportOutcome::Rejected
     );
+    assert!(super::logging::heard_of(
+        "result=refused cause=wrong-proposer"
+    ));
 }
 
 /// Story 8.5 AC8, code review RP2 — (iii) runs on the held header before

@@ -517,13 +517,35 @@ impl<
         // all-zero sentinel and `select_parent_recovery` emits FR19 requests for
         // a hash that can never resolve — for the lifetime of the node. The
         // crate warns about exactly that state twice already.
-        while let Some((tail, cause)) = self.rebuild_chain_heads() {
-            let config = self.config_source();
-            self.leave_out(&mut stats, tail, cause);
-            self.reload_lost_configuration(config, "unreadable");
-        }
+        self.rebuild_readable_heads(Some(&mut stats));
 
         stats
+    }
+
+    /// Builds `chain_heads` from the block table. The lowest block of a waiting
+    /// branch leaves the tree when it cannot be read: nobody would know which
+    /// parent the branch waits for (DEC-647, DEC-653). Its child, now the
+    /// lowest, asks for it.
+    ///
+    /// `restart` counts these blocks. In a running node a block in a slot noted
+    /// as corrupt stays: the end of the call releases it (DEC-584) and comes
+    /// back here.
+    pub(super) fn rebuild_readable_heads(&mut self, mut restart: Option<&mut RebuildStats>) {
+        while let Some((tail, cause)) = self.rebuild_chain_heads() {
+            let noted = self.slot_faults.corrupt.get() == tail;
+            if noted && restart.is_none() {
+                return;
+            }
+            let config = self.config_source();
+            let block = logging::name(self.blocks.get(tail));
+            if let Some(stats) = &mut restart {
+                self.leave_out(stats, tail, cause);
+            } else {
+                self.delete_alone(tail);
+                record!(debug, "deleted first={} count=1 cause=unreadable", block);
+            }
+            self.reload_lost_configuration(config, "unreadable");
+        }
     }
 
     /// Takes the block at `idx`, whose later read failed, out of the rebuilt
@@ -561,7 +583,8 @@ impl<
     /// whose `parent_ref` names a freed slot is unlinked, becoming the
     /// tail-point of a Stored fragment that FR19 parent recovery asks for
     /// again. The tree is then classified afresh and the new tail-points' missing
-    /// parents read from storage. Nothing is deleted; no deletion path leaves
+    /// parents read from storage. Nothing is deleted but a tail-point that
+    /// cannot be read ([`Self::rebuild_readable_heads`]); no deletion path leaves
     /// such a reference (every deletion is child-closed and the tail release
     /// unlinks the new tail), so this only guards against a defect.
     /// O(`MAX_BLOCKS`), plus one read per Stored head when anything changed.
@@ -582,7 +605,9 @@ impl<
             // parents hold none.
             self.chain_heads
                 .on_blocks_deleted(&mut self.blocks, &[], NONE_REF);
-            self.seed_missing_parent_hashes();
+            if self.seed_missing_parent_hashes().is_some() {
+                self.rebuild_readable_heads(None);
+            }
         }
     }
 

@@ -3,6 +3,89 @@
 use super::grace::GraceCheck;
 use super::*;
 
+/// Why the local node does not support an admitted deviation (record 21).
+#[cfg_attr(test, derive(Debug, PartialEq))]
+#[derive(Clone, Copy)]
+pub(crate) enum Withheld {
+    NotReady,
+    /// The active set is not known (record 23).
+    ActiveSetOff,
+    /// A block the decision needs is not in the table.
+    MissingBlock,
+    /// A block the decision needs could not be read.
+    Unreadable,
+    /// At or below the support floor.
+    BelowFloor,
+    /// The proposer has the node's support for another block at `p`.
+    OtherSupported,
+    /// The block's signature was not verified.
+    Unverified,
+    /// The block does not stand on the active block at `p − 1`.
+    ParentNotActive,
+    /// The grace schedule does not admit its creator yet.
+    NotAdmitted,
+    /// It owes a replay it does not carry, or carries one it does not owe.
+    ReplayMismatch,
+    /// The active block at `p` is not DEC-200's sibling case.
+    OtherBlockActive,
+    NoDeviation,
+    /// An evidence for a deviation at `p` is held.
+    EvidenceHeld,
+    /// A block of the regular creator at `p` is held.
+    RegularBlock,
+    NotMember,
+    /// No room to remember another support.
+    RingFull,
+}
+
+/// What became of a received support that is relayed (record 22).
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) enum SupportTaken {
+    /// Kept for the local node's own deviation.
+    Counted,
+    /// For another node's deviation, the signature checked or not checkable.
+    Verified,
+    Unverified,
+    /// For the local node's deviation, whose approval is over.
+    ApprovalOver,
+    /// This supporter's is kept already.
+    HeldAlready,
+    /// Enough are kept.
+    Surplus,
+    /// The supporter has no key here: not checkable.
+    MissingKey,
+}
+
+/// Why a received support is dropped (record 22).
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) enum SupportRefusal {
+    RestartRefused,
+    Duplicate,
+    /// The supporter is not a registered node.
+    UnknownNode,
+    EvidenceHeld,
+    /// The named proposer did not make the block, or it is no deviation.
+    WrongProposer,
+    RegularBlock,
+    NotMember,
+    SignatureInvalid,
+}
+
+/// Why the local node's open accumulator is over (record 20).
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) enum ApprovalEnd {
+    /// None is open.
+    Closed,
+    NotReady,
+    RunBound,
+    BlockDeleted,
+    ParentNotActive,
+    BelowFloor,
+    OwnEvidence,
+    OtherEvidence,
+    RegularBlock,
+}
+
 impl<
     Crypto: CryptoTrait,
     Storage: StorageTrait,
@@ -77,6 +160,7 @@ impl<
         // Story 8.4 AC2: `Idle` — a refused restart is terminal, its tree
         // empty: nothing to schedule.
         if self.restart_refused {
+            self.record_support(&support, &Err(SupportRefusal::RestartRefused));
             return (ReceiveSupportOutcome::Rejected, NextCall::Idle);
         }
         let before = self.begin_call(now);
@@ -85,10 +169,14 @@ impl<
             self.support_dedupe.key(support.tail()),
             support.supporter(),
         );
-        let outcome = if !self.support_dedupe.contains(sequence, key, supporter)
-            && let Some(verified) = self.support_is_acceptable(&support)
-            && self.accumulate_support(&support, verified)
-        {
+        let taken = if self.support_dedupe.contains(sequence, key, supporter) {
+            Err(SupportRefusal::Duplicate)
+        } else {
+            self.support_is_acceptable(&support)
+                .and_then(|verified| self.accumulate_support(&support, verified))
+        };
+        self.record_support(&support, &taken);
+        let outcome = if taken.is_ok() {
             self.support_dedupe.insert(sequence, key, supporter);
             ReceiveSupportOutcome::Accepted
         } else {
@@ -100,10 +188,39 @@ impl<
         )
     }
 
-    /// FR26 checks (ii)–(iv) for a support not in the dedupe cache: `None`
-    /// when one fails, else whether (ii) verified the signature (`false`:
-    /// deferred). See [`Self::receive_support`].
-    fn support_is_acceptable(&self, support: &SupportView<'_>) -> Option<bool> {
+    /// Record 22, one per call of [`Self::receive_support`].
+    fn record_support(
+        &self,
+        support: &SupportView<'_>,
+        taken: &Result<SupportTaken, SupportRefusal>,
+    ) {
+        let supporter = support.supporter();
+        let block = logging::name_of(support.deviation_sequence(), &support.hash());
+        match taken {
+            Ok(SupportTaken::Counted) => {
+                let (_, needed, held) = self.approval.counts();
+                record!(
+                    debug,
+                    "support-received supporter={supporter} block={block} result=counted held={held} needed={needed}"
+                );
+            }
+            Ok(taken) => record!(
+                debug,
+                "support-received supporter={supporter} block={block} result=relayed cause={}",
+                logging::why(taken)
+            ),
+            Err(refusal) => record!(
+                debug,
+                "support-received supporter={supporter} block={block} result=refused cause={}",
+                logging::why(refusal)
+            ),
+        }
+    }
+
+    /// FR26 checks (ii)–(iv) for a support not in the dedupe cache: whether
+    /// (ii) verified the signature (`false`: deferred). See
+    /// [`Self::receive_support`].
+    fn support_is_acceptable(&self, support: &SupportView<'_>) -> Result<bool, SupportRefusal> {
         let (p, supporter, proposer, hash) = (
             support.deviation_sequence(),
             support.supporter(),
@@ -126,23 +243,21 @@ impl<
             // The accumulator's rank lookup replaces (iv-b) only while it is
             // live: a dead one is cleared at the hook and the support is a
             // plain relay, which (iv-b) still classifies.
-            let own = self.is_own_tuple(p, &hash, proposer) && self.approval_live_ram().is_some();
-            if !self.on_chain_support_holds(d_idx, p, supporter, proposer, own) {
-                return None;
-            }
+            let own = self.is_own_tuple(p, &hash, proposer) && self.approval_live_ram().is_ok();
+            self.on_chain_support_holds(d_idx, p, supporter, proposer, own)?;
         } else if self.is_ready() {
             if self.off_chain_u_block_stops(p, &hash) {
-                return None;
+                return Err(SupportRefusal::RegularBlock);
             }
             // DEC-329: a deviation held as a sibling of the active block at
             // `p` gets (ii) and (iii) as on the active chain.
             if let Some(verdict) = self.held_sibling_support(support) {
-                return verdict.then_some(true);
+                return verdict.map(|()| true);
             }
         }
         match self.support_signature_holds(support, on_chain.is_some()) {
-            Some(false) => None,
-            verdict => Some(verdict.is_some()),
+            Some(false) => Err(SupportRefusal::SignatureInvalid),
+            verdict => Ok(verdict.is_some()),
         }
     }
 
@@ -154,44 +269,102 @@ impl<
 
     /// Story 6.6 AC5 (D3) — the accumulation step for a support every FR26
     /// check passed (`verified`: whether (ii) checked its signature). Another
-    /// tuple is untouched (`true`). For the proposer's own tuple, `false`
-    /// (`Rejected`) for a non-member or a bad signature. See
-    /// [`Self::receive_support`].
-    fn accumulate_support(&mut self, support: &SupportView<'_>, verified: bool) -> bool {
+    /// tuple is untouched. For the proposer's own tuple, a non-member or a bad
+    /// signature is refused. See [`Self::receive_support`].
+    fn accumulate_support(
+        &mut self,
+        support: &SupportView<'_>,
+        verified: bool,
+    ) -> Result<SupportTaken, SupportRefusal> {
         if !self.is_own_tuple(
             support.deviation_sequence(),
             &support.hash(),
             support.proposer(),
         ) {
-            return true;
+            return Ok(if verified {
+                SupportTaken::Verified
+            } else {
+                SupportTaken::Unverified
+            });
         }
-        let Some(d_idx) = self.approval_live_ram() else {
-            self.approval.clear();
-            return true;
+        let d_idx = match self.approval_live_ram() {
+            Ok(d_idx) => d_idx,
+            Err(end) => {
+                self.record_approval_end(&end);
+                self.approval.clear();
+                return Ok(SupportTaken::ApprovalOver);
+            }
         };
-        let Some(j) = self.approval.rank_of(support.supporter()) else {
-            return false;
-        };
-        if self.approval.is_complete() || self.approval.holds_rank(j) {
-            return true;
+        let j = self
+            .approval
+            .rank_of(support.supporter())
+            .ok_or(SupportRefusal::NotMember)?;
+        if self.approval.holds_rank(j) {
+            return Ok(SupportTaken::HeldAlready);
+        }
+        if self.approval.is_complete() {
+            return Ok(SupportTaken::Surplus);
         }
         if !verified {
-            if !self.approval_live_reads(d_idx) {
+            if let Err(end) = self.approval_live_reads(d_idx) {
+                self.record_approval_end(&end);
                 self.approval.clear();
-                return true;
+                return Ok(SupportTaken::ApprovalOver);
             }
             // A member is in `A` at `p − 1`, so it created a block and is
             // registered; a missing key is the node's own inconsistency: not
             // stored, never evidence.
             let Some(key) = self.registered_key(support.supporter()) else {
-                return true;
+                return Ok(SupportTaken::MissingKey);
             };
             if !self.support_verifies(support, key) {
-                return false;
+                return Err(SupportRefusal::SignatureInvalid);
             }
         }
         self.approval.store(j, support.signature());
-        true
+        Ok(SupportTaken::Counted)
+    }
+
+    /// Record 20 when the open accumulator died without its evidence, once per
+    /// deviation.
+    pub(super) fn record_approval_end(&self, end: &ApprovalEnd) {
+        if !matches!(end, ApprovalEnd::Closed | ApprovalEnd::OwnEvidence)
+            && let Some((p, hash)) = self.approval.deviation()
+        {
+            self.record_given_up(p, hash, self.approval.counts(), logging::why(end));
+        }
+    }
+
+    pub(super) fn record_given_up(
+        &self,
+        p: u32,
+        hash: &[u8; HASH_SIZE],
+        (_, needed, held): (u8, u8, u8),
+        cause: Cause,
+    ) {
+        if self.approval_told.changes_to(p) {
+            record!(
+                warn,
+                "approval state=given-up block={} held={held} needed={needed} cause={cause}",
+                logging::name_of(p, hash)
+            );
+        }
+    }
+
+    /// The end of a call: record 20 for an accumulator that died in it, as far
+    /// as RAM tells, and record 23 while the node cannot support, once each.
+    pub(super) fn record_support_state(&self) {
+        if !logging::ON {
+            return;
+        }
+        if let Err(end) = self.approval_live_ram() {
+            self.record_approval_end(&end);
+        }
+        if !self.is_ready() || self.active_set.is_valid() {
+            self.support_off_told.forget();
+        } else if self.support_off_told.changes_to(()) {
+            record!(error, "support-off cause={}", self.active_set.off());
+        }
     }
 
     /// The registered key of `node` (node 0's is a construction input).
@@ -206,10 +379,10 @@ impl<
     /// Story 6.6 AC6 (D5, DEC-239) — whether the open accumulator is live: the
     /// single pure predicate for its discard and its release; it never mutates.
     /// The RAM half ([`Self::approval_live_ram`]) and then the reads
-    /// ([`Self::approval_live_reads`]). Only `&mut` sites clear on `false`.
-    pub(super) fn approval_live(&self) -> bool {
+    /// ([`Self::approval_live_reads`]). Only `&mut` sites clear on an error.
+    pub(super) fn approval_live(&self) -> Result<(), ApprovalEnd> {
         self.approval_live_ram()
-            .is_some_and(|d_idx| self.approval_live_reads(d_idx))
+            .and_then(|d_idx| self.approval_live_reads(d_idx))
     }
 
     /// AC6's RAM half: an accumulator is open, `d` is held (its index is the
@@ -217,18 +390,28 @@ impl<
     /// `p > F` and `p + H > S_head`, complete or not (Story 6.7 D1, DEC-258:
     /// the run bound withdrew DEC-240's lift, so a package is never carried
     /// past `p + H`, and DEC-239's complete-package floor exemption with it).
-    pub(super) fn approval_live_ram(&self) -> Option<u32> {
-        let (p, hash) = self.approval.deviation()?;
-        let d_idx = self.blocks.find(p, hash)?;
-        let parent = self.blocks.get(d_idx)?.parent_ref();
-        if !self.approval_parent_holds(p, parent) || p <= self.non_conflict.floor() {
-            return None;
+    pub(super) fn approval_live_ram(&self) -> Result<u32, ApprovalEnd> {
+        let (p, hash) = self.approval.deviation().ok_or(ApprovalEnd::Closed)?;
+        let (Some(h), Some(s_head)) = (
+            self.verification_horizon(),
+            self.blocks
+                .get(self.active_chain_head_idx)
+                .map(BlockEntry::sequence),
+        ) else {
+            return Err(ApprovalEnd::NotReady);
+        };
+        if p.checked_add(h).is_none_or(|bound| bound <= s_head) {
+            return Err(ApprovalEnd::RunBound);
         }
-        let s_head = self.blocks.get(self.active_chain_head_idx)?.sequence();
-        if p.checked_add(self.verification_horizon()?)? <= s_head {
-            return None;
+        let d_idx = self.blocks.find(p, hash).ok_or(ApprovalEnd::BlockDeleted)?;
+        let parent = self.blocks.get(d_idx).map_or(NONE_REF, |d| d.parent_ref());
+        if !self.approval_parent_holds(p, parent) {
+            return Err(ApprovalEnd::ParentNotActive);
         }
-        Some(d_idx)
+        if p <= self.non_conflict.floor() {
+            return Err(ApprovalEnd::BelowFloor);
+        }
+        Ok(d_idx)
     }
 
     /// AC6's read half for the deviation at `d_idx`: no validated evidence
@@ -239,22 +422,31 @@ impl<
     /// evidence). The proposer's own evidence, once admitted, makes it false:
     /// the FR27 release. A fact block in deviation form gets the same `u`
     /// stop as any deviation (DEC-183, DEC-501 (a), DEC-503).
-    fn approval_live_reads(&self, d_idx: u32) -> bool {
+    fn approval_live_reads(&self, d_idx: u32) -> Result<(), ApprovalEnd> {
         self.approval_live_reads_with(d_idx, self.header_at(d_idx).map(|(_, u)| u))
     }
 
     /// [`Self::approval_live_reads`] with `u = first_voted(d)` already read
     /// (`None`: the read failed, so only the evidence half is evaluable).
-    pub(super) fn approval_live_reads_with(&self, d_idx: u32, u: Option<u32>) -> bool {
-        let Some(entry) = self.blocks.get(d_idx) else {
-            return false;
-        };
+    pub(super) fn approval_live_reads_with(
+        &self,
+        d_idx: u32,
+        u: Option<u32>,
+    ) -> Result<(), ApprovalEnd> {
+        let entry = self.blocks.get(d_idx).ok_or(ApprovalEnd::BlockDeleted)?;
         let (p, parent) = (entry.sequence(), entry.parent_ref());
-        !self.holds_own_evidence(d_idx, p)
-            && self.holds_evidence_at(p) != Some(true)
-            && u.is_none_or(|u| {
-                self.creator_block_at(parent, p, u, [d_idx, d_idx], true) != Some(true)
-            })
+        if self.holds_own_evidence(d_idx, p) {
+            return Err(ApprovalEnd::OwnEvidence);
+        }
+        if self.holds_evidence_at(p) == Some(true) {
+            return Err(ApprovalEnd::OtherEvidence);
+        }
+        if u.is_some_and(|u| {
+            self.creator_block_at(parent, p, u, [d_idx, d_idx], true) == Some(true)
+        }) {
+            return Err(ApprovalEnd::RegularBlock);
+        }
+        Ok(())
     }
 
     /// Story 6.7 AC10 (D3) — whether a held evidence block descends from the
@@ -334,25 +526,25 @@ impl<
         supporter: u32,
         proposer: u32,
         own: bool,
-    ) -> bool {
+    ) -> Result<(), SupportRefusal> {
         // Ids are contiguous: a supporter in `A` at `p − 1` is at most the
         // head's watermark. Not `public_key_of`: a pre-seed node has no key.
         if supporter > self.node_info.max_known_node_id() {
-            return false;
+            return Err(SupportRefusal::UnknownNode);
         }
         let Some(s_head) = self
             .blocks
             .get(self.active_chain_head_idx)
             .map(BlockEntry::sequence)
         else {
-            return true;
+            return Ok(());
         };
         let above = s_head - p + 1;
         // (iv-a), RAM only and so first: an approval block above `d` is its
         // evidence (FR27). The walk's result also answers (iv-b) below.
         let above_d = self.active_above(d_idx, above);
         if above_d == AboveP::Evidence {
-            return false;
+            return Err(SupportRefusal::EvidenceHeld);
         }
         // (iii): the signed proposer is `d`'s creator, and `d` deviates. A
         // failed read defers (iii) and (iv-b).
@@ -360,16 +552,16 @@ impl<
         if let Some((creator_d, first_voted_d)) = header
             && (proposer != creator_d || creator_d == first_voted_d)
         {
-            return false;
+            return Err(SupportRefusal::WrongProposer);
         }
         let (Some((creator_d, u)), Some(parent)) =
             (header, self.blocks.get(d_idx).map(BlockEntry::parent_ref))
         else {
-            return true;
+            return Ok(());
         };
         // (iv-c): a validated block of `u` beside `d`.
         if self.creator_block_at(parent, p, u, [d_idx, d_idx], true) == Some(true) {
-            return false;
+            return Err(SupportRefusal::RegularBlock);
         }
         // (iv-b): a valid counter and a configuration; deferred otherwise.
         // No evidence above `d` (iv-a) means `p + H > S_head` (the run bound,
@@ -377,18 +569,18 @@ impl<
         // `d`'s evidence), so the `p − 1` correction's dropped blocks are still
         // in the horizon, and only `d`'s creator is above it (DEC-325).
         if own {
-            return true;
+            return Ok(());
         }
         let (Some(w), Some(configuration)) = (
             self.active_chain_length(),
             self.chain_config.active_configuration(),
         ) else {
-            return true;
+            return Ok(());
         };
         if !self.active_set.is_valid() || above_d != AboveP::Clean {
-            return true;
+            return Ok(());
         }
-        self.in_subgroup_at(
+        let member = self.in_subgroup_at(
             supporter,
             p,
             parent,
@@ -398,7 +590,11 @@ impl<
             above,
             w,
             configuration.required_support(),
-        ) != Some(false)
+        );
+        if member == Some(false) {
+            return Err(SupportRefusal::NotMember);
+        }
+        Ok(())
     }
 
     /// FR26 (iv-c) for a deviation not on the active chain, in ready state:
@@ -456,11 +652,14 @@ impl<
     /// failed read defers (iii) alone, as on the active chain). (ii): both
     /// branches share every block up to `p − 1`, so a supporter registered
     /// there — every member of `A` at `p − 1` is — has the same key on both,
-    /// and its signature is checked. `Some(verdict)` when (iii) fails or (ii) ran;
+    /// and its signature is checked. `Some` when (iii) fails or (ii) ran;
     /// `None` when the case does not apply, the watermark at `p − 1` is not
     /// derivable or the supporter is above it: the caller's general rule then
     /// decides (deferred, AC8).
-    fn held_sibling_support(&self, support: &SupportView<'_>) -> Option<bool> {
+    fn held_sibling_support(
+        &self,
+        support: &SupportView<'_>,
+    ) -> Option<Result<(), SupportRefusal>> {
         let (p, supporter, proposer) = (
             support.deviation_sequence(),
             support.supporter(),
@@ -479,14 +678,18 @@ impl<
         if let Some((creator, first_voted)) = self.header_at(x)
             && (proposer != creator || creator == first_voted)
         {
-            return Some(false);
+            return Some(Err(SupportRefusal::WrongProposer));
         }
         let watermark = self.watermark_below(p)?;
         if supporter > watermark {
             return None;
         }
         let key = self.registered_key(supporter)?;
-        Some(self.support_verifies(support, key))
+        Some(if self.support_verifies(support, key) {
+            Ok(())
+        } else {
+            Err(SupportRefusal::SignatureInvalid)
+        })
     }
 
     /// The registration watermark at `p − 1`: the head's, less every
@@ -586,8 +789,7 @@ impl<
     /// admitted block `x` at `x_idx` (creator `x_creator`, header
     /// `first_voted_node` `x_first_voted`, from the view in hand), and the
     /// signed support message when it does. Every condition is a runtime check
-    /// (AC5), RAM-only ones first; any failure is `None`, with no reason
-    /// (minimal response). Issuing support changes no chain state beyond the
+    /// (AC5), RAM-only ones first. Issuing support changes no chain state beyond the
     /// non-conflict record and the support floor.
     ///
     /// In order: (1) `p > F`, `F` first raised to `S_head − H` (D8); (2) the
@@ -624,21 +826,31 @@ impl<
         x_creator: u32,
         x_first_voted: u32,
         grace: GraceCheck,
-    ) -> Option<SupportMessage> {
+    ) -> Result<SupportMessage, Withheld> {
         // (1) Live sequence (D8), raised first, whatever follows: `F = max(F,
         // S_head − H)`. `p > F` implies `p + H > S_head`, so the window of
         // `p − 1` is retained, and catches a head the drive or a switch moved
         // past intake's FR58 check in this same call.
         let head = self.active_chain_head_idx;
-        let s_head = self.blocks.get(head)?.sequence();
-        let h = self.verification_horizon()?;
+        let missing = Withheld::MissingBlock;
+        let s_head = self.blocks.get(head).ok_or(Withheld::NotReady)?.sequence();
+        let configuration = self
+            .chain_config
+            .active_configuration()
+            .ok_or(Withheld::NotReady)?;
+        let (h, w, required_support) = (
+            configuration.verification_horizon(),
+            configuration.active_chain_length(),
+            configuration.required_support(),
+        );
         self.non_conflict.raise_floor(s_head.saturating_sub(h));
-        if !self.is_ready() || !self.active_set.is_valid() {
-            return None;
+        if !self.is_ready() {
+            return Err(Withheld::NotReady);
         }
-        let w = self.active_chain_length()?;
-        let required_support = self.chain_config.active_configuration()?.required_support();
-        let x = self.blocks.get(x_idx)?;
+        if !self.active_set.is_valid() {
+            return Err(Withheld::ActiveSetOff);
+        }
+        let x = self.blocks.get(x_idx).ok_or(missing)?;
         let (p, x_hash, x_parent, x_verified, x_payload_type) = (
             x.sequence(),
             *x.hash(),
@@ -647,27 +859,37 @@ impl<
             x.payload_type(),
         );
         if p <= self.non_conflict.floor() {
-            return None;
+            return Err(Withheld::BelowFloor);
         }
         // (3) Non-conflict (D8); `x` verified against the key at `p − 1` (D3)
         // on the active block at `p − 1`.
         let key = NonConflictRing::key_of(&x_hash);
         let ring = self.non_conflict.check(x_creator, p, key);
-        if ring == RingCheck::Conflict || !x_verified {
-            return None;
+        if ring == RingCheck::Conflict {
+            return Err(Withheld::OtherSupported);
         }
-        let parent = self.blocks.get(x_parent)?;
-        if !parent.is_on_active_chain() || parent.sequence() + 1 != p {
-            return None;
+        if !x_verified {
+            return Err(Withheld::Unverified);
+        }
+        if !self
+            .blocks
+            .get(x_parent)
+            .is_some_and(|parent| parent.is_on_active_chain() && parent.sequence() + 1 == p)
+        {
+            return Err(Withheld::ParentNotActive);
         }
         // (2) Grace eligibility (D3), after the RAM checks: its run case
         // rewinds the engine (Story 8.5 AC9).
         if !self.grace_admitted(x_creator, grace) {
-            return None;
+            return Err(Withheld::NotAdmitted);
         }
         // `y`, the active block at `p` (RAM), shared by steps (4) and (5):
         // step (5) needs it, so the head stands at or above `p` here.
-        let d_idx = self.ancestor_at(head, p).ok()??;
+        let d_idx = self
+            .ancestor_at(head, p)
+            .ok()
+            .flatten()
+            .ok_or(Withheld::ParentNotActive)?;
         // (4) Replay completion at `p` (D6): `x`'s own drop, the block at
         // `p − W` (none while `p < W`), is preserved by `x`. Obligations that
         // come due above `p − 1` do not stop support. An unreadable or
@@ -690,30 +912,36 @@ impl<
         // [`Self::carry_forward_agrees`], below `W` too, where nothing is
         // owed and `x` must carry none (DEC-550 as amended by the 9.5 review).
         let x_balance = x_payload_type == PAYLOAD_TYPE_BALANCE;
-        if x_balance != (self.blocks.get(d_idx)?.payload_type() == PAYLOAD_TYPE_BALANCE) {
-            return None;
+        let y_payload_type = self.blocks.get(d_idx).ok_or(missing)?.payload_type();
+        if x_balance != (y_payload_type == PAYLOAD_TYPE_BALANCE) {
+            return Err(Withheld::ReplayMismatch);
         }
         if !x_balance {
             let preserved = match p.checked_sub(w) {
                 Some(dropped_sequence) => {
-                    let dropped = self.ancestor_at(x_parent, dropped_sequence).ok()??;
-                    if self.blocks.get(dropped)?.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG {
-                        self.extension_preserves(x_idx, dropped)
+                    let dropped = self
+                        .ancestor_at(x_parent, dropped_sequence)
+                        .ok()
+                        .flatten()
+                        .ok_or(missing)?;
+                    let entry = self.blocks.get(dropped).ok_or(missing)?;
+                    if entry.payload_type() == PAYLOAD_TYPE_CHAIN_CONFIG {
+                        Some(self.extension_preserves(x_idx, dropped))
                     } else {
-                        self.carry_forward_agrees(x_idx, d_idx, Some(dropped))?
+                        self.carry_forward_agrees(x_idx, d_idx, Some(dropped))
                     }
                 }
-                None => self.carry_forward_agrees(x_idx, d_idx, None)?,
+                None => self.carry_forward_agrees(x_idx, d_idx, None),
             };
-            if !preserved {
-                return None;
+            if !preserved.ok_or(Withheld::Unreadable)? {
+                return Err(Withheld::ReplayMismatch);
             }
         }
         // (5) Shape (DEC-200), deviation and `u`. The first storage reads.
         let (creator_d, u) = if d_idx == x_idx {
             (x_creator, x_first_voted)
         } else {
-            let (d_creator, d_first_voted) = self.header_at(d_idx)?;
+            let (d_creator, d_first_voted) = self.header_at(d_idx).ok_or(Withheld::Unreadable)?;
             // Another proposer's (not a twin) deviation, and `x` claims the
             // same top: a normal-form `x` (I-10) or one naming another top is
             // no deviation to endorse, the safe direction as in shape (a).
@@ -721,30 +949,35 @@ impl<
                 || d_creator == d_first_voted
                 || x_first_voted != d_first_voted
             {
-                return None;
+                return Err(Withheld::OtherBlockActive);
             }
             (d_creator, d_first_voted)
         };
         if x_creator == u {
-            return None;
+            return Err(Withheld::NoDeviation);
         }
         // Above `p`: no approval evidence, so only `d`'s creator (FR27 run
         // rules, DEC-325). At most `H − 1` blocks, since `p + H > S_head`.
         let above = s_head - p + 1;
         if self.active_above(d_idx, above) != AboveP::Clean {
-            return None;
+            return Err(Withheld::EvidenceHeld);
         }
         // (6) Resolution stop (DEC-183): a validated evidence block for any
         // deviation at `p` (a failed read counts as held, the conservative
         // side), or a validated block of `u` at `p` (D5: an unverified one
         // must not silence the deviation).
-        if self.holds_evidence_at(p) != Some(false)
-            || self.creator_block_at(x_parent, p, u, [x_idx, d_idx], true) != Some(false)
+        let unreadable = Withheld::Unreadable;
+        if self.holds_evidence_at(p).ok_or(unreadable)? {
+            return Err(Withheld::EvidenceHeld);
+        }
+        if self
+            .creator_block_at(x_parent, p, u, [x_idx, d_idx], true)
+            .ok_or(unreadable)?
         {
-            return None;
+            return Err(Withheld::RegularBlock);
         }
         // (7) `A'` at `p − 1` and the subgroup (D2, ADR-015).
-        if self.in_subgroup_at(
+        let member = self.in_subgroup_at(
             self.local_node_id,
             p,
             x_parent,
@@ -754,14 +987,14 @@ impl<
             above,
             w,
             required_support,
-        ) != Some(true)
-        {
-            return None;
+        );
+        if !member.ok_or(unreadable)? {
+            return Err(Withheld::NotMember);
         }
 
         // Emission (AC7): record, then sign in its own frame.
         if ring == RingCheck::Free && !self.non_conflict.insert(x_creator, p, key) {
-            return None;
+            return Err(Withheld::RingFull);
         }
         let bytes = support_message_bytes(x_creator, p, &x_hash);
         let support_signature = self.sign_support(&bytes);
@@ -777,13 +1010,36 @@ impl<
         if !self.support_dedupe.contains(p, dedupe_key, local) {
             self.support_dedupe.insert(p, dedupe_key, local);
         }
-        Some(SupportMessage {
+        Ok(SupportMessage {
             supporter_node_id: local,
             proposer_node_id: x_creator,
             deviation_sequence: p,
             deviation_block_hash: x_hash,
             support_signature,
         })
+    }
+
+    /// [`Self::evaluate_support`] with record 21, for a deviation only.
+    pub(super) fn decide_support(
+        &mut self,
+        x_idx: u32,
+        x_creator: u32,
+        x_first_voted: u32,
+        grace: GraceCheck,
+    ) -> Option<SupportMessage> {
+        let decided = self.evaluate_support(x_idx, x_creator, x_first_voted, grace);
+        if x_creator != x_first_voted {
+            let block = logging::name(self.blocks.get(x_idx));
+            match &decided {
+                Ok(_) => record!(debug, "support state=sent block={block}"),
+                Err(why) => record!(
+                    debug,
+                    "support state=withheld block={block} cause={}",
+                    logging::why(why)
+                ),
+            }
+        }
+        decided.ok()
     }
 
     /// DEC-550 — FR12 step (4), the UTXO half: `x` carries a carry-forward

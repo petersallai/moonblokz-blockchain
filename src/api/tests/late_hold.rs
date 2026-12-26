@@ -150,6 +150,7 @@ fn the_listed_nodes_are_held_for_l_blocks_after_the_evidence() {
             assert_eq!(receive(node, &e), ReceiveBlockOutcome::AcceptedSilently);
         }
         chain.push(e);
+        super::logging::listen();
         let mut voted = 0;
         for seq in 28..=36u32 {
             let block = top_next(&g, &chain, &[4, 1, 3, 5], u64::from(seq));
@@ -175,6 +176,9 @@ fn the_listed_nodes_are_held_for_l_blocks_after_the_evidence() {
             chain.push(block);
         }
         assert_eq!(voted, 7, "#28–#31 and #34–#36 vote");
+        // The test, not the node, made the evidence, so the node does not know
+        // that its approval ended well.
+        assert!(super::logging::heard_of(" cause=run-bound"));
         assert!(g.vote_engine == l.vote_engine);
     });
 }

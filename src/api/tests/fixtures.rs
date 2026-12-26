@@ -3068,7 +3068,7 @@ pub(super) fn accumulate<S: StorageTrait, const SN: u32, const MB: usize>(
     d_idx: u32,
     n: usize,
 ) {
-    assert!(bc.open_approval(d_idx), "open");
+    assert!(bc.open_approval(d_idx).is_ok(), "open");
     // DEC-538: what the own emission records beside the opening.
     bc.record_run_obligation(d_idx);
     let (p, proposer, h) = (d.view().sequence(), d.view().creator(), d.view().hash());

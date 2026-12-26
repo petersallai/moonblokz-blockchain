@@ -3,8 +3,34 @@
 //! currency below the live position (Story 7.6) and the re-entry after a
 //! failed restore (Story 6.6).
 
+use super::creation::{CreationError, CreationFault, NotCreated, replay_kind};
 use super::twin::TwinScan;
 use super::*;
+
+/// Why the local node's deviation collects no support (record 20).
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) enum NotOpened {
+    NotReady,
+    /// The active set is not known (record 23).
+    ActiveSetOff,
+    NoConfiguration,
+    /// A block the check needs is not in the table.
+    MissingBlock,
+    /// A block the check needs could not be read.
+    Unreadable,
+    ParentNotActive,
+    /// `p + H` is not above the head any more.
+    RunBound,
+    /// At or below the support floor: the vote header was never verified.
+    BelowFloor,
+    /// Not the local node's block, or not in deviation form.
+    NoDeviation,
+    /// The active chain above the parent belongs to another case than
+    /// DEC-200's sibling, or already holds an evidence.
+    OtherBlockActive,
+    /// No active node is left to ask, or more than an evidence can name.
+    NoSubgroup,
+}
 
 impl<
     Crypto: CryptoTrait,
@@ -33,7 +59,7 @@ impl<
 {
     /// Story 6.6 AC4 (D2) — opens the FR27 accumulator for the local node's
     /// own deviation `d` at `d_idx`: computes its subgroup once, at the event,
-    /// and replaces any previous accumulator. `false`, with nothing changed,
+    /// and replaces any previous accumulator. An error, with nothing changed,
     /// unless the node is Ready with a valid active set and a configuration,
     /// `d` is the local node's block in deviation form, its parent is the
     /// active block at `p − 1` inside the window, `p + H > S_head`, `p > F`
@@ -46,12 +72,42 @@ impl<
     /// Story 8.5 calls it when the local node creates a deviation block
     /// (Story 8.3 creates normal-form blocks only), a twin fact block in
     /// deviation form included (DEC-501 (a)); nothing does before it.
-    pub(crate) fn open_approval(&mut self, d_idx: u32) -> bool {
+    pub(crate) fn open_approval(&mut self, d_idx: u32) -> Result<(), NotOpened> {
         let mut members = [0u32; MAX_SUBGROUP];
-        let Some((p, hash, m)) = self.ranked_subgroup(d_idx, &mut members) else {
-            return false;
-        };
-        self.approval.open(p, &hash, &members[..m])
+        let (p, hash, m) = self.ranked_subgroup(d_idx, &mut members)?;
+        if self.approval.open(p, &hash, &members[..m]) {
+            Ok(())
+        } else {
+            Err(NotOpened::NoSubgroup)
+        }
+    }
+
+    /// [`Self::open_approval`] for the deviation just made, with record 20.
+    pub(super) fn open_own_approval(&mut self, d_idx: u32) {
+        let replaced = Note::new(|| {
+            let (p, hash) = self.approval.deviation()?;
+            self.approval_live_ram().ok()?;
+            Some((p, *hash, self.approval.counts()))
+        });
+        let opened = self.open_approval(d_idx);
+        let block = logging::name(self.blocks.get(d_idx));
+        match opened {
+            Ok(()) => {
+                if let Some(Some((p, hash, counts))) = replaced.get() {
+                    self.record_given_up(p, &hash, counts, logging::cause("replaced"));
+                }
+                let (members, needed, _) = self.approval.counts();
+                record!(
+                    info,
+                    "approval state=opened block={block} members={members} needed={needed}"
+                );
+            }
+            Err(why) => record!(
+                warn,
+                "approval state=not-opened block={block} cause={}",
+                logging::why(&why)
+            ),
+        }
     }
 
     /// AC4: the subgroup of the local deviation at `d_idx` in rank order
@@ -64,27 +120,40 @@ impl<
         &self,
         d_idx: u32,
         out: &mut [u32; MAX_SUBGROUP],
-    ) -> Option<(u32, [u8; HASH_SIZE], usize)> {
-        if !self.is_ready() || !self.active_set.is_valid() {
-            return None;
+    ) -> Result<(u32, [u8; HASH_SIZE], usize), NotOpened> {
+        if !self.is_ready() {
+            return Err(NotOpened::NotReady);
         }
-        let configuration = self.chain_config.active_configuration()?;
+        if !self.active_set.is_valid() {
+            return Err(NotOpened::ActiveSetOff);
+        }
+        let configuration = self
+            .chain_config
+            .active_configuration()
+            .ok_or(NotOpened::NoConfiguration)?;
         let (w, h) = (
             configuration.active_chain_length(),
             configuration.verification_horizon(),
         );
-        let d = self.blocks.get(d_idx)?;
+        let d = self.blocks.get(d_idx).ok_or(NotOpened::MissingBlock)?;
         let (p, hash, parent) = (d.sequence(), *d.hash(), d.parent_ref());
         if !self.approval_parent_holds(p, parent) {
-            return None;
+            return Err(NotOpened::ParentNotActive);
         }
-        let s_head = self.blocks.get(self.active_chain_head_idx)?.sequence();
-        if p.checked_add(h)? <= s_head || p <= self.non_conflict.floor() {
-            return None;
+        let s_head = self
+            .blocks
+            .get(self.active_chain_head_idx)
+            .ok_or(NotOpened::MissingBlock)?
+            .sequence();
+        if p.checked_add(h).is_none_or(|bound| bound <= s_head) {
+            return Err(NotOpened::RunBound);
         }
-        let (creator_d, u) = self.header_at(d_idx)?;
+        if p <= self.non_conflict.floor() {
+            return Err(NotOpened::BelowFloor);
+        }
+        let (creator_d, u) = self.header_at(d_idx).ok_or(NotOpened::Unreadable)?;
         if creator_d != self.local_node_id || creator_d == u {
-            return None;
+            return Err(NotOpened::NoDeviation);
         }
         // Who extends `p − 1` on the active chain: nobody (the head is `p −
         // 1`), `d`'s creator from `d` up, or the DEC-200 sibling's creator.
@@ -92,30 +161,37 @@ impl<
         let creator_above = if above == 0 {
             creator_d
         } else {
-            let a_idx = self.ancestor_at(self.active_chain_head_idx, p).ok()??;
+            let a_idx = self
+                .ancestor_at(self.active_chain_head_idx, p)
+                .ok()
+                .flatten()
+                .ok_or(NotOpened::MissingBlock)?;
             let creator_above = if a_idx == d_idx {
                 creator_d
             } else {
-                let (c_y, u_y) = self.header_at(a_idx)?;
+                let (c_y, u_y) = self.header_at(a_idx).ok_or(NotOpened::Unreadable)?;
                 if c_y == creator_d || c_y == u_y || u_y != u {
-                    return None;
+                    return Err(NotOpened::OtherBlockActive);
                 }
                 c_y
             };
             if self.active_above(a_idx, above) != AboveP::Clean {
-                return None;
+                return Err(NotOpened::OtherBlockActive);
             }
             creator_above
         };
         let mut returned = [false; MAX_NODES];
-        let returning = self.parent_set_correction(
-            self.active_chain_head_idx,
-            p,
-            self.physical_counter_tail(),
-            w,
-            creator_above,
-            &mut returned,
-        )??;
+        let returning = self
+            .parent_set_correction(
+                self.active_chain_head_idx,
+                p,
+                self.physical_counter_tail(),
+                w,
+                creator_above,
+                &mut returned,
+            )
+            .flatten()
+            .ok_or(NotOpened::Unreadable)?;
         let a_prime = APrime {
             proposer: creator_d,
             u,
@@ -134,8 +210,9 @@ impl<
                 (self.active_chain_head_idx, true),
                 out,
             )
-            .ok()??;
-        Some((p, hash, m))
+            .map_err(|()| NotOpened::Unreadable)?
+            .ok_or(NotOpened::NoSubgroup)?;
+        Ok((p, hash, m))
     }
 
     /// The ranked subgroup core (ADR-015), shared by the proposer's open (6.6)
@@ -240,7 +317,7 @@ impl<
     /// Story 6.6 AC7 (FR27, DEC-216, DEC-184, DEC-194, DEC-195) — builds the
     /// signed approval evidence block for the open accumulator on top of
     /// `tip_idx`, the current tip of the deviation-bearing branch (`d` or the
-    /// proposer's last replay above it). `None` unless the accumulator is live
+    /// proposer's last replay above it). An error unless the accumulator is live
     /// and holds `r_eff` supports, the tip is `d` or above it on `d`'s branch,
     /// and every block from `d` to the tip is the local node's.
     ///
@@ -261,49 +338,68 @@ impl<
     /// D3) and the signers are distinct (one support per rank, D2).
     ///
     /// Signs into `out`, the caller's one block slot (Story 8.4 AC6, the
-    /// creation path's single block-sized value); `None` leaves `out`
+    /// creation path's single block-sized value); an error leaves `out`
     /// unspecified.
     #[inline(never)]
-    pub(super) fn build_evidence_into(&mut self, tip_idx: u32, out: &mut Block) -> Option<()> {
-        let d_idx = self.approval_live_ram()?;
-        let (_, u, cv_d) = self.header_votes_at(d_idx)?;
-        if !self.approval.is_complete() || !self.approval_live_reads_with(d_idx, Some(u)) {
-            return None;
+    pub(super) fn build_evidence_into(
+        &mut self,
+        tip_idx: u32,
+        out: &mut Block,
+    ) -> Result<(), CreationError> {
+        use CreationError::{Build, Header, Project};
+        let not_due = Build(CreationFault::NotDue);
+        let missing = || Build(CreationFault::MissingBlock);
+        let no_configuration = || Build(CreationFault::NoConfiguration);
+        let no_room = || Build(CreationFault::NoRoom);
+        let Ok(d_idx) = self.approval_live_ram() else {
+            return Err(not_due);
+        };
+        let (_, u, cv_d) = self
+            .header_votes_at(d_idx)
+            .ok_or(Build(CreationFault::Unreadable))?;
+        if !self.approval.is_complete() || self.approval_live_reads_with(d_idx, Some(u)).is_err() {
+            return Err(not_due);
         }
         let (p, direct) = {
-            let d = self.blocks.get(d_idx)?;
+            let d = self.blocks.get(d_idx).ok_or_else(missing)?;
             (d.sequence(), d.is_on_active_chain())
         };
-        let tip = self.blocks.get(tip_idx)?;
+        let tip = self.blocks.get(tip_idx).ok_or_else(missing)?;
         let (tip_seq, tip_hash) = (tip.sequence(), *tip.hash());
-        if self.ancestor_at(tip_idx, p).ok()? != Some(d_idx) {
-            return None;
+        if self.ancestor_at(tip_idx, p).ok().flatten() != Some(d_idx) {
+            return Err(not_due);
         }
         // The engine stands at the active head: a direct-case tip is the head.
         if direct && tip_idx != self.active_chain_head_idx {
-            return None;
+            return Err(not_due);
         }
         // Story 6.7 (AC11, D1): the evidence fits the run bound `p + H`. An
         // evidence already held above `d` released the accumulator above
         // (`holds_own_evidence`, AC10).
-        if u64::from(tip_seq) + 1 > u64::from(p) + u64::from(self.verification_horizon()?) {
-            return None;
+        let configuration = self
+            .chain_config
+            .active_configuration()
+            .ok_or_else(no_configuration)?;
+        if u64::from(tip_seq) + 1 > u64::from(p) + u64::from(configuration.verification_horizon()) {
+            return Err(not_due);
         }
-        let configuration = self.chain_config.active_configuration()?;
         let vote_scale = u64::from(configuration.vote_scale().get());
         let (m, r_eff, _) = self.approval.counts();
         let (m, r_eff) = (usize::from(m), usize::from(r_eff));
 
         let room = (self.block_size_limit() as usize)
-            .checked_sub(HEADER_SIZE)?
+            .checked_sub(HEADER_SIZE)
+            .ok_or_else(no_room)?
             .min(MAX_PAYLOAD_SIZE);
         #[cfg(test)]
         let room = crate::approval::test_seams::payload_room(room);
         let fixed = moonblokz_chain_types::approval_fixed_size(m, r_eff);
-        let late_room = late_room(room, m, r_eff)?;
-        let mut builder =
-            BlockBuilder::new().header(self.post_deviation_header(tip_seq, tip_hash)?);
-        let payload = builder.approval_payload_mut(room).ok()?;
+        let late_room = late_room(room, m, r_eff).ok_or_else(no_room)?;
+        let mut builder = BlockBuilder::new().header(
+            self.post_deviation_header(tip_seq, tip_hash)
+                .ok_or(Header(CreationFault::SequenceCeiling))?,
+        );
+        let payload = builder.approval_payload_mut(room).map_err(|_| no_room())?;
 
         // DEC-195, little-endian: `supporter_vote_sum u64 ‖ deviation_sequence
         // u32 ‖ m u8 ‖ bitmap ‖ aggregate ‖ late_count u16 ‖ late entries`.
@@ -317,9 +413,9 @@ impl<
             payload[APPROVAL_PREFIX_SIZE + usize::from(rank) / 8] |= 1 << (rank % 8);
         }
         let late_count_at = fixed - APPROVAL_LATE_COUNT_SIZE;
-        let aggregate_len = self.aggregate_supports(p, &mut payload[bitmap_end..late_count_at])?;
-        if bitmap_end + aggregate_len != late_count_at {
-            return None;
+        let aggregate_len = self.aggregate_supports(p, &mut payload[bitmap_end..late_count_at]);
+        if aggregate_len != Some(late_count_at - bitmap_end) {
+            return Err(Build(CreationFault::Aggregate));
         }
 
         // The projection (D4): the creator order and votes at `p − 1`, then
@@ -330,7 +426,11 @@ impl<
         // DEC-514: the range of DEC-216's sum and the late list is `p − 1`'s,
         // as the validator's; the active chain shares `d`'s ancestry below
         // `p` in the sibling case too. Outside the projection (DEC-136).
-        let last_node = self.watermark_below(p)?.min(MAX_NODES as u32 - 1);
+        let last_node = self
+            .watermark_below(p)
+            .ok_or(Project(CreationFault::Unreadable))?
+            .min(MAX_NODES as u32 - 1);
+        let mut fault = CreationFault::Rewind;
         let projected = self.vote_projection(d_idx, tip_idx, local, direct, |bc, at_tip| {
             let engine = &bc.vote_engine;
             let slot = |i: usize| late_at + APPROVAL_LATE_ENTRY_SIZE * i;
@@ -346,11 +446,15 @@ impl<
             if at_tip {
                 // DEC-184: each late vote after the evidence block's interest step.
                 for i in 0..late_count {
-                    let Ok(vote) = engine.grown(engine.accumulated_vote_of(id_at(payload, i)))
-                    else {
-                        return false;
-                    };
-                    payload[slot(i) + 4..slot(i) + 8].copy_from_slice(&vote.to_le_bytes());
+                    match engine.grown(engine.accumulated_vote_of(id_at(payload, i))) {
+                        Ok(vote) => {
+                            payload[slot(i) + 4..slot(i) + 8].copy_from_slice(&vote.to_le_bytes());
+                        }
+                        Err(err) => {
+                            fault = CreationFault::Vote(err);
+                            return false;
+                        }
+                    }
                 }
                 return true;
             }
@@ -359,11 +463,13 @@ impl<
             // above the proposer with `u` first (DEC-344), kept in creator
             // order by bounded insertion.
             if engine.top_creator() != Some(u) {
+                fault = CreationFault::CreatorNotTop;
                 return false;
             }
             let Ok(Some((supporter_vote_sum, _))) =
                 deviation_sum(engine, last_node, local, vote_scale, r_eff as u64, cv_d)
             else {
+                fault = CreationFault::VoteSum;
                 return false;
             };
             for n in 0..=last_node {
@@ -389,17 +495,19 @@ impl<
         });
         match projected {
             Projected::Done => {}
-            Projected::Refused => return None,
+            Projected::Refused => return Err(Project(fault)),
             Projected::RestoreFailed => {
                 self.reenter_after_failed_restore();
-                return None;
+                return Err(CreationError::Restore);
             }
         }
         payload[late_count_at..fixed].copy_from_slice(&(late_count as u16).to_le_bytes());
         builder
             .approval_payload_mut(fixed + APPROVAL_LATE_ENTRY_SIZE * late_count)
-            .ok()?;
-        builder.build_signed_into(&self.crypto, out).ok()
+            .map_err(|_| no_room())?;
+        builder
+            .build_signed_into(&self.crypto, out)
+            .map_err(|_| CreationError::Sign)
     }
 
     /// [`Self::build_evidence_into`] into an owned block: the 6.6 / 6.7
@@ -407,7 +515,7 @@ impl<
     #[cfg(test)]
     pub(crate) fn build_evidence_block(&mut self, tip_idx: u32) -> Option<Block> {
         let mut block = super::creation::unbuilt_block();
-        self.build_evidence_into(tip_idx, &mut block)?;
+        self.build_evidence_into(tip_idx, &mut block).ok()?;
         Some(block)
     }
 
@@ -432,7 +540,7 @@ impl<
         if !self.is_ready() {
             return None;
         }
-        let d_idx = self.approval_live_ram()?;
+        let d_idx = self.approval_live_ram().ok()?;
         let d = self.blocks.get(d_idx)?;
         if d.is_on_active_chain()
             && !self.approval.is_complete()
@@ -536,8 +644,19 @@ impl<
         scan: &mut Option<TwinScan>,
     ) -> Result<StoredBlock, Creation> {
         match self.run_step(now) {
-            Some((tip, ApprovalStep::Evidence)) => return self.emit_evidence(tip),
-            Some((tip, ApprovalStep::Replay)) => return self.emit_run_replay(tip, now),
+            Some((tip, ApprovalStep::Evidence)) => {
+                let made = self.emit_evidence(tip);
+                return self.conclude_creation(logging::word("approval"), tip, false, made);
+            }
+            Some((tip, ApprovalStep::Replay)) => {
+                let kind = replay_kind(if tip == self.active_chain_head_idx {
+                    self.next_obligation
+                } else {
+                    self.run_obligation
+                });
+                let made = self.emit_run_replay(tip, now);
+                return self.conclude_creation(kind, tip, true, made);
+            }
             _ => {}
         }
         // A failed restore inside the due check ends the creation arm
@@ -552,19 +671,24 @@ impl<
         // an admitted lower rank makes either in deviation form).
         if let Some((head, s, rank)) = self.creation_gate(now) {
             if self.replay_due() {
-                return self.emit_replay(head, s, rank, now);
+                let kind = replay_kind(self.next_obligation);
+                let made = self.emit_replay(head, s, rank, now);
+                return self.conclude_creation(kind, head, true, made);
             }
             // A due carry-forward goes first; a due fact block follows at
             // `s + 1` (FR51, Story 9.5 C6): no scan here.
             if !self.carry_due() {
                 if let Some(due) = self.due_twin_fact(head, s) {
-                    return self.emit_twin_fact(head, s, due, rank, now);
+                    let made = self.emit_twin_fact(head, s, due, rank, now);
+                    return self.conclude_creation(logging::word("twin-fact"), head, true, made);
                 }
                 // DEC-532: no fact due on this head; the root's settle reuses it.
                 *scan = Some(TwinScan::none_due(self.head_mark()));
             }
         }
-        self.create_block(now)
+        let head = self.active_chain_head_idx;
+        let made = self.create_block(now);
+        self.conclude_creation(logging::word("ordinary"), head, true, made)
     }
 
     /// Builds the approval evidence on `tip` into the one block slot and
@@ -574,19 +698,16 @@ impl<
     /// replay skips its check) and the FR22 comparison runs here, so it is
     /// emitted only if it ends as the active head (DEC-447, code review RD2);
     /// a side block that stays lighter is kept, releases the accumulator
-    /// (`holds_own_evidence`), and nothing is emitted. A failure is
-    /// [`Creation::Refused`]: no creation call before the next
-    /// state-changing call (DEC-452).
+    /// (`holds_own_evidence`), and nothing is emitted.
     #[inline(never)]
-    fn emit_evidence(&mut self, tip: u32) -> Result<StoredBlock, Creation> {
+    fn emit_evidence(&mut self, tip: u32) -> Result<StoredBlock, NotCreated> {
         let mut block = super::creation::unbuilt_block();
-        self.build_evidence_into(tip, &mut block)
-            .ok_or(Creation::Refused)?;
+        self.build_evidence_into(tip, &mut block)?;
         let view = block.view();
         let hash = view.hash();
         let idx = self
             .admit_created(&view, &hash, tip)
-            .map_err(|_| Creation::Refused)?;
+            .map_err(CreationError::Admit)?;
         let side = self
             .blocks
             .get(idx)
@@ -594,12 +715,19 @@ impl<
         if side && !self.reentry_due {
             self.compare_and_switch([Some(idx), None]);
         }
-        if !self.reentry_due && idx == self.active_chain_head_idx {
+        let is_head = !self.reentry_due && idx == self.active_chain_head_idx;
+        if !is_head && !side {
+            return Err(CreationError::NotHead.into());
+        }
+        self.record_created(logging::kind(view.payload_type()), &view, &hash, None);
+        if let Some((p, _)) = self.approval.deviation() {
+            // Its end is no news.
+            self.approval_told.changes_to(p);
+        }
+        if is_head {
             Ok(StoredBlock { idx, hash })
-        } else if side {
-            Err(Creation::Open)
         } else {
-            Err(Creation::Refused)
+            Err(NotCreated::Left(Creation::Open))
         }
     }
 
@@ -697,6 +825,22 @@ impl<
     /// or a switch). Expected only on a transient read fault, since the call
     /// writes no storage. Power loss is harmless: the engine is RAM-only.
     pub(super) fn vote_projection(
+        &mut self,
+        d_idx: u32,
+        tip_idx: u32,
+        creator: u32,
+        direct: bool,
+        step: impl FnMut(&Self, bool) -> bool,
+    ) -> Projected {
+        let of = logging::name(self.blocks.get(d_idx));
+        logging::trial("votes-at-parent", of);
+        let projected = self.project_votes(d_idx, tip_idx, creator, direct, step);
+        logging::trial_end("votes-at-parent", of, projected.word(), "none");
+        projected
+    }
+
+    /// The trial of [`Self::vote_projection`].
+    fn project_votes(
         &mut self,
         d_idx: u32,
         tip_idx: u32,
@@ -906,9 +1050,13 @@ impl<
         last_emit_ms: u64,
         now: u64,
     ) -> ApprovalStep {
-        let (Some((p, _)), true) = (self.approval.deviation(), self.approval_live()) else {
+        let Some((p, _)) = self.approval.deviation() else {
             return ApprovalStep::Hold;
         };
+        if let Err(end) = self.approval_live() {
+            self.record_approval_end(&end);
+            return ApprovalStep::Hold;
+        }
         let complete = self.approval.is_complete();
         match obligation {
             Err(TailUnreadable) => return ApprovalStep::Hold,

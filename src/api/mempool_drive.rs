@@ -121,11 +121,16 @@ impl<
         let Some(txs) = view.transactions() else {
             return;
         };
-        self.mempool
-            .remove_where(|entry| txs.iter().any(|tx| confirms(&tx, entry)));
+        let block = logging::name_in(view);
+        self.mempool.remove_where(|entry| {
+            let confirmed = txs.iter().any(|tx| confirms(&tx, entry));
+            logging::changed(confirmed, entry, "in-block", "included", block)
+        });
         if spends_utxo(&txs) {
-            self.mempool
-                .defer_where(|entry| shares_utxo_input(entry, &txs));
+            self.mempool.defer_where(|entry| {
+                let spent = shares_utxo_input(entry, &txs);
+                logging::changed(spent, entry, "deferred", "output-spent", block)
+            });
         }
     }
 
@@ -142,6 +147,7 @@ impl<
         let Some(txs) = view.transactions() else {
             return;
         };
+        let block = logging::name_in(view);
         for tx in txs.iter() {
             if tx.as_complex().is_some_and(|cx| cx.input_count() == 0)
                 || self
@@ -152,7 +158,12 @@ impl<
                 continue;
             }
             let fee = transaction_fee(&tx, false);
-            let _ = self.mempool.try_add(tx, fee, true, false, false);
+            let name = logging::tx_name(&tx);
+            let (change, cause) = match self.mempool.try_add(tx, fee, true, false, false) {
+                AddResult::Admitted => ("returned", "undone"),
+                AddResult::Rejected => ("not-fitted", "no-room"),
+            };
+            logging::tx_state(name, change, cause, block);
         }
     }
 
@@ -171,7 +182,10 @@ impl<
             return;
         };
         let s = h.saturating_add(1);
-        self.mempool.remove_where(|entry| expired(entry, s, w));
+        let head = self.head_name();
+        self.mempool.remove_where(|entry| {
+            logging::changed(expired(entry, s, w), entry, "expired", "window", head)
+        });
     }
     /// FR15 (DEC-371..375): when step (3) ran in this call, judges every
     /// Deferred entry once more, at the root, on the final state of the call.
@@ -230,18 +244,20 @@ impl<
                 // the dry-run's registered-key check).
                 if judgment.outcome == Outcome::Rejected(LocalRejectReason::AlreadyConfirmed) {
                     let bytes = tx.as_bytes();
-                    self.mempool.remove_where(|entry| entry.as_bytes() == bytes);
+                    self.mempool.remove_where(|entry| {
+                        let found = entry.as_bytes() == bytes;
+                        logging::changed(found, entry, "in-block", "on-chain", logging::no_name())
+                    });
                     continue;
                 }
                 if judgment.scan_fault {
                     continue;
                 }
             }
-            self.mempool.settle_deferred(
-                at,
-                judgment.outcome == Outcome::Created,
-                judgment.signatures_verified,
-            );
+            let promoted = judgment.outcome == Outcome::Created;
+            self.mempool
+                .settle_deferred(at, promoted, judgment.signatures_verified);
+            logging::changed(promoted, &tx, "promoted", "valid", self.head_name());
         }
     }
 }

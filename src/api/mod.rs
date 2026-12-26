@@ -109,8 +109,9 @@ mod twin;
 mod window;
 
 pub(crate) use chain_config::LockFailure;
-pub(crate) use creation::GateClosed;
+pub(crate) use creation::{CreationError, CreationFault, GateClosed};
 use evidence::{deviation_sum, is_late, late_room, run_after, run_before, run_rules, slot_rule};
+pub(crate) use exchange::NotAnswered;
 use exchange::RecentAnswers;
 use fact::{Op, SlotFaults};
 pub use outcomes::{
@@ -120,7 +121,10 @@ pub use outcomes::{
     ReceiveTransactionOutcome, RejectReason, ReplenishmentRequestOutcome, RestartRejectReason,
     StoredBlock, TickOutcome, TransactionState, TxStateQueryError, UtxoQueryError,
 };
+pub(crate) use proposer::NotOpened;
 use step::{VoteRun, currency_delta, fees_and_utxo_outputs, is_fr36_exempt, replay_reward};
+pub(crate) use support::{ApprovalEnd, SupportRefusal, SupportTaken, Withheld};
+pub(crate) use transaction_intake::TxCause;
 
 /// Why the active-chain snake-chain window is unavailable — the `Err` side of
 /// [`Blockchain::active_snake_chain_window`]. A `Result` rather than `Option`
@@ -646,6 +650,16 @@ enum Projected {
     RestoreFailed,
 }
 
+impl Projected {
+    fn word(&self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Refused => "refused",
+            Self::RestoreFailed => "restore-failed",
+        }
+    }
+}
+
 /// What [`Blockchain::derive_block`] hands the commit tail.
 struct BlockDerivation {
     /// FR36(b) transaction-fee total.
@@ -931,6 +945,19 @@ pub struct Blockchain<
     // FR64: the next block whose failed judgement was written last (DEC-645):
     // its slot and the start of its hash. No size without `logging`.
     stalled: logging::Told<(u32, u32)>,
+    /// The last own block that failed, by kind, step and cause (record 18).
+    creation_told: logging::Told<(&'static str, &'static str, logging::Why)>,
+    /// The sequence of the last own deviation whose end is told or no news
+    /// (record 20).
+    approval_told: logging::Told<u32>,
+    /// Whether the switch-off of support is told (record 23).
+    support_off_told: logging::Told<()>,
+    /// The highest rank told of the running grace schedule (record 19).
+    grace_told: logging::Told<u32>,
+    /// The last twins told (record 24).
+    twins_told: logging::Seen,
+    /// The parent request that no configuration dates was told (record 28).
+    parent_told: logging::Told<()>,
     // FR64: how the last full check failed by this node's fault (DEC-650). No
     // size without `logging`.
     check_fault: logging::CheckFault,
@@ -1166,7 +1193,7 @@ impl<
             self.snake_chain_tail_idx = NONE_REF;
             self.active_branch_value = 0;
             // No window, so no active set (Story 6.4 D2).
-            self.active_set.invalidate();
+            self.active_set.invalidate(logging::cause("no-window"));
         }
         if self.tentative_config_block_idx != NONE_REF
             && deleted.contains(&self.tentative_config_block_idx)

@@ -258,7 +258,7 @@ impl<
                 self.blocks.set_status(side, BlockStatus::Stored);
             }
         }
-        self.rebuild_chain_heads();
+        self.rebuild_readable_heads(None);
         true
     }
 

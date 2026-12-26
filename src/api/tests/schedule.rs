@@ -248,7 +248,7 @@ fn a_completing_support_emits_the_evidence_on_the_tick() {
         .expect("a block");
     assert_eq!(e.view().payload_type(), PAYLOAD_TYPE_APPROVAL);
     assert_eq!(head_of(&l), (7, e.view().hash()));
-    assert!(!l.approval_live(), "released");
+    assert!(l.approval_live().is_err(), "released");
 
     assert_eq!(receive(&mut g, &d), ReceiveBlockOutcome::AcceptedSilently);
     let aggregates = counted(&AGGREGATE_VERIFICATIONS);
@@ -274,7 +274,7 @@ fn an_incomplete_package_arms_no_evidence_call() {
     let (outcome, _) = l.on_tick(now);
     assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
     assert_eq!(l.blocks.len(), stored, "nothing built");
-    assert!(l.approval_live());
+    assert!(l.approval_live().is_ok());
 }
 
 /// AC6 (D6), Story 9.3 AC2 — a complete package whose next extension owes
@@ -355,9 +355,16 @@ fn the_sibling_cases_evidence_is_admitted_under_its_tip_and_switched_to() {
     assert_eq!(status_of(&l, &y), Some(BlockStatus::Connected));
     let e_idx = slot(&l, &e);
     assert!(l.blocks.get(e_idx).expect("e").is_signatures_accepted());
-    assert!(!l.approval_live(), "released");
+    assert!(l.approval_live().is_err(), "released");
     assert_ne!(instant(next), Some(now), "no evidence call is left");
     assert_eq!(l.on_tick(now).0, TickOutcome::Idle);
+    // An accumulator that ended with its evidence is not given up, whatever
+    // comes later.
+    super::logging::listen();
+    l.non_conflict.raise_floor(6);
+    assert!(l.approval_live_ram().is_err(), "ended as far as RAM tells");
+    l.record_support_state();
+    super::logging::said::<&str>(&["approval"], &[]);
 }
 
 /// `block` held in `bc` as a Stored child of `parent` that no rule has
@@ -474,16 +481,18 @@ fn an_accumulator_the_reads_kill_arms_no_evidence_call() {
         "the control"
     );
     let u = u_block(&blocks, &[&d]);
+    super::logging::listen();
     let (outcome, next) = l.receive_block(u.view(), now);
     assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
-    assert_eq!(l.approval_live_ram(), Some(d_idx), "the RAM half is live");
-    assert!(!l.approval_live(), "the reads are not");
+    assert_eq!(l.approval_live_ram(), Ok(d_idx), "the RAM half is live");
+    assert!(l.approval_live().is_err(), "the reads are not");
     assert_eq!(l.run_step(now).map(|(tip, _)| tip), None);
     assert_ne!(instant(next), Some(now), "no evidence call");
     let stored = l.blocks.len();
     let (outcome, next) = l.on_tick(now);
     assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
     assert_eq!(l.blocks.len(), stored, "nothing built");
+    super::logging::told_once("WARN approval state=given-up", &d, "cause=regular-block");
     assert_ne!(instant(next), Some(now));
 }
 

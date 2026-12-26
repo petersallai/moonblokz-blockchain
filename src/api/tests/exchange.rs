@@ -43,7 +43,7 @@ fn pending<S: StorageTrait>(bc: &mut Chain16<S>, now: u64) -> Option<u64> {
 }
 
 /// One request of `requester` naming `known`, at `now`.
-fn ask<S: StorageTrait>(
+pub(super) fn ask<S: StorageTrait>(
     bc: &mut Chain16<S>,
     requester: u32,
     known: &[u32],
@@ -429,10 +429,12 @@ fn an_invalid_candidate_gives_way_to_a_valid_one_above_the_floor() {
         &mut bc,
         &[named.as_bytes(), at.as_bytes(), above.as_bytes()],
     );
+    super::logging::listen();
     exactly(
         &draws(&mut bc, &[crc(named.as_bytes())]),
         &[above.as_bytes()],
     );
+    assert!(super::logging::heard_of(" change=deferred cause="));
     for copy in &copies {
         assert!(in_pool(&bc, copy.as_bytes()), "kept");
         assert!(is_deferred(&bc, copy.as_bytes()), "drawn once, refused");

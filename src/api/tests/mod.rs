@@ -62,6 +62,7 @@ mod pacing;
 mod proposer;
 mod quarter;
 mod query;
+mod records;
 mod redissemination;
 mod replay;
 mod restart;

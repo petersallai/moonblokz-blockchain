@@ -236,7 +236,7 @@ fn chain_info_id_2_is_served_only_where_maintained() {
     assert!(declined.declined());
     // DEC-390: the active set's validity no longer gates ID 2 (a failed
     // Ready-entry walk re-enters instead).
-    founder.active_set.invalidate();
+    founder.active_set.invalidate(crate::logging::cause("test"));
     assert_eq!(
         founder
             .chain_info_at_head()
@@ -432,6 +432,11 @@ fn a_failed_ready_entry_walk_asks_for_the_re_entry() {
     bc.storage.failing_read_slot = mint_idx;
     bc.establish_snake_chain_window();
     assert!(bc.reentry_due, "the failed walk escalates");
+    logging::listen();
+    bc.record_support_state();
+    assert!(logging::heard_of(
+        "ERROR support-off cause=window-unreadable"
+    ));
     logging::listen();
     bc.reenter_if_due();
     assert!(logging::heard_of(

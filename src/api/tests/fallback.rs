@@ -153,7 +153,9 @@ fn the_tops_later_block_still_wins() {
         "strictly lighter"
     );
     let top = normal_after(&g, &blocks[5], 1, 3);
+    super::logging::listen();
     let _ = l.receive_block(top.view(), I + W2 + S31 + 10);
+    super::logging::told_once("WARN approval state=given-up", &d, "cause=regular-block");
     assert_eq!(head_of(&l), (6, top.view().hash()));
 }
 
@@ -261,6 +263,7 @@ fn a_peer_holding_d1_admits_the_sibling() {
 #[test]
 fn a_failed_restore_of_the_siblings_rewind_reenters_collecting() {
     let mut reentered = 0;
+    let mut refusals = 0;
     for reads in 0..6 {
         let (g, mut l, blocks) = creator_chain_on(3, failing_storage(3), 80);
         clocked(&mut l);
@@ -276,7 +279,19 @@ fn a_failed_restore_of_the_siblings_rewind_reenters_collecting() {
         let exits = counted(&READY_EXITS);
         logging::listen();
         let (outcome, _) = l.on_tick(now);
-        let lines = logging::heard_of("from=ready to=collecting cause=projection-restore head=");
+        // Record 2 tells the re-entry, not record 18.
+        let lines = logging::heard();
+        let told: std::vec::Vec<_> = lines.iter().filter(|l| l.contains("not-created")).collect();
+        let refused = "WARN not-created kind=sibling seq=6 step=build cause=unreadable";
+        assert!(
+            told.is_empty() || (l.is_ready() && *told == [refused]),
+            "{told:?}"
+        );
+        refusals += told.len();
+        let lines = !cfg!(feature = "logging")
+            || lines.iter().any(|line| {
+                line.contains("from=ready to=collecting cause=projection-restore head=")
+            });
         if counted(&READY_EXITS) > exits {
             reentered += 1;
             assert!(lines, "reads {reads}");
@@ -284,6 +299,7 @@ fn a_failed_restore_of_the_siblings_rewind_reenters_collecting() {
         }
     }
     assert!(reentered > 0);
+    assert_eq!(refusals > 0, cfg!(feature = "logging"));
 }
 
 /// AC6 / M10 (deferred-work 867) — under a chain-info-bound reward
@@ -334,7 +350,7 @@ fn a_replay_payload_is_copied_byte_equal() {
         plant(&mut l, &d1, true, true);
         let idx = l.blocks.find(6, &d1.view().hash()).expect("planted");
         let mut out = crate::api::creation::unbuilt_block();
-        assert!(l.build_sibling_into(idx, 77, &mut out).is_some());
+        assert!(l.build_sibling_into(idx, 77, &mut out).is_ok());
         let (s, d) = (out.view(), d1.view());
         assert_eq!(s.payload_type(), d.payload_type());
         assert_eq!(s.payload(), d.payload(), "byte-equal");
@@ -538,8 +554,11 @@ fn a_failed_round_is_followed_by_rank_twos_sibling() {
     assert_eq!(head_of(&p), (6, d1.view().hash()));
     // The marker's rank-1 tick first (the intake evaluated `d1`, DEC-491),
     // then rank 2's expiry.
+    super::logging::listen();
     let (sent, _, _) = follow(&mut p, instant(&next), I + W2, 3);
     let (at, sibling) = sent.into_iter().next().expect("the sibling");
+    super::logging::tells_created(&sibling, "sibling", "2");
+    super::logging::told_once("INFO approval state=opened", &sibling, "needed=2");
     assert_eq!(at, I + W2 + S31, "rank 2's expiry");
     assert_eq!(
         (sibling.view().creator(), sibling.view().previous_hash()),
@@ -593,7 +612,14 @@ fn a_due_conflict_arms_the_schedule_with_an_empty_mempool() {
     let (_, mut l, blocks) = fallback_chain(5);
     assert_eq!(l.grace_state, GraceState::Unarmed);
     let y = twin_of_a5(&blocks);
+    super::logging::listen();
     let (_, next) = l.receive_block(y.view(), 10);
+    super::logging::said(
+        &["grace"],
+        &[std::format!(
+            "DEBUG grace state=starts seq=6 from={I} cause=fact"
+        )],
+    );
     assert_eq!((l.grace_state, l.grace_base), (GraceState::Armed, I));
     assert_eq!(instant(&next), Some(I + W2), "rank 1's expiry");
 }

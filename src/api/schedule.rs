@@ -184,6 +184,7 @@ impl<
                 if released && !self.is_ready() && !pick {
                     self.record_collecting();
                 }
+                self.record_support_state();
                 self.record_next(&before, &next, plan);
                 return next;
             }
@@ -383,6 +384,11 @@ impl<
         }
         let interval = self.replenishment_interval()?;
         self.replenishment_at = now.saturating_add(2 * u64::from(interval));
+        record!(
+            debug,
+            "exchange state=requested hashes={}",
+            self.replenishment_snapshot(&mut [0; REPLENISHMENT_SNAPSHOT_MAX])
+        );
         Some(TickOutcome::SendMempoolReplenishmentRequest)
     }
 

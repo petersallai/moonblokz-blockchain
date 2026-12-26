@@ -368,6 +368,7 @@ impl<
         self.active_branch_value += value;
         self.active_set.add(creator);
         self.stalled.forget();
+        self.creation_told.forget();
         if let Some(step) = advance {
             if self.advance_snake_chain_tail() {
                 self.active_branch_value = self.active_branch_value.saturating_sub(step.value);
@@ -401,6 +402,14 @@ impl<
                 .get(self.snake_chain_tail_idx)
                 .map_or(0, BlockEntry::sequence)
         );
+        if let Some((creator, votes)) = facts.value().and_then(|facts| facts.fact) {
+            record!(
+                info,
+                "credit-drop state=starts creator={creator} fact={} votes={votes}",
+                logging::name(self.blocks.get(idx))
+            );
+        }
+        self.record_drop_end(self.blocks.get(idx).map_or(0, BlockEntry::sequence));
     }
 
     /// Story 6.0 AC4 — continues the active head over children that are
@@ -563,8 +572,24 @@ impl<
     /// Every Stored block runs the Tier 2 check; the lowest failing one is
     /// reported. `Err` on a local failure — nothing is changed. The read copy lives only in this
     /// frame (DEC-136), gone before the caller deletes anything.
-    #[inline(never)]
     pub(super) fn walk_side_branch(&self, head: u32) -> Result<SideWalk, ProcessingError> {
+        let of = logging::name(self.blocks.get(head));
+        logging::trial("side-branch", of);
+        let walk = self.judge_side_branch(head);
+        let (verdict, cause) = match &walk {
+            Ok(walk) => match &walk.failing {
+                None => ("valid", None),
+                Some((_, _, err)) => ("invalid", Some(logging::why(err))),
+            },
+            Err(err) => ("failed", Some(logging::why(err))),
+        };
+        logging::trial_end("side-branch", of, verdict, logging::OrNone(cause));
+        walk
+    }
+
+    /// The trial of [`Self::walk_side_branch`].
+    #[inline(never)]
+    fn judge_side_branch(&self, head: u32) -> Result<SideWalk, ProcessingError> {
         // Every FR21 sum adds at most `MAX_BLOCKS` values, each at most
         // `value_cap` (an evidence block's clamp, Story 6.7 D7, DEC-264; any
         // other block's `u32` header value is below it), so plain `u64`

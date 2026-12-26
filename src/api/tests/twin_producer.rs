@@ -50,12 +50,15 @@ fn a_side_twin_makes_the_fact_block_due_at_once() {
     let (head, f, rank) = bc.creation_gate(0).expect("the top at a3");
     assert_eq!(rank, 0, "the top");
     assert_eq!((head, f), (slot(&bc, &a3), 4));
+    super::logging::listen();
     let due = bc.due_twin_fact(head, f).expect("a conflict to record");
     assert_eq!(
         (due.y, due.x, due.c, due.s),
         (slot(&bc, &y), slot(&bc, &a3), 1, 3)
     );
     assert_eq!(bc.creation_instant(77, Creation::Open, &mut None), Some(77));
+    // Told where it was learned, at the intake, and by no later scan.
+    super::logging::said::<&str>(&["twin"], &[]);
 }
 
 /// AC1 — without a twin nothing is due: the creation term waits for content.
@@ -104,11 +107,16 @@ fn the_scan_reaches_from_f_minus_h_to_f_minus_one() {
 /// head, opens no run and names `c` in its FR72 filter, so the creation
 /// gate stays open. A peer that saw `y` admits it silently (no support).
 #[test]
-fn the_tick_builds_the_fact_block_and_opens_no_run() {
+pub(super) fn the_tick_builds_the_fact_block_and_opens_no_run() {
+    super::logging::listen();
     let (mut bc, _, a3, y) = twin_chain();
     let expected = fact_on(&bc, &a3, &y);
+    super::logging::tells_twin("found", &y, &a3);
+    super::logging::listen();
     let (fact, _) = super::creation::tick(&mut bc, 1_000);
     let fact = fact.expect("the fact block");
+    super::logging::said::<&str>(&["twin"], &[]);
+    super::logging::tells_created(&fact, "twin-fact", "0");
     assert_eq!(
         fact.view().serialized_bytes(),
         expected.view().serialized_bytes(),
@@ -266,7 +274,7 @@ fn the_conflict_nearest_its_horizon_is_recorded_first() {
 /// no fact term (no loop).
 #[test]
 fn a_forged_twin_is_deleted_by_the_tick_and_arms_nothing_again() {
-    let (mut bc, _, a2, _) = two_creator_chain();
+    let (mut bc, _, a2, a3) = two_creator_chain();
     let forged = resign(&twin_y(&a2), 1, twin_y(&a2).view().consumed_votes(), 0x55);
     let a2i = slot(&bc, &a2);
     plant_child(&mut bc, &forged, a2i, false, true);
@@ -279,6 +287,7 @@ fn a_forged_twin_is_deleted_by_the_tick_and_arms_nothing_again() {
     let (block, _) = super::creation::tick(&mut bc, 100);
     assert!(block.is_none(), "nothing built");
     logging::deletes(&forged, "forged");
+    super::logging::tells_twin("forged", &forged, &a3);
     assert_eq!(status_of(&bc, &forged), None, "deleted");
     assert!(bc.due_twin_fact(head, f).is_none());
     assert_eq!(
@@ -297,7 +306,9 @@ fn an_unverified_twin_is_verified_by_the_tick_then_recorded() {
     let a2i = slot(&bc, &a2);
     plant_child(&mut bc, &y, a2i, false, true);
     assert_eq!(verified(&bc, &y), Some(false));
+    super::logging::listen();
     let (block, _) = super::creation::tick(&mut bc, 100);
+    super::logging::tells_twin("found", &y, &a3);
     let block = block.expect("the fact block");
     assert_eq!(verified(&bc, &y), Some(true), "bit 5 set by the tick");
     assert_eq!(
@@ -914,9 +925,17 @@ fn fr72_is_undone_and_reapplied_across_a_real_switch() {
     );
 
     // FR21 moves the node to `y6`'s branch: FR23 undoes `e9`, `e`, `k7`, `a6`.
+    super::logging::listen();
     assert_eq!(receive(&mut bc, &y6), ReceiveBlockOutcome::AcceptedSilently);
     let y_tip = credits_until_switched(&mut bc, &mut on_y, &y6, 400);
     assert_eq!(head_of(&bc), head_of(&on_y));
+    super::logging::said(
+        &["credit-drop"],
+        &[std::format!(
+            "INFO credit-drop state=ends creator=1 fact={} cause=undone",
+            super::logging::name(&e)
+        )],
+    );
     assert_eq!(status_of(&bc, &e), Some(BlockStatus::Connected));
     assert!(
         bc.vote_engine.accumulated_vote_of(1) > 0,
@@ -926,10 +945,66 @@ fn fr72_is_undone_and_reapplied_across_a_real_switch() {
     assert_eq!(bc.active_branch_value, on_y.active_branch_value);
 
     // The reverse switch: `e`'s branch, extended, wins back.
+    super::logging::listen();
     credits_until_switched(&mut bc, &mut on_e, &e9, 600);
+    super::logging::said(
+        &["credit-drop"],
+        &[std::format!(
+            "INFO credit-drop state=starts creator=1 fact={}",
+            super::logging::name(&e)
+        )],
+    );
     assert_eq!(head_of(&bc), head_of(&on_e));
     assert_eq!(status_of(&bc, &y_tip), Some(BlockStatus::Connected));
     assert_eq!(status_of(&bc, &e), Some(BlockStatus::Active));
     assert_eq!(votes_of(&bc), votes_of(&on_e), "the penalty once");
     assert_eq!(bc.active_branch_value, on_e.active_branch_value);
+}
+
+/// Record 25 (FR64): a switch that is refused in its replay leaves the fact
+/// block of the old branch active, so no credit drop is told to end.
+#[test]
+fn an_abandoned_switch_ends_no_credit_drop() {
+    // The blocks of `y6`'s branch up to the one that makes the node switch.
+    let world = || {
+        let (mut bc, a6, y6, _) = multi_member_world_on(2, false);
+        let k7 = top_credits(&bc, &a6, &[1], 70);
+        receive(&mut bc, &k7);
+        let e = fact_on(&bc, &k7, &y6);
+        receive(&mut bc, &e);
+        assert_eq!(head_of(&bc), (8, e.view().hash()));
+        receive(&mut bc, &y6);
+        (bc, y6, e)
+    };
+    let (mut bc, y6, e) = world();
+    let (mut on_y, ..) = multi_member_world_on(4, true);
+    let mut branch = std::vec::Vec::new();
+    while status_of(&bc, &e) == Some(BlockStatus::Active) {
+        assert!(branch.len() < 8, "FR21 never moved the node");
+        let prev = branch.last().unwrap_or(&y6);
+        let top = on_y.vote_engine.top_creator().expect("a top");
+        let targets: std::vec::Vec<u32> = (0..6).filter(|&n| n != top).collect();
+        let next = top_credits(&on_y, prev, &targets, 400 + 100 * branch.len() as u64);
+        for node in [&mut on_y, &mut bc] {
+            assert_eq!(receive(node, &next), ReceiveBlockOutcome::AcceptedSilently);
+        }
+        branch.push(next);
+    }
+
+    // The same with a last block whose consumed votes are not its creator's.
+    let (mut bc, ..) = world();
+    let last = branch.pop().expect("a switching block");
+    for block in &branch {
+        receive(&mut bc, block);
+    }
+    let view = last.view();
+    let (creator, votes) = (view.creator(), view.consumed_votes());
+    let bad = reheader(&last, creator, votes + 1, creator, 0, key_of(creator));
+    super::logging::listen();
+    receive(&mut bc, &bad);
+    let lines = super::logging::heard();
+    let ended = lines.iter().any(|line| line.contains(" switch-end "));
+    assert_eq!(ended, crate::logging::ON, "a switch began: {lines:?}");
+    assert!(!lines.iter().any(|line| line.contains(" credit-drop ")));
+    assert_eq!(head_of(&bc), (8, e.view().hash()), "back on the fact block");
 }

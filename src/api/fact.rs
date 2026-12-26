@@ -105,7 +105,7 @@ enum Reach {
 /// Whether node ids can exceed the 16 bits the equivocator filter holds
 /// (DEC-280): then a filter match is confirmed by reading the fact block. Node
 /// ids are contiguous below `MAX_NODES`.
-const fn ids_exceed_filter(max_nodes: usize) -> bool {
+pub(super) const fn ids_exceed_filter(max_nodes: usize) -> bool {
     max_nodes > 1 << 16
 }
 

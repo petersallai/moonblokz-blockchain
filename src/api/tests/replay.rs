@@ -121,7 +121,14 @@ fn an_overflowing_credit_refuses_the_replay() {
     bc.node_info.credit(0, u64::MAX - balance - credit + 1);
     let stored = bc.blocks.len();
     let now = bc.t_accept;
+    super::logging::listen();
     let (outcome, next) = bc.on_tick(now);
+    // Told once, however often it is tried.
+    bc.on_tick(now);
+    super::logging::said(
+        &["not-created"],
+        &["WARN not-created kind=chain-config seq=7 step=build cause=credit-overflow"],
+    );
     assert!(
         !matches!(outcome, TickOutcome::SendCreatedBlock(_)),
         "{outcome:?}"
@@ -154,7 +161,12 @@ fn an_unreadable_dropping_block_refuses_the_replay() {
     bc.storage.reads_left.set(0);
     let stored = bc.blocks.len();
     let now = bc.t_accept;
+    super::logging::listen();
     let (outcome, _) = bc.on_tick(now);
+    super::logging::said(
+        &["not-created"],
+        &["WARN not-created kind=chain-config seq=7 step=build cause=unreadable"],
+    );
     assert!(
         !matches!(outcome, TickOutcome::SendCreatedBlock(_)),
         "{outcome:?}"
@@ -162,8 +174,10 @@ fn an_unreadable_dropping_block_refuses_the_replay() {
     assert_eq!(bc.blocks.len(), stored, "nothing signed or stored");
     assert!(bc.blocks.get(c1).is_some(), "#1 kept");
     bc.storage.failing_slot = NONE_REF;
+    super::logging::listen();
     let (outcome, _) = bc.on_tick(now);
     let replay = created(&bc, outcome);
+    super::logging::tells_created(&replay, "chain-config", "0");
     assert_eq!(replay.view().payload(), b1.view().payload());
 }
 
@@ -293,8 +307,10 @@ fn a_due_balance_replay_goes_before_a_due_fact_block() {
         Some(now),
         "the replay at once, no fill"
     );
+    super::logging::listen();
     let (outcome, _) = bc.on_tick(now);
     let replay = created(&bc, outcome);
+    super::logging::tells_created(&replay, "balance", "0");
     assert_eq!(
         (replay.view().sequence(), replay.view().payload_type()),
         (6, PAYLOAD_TYPE_BALANCE)
@@ -637,8 +653,11 @@ fn rank_one_replays() {
     let (outcome, next) = l.on_tick(at - 1);
     assert!(!matches!(outcome, TickOutcome::SendCreatedBlock(_)));
     assert_eq!(instant(next), Some(at), "the creation term");
+    super::logging::listen();
     let (outcome, _) = l.on_tick(at);
     let replay = created(&l, outcome);
+    super::logging::tells_created(&replay, "chain-config", "1");
+    super::logging::told_once("INFO approval state=opened", &replay, "needed=3");
     let view = replay.view();
     assert_eq!(view.payload(), blocks[8].view().payload(), "byte-equal");
     assert_eq!(
@@ -1264,10 +1283,15 @@ fn an_off_chain_runs_replay_checks_the_credit_on_its_own_branch() {
         let due = l.t_accept + insertion_delay(&l);
         l.last_emit_ms = l.t_accept;
         let stored = l.blocks.len();
+        super::logging::listen();
         let (outcome, _) = l.on_tick(due);
         assert!(
             !matches!(outcome, TickOutcome::SendCreatedBlock(_)),
             "{outcome:?}"
+        );
+        super::logging::said(
+            &["not-created"],
+            &["WARN not-created kind=chain-config seq=24 step=build cause=credit-overflow"],
         );
         assert_eq!(l.blocks.len(), stored, "nothing signed or stored");
         assert_eq!(l.node_info.balance_of(2), active + raise, "restored");
@@ -1474,11 +1498,17 @@ fn a_stored_own_run_replay_is_not_rebuilt() {
         l.storage.failing_slot = slot(&l, &blocks[9]);
         l.storage.reads_left.set(0);
         let stored = l.blocks.len();
+        super::logging::listen();
         let (outcome, _) = l.on_tick(due);
         assert!(
             !matches!(outcome, TickOutcome::SendCreatedBlock(_)),
             "{outcome:?}"
         );
+        super::logging::said(
+            &["not-created"],
+            &["WARN not-created kind=chain-config seq=24 step=not-head cause=stored"],
+        );
+        super::logging::said::<&str>(&["created"], &[]);
         assert_eq!(l.blocks.len(), stored + 1, "the replay is stored");
         assert_eq!(head_of(&l), (CONFIG_RUN_P, d.view().hash()), "not the head");
         assert!(l.holds_own_child(d_idx));

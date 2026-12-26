@@ -82,12 +82,21 @@ impl<
     /// RAM-only. Cost: up to `H` undos and applies each way, an undone
     /// balance block's `previous_seed_sources` scan included; it runs only
     /// at an own off-chain run emission, never per root.
-    #[inline(never)]
     pub(super) fn branch_projection(
         &mut self,
         tip: u32,
         consumer: impl FnOnce(&Self),
     ) -> Projected {
+        let of = logging::name(self.blocks.get(tip));
+        logging::trial("own-branch", of);
+        let projected = self.project_branch(tip, consumer);
+        logging::trial_end("own-branch", of, projected.word(), "none");
+        projected
+    }
+
+    /// The trial of [`Self::branch_projection`].
+    #[inline(never)]
+    fn project_branch(&mut self, tip: u32, consumer: impl FnOnce(&Self)) -> Projected {
         #[cfg(test)]
         crate::approval::test_seams::count(&crate::approval::test_seams::BRANCH_PROJECTIONS);
         let head = self.active_chain_head_idx;

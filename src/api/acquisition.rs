@@ -616,7 +616,7 @@ impl<
     pub(super) fn reset_vote_engine(&mut self) {
         // The active set is part of the projection (Story 6.4 D2): invalid
         // until the next ready entry builds it.
-        self.active_set.invalidate();
+        self.active_set.invalidate(logging::cause("reset"));
         match self.chain_config.active_configuration() {
             // FR37 parameters from the chain, and an empty working set.
             Some(config) => self

@@ -201,7 +201,7 @@ impl<
     /// DEC-196 (d)), vote 0 (DEC-547). The fee is resolved at the carrying
     /// block's pre-state under the served chain-info source (DEC-330); inside a
     /// branch projection that is the branch's (DEC-537). The dropping block is
-    /// read once, in this frame. Returns the transaction's length; `None`
+    /// read once, in this frame. Returns the transaction's length; an error
     /// when nothing is owed or on a local failure (a declined fee, a failed
     /// read).
     #[inline(never)]
@@ -209,35 +209,47 @@ impl<
         &self,
         dropped: u32,
         out: &mut [u8; MAX_TRANSACTION_SIZE],
-    ) -> Option<usize> {
+    ) -> Result<usize, CreationFault> {
         let source = self.projection_chain_info(true);
         let fee = self
             .chain_config
-            .active_configuration()?
+            .active_configuration()
+            .ok_or(CreationFault::NoConfiguration)?
             .with_chain_info(&source)
             .custodian_fee();
         if source.declined() {
-            return None;
+            return Err(CreationFault::FeeDeclined);
         }
         let mut buf = [0u8; MAX_BLOCK_SIZE];
-        let (view, _) = self.read_retained(dropped, &mut buf).ok()?;
-        let view = view?;
+        let view = self
+            .view_retained(dropped, &mut buf)
+            .ok_or(CreationFault::Unreadable)?;
         let mut carry = ComplexTransaction::new(0);
         let mut outputs = 0usize;
-        for (i, utxo) in utxo_outputs(&view)?.enumerate() {
+        for (i, utxo) in utxo_outputs(&view)
+            .ok_or(CreationFault::WrongKind)?
+            .enumerate()
+        {
             if self.blocks.utxo_available(dropped, i) == Some(true) && utxo.amount() > fee {
                 carry
-                    .add_utxo_output(utxo.address().try_into().ok()?, utxo.amount() - fee)
-                    .ok()?;
+                    .add_utxo_output(
+                        utxo.address()
+                            .try_into()
+                            .map_err(|_| CreationFault::Content)?,
+                        utxo.amount() - fee,
+                    )
+                    .map_err(|_| CreationFault::Content)?;
                 outputs += 1;
             }
         }
         if outputs == 0 {
-            return None;
+            return Err(CreationFault::NothingOwed);
         }
         let bytes = carry.as_bytes();
-        out.get_mut(..bytes.len())?.copy_from_slice(bytes);
-        Some(bytes.len())
+        out.get_mut(..bytes.len())
+            .ok_or(CreationFault::NoRoom)?
+            .copy_from_slice(bytes);
+        Ok(bytes.len())
     }
 
     /// Story 7.6 (DEC-385): the circulating currency recounted at `top` —
@@ -412,7 +424,7 @@ impl<
                 .get(self.active_chain_head_idx)
                 .map(|entry| entry.sequence()),
         ) else {
-            self.active_set.invalidate();
+            self.active_set.invalidate(logging::cause("no-window"));
             return;
         };
         let target = self.window_tail_sequence(root_seq, head_seq);
@@ -460,7 +472,7 @@ impl<
                     None => self.ask_reentry(true, logging::cause("recount-failed")),
                 }
             }
-            None => self.active_set.invalidate(),
+            None => self.active_set.invalidate(logging::cause("no-window")),
         }
     }
 
@@ -504,7 +516,8 @@ impl<
                 _ => break,
             }
         }
-        self.active_set.invalidate();
+        self.active_set
+            .invalidate(logging::cause("window-unreadable"));
         None
     }
 

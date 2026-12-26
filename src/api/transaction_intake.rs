@@ -23,6 +23,42 @@ pub(super) fn exceeds_block_room(len: usize, block_size_limit: u32) -> bool {
     len > (block_size_limit as usize).saturating_sub(HEADER_SIZE + 2)
 }
 
+/// Why a transaction got its answer, for the records (FR64).
+pub(crate) enum TxCause {
+    NotReady,
+    MissingHead,
+    SequenceCeiling,
+    TooLarge,
+    CarryForward,
+    BeyondHorizon,
+    Rule(Tier1Failure),
+    TooManyOutputs,
+    HeldAlready,
+    OnChain,
+    ScanUnread,
+    FutureReference,
+    Step(ProcessingError),
+    NoRoom,
+}
+
+/// The cause as a record writes it.
+pub(super) fn cause_of(cause: Option<&TxCause>) -> logging::OrNone<Cause> {
+    logging::OrNone(cause.map(logging::why))
+}
+
+/// The outcome's word; on the radio an unavailable output is held (DEC-353).
+fn result_of(outcome: &Outcome, radio: bool) -> &'static str {
+    match outcome {
+        Outcome::Created => "accepted",
+        Outcome::Held(_) => "deferred",
+        Outcome::Rejected(R::OutputUnavailable) if radio => "deferred",
+        Outcome::Rejected(R::NotReady) => "not-ready",
+        Outcome::Rejected(R::AlreadyConfirmed) => "already-confirmed",
+        Outcome::Rejected(R::DuplicateInMempool) => "duplicate",
+        Outcome::Rejected(R::Invalid | R::MempoolFull | R::OutputUnavailable) => "rejected",
+    }
+}
+
 /// Where a step failure at intake stood: what [`outcome_of`] reads beyond
 /// the reason.
 struct FailureContext {
@@ -45,14 +81,16 @@ pub(super) struct Judgment {
     pub(super) signatures_verified: bool,
     /// The window duplicate scan could not read (DEC-350, DEC-373).
     pub(super) scan_fault: bool,
+    pub(super) cause: Option<TxCause>,
 }
 
 impl Judgment {
-    fn settled(outcome: Outcome) -> Self {
+    fn settled((outcome, cause): (Outcome, TxCause)) -> Self {
         Self {
             outcome,
             signatures_verified: false,
             scan_fault: false,
+            cause: Some(cause),
         }
     }
 }
@@ -66,7 +104,7 @@ impl Judgment {
 /// address signature disagrees with a referenced block a switch can still
 /// replace (RD4.3). `Invalid` for every other reason; a registered key is
 /// Already-confirmed (DEC-352).
-fn outcome_of(reason: ValidationReason, tx: &TransactionView<'_>, at: &FailureContext) -> Outcome {
+fn outcome_of(reason: &ValidationReason, tx: &TransactionView<'_>, at: &FailureContext) -> Outcome {
     use ValidationReason as V;
     let waiting = Outcome::Held(HeldReason::Waiting);
     match reason {
@@ -118,13 +156,17 @@ impl<
     /// Deferred one to the mempool with its fee and marker (FR31). One naming an
     /// unavailable output is Deferred on the radio (DEC-353) and refused at the
     /// local entrance (DEC-620); `radio` tells them apart.
-    fn classify_and_admit(&mut self, tx: TransactionView<'_>, radio: bool) -> Outcome {
+    fn classify_and_admit(
+        &mut self,
+        tx: TransactionView<'_>,
+        radio: bool,
+    ) -> (Outcome, Option<TxCause>) {
         let judgment = self.classify_transaction(&tx);
         let is_deferred = match judgment.outcome {
             Outcome::Created => false,
             Outcome::Held(_) => true,
             Outcome::Rejected(R::OutputUnavailable) if radio => true,
-            settled => return settled,
+            settled => return (settled, judgment.cause),
         };
         let fee = transaction_fee(&tx, false);
         // DEC-374: the entry is verified when the dry-run verified every
@@ -137,8 +179,8 @@ impl<
             judgment.signatures_verified,
             judgment.scan_fault,
         ) {
-            AddResult::Admitted => judgment.outcome,
-            AddResult::Rejected => Outcome::Rejected(R::MempoolFull),
+            AddResult::Admitted => (judgment.outcome, judgment.cause),
+            AddResult::Rejected => (Outcome::Rejected(R::MempoolFull), Some(TxCause::NoRoom)),
         }
     }
 
@@ -157,28 +199,37 @@ impl<
         radio: bool,
     ) -> CallResult<Outcome> {
         let before = self.begin_call(now);
-        let mut outcome = Outcome::Rejected(R::NotReady);
+        let name = logging::tx_name(&tx);
+        let not_ready = || (Outcome::Rejected(R::NotReady), Some(TxCause::NotReady));
+        let (mut outcome, mut cause) = not_ready();
         if self.is_ready() {
-            outcome = self.classify_and_admit(tx, radio);
+            (outcome, cause) = self.classify_and_admit(tx, radio);
         }
         let next = self.settle_call(before, now, Creation::Open, false, None);
         if !self.is_ready() {
-            outcome = Outcome::Rejected(R::NotReady);
+            (outcome, cause) = not_ready();
         }
+        record!(
+            debug,
+            "tx tx={name} from={} result={} cause={}",
+            if radio { "radio" } else { "local" },
+            result_of(&outcome, radio),
+            cause_of(cause.as_ref())
+        );
         (outcome, next)
     }
 
     /// The judged block `h + 1` on the active head: `(head, h, s)`. `Err`
     /// carries the FR14 answer when none can be judged — a missing head
     /// (unreachable in Ready) waits, the FR53 ceiling refuses.
-    pub(super) fn next_block(&self) -> Result<(u32, u32, u32), Outcome> {
+    pub(super) fn next_block(&self) -> Result<(u32, u32, u32), (Outcome, TxCause)> {
         let head = self.active_chain_head_idx;
         let Some(h) = self.blocks.get(head).map(|entry| entry.sequence()) else {
-            return Err(Outcome::Held(HeldReason::NotChecked));
+            return Err((Outcome::Held(HeldReason::NotChecked), TxCause::MissingHead));
         };
         match crate::snake_chain::next_sequence(h) {
             Some(s) => Ok((head, h, s)),
-            None => Err(Outcome::Rejected(R::Invalid)),
+            None => Err((Outcome::Rejected(R::Invalid), TxCause::SequenceCeiling)),
         }
     }
 
@@ -188,17 +239,19 @@ impl<
     fn classify_transaction(&mut self, tx: &TransactionView<'_>) -> Judgment {
         let (head, h, s) = match self.next_block() {
             Ok(next) => next,
-            Err(outcome) => return Judgment::settled(outcome),
+            Err(answer) => return Judgment::settled(answer),
         };
+        let invalid = |cause| Judgment::settled((Outcome::Rejected(R::Invalid), cause));
 
         // 1. The transaction alone (AC3): DEC-223's size, no carry-forward —
         //    a zero-input complex transaction is the block creator's own
         //    (FR51), never submitted (RD4.1) — the `h + W` horizon, and the
         //    per-transaction Tier 1.
-        if exceeds_block_room(tx.len(), self.enforceable_block_size_limit())
-            || tx.as_complex().is_some_and(|cx| cx.input_count() == 0)
-        {
-            return Judgment::settled(Outcome::Rejected(R::Invalid));
+        if exceeds_block_room(tx.len(), self.enforceable_block_size_limit()) {
+            return invalid(TxCause::TooLarge);
+        }
+        if tx.as_complex().is_some_and(|cx| cx.input_count() == 0) {
+            return invalid(TxCause::CarryForward);
         }
         // A reference above `h + W` is beyond this node's horizon: Rejected,
         // FR14's second named exception beside FR31's (RD1 addendum) — it
@@ -208,7 +261,7 @@ impl<
             .active_chain_length()
             .is_some_and(|w| floor.saturating_sub(1) > h.saturating_add(w))
         {
-            return Judgment::settled(Outcome::Rejected(R::Invalid));
+            return invalid(TxCause::BeyondHorizon);
         }
         // A reference at or above `h + 1` waits for the chain, but is judged
         // as fully as any (RD1): Tier 1 at its inclusion floor, then the
@@ -222,10 +275,10 @@ impl<
             &self.crypto,
         ) {
             Ok(utxo_outputs) if utxo_outputs > u32::from(self.enforceable_max_utxo_outputs()) => {
-                return Judgment::settled(Outcome::Rejected(R::Invalid)); // no block can carry it (RD4.2)
+                return invalid(TxCause::TooManyOutputs); // no block can carry it (RD4.2)
             }
             Ok(_) => {}
-            Err(_) => return Judgment::settled(Outcome::Rejected(R::Invalid)),
+            Err(err) => return invalid(TxCause::Rule(err)),
         }
 
         // 2. The mempool, Deferred entries included (AC10, DEC-354 keys).
@@ -234,7 +287,10 @@ impl<
             .entries_iter()
             .any(|entry| same_key(&entry, tx))
         {
-            return Judgment::settled(Outcome::Rejected(R::DuplicateInMempool));
+            return Judgment::settled((
+                Outcome::Rejected(R::DuplicateInMempool),
+                TxCause::HeldAlready,
+            ));
         }
 
         self.judge_on_chain(tx, (head, h, s), true)
@@ -250,6 +306,25 @@ impl<
     pub(super) fn judge_on_chain(
         &mut self,
         tx: &TransactionView<'_>,
+        next: (u32, u32, u32),
+        scan: bool,
+    ) -> Judgment {
+        let name = logging::tx_name(tx);
+        logging::trial("transaction", name);
+        let judgment = self.dry_run(tx, next, scan);
+        logging::trial_end(
+            "transaction",
+            name,
+            result_of(&judgment.outcome, true),
+            cause_of(judgment.cause.as_ref()),
+        );
+        judgment
+    }
+
+    /// The trial of [`Self::judge_on_chain`].
+    fn dry_run(
+        &mut self,
+        tx: &TransactionView<'_>,
         (head, h, s): (u32, u32, u32),
         scan: bool,
     ) -> Judgment {
@@ -260,7 +335,12 @@ impl<
         //    transaction may be on the chain, so it is at most Deferred — after
         //    the dry-run has verified its signatures (DEC-350).
         let scan_fault = match scan.then(|| self.already_confirmed(tx, head, s)) {
-            Some(Ok(true)) => return Judgment::settled(Outcome::Rejected(R::AlreadyConfirmed)),
+            Some(Ok(true)) => {
+                return Judgment::settled((
+                    Outcome::Rejected(R::AlreadyConfirmed),
+                    TxCause::OnChain,
+                ));
+            }
             Some(Err(())) => true,
             Some(Ok(false)) | None => false,
         };
@@ -281,41 +361,54 @@ impl<
             signatures_verified: false,
         };
         let projection = Projection::COMPLETE;
-        let outcome =
+        let (outcome, cause) =
             match self.apply_transaction(tx, NONE_REF, head, s, &projection, &mut derivation) {
                 Ok(()) => {
                     self.invert_transaction(tx, head, false);
-                    Outcome::Created
+                    (Outcome::Created, None)
                 }
-                Err(ProcessingError::Invalid { reason, .. }) => {
-                    let at = FailureContext {
-                        max_known,
-                        failed_utxo_ref: derivation.failed_utxo_ref,
-                        s,
-                        switchable_from: self
-                            .verification_horizon()
-                            .map_or(s, |horizon| h.saturating_sub(horizon).saturating_add(1)),
+                Err(err) => {
+                    let outcome = match &err {
+                        ProcessingError::Invalid { reason, .. } => {
+                            let at = FailureContext {
+                                max_known,
+                                failed_utxo_ref: derivation.failed_utxo_ref,
+                                s,
+                                switchable_from: self.verification_horizon().map_or(s, |horizon| {
+                                    h.saturating_sub(horizon).saturating_add(1)
+                                }),
+                            };
+                            outcome_of(reason, tx, &at)
+                        }
+                        // A failed read or an inconsistent ancestry is the
+                        // node's own.
+                        _ => Outcome::Held(HeldReason::NotChecked),
                     };
-                    outcome_of(reason, tx, &at)
+                    (outcome, Some(TxCause::Step(err)))
                 }
-                // A failed read or an inconsistent ancestry is the node's own.
-                Err(_) => Outcome::Held(HeldReason::NotChecked),
             };
         // A scan that could not read hides the verdict (DEC-620): the outputs of
         // a confirmed transaction are spent by itself.
-        let outcome = match outcome {
+        let (outcome, cause) = match outcome {
             Outcome::Created | Outcome::Held(_) | Outcome::Rejected(R::OutputUnavailable)
                 if scan_fault =>
             {
-                Outcome::Held(HeldReason::NotChecked)
+                (
+                    Outcome::Held(HeldReason::NotChecked),
+                    Some(TxCause::ScanUnread),
+                )
             }
-            Outcome::Created if future => Outcome::Held(HeldReason::Waiting),
-            judged => judged,
+            Outcome::Created if future => (
+                Outcome::Held(HeldReason::Waiting),
+                Some(TxCause::FutureReference),
+            ),
+            judged => (judged, cause),
         };
         Judgment {
             outcome,
             signatures_verified: derivation.signatures_verified,
             scan_fault,
+            cause,
         }
     }
 
