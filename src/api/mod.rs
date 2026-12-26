@@ -237,6 +237,12 @@ pub(crate) enum ProcessingError {
     MissingSeedKey,
     /// A candidate block's payload could not be read from durable storage.
     StorageRead,
+    /// A read failed inside the vote engine's step, so its state cannot be
+    /// trusted (DEC-280). A local fault.
+    VoteFault,
+    /// A block to be undone does not match the state its apply left (Story 6.3
+    /// AC2). A local fault.
+    UndoMismatch,
     /// The circulating currency would leave its range (DEC-384, DEC-387).
     /// Impossible: a complete projection never removes more than it holds. A
     /// local fault, never evidence.
@@ -621,6 +627,8 @@ fn is_evidence(err: &ProcessingError) -> bool {
             VoteEngineError::NotParameterized | VoteEngineError::HoldCountOutOfRange
         ),
         ProcessingError::StorageRead
+        | ProcessingError::VoteFault
+        | ProcessingError::UndoMismatch
         | ProcessingError::MissingBlock
         | ProcessingError::MissingSeedKey
         | ProcessingError::CurrencyOutOfRange
@@ -923,6 +931,9 @@ pub struct Blockchain<
     // FR64: the next block whose failed judgement was written last (DEC-645):
     // its slot and the start of its hash. No size without `logging`.
     stalled: logging::Told<(u32, u32)>,
+    // FR64: how the last full check failed by this node's fault (DEC-650). No
+    // size without `logging`.
+    check_fault: logging::CheckFault,
     // FR15 (Story 7.5, DEC-371): FR32 step (3) ran in this call, so the root
     // re-judges every Deferred mempool entry once, before support and FR13.
     // Set by `expire_mempool`, cleared by a re-entry to collecting. 1 B.

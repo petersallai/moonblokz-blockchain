@@ -340,10 +340,11 @@ impl<
         let mut adopt_retries_left = 1u8;
         while let Some(candidate_tip_idx) = self.evaluate_stopping_condition() {
             self.enter_phase(LifecyclePhase::Processing);
+            self.check_fault.begin();
             // No head in Collecting: the record names the tip of the chain that
             // is checked (DEC-641).
             record!(
-                info,
+                self.check_fault.repeats() => Info,
                 "phase from=collecting to=processing cause=candidate tip={}",
                 logging::name(self.blocks.get(candidate_tip_idx))
             );
@@ -405,7 +406,7 @@ impl<
                                 },
                                 candidate_tip_idx,
                             );
-                            return false;
+                            return self.chain_config.active_configuration().is_none();
                         }
                         self.record_checked(candidate_tip_idx, length, "valid");
                         if first_config_idx == NONE_REF {
@@ -459,6 +460,7 @@ impl<
                     }
                     // Processing→Ready. The FR40-series ready-only surface
                     // becomes live.
+                    self.check_fault.settle();
                     self.set_lifecycle_phase(LifecyclePhase::Ready, logging::cause("valid"));
                     // Side branches retained while Collecting are connected by
                     // the caller, after every cleanup (Story 6.1 AC3).
@@ -585,10 +587,10 @@ impl<
                     // candidate **head** — punishing a valid block for the
                     // node's own missing configuration, which is precisely
                     // what Story 5.8 put that gate there to prevent.
-                    if !retryable
-                        || retries_left == 0
-                        || self.chain_config.active_configuration().is_none()
-                    {
+                    if self.chain_config.active_configuration().is_none() {
+                        return true;
+                    }
+                    if !retryable || retries_left == 0 {
                         return false;
                     }
                     retries_left -= 1;
@@ -755,19 +757,25 @@ impl<
     ) {
         let tip = logging::name(self.blocks.get(candidate_tip_idx));
         let length = Note::new(|| self.segment(candidate_tip_idx).map_or(0, |s| s.len));
-        let block = match err {
-            ProcessingError::Invalid { block_idx, .. } => logging::name(self.blocks.get(block_idx)),
-            _ => logging::no_name(),
-        };
-        let result = if is_evidence(&err) {
-            "invalid"
-        } else {
-            "local"
-        };
         let cause = logging::why(&err);
+        // The block that is deleted: the offender, or the tip where the vote
+        // engine refused.
+        let (result, block) = if is_evidence(&err) {
+            self.check_fault.settle();
+            let block = match err {
+                ProcessingError::Invalid { block_idx, .. } => {
+                    logging::name(self.blocks.get(block_idx))
+                }
+                _ => tip,
+            };
+            ("invalid", block)
+        } else {
+            self.check_fault.fail(cause);
+            ("local", logging::no_name())
+        };
         let (deleted, marked) = self.roll_back_failed_pass(err, candidate_tip_idx);
         record!(
-            warn,
+            self.check_fault.repeats() => Warn,
             "check-end tip={} length={} result={} block={} cause={} deleted={}",
             tip,
             length,
@@ -784,7 +792,7 @@ impl<
     /// Record 4's end for a pass that did not fail.
     fn record_checked(&self, tip: u32, length: Note<u32>, result: &'static str) {
         record!(
-            info,
+            self.check_fault.repeats() => Info,
             "check-end tip={} length={} result={}",
             logging::name(self.blocks.get(tip)),
             length,
@@ -828,6 +836,8 @@ impl<
         let target = match err {
             ProcessingError::Invalid { block_idx, .. } => block_idx,
             ProcessingError::StorageRead
+            | ProcessingError::VoteFault
+            | ProcessingError::UndoMismatch
             | ProcessingError::MarkOverflow
             | ProcessingError::MissingBlock
             | ProcessingError::MissingSeedKey
@@ -1336,8 +1346,8 @@ impl<
                 match self.tail_judgement(*dropped, projection.complete, true, Some(&view)) {
                     // An empty slot or a failed read of the dropping block
                     // (DEC-330) is the node's own failure: local.
-                    Err(_) => {
-                        result = Err(ProcessingError::MissingBlock);
+                    Err(err) => {
+                        result = Err(err);
                         break;
                     }
                     // DEC-545: a drop the incomplete pass cannot judge (a

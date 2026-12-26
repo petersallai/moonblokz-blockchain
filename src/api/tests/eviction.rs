@@ -129,10 +129,12 @@ fn refused<S: StorageTrait>(bc: &mut Small<S>, block: &Block) {
     let slots = slots_of(&bc.storage);
     let content = bc.chain_config.tentative_content().map(<[u8]>::to_vec);
     let named = bc.tentative_config_block_idx;
+    logging::listen();
     assert_eq!(
         receive(bc, block),
         ReceiveBlockOutcome::Rejected(RejectReason::Unstorable)
     );
+    assert!(logging::heard_of("result=refused cause=no-room"));
     assert!(blocks == bc.blocks, "the block table");
     assert!(heads == bc.chain_heads, "chain_heads");
     assert!(slots == slots_of(&bc.storage), "the storage");

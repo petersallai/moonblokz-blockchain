@@ -147,7 +147,7 @@ impl<
             VoteRun::Unread => return HeldVotes::Local(ProcessingError::StorageRead),
             VoteRun::Faulted => {
                 self.ask_reentry(self.is_ready(), logging::cause("vote-fault"));
-                return HeldVotes::Local(ProcessingError::StorageRead);
+                return HeldVotes::Local(ProcessingError::VoteFault);
             }
         }
         match self.run_vote_step(block, idx, true, liveness, hold_exit) {
@@ -156,7 +156,8 @@ impl<
                 self.ask_reentry(self.is_ready(), logging::cause("vote-fault"));
                 HeldVotes::Local(match failed {
                     VoteRun::Ran(Err(e)) => ProcessingError::Vote(e),
-                    _ => ProcessingError::StorageRead,
+                    VoteRun::Unread => ProcessingError::StorageRead,
+                    _ => ProcessingError::VoteFault,
                 })
             }
         }
@@ -252,7 +253,7 @@ impl<
                 record!(
                     debug,
                     "released block={} result=invalid cause={}",
-                    logging::name(self.blocks.get(child)),
+                    name,
                     logging::why(&err)
                 );
                 self.delete_subtree(child, logging::because("invalid", &err));
@@ -280,7 +281,11 @@ impl<
             debug,
             "released block={} result={} cause=none",
             name,
-            if is_head { "head" } else { "replaced" }
+            if is_head && !self.reentry_due {
+                "head"
+            } else {
+                "replaced"
+            }
         );
         if is_head && !self.reentry_due {
             Release::Relayed(StoredBlock { idx: child, hash })

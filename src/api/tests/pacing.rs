@@ -163,6 +163,23 @@ fn a_small_early_block_is_deferred_with_the_exact_wait() {
             logging::name(&x)
         )],
     );
+
+    // A fault met in the release takes the head back at the end of the call.
+    let (mut bc, _) = paced();
+    let _ = bc.receive_block(x.view(), T0 + 10);
+    bc.ask_reentry(true, crate::logging::cause("asked"));
+    logging::listen();
+    assert!(matches!(
+        bc.release_tick(T0 + I),
+        crate::api::pacing::Release::None
+    ));
+    logging::said(
+        &["released"],
+        &[std::format!(
+            "DEBUG released block={} result=replaced cause=none",
+            logging::name(&x)
+        )],
+    );
 }
 
 /// AC3 — FR13 does not run on a `Deferred` intake: a mempool entry the held

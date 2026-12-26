@@ -164,7 +164,7 @@ impl<
     }
 
     /// For record 15: of the tips that may not be taken, the one with the
-    /// highest value, then sequence.
+    /// highest value, then sequence. A block this call moved past is no tip.
     #[inline(always)]
     fn higher_refused(&self, best: Refused, head: u32) -> Refused {
         Note::new(|| {
@@ -172,7 +172,7 @@ impl<
             let entry = self
                 .blocks
                 .get(head)
-                .filter(|_| head != self.active_chain_head_idx);
+                .filter(|entry| !entry.is_on_active_chain() && self.chain_heads.is_head(head));
             let key = entry.map(|entry| (self.known_value(head), entry.sequence()));
             match key {
                 Some(key) if best.is_none_or(|(_, top)| key > top) => Some((head, key)),
@@ -332,8 +332,10 @@ impl<
             self.leave_ready(given_up);
         }
         self.reentry_due = false;
-        if self.chain_config.active_configuration().is_some() {
-            self.drive_dominant_chain_acquisition();
+        if self.chain_config.active_configuration().is_none()
+            || self.drive_dominant_chain_acquisition()
+        {
+            self.record_collecting();
         }
         // Story 6.1 AC3: side branches are valued after the Ready entry.
         self.is_ready().then(|| self.connect_side_branches())
@@ -398,6 +400,7 @@ impl<
                 break; // the single-genesis guard admits at most one block #0
             }
         }
+        self.stalled.forget();
         self.enter_phase(LifecyclePhase::Collecting);
         self.rebuild_chain_heads();
         record!(
@@ -434,7 +437,15 @@ impl<
             return SwitchOutcome::NotAdmitted;
         };
         if let Err(refusal) = self.in_place_switch_allowed(ancestor) {
-            self.record_comparison(head, logging::why(&refusal));
+            self.record_comparison(
+                head,
+                match refusal {
+                    SwitchRefusal::Local => {
+                        logging::because("local", &ProcessingError::MissingBlock)
+                    }
+                    _ => logging::why(&refusal),
+                },
+            );
             return SwitchOutcome::NotAdmitted;
         }
         match self.switch_signature_prepass(head, ancestor) {
@@ -509,8 +520,8 @@ impl<
         let at = || sequence(self.active_chain_head_idx);
         let lowest = || if undoing { at() } else { sequence(ancestor) };
         *end = SwitchEnd {
-            undone: Note::new(|| sequence(old_head) - lowest()),
-            applied: Note::new(|| at() - lowest()),
+            undone: Note::new(|| sequence(old_head).saturating_sub(lowest())),
+            applied: Note::new(|| at().saturating_sub(lowest())),
             cause,
         };
     }
@@ -537,8 +548,8 @@ impl<
         // AC3 — the backward walk; each undo re-adds its block's
         // transactions to the mempool (FR32 (1)).
         while self.active_chain_head_idx != ancestor {
-            if self.undo_active_head().is_err() {
-                self.note_steps(end, ancestor, old_head, true, logging::cause("undo"));
+            if let Err(err) = self.undo_active_head() {
+                self.note_steps(end, ancestor, old_head, true, logging::why(&err));
                 return self.restore_original(ancestor, old_head, old_value, None);
             }
         }
@@ -814,9 +825,13 @@ impl<
     /// and moves the head to its parent. `Err` is a local failure with nothing
     /// changed: a failed read, an inconsistent seed source or value, or a
     /// vote-engine refusal — never evidence (AC2 step 2).
-    pub(super) fn undo_active_head(&mut self) -> Result<(), ()> {
+    pub(super) fn undo_active_head(&mut self) -> Result<(), ProcessingError> {
         let idx = self.active_chain_head_idx;
-        let parent = self.blocks.get(idx).ok_or(())?.parent_ref();
+        let parent = self
+            .blocks
+            .get(idx)
+            .ok_or(ProcessingError::MissingBlock)?
+            .parent_ref();
         let creator = self.undo_block_at(idx, true)?;
         self.active_set.remove(creator);
         self.blocks.set_status(idx, BlockStatus::Connected);
@@ -830,21 +845,27 @@ impl<
     /// head, or DEC-537's projected branch): the preparation it reads, then
     /// [`Self::undo_committed_block`] (`mempool` as there). Moves neither the
     /// head nor a status, a flag or the active set. Returns the creator.
-    pub(super) fn undo_block_at(&mut self, idx: u32, mempool: bool) -> Result<u32, ()> {
-        let entry = self.blocks.get(idx).ok_or(())?;
+    pub(super) fn undo_block_at(
+        &mut self,
+        idx: u32,
+        mempool: bool,
+    ) -> Result<u32, ProcessingError> {
+        let entry = self.blocks.get(idx).ok_or(ProcessingError::MissingBlock)?;
         let (parent, payload_type) = (entry.parent_ref(), entry.payload_type());
         let mut owners = [NONE_REF; MAX_BALANCE_ENTRIES];
         let mut sources = [NONE_REF; MAX_BALANCE_ENTRIES];
         let mut count = 0;
         if payload_type == PAYLOAD_TYPE_BALANCE {
-            count = self.balance_owners(idx, &mut owners).ok_or(())?;
+            count = self
+                .balance_owners(idx, &mut owners)
+                .ok_or(ProcessingError::StorageRead)?;
             // Undone top-down, so every later block listing an owner is
             // undone already: its seed source is this block (D9).
             if owners[..count]
                 .iter()
                 .any(|owner| self.node_info.seed_source_of(*owner) != Some(idx))
             {
-                return Err(());
+                return Err(ProcessingError::UndoMismatch);
             }
             self.previous_seed_sources(parent, &owners[..count], &mut sources[..count])?;
         }
@@ -900,7 +921,7 @@ impl<
         from: u32,
         owners: &[u32],
         out: &mut [u32],
-    ) -> Result<(), ()> {
+    ) -> Result<(), ProcessingError> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let mut remaining = owners.len();
         let mut cur = from;
@@ -910,10 +931,12 @@ impl<
                 ended = true;
                 break;
             }
-            let entry = self.blocks.get(cur).ok_or(())?;
+            let entry = self.blocks.get(cur).ok_or(ProcessingError::MissingBlock)?;
             let (parent, payload_type) = (entry.parent_ref(), entry.payload_type());
             if payload_type == PAYLOAD_TYPE_BALANCE || payload_type == PAYLOAD_TYPE_TRANSACTION {
-                let view = self.view_retained(cur, &mut buf).ok_or(())?;
+                let view = self
+                    .view_retained(cur, &mut buf)
+                    .ok_or(ProcessingError::StorageRead)?;
                 let mut found = |node: u32| {
                     for (owner, source) in owners.iter().zip(out.iter_mut()) {
                         if *owner == node && *source == NONE_REF {
@@ -937,7 +960,7 @@ impl<
             cur = parent;
         }
         if !ended {
-            return Err(());
+            return Err(ProcessingError::MissingBlock);
         }
         for source in out.iter_mut() {
             if *source == NONE_REF {
@@ -966,20 +989,26 @@ impl<
         (liveness, hold_exit): (Option<u32>, Option<u32>),
         dropped_unspent: u128,
         mempool: bool,
-    ) -> Result<u32, ()> {
+    ) -> Result<u32, ProcessingError> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
-        let view = self.view_retained(idx, &mut buf).ok_or(())?;
+        let view = self
+            .view_retained(idx, &mut buf)
+            .ok_or(ProcessingError::StorageRead)?;
         let value = block_value::<MAX_NODES>(&view);
-        let remaining_value = self.active_branch_value.checked_sub(value).ok_or(())?;
+        let remaining_value = self
+            .active_branch_value
+            .checked_sub(value)
+            .ok_or(ProcessingError::UndoMismatch)?;
         // Story 7.6 (DEC-384): the apply's currency delta, the same function,
         // subtracted before any effect (checked, DEC-387).
         let reward = replay_reward(&self.chain_config, &view);
-        let (added, removed) = currency_delta(&view, reward, dropped_unspent).ok_or(())?;
+        let (added, removed) = currency_delta(&view, reward, dropped_unspent)
+            .ok_or(ProcessingError::CurrencyOutOfRange)?;
         let remaining_currency = self
             .circulating_currency
             .checked_sub(added)
             .and_then(|total| total.checked_add(removed))
-            .ok_or(())?;
+            .ok_or(ProcessingError::CurrencyOutOfRange)?;
         // AC2 precondition, a real check: undone top-down, the block's bits are
         // exactly its own outputs, all set (every later spend of them is undone
         // already).
@@ -987,21 +1016,21 @@ impl<
         if (0..Self::UTXO_BITFIELD_WIDTH as usize)
             .any(|bit| self.blocks.utxo_available(idx, bit) != Some(bit < outputs))
         {
-            return Err(());
+            return Err(ProcessingError::UndoMismatch);
         }
         // The vote engine refuses atomically; its errors are the node's own
         // state, never evidence against the block (AC2 step 2).
         // The FR72 credit drop and the late-node hold's exit the apply used
         // (Story 6.13 AC6, DEC-346).
         match self.run_vote_step(&view, idx, true, liveness, hold_exit) {
-            VoteRun::Ran(undone) => undone.map_err(|_| ())?,
-            VoteRun::Unread => return Err(()),
+            VoteRun::Ran(undone) => undone.map_err(ProcessingError::Vote)?,
+            VoteRun::Unread => return Err(ProcessingError::StorageRead),
             VoteRun::Faulted => {
                 // The engine's result is not trusted: escalate (DEC-205), as
                 // the commit and the vote step do; the FR3 pass has no
                 // re-entry of its own (code review P7).
                 self.ask_reentry(self.is_ready(), logging::cause("vote-fault"));
-                return Err(());
+                return Err(ProcessingError::VoteFault);
             }
         }
         // Undone top-down: every descendant spend of this block's outputs is
@@ -1057,6 +1086,7 @@ impl<
         advances: usize,
         released_value: u64,
     ) {
+        self.stalled.forget();
         self.expire_mempool();
         let old_head_seq = self.blocks.get(old_head).map(|entry| entry.sequence());
         self.chain_heads.recompute_all_caches(&self.blocks);

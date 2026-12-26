@@ -317,16 +317,12 @@ impl<
         //     credit, read now so the commit needs no read; a window-anchored
         //     pass skips the credit below `a + H` (DEC-210). A failed read is
         //     the node's own fault, never evidence.
-        let liveness = self
-            .liveness_candidate(idx, seq, projection.vote_seed_from)
-            .map_err(|()| ProcessingError::StorageRead)?;
+        let liveness = self.liveness_candidate(idx, seq, projection.vote_seed_from)?;
         // (f) DEC-346: block `s − L` when an evidence block's late-node hold
         //     ends with this block — found in RAM (its cached payload type);
         //     the commit reads it. A window-anchored pass starts at its
         //     earliest block `a`: a block below it was never applied.
-        let hold_exit = self
-            .hold_exit_slot(idx, seq, projection.anchor)
-            .map_err(|()| ProcessingError::StorageRead)?;
+        let hold_exit = self.hold_exit_slot(idx, seq, projection.anchor)?;
 
         // The block's parent: the ancestry UTXO references resolve along.
         let parent = self
@@ -643,7 +639,7 @@ impl<
                 // trusted. A local fault, escalated in Ready (DEC-205).
                 self.ask_reentry(self.is_ready(), logging::cause("vote-fault"));
                 self.invert_transactions(view, idx, usize::MAX);
-                return Err(ProcessingError::StorageRead);
+                return Err(ProcessingError::VoteFault);
             }
         }
         if !is_fr36_exempt(view) && self.node_info.is_seeded(view.creator()) {
@@ -790,15 +786,23 @@ impl<
         idx: u32,
         seq: u32,
         seed_from: u32,
-    ) -> Result<Option<u32>, ()> {
+    ) -> Result<Option<u32>, ProcessingError> {
         let Some(h) = self.verification_horizon() else {
             return Ok(None);
         };
         if seq < h || seq < seed_from {
             return Ok(None);
         }
-        let parent = self.blocks.get(idx).ok_or(())?.parent_ref();
-        let target = self.ancestor_at(parent, seq - h).ok().flatten().ok_or(())?;
+        let parent = self
+            .blocks
+            .get(idx)
+            .ok_or(ProcessingError::MissingBlock)?
+            .parent_ref();
+        let target = self
+            .ancestor_at(parent, seq - h)
+            .ok()
+            .flatten()
+            .ok_or(ProcessingError::MissingBlock)?;
         self.creator_of_retained(target).map(Some)
     }
 
@@ -816,7 +820,7 @@ impl<
         idx: u32,
         seq: u32,
         seed_from: u32,
-    ) -> Result<Option<u32>, ()> {
+    ) -> Result<Option<u32>, ProcessingError> {
         let Some(exit_seq) = self
             .late_hold_length()
             .and_then(|l| seq.checked_sub(l))
@@ -824,13 +828,17 @@ impl<
         else {
             return Ok(None);
         };
-        let parent = self.blocks.get(idx).ok_or(())?.parent_ref();
+        let parent = self
+            .blocks
+            .get(idx)
+            .ok_or(ProcessingError::MissingBlock)?
+            .parent_ref();
         let slot = self
             .ancestor_at(parent, exit_seq)
             .ok()
             .flatten()
-            .ok_or(())?;
-        let entry = self.blocks.get(slot).ok_or(())?;
+            .ok_or(ProcessingError::MissingBlock)?;
+        let entry = self.blocks.get(slot).ok_or(ProcessingError::MissingBlock)?;
         Ok((entry.payload_type() == PAYLOAD_TYPE_APPROVAL).then_some(slot))
     }
 
@@ -889,11 +897,11 @@ impl<
     /// into its own buffer (DEC-136). `Err` on a failed read or bytes that no
     /// longer parse.
     #[inline(never)]
-    fn creator_of_retained(&self, idx: u32) -> Result<u32, ()> {
+    fn creator_of_retained(&self, idx: u32) -> Result<u32, ProcessingError> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         self.view_retained(idx, &mut buf)
             .map(|view| view.creator())
-            .ok_or(())
+            .ok_or(ProcessingError::StorageRead)
     }
 
     /// Applies one transaction of the block at `idx` (whose parent is

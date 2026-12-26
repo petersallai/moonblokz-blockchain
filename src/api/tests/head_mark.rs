@@ -32,7 +32,11 @@ pub(super) struct Slots {
     /// A slot that cannot be read any more after so many reads.
     pub(super) fuse: core::cell::Cell<(u32, u32)>,
     /// Whether it then fails its integrity check, and whether one read met it.
-    fuse_corrupts: bool,
+    pub(super) fuse_corrupts: bool,
+    /// A second slot that fails its integrity check after so many reads.
+    pub(super) late: core::cell::Cell<(u32, u32)>,
+    /// Reads until no block can be read any more.
+    pub(super) reads_left: core::cell::Cell<u32>,
     fused: core::cell::Cell<bool>,
     pub(super) fail_marks: bool,
     /// No mark can be read.
@@ -55,6 +59,8 @@ pub(super) fn slots() -> Slots {
         unreadable: Vec::new(),
         fuse: core::cell::Cell::new((NONE_REF, 0)),
         fuse_corrupts: false,
+        late: core::cell::Cell::new((NONE_REF, 0)),
+        reads_left: core::cell::Cell::new(u32::MAX),
         fused: core::cell::Cell::new(false),
         fail_marks: false,
         marks_unreadable: false,
@@ -110,6 +116,17 @@ impl StorageTrait for Slots {
         }
         if self.unreadable.contains(&idx) {
             return Err(StorageError::BackendIo { code: 9 });
+        }
+        let Some(left) = self.reads_left.get().checked_sub(1) else {
+            return Err(self.lost());
+        };
+        self.reads_left.set(left);
+        let (late, left) = self.late.get();
+        if late == idx {
+            let Some(left) = left.checked_sub(1) else {
+                return Err(self.lost());
+            };
+            self.late.set((late, left));
         }
         let (fused, left) = self.fuse.get();
         if fused == idx {

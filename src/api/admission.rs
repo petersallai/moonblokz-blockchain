@@ -232,7 +232,7 @@ impl<
             // the slot rule reads the block alone.
             let verdict = match self.deviation_run_at(q) {
                 Ok(run) => run_rules(block, run, h),
-                Err(()) => slot_rule(block, h),
+                Err(_) => slot_rule(block, h),
             };
             if let Err(reason) = verdict {
                 return Err(AdmitError::Rejected(Tier1Failure::DeviationRun(reason)));

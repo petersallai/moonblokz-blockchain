@@ -232,13 +232,16 @@ impl<
         let locked = self.lock_chain_config(first_config_idx);
         match &locked {
             Ok(()) => self.record_config("locked", source, "check"),
-            Err(failure) => record!(
-                error,
-                "config result=lock-failed block={} digest={} cause={}",
-                source,
-                logging::digest(self.held_chain_config_content()),
-                logging::why(failure)
-            ),
+            Err(failure) => {
+                self.check_fault.fail(logging::why(failure));
+                record!(
+                    self.check_fault.repeats() => Error,
+                    "config result=lock-failed block={} digest={} cause={}",
+                    source,
+                    logging::digest(self.held_chain_config_content()),
+                    logging::why(failure)
+                );
+            }
         }
         locked
     }
@@ -428,15 +431,16 @@ impl<
         tip: u32,
         first_config_idx: u32,
     ) -> Result<(), ()> {
-        let mut buf = [0u8; MAX_BLOCK_SIZE];
-        let view = self.view_retained(first_config_idx, &mut buf).ok_or(())?;
-        // FR7 re-verification, over the same state-free gate the intake path uses,
-        // so the two can never drift apart.
-        tier1_chain_config_block(&view, &self.node_zero_public_key, &self.crypto)
-            .map_err(|_| ())?;
-        self.chain_config
-            .load_tentative(view.payload())
-            .map_err(|_| ())?;
+        if let Err(cause) = self.load_candidate_chain_config(first_config_idx) {
+            record!(
+                warn,
+                "config result=not-adopted block={} digest={} cause={}",
+                logging::name(self.blocks.get(first_config_idx)),
+                logging::digest(self.held_chain_config_content()),
+                cause
+            );
+            return Err(());
+        }
         // The FR37 parameters just changed under the engine. The re-run's pass
         // entry would reset it anyway, but the re-evaluation can legitimately
         // select no candidate at all, and leaving the engine parameterized from a
@@ -454,6 +458,23 @@ impl<
             }
         }
         Ok(())
+    }
+
+    /// The read, the FR7 re-verification and the load of
+    /// [`Self::adopt_candidate_chain_config`].
+    #[inline(always)]
+    fn load_candidate_chain_config(&mut self, idx: u32) -> Result<(), Cause> {
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        let view = self
+            .view_retained(idx, &mut buf)
+            .ok_or(logging::cause("unreadable"))?;
+        // FR7 re-verification, over the same state-free gate the intake path uses,
+        // so the two can never drift apart.
+        tier1_chain_config_block(&view, &self.node_zero_public_key, &self.crypto)
+            .map_err(|failure| logging::why(&failure))?;
+        self.chain_config
+            .load_tentative(view.payload())
+            .map_err(|err| logging::why(&err))
     }
 
     /// The durable-locked chain-config **content** — the FR17 comparand — or

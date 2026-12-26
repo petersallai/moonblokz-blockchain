@@ -1258,14 +1258,37 @@ fn failed_new_tail_read_is_a_local_failure() {
     // #5 credited node #1, the top of #6's parent (I-10, Story 8.2).
     let snapshot = by_top(&bc, &snapshot_block(&bc, 6, b5.view().hash()));
     bc.storage.failing_read_slot = 1; // #1 becomes the tail
+    logging::listen();
     assert_eq!(
         receive(&mut bc, &snapshot),
         ReceiveBlockOutcome::AcceptedSilently
+    );
+    logging::said(
+        &["block"],
+        &[std::format!(
+            "DEBUG block block={} creator=1 kind=2 result=stored cause=storage-read",
+            logging::name(&snapshot)
+        )],
     );
     assert_eq!(head_of(&bc), (5, b5.view().hash()), "not extended");
     assert_eq!(status_of(&bc, &snapshot), Some(BlockStatus::Stored));
     assert_eq!(bc.active_branch_value, before);
     assert_eq!(bc.active_snake_chain_window(), Ok((0, 5)));
+
+    // The dropped block itself, read for its unspent outputs.
+    bc.storage.failing_read_slot = 0;
+    bc.blocks.set_utxo_available(0, 0, true);
+    bc.stalled.forget();
+    logging::listen();
+    bc.drive_forward_extension();
+    logging::said(
+        &["stalled"],
+        &[std::format!(
+            "WARN stalled block={} cause=storage-read",
+            logging::name(&snapshot)
+        )],
+    );
+    bc.blocks.clear_available_utxo(0);
 
     bc.storage.failing_read_slot = NONE_REF;
     let unrelated = node_transfer_block(3, 3, 2, 7);

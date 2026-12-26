@@ -2,7 +2,7 @@
 //! written, and that they change nothing else.
 
 use super::head_mark::{
-    Node, Slots, active, corrupt, forged, meet, node, orphan, slot_in, slots, take, world,
+    Node, Slots, active, corrupt, forged, meet, node, orphan, put, slot_in, slots, take, world,
 };
 use super::intake::transfer_by;
 use super::switch::tie_fork;
@@ -401,6 +401,89 @@ fn records_change_nothing() {
     );
 }
 
+/// The same for the paths [`records_change_nothing`] does not take: a refused
+/// block, an eviction, a tip that may not be taken, a faulty slot, a restart
+/// whole, damaged and refused, a check that fails. The pacing tests pin a held
+/// block and its release in both builds.
+#[test]
+fn records_change_nothing_on_the_other_paths() {
+    // What a call accepted, its deadline, the head, the blocks and the reads.
+    type Step = (u32, Option<u64>, Option<u32>, usize, u32);
+    let mut seen: Vec<Step> = Vec::new();
+    macro_rules! step {
+        ($bc:expr, $accepted:expr, $next:expr) => {
+            seen.push((
+                u32::from($accepted),
+                match $next {
+                    NextCall::At(at) => Some(at),
+                    NextCall::Idle => None,
+                },
+                $bc.blocks
+                    .get($bc.active_chain_head_idx)
+                    .map(BlockEntry::sequence),
+                $bc.blocks.len(),
+                $bc.storage.reads.replace(0),
+            ))
+        };
+    }
+    listen();
+    let (mut bc, a, r) = world();
+    bc.storage.reads.set(0);
+    let unsigned = resign(&transfer(6, a[5].view().hash(), 0, 11), 0, 0, 0x66);
+    let unread = slot_in(&bc.storage, &r[0]);
+    bc.storage.unreadable.push(unread);
+    let side = forged(&r[1], 9);
+    let mut now = 1_000_000;
+    let mut blocks: Vec<Block> = (0..5).map(|salt| orphan(7, salt)).collect();
+    blocks.extend([unsigned, side]);
+    for block in &blocks {
+        now += 1_000;
+        let (outcome, next) = bc.receive_block(block.view(), now);
+        step!(bc, outcome == ReceiveBlockOutcome::AcceptedSilently, next);
+    }
+    let mut storage = bc.storage;
+    for damage in 0..4 {
+        match damage {
+            0 => storage.unreadable.clear(),
+            1 => storage.fuse.set((slot_in(&storage, &a[4]), 1)),
+            2 => storage.fuse.set((slot_in(&storage, &a[4]), 2)),
+            _ => storage.unreadable.extend(0..TEST_MAX_BLOCKS as u32),
+        }
+        let mut bc: Node = local_node(5, storage);
+        let (outcome, next) = bc.initialize_from_storage(500);
+        step!(bc, !matches!(outcome, InitOutcome::Rejected(_)), next);
+        storage = bc.storage;
+    }
+    let mut bc = node();
+    bc.storage.fail_lock = true;
+    for block in [&a[1], &a[0], &blocks[0], &blocks[1]] {
+        let (outcome, next) = bc.receive_block(block.view(), 1_000);
+        step!(bc, outcome == ReceiveBlockOutcome::AcceptedSilently, next);
+    }
+    assert_eq!(heard().is_empty(), !ON);
+    let at = Some(10_000);
+    assert_eq!(
+        seen,
+        [
+            (1, at, Some(5), 9, 0),
+            (1, at, Some(5), 10, 0),
+            (1, at, Some(5), 10, 1),
+            (1, at, Some(5), 10, 1),
+            (1, at, Some(5), 10, 1),
+            (0, at, Some(5), 10, 0),
+            (1, at, Some(5), 11, 4),
+            (1, at, Some(5), 10, 70),
+            (1, at, Some(0), 8, 40),
+            (1, at, Some(0), 10, 50),
+            (0, None, None, 0, 14),
+            (1, at, None, 1, 0),
+            (1, None, Some(0), 2, 4),
+            (1, at, Some(0), 3, 4),
+            (1, at, Some(0), 4, 4)
+        ]
+    );
+}
+
 /// The lines at `info!` and above.
 fn told() -> Vec<String> {
     let mut lines = heard();
@@ -551,7 +634,14 @@ fn a_refused_restart_says_why() {
         .expect("saved");
     storage.unreadable.push(0);
     boot(storage);
-    refused("no-usable-block");
+    said(
+        &["boot", "boot-end"],
+        &[
+            "INFO boot blocks=0 skipped=1 first=0 cause=backend-io:9 unlinked=0 config=none \
+             w=none h=none",
+            "ERROR boot-end result=refused phase=collecting head=none cause=no-usable-block",
+        ],
+    );
     // The scan has no storage error of its own: `boot` counts them.
     said::<&str>(&["storage-error"], &[]);
 
@@ -1425,6 +1515,39 @@ fn what_cannot_happen_is_an_error() {
         ],
     );
 
+    // A side branch that does not reach the active chain, though its entry
+    // says so; and a switch without a tail.
+    let (mut bc, a, r) = world();
+    let (low, tip) = (slot(&bc, &r[0]), slot(&bc, &r[1]));
+    bc.blocks.set_parent_ref(low, NONE_REF);
+    listen();
+    assert!(matches!(
+        bc.walk_side_branch(tip),
+        Err(ProcessingError::MissingBlock)
+    ));
+    said(
+        &["impossible"],
+        &[std::format!(
+            "ERROR impossible site=side-walk tip={} head={}",
+            name(&r[1]),
+            name(&a[5])
+        )],
+    );
+    // An unreadable block is not one of these.
+    bc.storage.unreadable.push(tip);
+    listen();
+    assert!(matches!(
+        bc.walk_side_branch(tip),
+        Err(ProcessingError::StorageRead)
+    ));
+    said::<&str>(&["impossible"], &[]);
+    let (mut bc, _, r) = world();
+    let tip = slot(&bc, &r[1]);
+    bc.snake_chain_tail_idx = NONE_REF;
+    listen();
+    assert!(matches!(bc.switch_toward(tip), SwitchOutcome::NotAdmitted));
+    assert!(heard_of("result=local:missing-block"));
+
     // A cycle of parent references.
     let mut bc = node();
     let a = active();
@@ -1464,5 +1587,442 @@ fn what_cannot_happen_is_an_error() {
             "ERROR impossible site=currency block={} total=0",
             name(&chain[9])
         )],
+    );
+}
+
+/// While the check fails by the same fault of this node, its records are
+/// `debug!` after the first ones (DEC-650): any received block can start one.
+#[test]
+fn a_repeating_check_fault_is_a_warning_once() {
+    let levels = || {
+        let mut lines = heard();
+        lines.retain(|line| ["phase", "check-end", "config"].contains(&event(line)));
+        lines
+            .iter()
+            .map(|line| line.split(' ').take(2).collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+    };
+    fn event(line: &str) -> &str {
+        line.split(' ').nth(1).unwrap_or("")
+    }
+    let expect = |want: &[&str]| assert_eq!(levels(), if ON { want } else { &[] });
+    let a = active();
+    let mut bc = node();
+    bc.storage.fail_lock = true;
+    take(&mut bc, &a[1]);
+    listen();
+    receive(&mut bc, &a[0]);
+    let first = ["INFO phase", "INFO check-end", "ERROR config", "INFO phase"];
+    expect(&first);
+    for salt in 0..2 {
+        listen();
+        receive(&mut bc, &orphan(5, salt));
+        expect(&[
+            "DEBUG phase",
+            "DEBUG check-end",
+            "DEBUG config",
+            "DEBUG phase",
+        ]);
+    }
+    // A check that finds a block invalid ends the repetition.
+    let tip = slot(&bc, &orphan(5, 1));
+    bc.enter_phase(LifecyclePhase::Processing);
+    listen();
+    bc.recover_from_failed_pass(
+        ProcessingError::Vote(VoteEngineError::AccumulatedVoteOverflow),
+        tip,
+    );
+    expect(&["INFO phase", "WARN check-end"]);
+    listen();
+    receive(&mut bc, &orphan(5, 5));
+    expect(&first);
+    // Another fault is told again; the check starts as a repeating one.
+    let config = slot_in(&bc.storage, &a[1]);
+    bc.storage.unreadable.push(config);
+    listen();
+    receive(&mut bc, &orphan(5, 2));
+    expect(&["DEBUG phase", "INFO phase", "WARN check-end"]);
+    listen();
+    receive(&mut bc, &orphan(5, 3));
+    expect(&["DEBUG phase", "DEBUG phase", "DEBUG check-end"]);
+    // It works: Ready is told, and the next fault is a new one.
+    bc.storage.unreadable.clear();
+    bc.storage.fail_lock = false;
+    listen();
+    receive(&mut bc, &orphan(5, 4));
+    assert!(bc.is_ready());
+    expect(&[
+        "DEBUG phase",
+        "DEBUG check-end",
+        "INFO config",
+        "INFO phase",
+    ]);
+    listen();
+    bc.ask_reentry(true, crate::logging::cause("asked"));
+    bc.storage.unreadable.push(config);
+    bc.reenter_if_due();
+    assert!(!bc.is_ready());
+    expect(&["INFO phase", "INFO phase", "INFO phase", "WARN check-end"]);
+}
+
+/// The store of [`world`], and then `extra` orphans.
+fn store_with(extra: u8) -> (Slots, [Block; 6]) {
+    let (bc, a, _) = world();
+    let mut storage = bc.storage;
+    for salt in 0..extra {
+        put(&mut storage, &orphan(7, salt));
+    }
+    (storage, a)
+}
+
+/// DEC-651: a store with blocks that leaves an empty tree is refused, also
+/// where the bounding of the heads took some of them out first. `boot` counts
+/// the blocks of the tree.
+#[test]
+fn a_restart_goes_by_the_tree() {
+    let store = || {
+        let mut storage = slots();
+        for salt in 0..8 {
+            put(&mut storage, &orphan(20 + u32::from(salt), salt));
+        }
+        storage
+    };
+    listen();
+    let mut bc: Node = local_node(5, store());
+    let _ = bc.initialize_from_storage(500);
+    assert_eq!(bc.blocks.len(), 4);
+    said(
+        &["boot"],
+        &[
+            "INFO boot blocks=4 skipped=0 first=none cause=none unlinked=0 config=none w=none h=none",
+        ],
+    );
+    // The two scans and some of the last reads succeed, then none.
+    for reads in 16..=20 {
+        let storage = store();
+        storage.reads_left.set(reads);
+        let mut bc: Node = local_node(5, storage);
+        listen();
+        let (outcome, _) = bc.initialize_from_storage(500);
+        assert_eq!(bc.blocks.len(), 0, "{reads}");
+        assert!(
+            matches!(
+                outcome,
+                InitOutcome::Rejected(RestartRejectReason::NoUsableTree)
+            ),
+            "{reads}"
+        );
+        assert!(heard_of("INFO boot blocks=0 skipped="), "{reads}");
+        bc.storage.reads_left.set(u32::MAX);
+        assert_ne!(
+            receive(&mut bc, &orphan(50, 9)),
+            ReceiveBlockOutcome::AcceptedSilently,
+            "{reads}"
+        );
+    }
+}
+
+/// A corrupt block left out at the restart does not stay noted: the next
+/// corrupt slot, met by the full check, is released in the same call.
+#[test]
+fn a_block_left_out_hides_no_corrupt_slot() {
+    for tail_fails in [false, true] {
+        let (mut storage, a) = store_with(1);
+        let tail = put(&mut storage, &orphan(7, 1));
+        let four = slot_in(&storage, &a[4]);
+        storage.late.set((four, 2));
+        if tail_fails {
+            storage.fuse_corrupts = true;
+            storage.fuse.set((tail, 2));
+        }
+        listen();
+        let mut bc: Node = local_node(5, storage);
+        let (_, next) = bc.initialize_from_storage(500);
+        assert!(bc.blocks.find(4, &a[4].view().hash()).is_none());
+        assert!(matches!(next, NextCall::At(_)), "{tail_fails}");
+        said(
+            &["slot-released"],
+            &[std::format!(
+                "ERROR slot-released slot={four} block={} active=false",
+                name(&a[4])
+            )],
+        );
+    }
+}
+
+/// Record 3 where the node loses its candidate without a stored block: at a
+/// restart, where the marks exclude what is left, and at a release that ends
+/// Ready.
+#[test]
+fn a_node_without_a_candidate_always_says_so() {
+    let (bc, a, r) = world();
+    let mut storage = bc.storage;
+    let three = slot_in(&storage, &a[3]);
+    storage.unreadable.push(three);
+    listen();
+    let mut bc: Node = local_node(5, storage);
+    let _ = bc.initialize_from_storage(500);
+    assert!(!bc.is_ready());
+    let excluded = |tip: &Block, length: u32| {
+        std::format!(
+            "DEBUG collecting tip={} length={length} needed=9 reason=excluded-by-marks",
+            name(tip)
+        )
+    };
+    said(&["collecting"], &[excluded(&r[1], 5)]);
+
+    let (mut bc, a, r) = world();
+    corrupt(&mut bc, &a[3]);
+    listen();
+    meet(&mut bc, &a[3]);
+    assert!(!bc.is_ready());
+    said(&["collecting"], &[excluded(&r[1], 5)]);
+
+    // Only the head is lost: the rest is checked in the next call.
+    let (mut bc, a, _) = world();
+    corrupt(&mut bc, &a[5]);
+    listen();
+    meet(&mut bc, &a[5]);
+    assert!(!bc.is_ready());
+    said::<&str>(&["collecting"], &[]);
+
+    // A check that takes the configuration with the block it deletes: at the
+    // lock (a block too large, which only the lock can say) and in the pass.
+    for large in [true, false] {
+        let mut prev = [0xAB; 32];
+        let mut chain: Vec<Block> = Vec::new();
+        for seq in 97..=104 {
+            let block = match seq {
+                100 => balance_block(seq, prev, &[(0, 1_000, 0, 1)], 0),
+                101 if large => big_block(seq, prev),
+                101 => transfer(seq, prev, 0, 2_000),
+                _ => transfer(seq, prev, 0, 0),
+            };
+            prev = block.view().hash();
+            chain.push(block);
+        }
+        chain.push(chain_config_block_from(
+            105,
+            prev,
+            &mut small_limit_config_builder(W6),
+        ));
+        let mut bc = node();
+        listen();
+        for block in &chain {
+            receive(&mut bc, block);
+        }
+        assert!(!bc.is_ready());
+        assert_eq!(bc.blocks.len(), 4);
+        let (tip, cut) = (name(&chain[8]), name(&chain[4]));
+        let end = if large {
+            std::format!("block={cut} cause=block-too-large deleted=5")
+        } else {
+            std::format!("block={cut} cause=insufficient-balance deleted=5")
+        };
+        said(
+            &["check-end"],
+            &[std::format!(
+                "WARN check-end tip={tip} length=9 result=invalid {end}"
+            )],
+        );
+        LINES.with(|lines| {
+            let lines = lines.borrow();
+            let last = lines.as_ref().and_then(|lines| lines.last());
+            let want = std::format!(
+                "DEBUG collecting tip={} length=4 needed=none reason=no-configuration",
+                name(&chain[3])
+            );
+            assert!(!ON || last == Some(&want), "{last:?}");
+        });
+    }
+
+    // A return to Collecting that finds nothing to check.
+    let (mut bc, a, _) = world();
+    bc.ask_reentry(true, crate::logging::cause("asked"));
+    let genesis = slot(&bc, &a[1]);
+    bc.blocks.delete(genesis);
+    listen();
+    bc.reenter_if_due();
+    assert!(!bc.is_ready());
+    assert!(heard_of("DEBUG collecting tip="));
+}
+
+/// A block of several transfers, above the small limit.
+fn big_block(seq: u32, prev: [u8; 32]) -> Block {
+    tx_block(seq, prev, 0, |b| {
+        for amount in 0..8 {
+            b.add_node_transfer(&transfer_tx(seq, 0, amount))
+                .ok()
+                .expect("add transfer");
+        }
+    })
+}
+
+/// The first call after the genesis says what comes next: the genesis call has
+/// no time and schedules nothing.
+#[test]
+fn the_call_after_the_genesis_says_what_comes_next() {
+    let (mut bc, _, _) = ready_genesis(16);
+    listen();
+    let _ = bc.on_tick(5);
+    assert!(heard_of(
+        "DEBUG next seq=2 creator=0 rank=0 owes=none blocked=none"
+    ));
+    listen();
+    let _ = bc.on_tick(6);
+    said::<&str>(&["next"], &[]);
+
+    // A joining node has nothing to say of the next block.
+    let mut bc: Node = local_node(5, slots());
+    listen();
+    let _ = bc.receive_block(orphan(5, 0).view(), 10);
+    said::<&str>(&["next"], &[]);
+}
+
+/// A block that arrives after its child is a step of the active chain, and one
+/// inside a side branch is no tip: record 15 names neither.
+#[test]
+fn a_block_that_is_no_tip_is_not_compared() {
+    let (mut bc, _, _) = ready_genesis(16);
+    let (a2, _, g3, g4) = tie_fork(20);
+    receive(&mut bc, &g3);
+    receive(&mut bc, &g4);
+    listen();
+    receive(&mut bc, &a2);
+    assert_eq!(head_of(&bc), (3, g3.view().hash()));
+    let two = slot(&bc, &a2);
+    said::<&str>(&["compare"], &[]);
+    assert_eq!(bc.switch_target([Some(two), None]), None);
+    said::<&str>(&["compare"], &[]);
+
+    let (bc, _, r) = world();
+    listen();
+    assert_eq!(bc.switch_target([Some(slot(&bc, &r[0])), None]), None);
+    said::<&str>(&["compare"], &[]);
+}
+
+/// Reading and writing the head's mark fail in every call: a line each, once.
+#[test]
+fn two_faults_of_one_slot_are_told_once() {
+    let (mut bc, _, _) = world();
+    let head = bc.active_chain_head_idx;
+    bc.storage.fail_marks = true;
+    bc.storage.marks_unreadable = true;
+    listen();
+    for now in 1..4 {
+        let _ = bc.on_tick(now);
+    }
+    let lines = [("read-mark", 5), ("mark", 8)].map(|(op, code)| {
+        std::format!("ERROR storage-error slot={head} op={op} kind=backend-io:{code}")
+    });
+    said(&["storage-error"], &lines);
+    // One of them works again and fails again.
+    bc.storage.fail_marks = false;
+    bc.mark_active_head();
+    bc.storage.fail_marks = true;
+    bc.mark_active_head();
+    said(
+        &["storage-error"],
+        &[lines[0].clone(), lines[1].clone(), lines[1].clone()],
+    );
+}
+
+/// A switch and a return to Collecting change the head: a stalled block is
+/// told again.
+#[test]
+fn a_stalled_head_is_told_again_after_a_new_one() {
+    let (mut bc, a, r) = world();
+    let four = slot(&bc, &a[4]);
+    let stall = |bc: &Node| bc.record_stalled(four, &ProcessingError::StorageRead);
+    let line = std::format!("WARN stalled block={} cause=storage-read", name(&a[4]));
+    listen();
+    stall(&bc);
+    let tip = slot(&bc, &r[1]);
+    assert!(matches!(bc.switch_toward(tip), SwitchOutcome::Switched));
+    stall(&bc);
+    said(&["stalled"], &[&line, &line]);
+    bc.leave_ready(bc.head_name());
+    stall(&bc);
+    said(&["stalled"], &[&line, &line, &line]);
+}
+
+/// A vote error names the tip, which it deletes; a configuration that cannot
+/// be adopted says why.
+#[test]
+fn a_failed_check_names_what_it_deletes() {
+    let a = active();
+    let mut bc = node();
+    take(&mut bc, &a[0]);
+    take(&mut bc, &a[2]);
+    let tip = slot(&bc, &a[2]);
+    bc.enter_phase(LifecyclePhase::Processing);
+    listen();
+    bc.recover_from_failed_pass(
+        ProcessingError::Vote(VoteEngineError::AccumulatedVoteOverflow),
+        tip,
+    );
+    assert!(bc.blocks.get(tip).is_none());
+    let two = name(&a[2]);
+    said(
+        &["check-end"],
+        &[std::format!(
+            "WARN check-end tip={two} length=1 result=invalid block={two} \
+             cause=accumulated-vote-overflow deleted=1"
+        )],
+    );
+
+    let mut bc = node();
+    take(&mut bc, &a[1]);
+    let config = slot(&bc, &a[1]);
+    let line = |cause: &str| {
+        std::format!(
+            "WARN config result=not-adopted block={} digest={} cause={cause}",
+            name(&a[1]),
+            digest(&a[1])
+        )
+    };
+    bc.storage.unreadable.push(config);
+    listen();
+    assert!(bc.adopt_candidate_chain_config(config, config).is_err());
+    said(&["config"], &[line("unreadable")]);
+    bc.storage.unreadable.clear();
+    bc.node_zero_public_key[4] ^= 1;
+    listen();
+    assert!(bc.adopt_candidate_chain_config(config, config).is_err());
+    said(
+        &["config"],
+        &[line("chain-config-content-signature-invalid")],
+    );
+}
+
+/// An undo says what kept it from running.
+#[test]
+fn a_failed_undo_says_why() {
+    let cause = |break_it: fn(&mut Node)| {
+        let (mut bc, _, r) = world();
+        let tip = slot(&bc, &r[1]);
+        break_it(&mut bc);
+        listen();
+        assert!(!matches!(bc.switch_toward(tip), SwitchOutcome::Switched));
+        let lines = heard();
+        lines
+            .iter()
+            .find(|line| line.contains("switch-end"))
+            .and_then(|line| line.rsplit("cause=").next())
+            .map(String::from)
+    };
+    let expect = |found: Option<String>, want: &str| {
+        assert_eq!(found.as_deref(), ON.then_some(want));
+    };
+    expect(
+        cause(|bc| bc.storage.unreadable.push(bc.active_chain_head_idx)),
+        "storage-read",
+    );
+    expect(
+        cause(|bc| {
+            let head = bc.active_chain_head_idx;
+            bc.blocks.set_utxo_available(head, 0, true);
+        }),
+        "undo-mismatch",
     );
 }

@@ -27,6 +27,10 @@ impl Op {
             Self::ControlWrite => "control-write",
         }
     }
+
+    fn bit(self) -> u8 {
+        1 << self as u8
+    }
 }
 
 /// What the slots of the storage did wrong.
@@ -34,15 +38,16 @@ pub(super) struct SlotFaults {
     /// The first corrupt or empty slot a read met, until the end of the call
     /// releases it (DEC-584, DEC-616), else [`NONE_REF`].
     pub(super) corrupt: Cell<u32>,
-    /// The last storage error written, by slot and operation.
-    told: logging::Told<(u32, Op)>,
+    /// The slot of the last storage error written, and the operations that
+    /// fail there, a bit for each (DEC-645).
+    told: Note<Cell<(u32, u8)>>,
 }
 
 impl SlotFaults {
     pub(super) fn new() -> Self {
         Self {
             corrupt: Cell::new(NONE_REF),
-            told: logging::Told::new(),
+            told: Note::new(|| Cell::new((NONE_REF, 0))),
         }
     }
 
@@ -54,7 +59,13 @@ impl SlotFaults {
             return;
         }
         match done {
-            Ok(_) => self.told.forget((slot, op)),
+            Ok(_) => {
+                if let Some(told) = self.told.value()
+                    && told.get().0 == slot
+                {
+                    told.set((slot, told.get().1 & !op.bit()));
+                }
+            }
             Err(err) => self.tell_error(slot, op, err),
         }
     }
@@ -63,7 +74,13 @@ impl SlotFaults {
     #[cold]
     #[inline(never)]
     fn tell_error(&self, slot: u32, op: Op, err: &StorageError) {
-        if self.told.changes_to((slot, op)) {
+        let Some(told) = self.told.value() else {
+            return;
+        };
+        let (last, failing) = told.get();
+        let failing = if last == slot { failing } else { 0 };
+        told.set((slot, failing | op.bit()));
+        if failing & op.bit() == 0 {
             record!(
                 error,
                 "storage-error slot={} op={} kind={}",

@@ -24,12 +24,25 @@ pub(crate) const ON: bool = cfg!(feature = "logging");
 
 /// `record!(level, "name key={}", value)` — one record. With logging off the
 /// arguments are type-checked and never evaluated.
+/// `record!(repeats => Level, …)` writes at `debug` when `repeats` holds.
 #[cfg(feature = "logging")]
 macro_rules! record {
+    ($repeats:expr => $level:ident, $($arg:tt)+) => {
+        ::log::log!(
+            if $repeats { ::log::Level::Debug } else { ::log::Level::$level },
+            $($arg)+
+        )
+    };
     ($level:ident, $($arg:tt)+) => { ::log::$level!($($arg)+) };
 }
 #[cfg(not(feature = "logging"))]
 macro_rules! record {
+    ($repeats:expr => $level:ident, $($arg:tt)+) => {
+        if false {
+            let _ = $repeats;
+            let _ = ::core::format_args!($($arg)+);
+        }
+    };
     ($level:ident, $($arg:tt)+) => {
         if false {
             let _ = ::core::format_args!($($arg)+);
@@ -68,12 +81,22 @@ impl<T> Note<T> {
     }
 
     #[cfg(feature = "logging")]
-    fn value(&self) -> Option<&T> {
+    pub(crate) fn value(&self) -> Option<&T> {
         Some(&self.0)
     }
 
     #[cfg(not(feature = "logging"))]
-    fn value(&self) -> Option<&T> {
+    pub(crate) fn value(&self) -> Option<&T> {
+        None
+    }
+
+    #[cfg(feature = "logging")]
+    fn value_mut(&mut self) -> Option<&mut T> {
+        Some(&mut self.0)
+    }
+
+    #[cfg(not(feature = "logging"))]
+    fn value_mut(&mut self) -> Option<&mut T> {
         None
     }
 
@@ -98,7 +121,7 @@ impl<T: fmt::Display> fmt::Display for Note<T> {
 
 /// Why something happened, in one word; `<word>:<code>` where the error carries
 /// a number, `<group>:<word>` where a rule stands behind the cause.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Why {
     group: Option<&'static str>,
     word: &'static str,
@@ -201,7 +224,7 @@ pub(crate) fn digest(content: Option<&[u8]>) -> Note<OrNone<Hex<32>>> {
 }
 
 /// The last fault written, so that a repeating one is written when it changes
-/// (DEC-645). With logging off it has no size and nothing repeats.
+/// (DEC-645). With logging off it has no size.
 pub(crate) struct Told<T: Copy + PartialEq>(Note<core::cell::Cell<Option<T>>>);
 
 impl<T: Copy + PartialEq> Told<T> {
@@ -216,18 +239,8 @@ impl<T: Copy + PartialEq> Told<T> {
             .is_some_and(|told| told.replace(Some(fault)) != Some(fault))
     }
 
-    /// The place of `fault` works again: its next fault is a new one.
     #[inline(always)]
-    pub(crate) fn forget(&self, fault: T) {
-        if let Some(told) = self.0.value()
-            && told.get() == Some(fault)
-        {
-            told.set(None);
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn forget_any(&self) {
+    pub(crate) fn forget(&self) {
         if let Some(told) = self.0.value() {
             told.set(None);
         }
@@ -236,6 +249,52 @@ impl<T: Copy + PartialEq> Told<T> {
 
 #[cfg(not(feature = "logging"))]
 const _: () = assert!(size_of::<Told<(u32, u32)>>() == 0);
+
+/// The fault of this node that ended the last full check. While the next
+/// checks end in the same one, their records are `debug!` (DEC-650): every
+/// received block can start a check.
+pub(crate) struct CheckFault(Note<CheckState>);
+
+struct CheckState {
+    last: Option<Why>,
+    repeats: bool,
+}
+
+impl CheckFault {
+    pub(crate) fn new() -> Self {
+        Self(Note::new(|| CheckState {
+            last: None,
+            repeats: false,
+        }))
+    }
+
+    /// Whether the check's records now repeat the last one's.
+    pub(crate) fn repeats(&self) -> bool {
+        self.0.value().is_some_and(|state| state.repeats)
+    }
+
+    /// A check starts: it repeats the last one until it ends otherwise.
+    #[inline(always)]
+    pub(crate) fn begin(&mut self) {
+        if let Some(state) = self.0.value_mut() {
+            state.repeats = state.last.is_some();
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn fail(&mut self, cause: Cause) {
+        if let Some(state) = self.0.value_mut() {
+            state.repeats = state.last == cause.get();
+            state.last = cause.get();
+        }
+    }
+
+    /// The check found the chain valid or invalid.
+    #[inline(always)]
+    pub(crate) fn settle(&mut self) {
+        *self = Self::new();
+    }
+}
 
 /// A value that may be missing: `none`.
 pub(crate) struct OrNone<T>(pub(crate) Option<T>);

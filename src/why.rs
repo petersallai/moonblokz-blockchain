@@ -148,6 +148,8 @@ impl Explain for ProcessingError {
             Self::MissingBlock => "missing-block",
             Self::MissingSeedKey => "missing-seed-key",
             Self::StorageRead => "storage-read",
+            Self::VoteFault => "vote-fault",
+            Self::UndoMismatch => "undo-mismatch",
             Self::Vote(err) => err.word(),
             Self::Invalid { reason, .. } => reason.word(),
             Self::CurrencyOutOfRange => "currency-out-of-range",
@@ -326,6 +328,6 @@ mod tests {
             }
             types += 1;
         }
-        assert_eq!((types, words), (11, 114));
+        assert_eq!((types, words), (11, 116));
     }
 }

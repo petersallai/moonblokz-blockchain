@@ -1856,7 +1856,7 @@ fn fr23_local_failures_keep_the_candidate() {
         &["switch-end"],
         &[std::format!(
             "WARN switch-end from={} to={} ancestor={} undone=0 applied=0 result=abandoned \
-             cause=undo",
+             cause=storage-read",
             logging::name(&z3),
             logging::name(&s3),
             logging::name(&a2)

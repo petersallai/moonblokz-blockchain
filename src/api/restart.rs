@@ -3,11 +3,10 @@
 use super::*;
 use moonblokz_storage::ControlPlaneData;
 
-/// What an FR59 rebuild sweep found: how many blocks entered the tree, and how
-/// many slots held something that could not be turned into one. `unusable` is
-/// what separates a damaged store from an empty one.
+/// What an FR59 rebuild sweep found beside the tree: how many slots held
+/// something that could not be turned into a block, which separates a damaged
+/// store from an empty one.
 pub(super) struct RebuildStats {
-    admitted: usize,
     unusable: usize,
     /// Links cut because the parent was left out after its child was linked.
     unlinked: usize,
@@ -187,21 +186,16 @@ impl<
 
         // Step 3 — rebuild the tree, its linkage and its heads.
         let stats = self.rebuild_block_tree_from_storage();
-        if stats.admitted == 0 && stats.unusable != 0 {
-            // Slots were present and not one of them could be rebuilt. This is
-            // a damaged store, not an empty one; answering `StartedCollecting`
-            // here would discard the node's whole chain and present it as fresh.
-            return self.refuse_restart(
-                RestartRejectReason::NoUsableTree,
-                logging::cause("no-usable-block"),
-            );
-        }
-        // Before the full check, which can take hours.
+        // By the tree, not by what the scan admitted: bounding the heads and
+        // the marks take blocks out too.
+        let blocks = self.blocks.len();
+        // Before the refusal, whose reason it holds, and before the full check,
+        // which can take hours.
         let first = stats.first.get().flatten();
         record!(
             info,
             "boot blocks={} skipped={} first={} cause={} unlinked={} config={} w={} h={}",
-            stats.admitted,
+            blocks,
             stats.unusable,
             logging::OrNone(first.map(|(slot, _)| slot)),
             logging::OrNone(first.map(|(_, cause)| cause)),
@@ -216,7 +210,16 @@ impl<
             logging::OrNone(self.active_chain_length()),
             logging::OrNone(self.verification_horizon())
         );
-        if stats.admitted == 0 {
+        if blocks == 0 && stats.unusable != 0 {
+            // Slots were not empty and the tree is (DEC-651): a damaged store,
+            // not an empty one. Going on would present the node as fresh and
+            // save new blocks over its chain.
+            return self.refuse_restart(
+                RestartRejectReason::NoUsableTree,
+                logging::cause("no-usable-block"),
+            );
+        }
+        if blocks == 0 {
             let next = self.settle_call(before, now, Creation::Open, false, None);
             let (outcome, result) = if restored_durable_config {
                 // No blocks, but a configuration *was* restored from the control
@@ -352,7 +355,7 @@ impl<
 
     /// FR59 step (1): rebuilds the block-tree, the `(sequence, hash)` duplicate
     /// index, parent linkage and `chain_heads` from the retained durable blocks.
-    /// Returns how many blocks were admitted to the tree.
+    /// Returns what it could not use.
     ///
     /// **Blocks land at their own durable index.** `blocks[i]` and
     /// `storage_index = i` are the same slot by construction, so the rebuild
@@ -387,7 +390,6 @@ impl<
     pub(super) fn rebuild_block_tree_from_storage(&mut self) -> RebuildStats {
         let limit = self.durable_scan_limit();
         let mut stats = RebuildStats {
-            admitted: 0,
             unusable: 0,
             unlinked: 0,
             first: Note::new(|| None),
@@ -449,7 +451,6 @@ impl<
             entry.set_len(view.len() as u32);
             entry.set_payload(&view);
             self.blocks.insert_at(idx, entry);
-            stats.admitted += 1;
         }
 
         // Pass 2 — resolve parent linkage now that every block is present.
@@ -529,7 +530,11 @@ impl<
     /// tree (DEC-647).
     fn leave_out(&mut self, stats: &mut RebuildStats, idx: u32, cause: Cause) {
         stats.unlinked += self.delete_alone(idx);
-        stats.admitted -= 1;
+        // Its read noted a corrupt slot; the note would hide the next one, and
+        // no block is left to release for it.
+        if self.slot_faults.corrupt.get() == idx {
+            self.slot_faults.corrupt.set(NONE_REF);
+        }
         stats.skip(idx, cause);
     }
 

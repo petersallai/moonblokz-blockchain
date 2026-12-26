@@ -281,6 +281,7 @@ impl<
             (&raw mut (*p).reentry_cause).write(logging::cause("none"));
             (&raw mut (*p).slot_faults).write(SlotFaults::new());
             (&raw mut (*p).stalled).write(logging::Told::new());
+            (&raw mut (*p).check_fault).write(logging::CheckFault::new());
             (&raw mut (*p).reevaluation_due).write(false);
             Mempool::init(
                 field_slot(&raw mut (*p).mempool),
@@ -361,6 +362,7 @@ impl<
             reentry_cause: logging::cause("none"),
             slot_faults: SlotFaults::new(),
             stalled: logging::Told::new(),
+            check_fault: logging::CheckFault::new(),
             reevaluation_due: false,
             mempool: {
                 // The crate's by-value constructors are its own tests'; its
@@ -757,7 +759,7 @@ impl<
         let from = logging::phase(&self.lifecycle_phase);
         self.enter_phase(to);
         record!(
-            info,
+            self.check_fault.repeats() => Info,
             "phase from={} to={} cause={} head={}",
             from,
             logging::phase(&self.lifecycle_phase),

@@ -60,6 +60,9 @@ pub(super) struct CallStart {
     pub(super) head: HeadMark,
     pub(super) anchor: HeadMark,
     pub(super) grace_head: HeadMark,
+    /// No call has set `t_accept`: after the genesis call, which schedules
+    /// nothing, record 8 is this call's.
+    first: Note<bool>,
 }
 
 /// What record 8 says beside the wake-up: why this node may not create, and
@@ -124,6 +127,7 @@ impl<
             head,
             anchor: self.anchor_mark(),
             grace_head: head,
+            first: Note::new(|| self.t_accept == T_ACCEPT_UNSET),
         }
     }
 
@@ -177,6 +181,9 @@ impl<
                 } else {
                     (next, plan)
                 };
+                if released && !self.is_ready() && !pick {
+                    self.record_collecting();
+                }
                 self.record_next(&before, &next, plan);
                 return next;
             }
@@ -264,9 +271,11 @@ impl<
         (next, Plan { blocked, why })
     }
 
-    /// Record 8: what comes after the new head. Once per call that changed it.
+    /// Record 8: what comes after the new head. Once per call that changed it;
+    /// after the genesis call, which has no time, by the next one.
     pub(super) fn record_next(&self, before: &CallStart, next: &NextCall, plan: Plan) {
-        if !logging::ON || self.head_mark() == before.head {
+        let first = before.first.get() == Some(true) && self.is_ready();
+        if !logging::ON || (self.head_mark() == before.head && !first) {
             return;
         }
         let top =

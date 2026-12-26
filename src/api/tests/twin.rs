@@ -241,7 +241,7 @@ fn a_failed_read_deletes_nothing() {
             ),
             std::format!(
                 "WARN switch-end from={} to={} ancestor={} undone=0 applied=0 \
-                 result=abandoned cause=undo",
+                 result=abandoned cause=storage-read",
                 logging::name(&a3),
                 logging::name(&x),
                 logging::name(&a2)

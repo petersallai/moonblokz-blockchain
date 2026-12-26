@@ -416,8 +416,8 @@ impl<
     /// Deletes the victim's blocks and repairs what named them: the entry
     /// moves to the new tip if there is one, and the tentative configuration
     /// is loaded again from another block if its own went (DEC-567).
-    #[inline(never)]
     /// `arriving` is the block that needs the room, for the record.
+    #[inline(never)]
     pub(super) fn evict(&mut self, victim: Victim, arriving: Note<Name>) {
         let Victim { tip, keep } = victim;
         let config = self.config_source();

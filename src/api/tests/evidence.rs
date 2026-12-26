@@ -646,7 +646,7 @@ fn walk_reads<const N: usize>(
     idx: u32,
 ) -> (Result<Option<(u32, u32)>, ()>, u32) {
     let reads = bc.storage.reads.get();
-    let run = bc.deviation_run_at(idx);
+    let run = bc.deviation_run_at(idx).map_err(|_| ());
     (run, bc.storage.reads.get() - reads)
 }
 

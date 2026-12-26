@@ -5,7 +5,7 @@ use super::*;
 
 /// What [`Blockchain::walk_side_branch`] found on one side branch (Story 6.1
 /// AC6): the FR21 sums it read and the lowest block whose Tier 2 failed.
-struct SideWalk {
+pub(super) struct SideWalk {
     /// The values of the active-chain blocks strictly above the connection
     /// point.
     active: u64,
@@ -86,9 +86,9 @@ impl<
         }
         match self.deviation_run_at(parent_idx) {
             Ok(run) => run_rules(view, run, h).map_err(invalid)?,
-            Err(()) => {
+            Err(err) => {
                 slot_rule(view, h).map_err(invalid)?;
-                return Err(ProcessingError::StorageRead);
+                return Err(err);
             }
         }
         // DEC-515: a chain-config drop binds the kind here, RAM only (the
@@ -226,15 +226,20 @@ impl<
                 Ok(Some(dropped)) => {
                     // Served: the drop is always judged (DEC-545's `None` is
                     // the incomplete pass's).
-                    let Ok((Some(obligation), unspent, carry_matches)) =
-                        self.tail_judgement(dropped, true, true, Some(view))
-                    else {
-                        return Extension::Local(ProcessingError::StorageRead);
+                    let (obligation, unspent, carry_matches) =
+                        match self.tail_judgement(dropped, true, true, Some(view)) {
+                            Ok(judged) => judged,
+                            Err(err) => return Extension::Local(err),
+                        };
+                    let Some(obligation) = obligation else {
+                        return Extension::Local(ProcessingError::Vote(
+                            VoteEngineError::NotParameterized,
+                        ));
                     };
                     // DEC-544: where the drop owes nothing, FR50 trigger 2 may
                     // owe a balance block at this position.
                     let Some(obligation) = self.with_spacing(head, obligation) else {
-                        return Extension::Local(ProcessingError::StorageRead);
+                        return Extension::Local(ProcessingError::MissingBlock);
                     };
                     dropped_unspent = unspent;
                     run_obligated = Some(obligation != TailObligation::None);
@@ -362,7 +367,7 @@ impl<
         self.chain_heads.refresh_head(&self.blocks, idx);
         self.active_branch_value += value;
         self.active_set.add(creator);
-        self.stalled.forget_any();
+        self.stalled.forget();
         if let Some(step) = advance {
             if self.advance_snake_chain_tail() {
                 self.active_branch_value = self.active_branch_value.saturating_sub(step.value);
@@ -559,7 +564,7 @@ impl<
     /// reported. `Err` on a local failure — nothing is changed. The read copy lives only in this
     /// frame (DEC-136), gone before the caller deletes anything.
     #[inline(never)]
-    fn walk_side_branch(&self, head: u32) -> Result<SideWalk, ProcessingError> {
+    pub(super) fn walk_side_branch(&self, head: u32) -> Result<SideWalk, ProcessingError> {
         // Every FR21 sum adds at most `MAX_BLOCKS` values, each at most
         // `value_cap` (an evidence block's clamp, Story 6.7 D7, DEC-264; any
         // other block's `u32` header value is below it), so plain `u64`
@@ -572,7 +577,10 @@ impl<
         let mut cur = head;
         let mut connection = NONE_REF;
         for _ in 0..MAX_BLOCKS {
-            let entry = self.blocks.get(cur).ok_or(ProcessingError::MissingBlock)?;
+            let entry = self
+                .blocks
+                .get(cur)
+                .ok_or_else(|| self.lost_side_block(head))?;
             if entry.is_on_active_chain() {
                 connection = cur;
                 break;
@@ -593,7 +601,7 @@ impl<
             cur = parent;
         }
         if connection == NONE_REF {
-            return Err(ProcessingError::MissingBlock);
+            return Err(self.lost_side_block(head));
         }
         let mut active = 0u64;
         let mut cur = self.active_chain_head_idx;
@@ -608,7 +616,7 @@ impl<
             let parent = self
                 .blocks
                 .get(cur)
-                .ok_or(ProcessingError::MissingBlock)?
+                .ok_or_else(|| self.lost_side_block(head))?
                 .parent_ref();
             active += block_value::<MAX_NODES>(
                 &self
@@ -617,7 +625,21 @@ impl<
             );
             cur = parent;
         }
-        Err(ProcessingError::MissingBlock)
+        Err(self.lost_side_block(head))
+    }
+
+    /// Record 32: the block table, all in RAM, has no way from the connected
+    /// side head `tip` to the active chain.
+    #[cold]
+    #[inline(never)]
+    fn lost_side_block(&self, tip: u32) -> ProcessingError {
+        record!(
+            error,
+            "impossible site=side-walk tip={} head={}",
+            logging::name(self.blocks.get(tip)),
+            self.head_name()
+        );
+        ProcessingError::MissingBlock
     }
 
     /// FR21 (ii): a side head's value from the walk's sums. Exact: the active
