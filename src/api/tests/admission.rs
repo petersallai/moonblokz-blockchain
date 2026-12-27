@@ -194,38 +194,39 @@ fn receive_block_extend_advances_head() {
     }
 }
 
-/// AC9 — replaying an identical block + tick sequence against two fresh chains
-/// yields identical emitted `ParentRecoveryRequest`s and tree/head state,
-/// regardless of the `now` values used for scheduling.
+/// The order of the parent requests follows from the blocks and their order of
+/// arrival (FR19, FR63), not from the instants: with other arrivals and other
+/// ticks, each tick past the global cooldown, the same requests leave in the
+/// same order.
 #[test]
-fn parent_recovery_is_deterministic_replay() {
-    // `no_std`: collect emitted claimed-sequences into a fixed array
-    // (at most one per tick).
-    fn run(ticks: &[u64; 3]) -> (usize, [Option<u32>; 3]) {
+fn parent_requests_do_not_depend_on_the_instants() {
+    let requests = |arrivals: [u64; 3], ticks: [u64; 3]| {
         let mut bc = new_test_chain();
         // Three orphan heads with distinct sequences.
-        for seq in [7u32, 5, 9] {
-            bc.receive_block(node_transfer_block(seq, 3, seq - 1, 7).view(), 0);
+        for (seq, now) in [7u32, 5, 9].into_iter().zip(arrivals) {
+            bc.receive_block(node_transfer_block(seq, 3, seq - 1, 7).view(), now);
         }
-        let mut claimed: [Option<u32>; 3] = [None; 3];
-        for (i, &t) in ticks.iter().enumerate() {
-            if let (TickOutcome::SendParentRecoveryRequest(req), _) = bc.on_tick(t) {
-                claimed[i] = Some(req.claimed_parent_sequence());
+        let claimed = ticks.map(|now| match bc.on_tick(now).0 {
+            TickOutcome::SendParentRecoveryRequest(request) => {
+                Some(request.claimed_parent_sequence())
             }
-        }
+            _ => None,
+        });
         (bc.block_tree_len(), claimed)
+    };
+    for (arrivals, ticks) in [
+        ([0, 0, 0], [1_000_000, 2_000_000, 3_000_000]),
+        ([5, 900, 70_000], [1_000_000, 2_000_000, 3_000_000]),
+        ([1, 2, 3], [77_777, 1_234_567, 9_000_001]),
+        ([9, 9, 9], [u64::MAX / 4, u64::MAX / 3, u64::MAX / 2]),
+    ] {
+        // The smallest sequence first.
+        assert_eq!(
+            requests(arrivals, ticks),
+            (3, [Some(4), Some(6), Some(8)]),
+            "{arrivals:?} {ticks:?}"
+        );
     }
-    // Widely spaced ticks so each clears the global cooldown + per-head retry.
-    let ticks = [1_000_000, 2_000_000, 3_000_000];
-    let (len_a, claims_a) = run(&ticks);
-    let (len_b, claims_b) = run(&ticks);
-    assert_eq!(len_a, len_b);
-    assert_eq!(
-        claims_a, claims_b,
-        "identical emission order across replays"
-    );
-    // Deterministic selection: smallest head_sequence (5) first → claimed 4.
-    assert_eq!(claims_a[0], Some(4));
 }
 
 // --- Story 5.1: lifecycle state machine, init paths, not-ready gating -----

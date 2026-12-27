@@ -34,6 +34,7 @@ impl Op {
 }
 
 /// What the slots of the storage did wrong.
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct SlotFaults {
     /// The first corrupt or empty slot a read met, until the end of the call
     /// releases it (DEC-584, DEC-616), else [`NONE_REF`].

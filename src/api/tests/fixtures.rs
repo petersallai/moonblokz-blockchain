@@ -2489,6 +2489,15 @@ pub(super) fn local_node_cap<S: StorageTrait, const SN: u32, const MB: usize>(
     local: u32,
     storage: S,
 ) -> ChainCap<S, SN, MB> {
+    seeded_node(local, storage, 0)
+}
+
+/// [`local_node_cap`] with the node seed `test_seed(seed)`.
+pub(super) fn seeded_node<S: StorageTrait, const SN: u32, const MB: usize>(
+    local: u32,
+    storage: S,
+    seed: u64,
+) -> ChainCap<S, SN, MB> {
     let crypto = Crypto::new([key_of(local); PRIVATE_KEY_SIZE])
         .ok()
         .expect("local key");
@@ -2505,7 +2514,7 @@ pub(super) fn local_node_cap<S: StorageTrait, const SN: u32, const MB: usize>(
         empty_chain_config(ChainCap::<S, SN, MB>::BUILD_LIMITS),
         local,
         node_zero,
-        crate::test_seed(0),
+        crate::test_seed(seed),
     );
     // SAFETY: `init` returned, so every field of `slot` is initialized.
     unsafe { slot.assume_init() }
