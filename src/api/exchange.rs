@@ -167,15 +167,20 @@ impl<
         } else {
             Err(NotAnswered::NotReady)
         };
+        let next = self.settle_call(before, now, Creation::Open, false, None);
+        // The end of the call can leave Ready and empty the mempool.
         match &answer {
-            Ok(hash) => record!(
+            Ok(hash) if self.is_ready() => {
+                record!(debug, "exchange state=answered tx={}", logging::Hex(*hash))
+            }
+            Ok(_) => record!(
                 debug,
-                "exchange state=answered requester={requester} tx={}",
-                logging::Hex(*hash)
+                "exchange state=not-answered cause={}",
+                logging::why(&NotAnswered::NotReady)
             ),
             Err(not) => record!(
                 debug,
-                "exchange state=not-answered requester={requester} cause={}",
+                "exchange state=not-answered cause={}",
                 logging::why(not)
             ),
         }
@@ -184,10 +189,7 @@ impl<
             Err(NotAnswered::NotReady) => ReplenishmentRequestOutcome::NotReady,
             Err(_) => ReplenishmentRequestOutcome::Nothing,
         };
-        (
-            outcome,
-            self.settle_call(before, now, Creation::Open, false, None),
-        )
+        (outcome, next)
     }
 
     /// FR43 in Ready: the rate limit first, then the choice among the entries

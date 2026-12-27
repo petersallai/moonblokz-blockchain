@@ -249,7 +249,8 @@ impl<
                 self.delete_offender(due.y, None, logging::cause("forged"));
                 return Err(NotCreated::Left(Creation::Open));
             }
-            Twin::No | Twin::Unknown => {
+            Twin::No => return Err(CreationError::Build(CreationFault::NotDue).into()),
+            Twin::Unknown => {
                 return Err(CreationError::Build(CreationFault::TwinUnjudged).into());
             }
         }

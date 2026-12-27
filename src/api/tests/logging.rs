@@ -571,7 +571,7 @@ fn records_change_nothing_on_the_other_paths() {
             (0, at, Some(5), 10, 0),
             (1, at, Some(5), 11, 4),
             (1, at, Some(5), 10, 70),
-            (1, at, Some(0), 8, 40),
+            (1, at, Some(0), 8, 39),
             (1, at, Some(0), 10, 50),
             (0, None, None, 0, 14),
             (1, at, None, 1, 0),

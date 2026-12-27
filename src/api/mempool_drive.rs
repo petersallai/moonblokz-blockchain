@@ -124,7 +124,15 @@ impl<
         let block = logging::name_in(view);
         self.mempool.remove_where(|entry| {
             let confirmed = txs.iter().any(|tx| confirms(&tx, entry));
-            logging::changed(confirmed, entry, "in-block", "included", block)
+            // A match by the key: the block may hold a variant of the entry.
+            let cause = Note::new(|| {
+                if txs.iter().any(|tx| tx.as_bytes() == entry.as_bytes()) {
+                    "included"
+                } else {
+                    "variant"
+                }
+            });
+            logging::changed(confirmed, entry, "in-block", cause, block)
         });
         if spends_utxo(&txs) {
             self.mempool.defer_where(|entry| {
@@ -149,12 +157,17 @@ impl<
         };
         let block = logging::name_in(view);
         for tx in txs.iter() {
-            if tx.as_complex().is_some_and(|cx| cx.input_count() == 0)
-                || self
-                    .mempool
-                    .entries_iter()
-                    .any(|entry| same_key(&entry, &tx))
+            if tx.as_complex().is_some_and(|cx| cx.input_count() == 0) {
+                continue;
+            }
+            if let Some(held) = self
+                .mempool
+                .entries_iter()
+                .find(|entry| same_key(entry, &tx))
             {
+                if held.as_bytes() != tx.as_bytes() {
+                    logging::tx_state(logging::tx_name(&tx), "not-fitted", "variant", block);
+                }
                 continue;
             }
             let fee = transaction_fee(&tx, false);

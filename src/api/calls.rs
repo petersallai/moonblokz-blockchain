@@ -109,7 +109,14 @@ impl<
     /// select the most-overdue Stored head (deterministic FR63 tie-breaks) and
     /// emit **exactly one** [`ParentRecoveryRequest`], updating both the head's
     /// `last_request_timestamp` and the module-scope emit timestamp to `now`.
+    ///
+    /// Not while a corrupt slot waits for its release at the end of the call
+    /// (DEC-584): a head table built meanwhile may not know the parent of the
+    /// branch above that slot (DEC-653). The next call asks.
     fn parent_recovery_tick(&mut self, now: u64) -> TickOutcome {
+        if self.slot_faults.corrupt.get() != NONE_REF {
+            return TickOutcome::Idle;
+        }
         let Some((min_emit, per_head_retry)) = self.parent_recovery_intervals() else {
             if self.chain_heads.earliest_recovery_deadline(0).is_some()
                 && self.parent_told.changes_to(())

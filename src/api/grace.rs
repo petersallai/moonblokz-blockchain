@@ -346,10 +346,14 @@ impl<
     }
 
     /// [`GraceCheck`]'s answer for `creator`.
-    pub(super) fn grace_admitted(&mut self, creator: u32, grace: GraceCheck) -> bool {
+    pub(super) fn grace_admitted(
+        &mut self,
+        creator: u32,
+        grace: GraceCheck,
+    ) -> Result<(), Withheld> {
         match grace {
             GraceCheck::At(now) => self.grace_admits(creator, now),
-            GraceCheck::Admitted => true,
+            GraceCheck::Admitted => Ok(()),
         }
     }
 
@@ -359,7 +363,14 @@ impl<
     /// (a refused projection admits nothing; a failed restore re-enters at
     /// once, DEC-205). Rank 0 alone needs no rewind: the top's own block at
     /// `P_g` is never a support candidate.
-    pub(super) fn grace_admits(&mut self, creator: u32, now: u64) -> bool {
+    pub(super) fn grace_admits(&mut self, creator: u32, now: u64) -> Result<(), Withheld> {
+        let answer = |admits| {
+            if admits {
+                Ok(())
+            } else {
+                Err(Withheld::NotAdmitted)
+            }
+        };
         let k = self.grace_rank(now);
         // The Story 6.4 support tests: every rank admitted, on the real order.
         #[cfg(test)]
@@ -369,21 +380,21 @@ impl<
             k
         };
         let Some((p, anchor)) = self.grace_position() else {
-            return false;
+            return answer(false);
         };
         let head = self.active_chain_head_idx;
         if anchor == head {
-            return admitted(&self.vote_engine, creator, k);
+            return answer(admitted(&self.vote_engine, creator, k));
         }
         if k == 0 {
-            return false;
+            return answer(false);
         }
-        let Some(opener) = self.ancestor_at(head, p).ok().flatten() else {
-            return false;
-        };
-        let Some((run_creator, _)) = self.header_at(opener) else {
-            return false;
-        };
+        let opener = self
+            .ancestor_at(head, p)
+            .ok()
+            .flatten()
+            .ok_or(Withheld::MissingBlock)?;
+        let (run_creator, _) = self.header_at(opener).ok_or(Withheld::Unreadable)?;
         let mut admits = false;
         match self.vote_projection(opener, head, run_creator, true, |bc, at_tip| {
             if !at_tip {
@@ -391,11 +402,12 @@ impl<
             }
             true
         }) {
-            Projected::Done => admits,
-            Projected::Refused => false,
+            Projected::Done => answer(admits),
+            // The closure refuses nothing: a read failed.
+            Projected::Refused => Err(Withheld::Unreadable),
             Projected::RestoreFailed => {
                 self.reenter_after_failed_restore();
-                false
+                Err(Withheld::Restore)
             }
         }
     }

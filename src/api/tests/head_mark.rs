@@ -672,8 +672,57 @@ fn the_old_head_survives_the_bound_on_the_tips() {
     assert_eq!(outcome, InitOutcome::ResumedReady);
     assert_eq!(head_of(&bc), (5, hash(&r5)));
     stay_final(&bc, &finals);
-    assert!(!holds(&bc, &bad) && !holds(&bc, &a[5]));
+    // The branches FR2 cannot take go first (DEC-655); the pass then deletes the
+    // invalid one.
+    assert!(!holds(&bc, &bad) && holds(&bc, &a[5]));
     assert_eq!(marks(&bc.storage), before);
+}
+
+/// DEC-655, the model's `lateMarkTest`: a switch was saved, the crash came before its
+/// mark. The bound then takes the branches FR2 cannot take, not that head,
+/// which no mark names; whatever the order of the slots.
+#[test]
+fn an_unmarked_heavier_head_survives_the_bound_on_the_tips() {
+    let a = active();
+    let r = rival(&a);
+    let r5 = rival_head(&a, &r);
+    let bad = forged(&a[5], 9000);
+    let orphans = [orphan(9, 1), orphan(9, 2), orphan(9, 3)];
+    for first in [&bad, &r5] {
+        let mut bc = node();
+        for block in a.iter().chain(&r) {
+            take(&mut bc, block);
+        }
+        let mut storage = bc.storage;
+        for block in [first, &r5, &bad].iter().copied().chain(&orphans) {
+            put(&mut storage, block);
+        }
+        let (bc, outcome) = restarted(storage);
+        assert_eq!(outcome, InitOutcome::ResumedReady);
+        assert_eq!(head_of(&bc), (5, hash(&r5)));
+        assert!(holds(&bc, &a[5]));
+    }
+}
+
+/// While no branch is whole, as in a node that still collects, the order of the
+/// tips decides as before: by the block, not by its slot.
+#[test]
+fn among_fragments_the_bound_keeps_its_order() {
+    let blocks: Vec<Block> = (1..=8).map(|salt| orphan(9, salt)).collect();
+    let kept = |order: &[usize]| {
+        let mut storage = slots();
+        for at in order {
+            put(&mut storage, &blocks[*at]);
+        }
+        let (bc, _) = restarted(storage);
+        blocks.iter().map(|b| holds(&bc, b)).collect::<Vec<_>>()
+    };
+    let first = kept(&[0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(first, kept(&[7, 2, 5, 0, 3, 6, 1, 4]));
+    assert!(
+        first.contains(&true) && first.contains(&false),
+        "the bound is reached"
+    );
 }
 
 /// The rival's #5, a clean block of node #0's, with its real value.
@@ -1722,11 +1771,9 @@ fn an_unreadable_lowest_block_leaves_a_running_node() {
         );
         assert!(super::logging::heard_of(&line), "{case}");
         bc.storage.unreadable.clear();
-        if case != "repair" {
-            let asked = asked(&mut bc);
-            assert!(!asked.contains(&ZERO), "{case}: {asked:02x?}");
-            assert!(asked.contains(&hash(&seven)), "{case}: {asked:02x?}");
-        }
+        let asked = asked(&mut bc);
+        assert!(!asked.contains(&ZERO), "{case}: {asked:02x?}");
+        assert!(asked.contains(&hash(&seven)), "{case}: {asked:02x?}");
         if case == "ready" {
             receive(&mut bc, &seven);
             receive(&mut bc, &six);

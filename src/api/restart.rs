@@ -1,7 +1,16 @@
 //! FR59 restart: the block tree rebuilt from durable storage (Story 5.10).
 
+use super::fact::is_lost;
 use super::*;
 use moonblokz_storage::ControlPlaneData;
+
+/// The lowest block of a waiting branch that could not be read.
+pub(super) struct Unread {
+    pub(super) tail: u32,
+    /// Its content is lost: a corrupt or an empty slot (DEC-616).
+    pub(super) lost: bool,
+    pub(super) cause: Cause,
+}
 
 /// What an FR59 rebuild sweep found beside the tree: how many slots held
 /// something that could not be turned into a block, which separates a damaged
@@ -527,13 +536,12 @@ impl<
     /// parent the branch waits for (DEC-647, DEC-653). Its child, now the
     /// lowest, asks for it.
     ///
-    /// `restart` counts these blocks. In a running node a block in a slot noted
-    /// as corrupt stays: the end of the call releases it (DEC-584) and comes
-    /// back here.
+    /// `restart` counts these blocks. In a running node a block in a corrupt
+    /// slot stays: the end of the call releases it (DEC-584), after the one
+    /// noted before it if there is one, and comes back here.
     pub(super) fn rebuild_readable_heads(&mut self, mut restart: Option<&mut RebuildStats>) {
-        while let Some((tail, cause)) = self.rebuild_chain_heads() {
-            let noted = self.slot_faults.corrupt.get() == tail;
-            if noted && restart.is_none() {
+        while let Some(Unread { tail, lost, cause }) = self.rebuild_chain_heads() {
+            if lost && restart.is_none() {
                 return;
             }
             let config = self.config_source();
@@ -565,7 +573,7 @@ impl<
     /// derive. One read per Stored head; an unreadable tail keeps its value,
     /// and the first one is returned. Used by the FR59 rebuild and the index
     /// self-repair.
-    pub(super) fn seed_missing_parent_hashes(&mut self) -> Option<(u32, Cause)> {
+    pub(super) fn seed_missing_parent_hashes(&mut self) -> Option<Unread> {
         let mut unread = None;
         for slot in 0..MAX_BRANCH_COUNT {
             let Some(tail_idx) = self.chain_heads.stored_head_tail(slot) else {
@@ -573,7 +581,13 @@ impl<
             };
             match self.previous_hash_of(tail_idx) {
                 Ok(prev_hash) => self.chain_heads.set_missing_parent_hash(slot, &prev_hash),
-                Err(cause) => unread = unread.or(Some((tail_idx, cause))),
+                Err((lost, cause)) => {
+                    unread = unread.or(Some(Unread {
+                        tail: tail_idx,
+                        lost,
+                        cause,
+                    }))
+                }
             }
         }
         unread
@@ -612,12 +626,13 @@ impl<
     }
 
     /// The `previous_hash` of the block in durable slot `idx`, trimmed to its
-    /// recovered exact length; why, when the slot cannot be read or measured.
-    fn previous_hash_of(&self, idx: u32) -> Result<[u8; 32], Cause> {
+    /// recovered exact length; whether the content is lost and why, when the
+    /// slot cannot be read or measured.
+    fn previous_hash_of(&self, idx: u32) -> Result<[u8; 32], (bool, Cause)> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         self.read_slot(idx, &mut buf)
-            .map_err(|err| logging::why(&err))?;
-        Self::previous_hash_in(&buf)
+            .map_err(|err| (is_lost(&err), logging::why(&err)))?;
+        Self::previous_hash_in(&buf).map_err(|cause| (false, cause))
     }
 
     /// The `previous_hash` in a slot's bytes.

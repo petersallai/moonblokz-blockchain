@@ -1506,7 +1506,7 @@ fn a_stored_own_run_replay_is_not_rebuilt() {
         );
         super::logging::said(
             &["not-created"],
-            &["WARN not-created kind=chain-config seq=24 step=not-head cause=stored"],
+            &["WARN not-created kind=chain-config seq=24 step=not-head cause=storage-read"],
         );
         super::logging::said::<&str>(&["created"], &[]);
         assert_eq!(l.blocks.len(), stored + 1, "the replay is stored");

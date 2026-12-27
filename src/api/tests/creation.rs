@@ -992,7 +992,7 @@ fn a_stored_own_child_blocks_a_second_child() {
     assert_eq!(outcome, TickOutcome::Idle, "not emitted");
     super::logging::said(
         &["created", "not-created"],
-        &["WARN not-created kind=ordinary seq=6 step=not-head cause=stored"],
+        &["WARN not-created kind=ordinary seq=6 step=not-head cause=storage-read"],
     );
     // No creation call after a refused block; the stored child is small, so
     // its FR9 release is armed (Story 8.4), at once.

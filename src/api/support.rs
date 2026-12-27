@@ -24,6 +24,10 @@ pub(crate) enum Withheld {
     ParentNotActive,
     /// The grace schedule does not admit its creator yet.
     NotAdmitted,
+    /// The state could not be taken back after the look at the schedule.
+    Restore,
+    /// The block has not joined the active chain yet.
+    NotConnected,
     /// It owes a replay it does not carry, or carries one it does not owe.
     ReplayMismatch,
     /// The active block at `p` is not DEC-200's sibling case.
@@ -880,16 +884,14 @@ impl<
         }
         // (2) Grace eligibility (D3), after the RAM checks: its run case
         // rewinds the engine (Story 8.5 AC9).
-        if !self.grace_admitted(x_creator, grace) {
-            return Err(Withheld::NotAdmitted);
-        }
+        self.grace_admitted(x_creator, grace)?;
         // `y`, the active block at `p` (RAM), shared by steps (4) and (5):
         // step (5) needs it, so the head stands at or above `p` here.
         let d_idx = self
             .ancestor_at(head, p)
             .ok()
             .flatten()
-            .ok_or(Withheld::ParentNotActive)?;
+            .ok_or(Withheld::NotConnected)?;
         // (4) Replay completion at `p` (D6): `x`'s own drop, the block at
         // `p − W` (none while `p < W`), is preserved by `x`. Obligations that
         // come due above `p − 1` do not stop support. An unreadable or
@@ -959,8 +961,10 @@ impl<
         // Above `p`: no approval evidence, so only `d`'s creator (FR27 run
         // rules, DEC-325). At most `H − 1` blocks, since `p + H > S_head`.
         let above = s_head - p + 1;
-        if self.active_above(d_idx, above) != AboveP::Clean {
-            return Err(Withheld::EvidenceHeld);
+        match self.active_above(d_idx, above) {
+            AboveP::Clean => {}
+            AboveP::Evidence => return Err(Withheld::EvidenceHeld),
+            AboveP::Unreadable => return Err(missing),
         }
         // (6) Resolution stop (DEC-183): a validated evidence block for any
         // deviation at `p` (a failed read counts as held, the conservative
@@ -1027,9 +1031,9 @@ impl<
         x_first_voted: u32,
         grace: GraceCheck,
     ) -> Option<SupportMessage> {
+        let block = logging::name(self.blocks.get(x_idx));
         let decided = self.evaluate_support(x_idx, x_creator, x_first_voted, grace);
         if x_creator != x_first_voted {
-            let block = logging::name(self.blocks.get(x_idx));
             match &decided {
                 Ok(_) => record!(debug, "support state=sent block={block}"),
                 Err(why) => record!(

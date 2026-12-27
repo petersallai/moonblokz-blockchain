@@ -21,7 +21,7 @@ use std::vec::Vec;
 const ON: bool = cfg!(feature = "logging");
 
 /// A hash as a record writes it.
-fn hex(hash: &[u8; 32]) -> String {
+pub(super) fn hex(hash: &[u8; 32]) -> String {
     hash.iter().map(|b| std::format!("{b:02x}")).collect()
 }
 
@@ -374,8 +374,7 @@ fn an_exchange_says_what_was_answered() {
     let entry = one(2 * TEST_TRANSFER_FEE, 4, 1);
     submit(&mut bc, entry.as_bytes());
     let crc = bc.mempool.hash_crc32_at(0).expect("an entry");
-    let not =
-        |cause: &str| std::format!("DEBUG exchange state=not-answered requester=3 cause={cause}");
+    let not = |cause: &str| std::format!("DEBUG exchange state=not-answered cause={cause}");
     listen();
     ask(&mut bc, 3, &[crc], 0);
     ask(&mut bc, 3, &[], 0);
@@ -386,10 +385,7 @@ fn an_exchange_says_what_was_answered() {
         &["exchange"],
         &[
             not("nothing-to-send"),
-            std::format!(
-                "DEBUG exchange state=answered requester=3 tx={}",
-                tx(entry.as_bytes())
-            ),
+            std::format!("DEBUG exchange state=answered tx={}", tx(entry.as_bytes())),
             not("too-soon"),
             not("not-ready"),
         ],
@@ -864,7 +860,7 @@ fn a_failure_is_told_again_after_a_change() {
     fn told<S: StorageTrait>(bc: &Chain16<S>) -> bool {
         listen();
         let kind = crate::logging::kind(PAYLOAD_TYPE_BALANCE);
-        let failed = Err(CreationError::NotHead.into());
+        let failed = Err(CreationError::NotHead(crate::logging::Note::new(|| None)).into());
         let _ = bc.conclude_creation(kind, bc.active_chain_head_idx, true, failed);
         heard().iter().any(|line| line.contains(" not-created "))
     }
@@ -896,7 +892,7 @@ fn a_failure_is_told_again_after_a_change() {
 #[test]
 fn a_support_is_withheld_for_its_reason() {
     type Break = fn(&mut SupportChain, u32);
-    let cases: [(&str, u32, Break); 6] = [
+    let cases: [(&str, u32, Break); 7] = [
         ("not-ready", 1, |l, _| {
             l.lifecycle_phase = LifecyclePhase::Collecting
         }),
@@ -904,6 +900,10 @@ fn a_support_is_withheld_for_its_reason() {
             l.active_set.invalidate(crate::logging::cause("test"))
         }),
         ("not-ready", 1, |l, _| l.active_chain_head_idx = NONE_REF),
+        // Stored above the head: a fault of this node kept it from joining.
+        ("not-connected", 1, |l, x| {
+            l.active_chain_head_idx = l.blocks.get(x).expect("x").parent_ref()
+        }),
         ("parent-not-active", 1, |l, x| {
             let parent = l.blocks.get(x).expect("x").parent_ref();
             l.blocks.set_on_active_chain(parent, false);

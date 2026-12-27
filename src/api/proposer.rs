@@ -96,6 +96,8 @@ impl<
                 if let Some(Some((p, hash, counts))) = replaced.get() {
                     self.record_given_up(p, &hash, counts, logging::cause("replaced"));
                 }
+                // Another block at the same position has its own end.
+                self.approval_told.forget();
                 let (members, needed, _) = self.approval.counts();
                 record!(
                     info,
@@ -705,29 +707,31 @@ impl<
         self.build_evidence_into(tip, &mut block)?;
         let view = block.view();
         let hash = view.hash();
-        let idx = self
+        let (idx, fault) = self
             .admit_created(&view, &hash, tip)
             .map_err(CreationError::Admit)?;
+        if let Some((p, _)) = self.approval.deviation() {
+            // Stored, it ends the approval: that end is no news, also when a
+            // fault leaves it to a later call to become the head.
+            self.approval_told.changes_to(p);
+        }
         let side = self
             .blocks
             .get(idx)
             .is_some_and(|entry| entry.status() == BlockStatus::Connected);
+        if !side && idx != self.active_chain_head_idx {
+            return Err(CreationError::NotHead(fault).into());
+        }
+        self.record_created(logging::kind(view.payload_type()), &view, &hash, None);
         if side && !self.reentry_due {
             self.compare_and_switch([Some(idx), None]);
         }
-        let is_head = !self.reentry_due && idx == self.active_chain_head_idx;
-        if !is_head && !side {
-            return Err(CreationError::NotHead.into());
-        }
-        self.record_created(logging::kind(view.payload_type()), &view, &hash, None);
-        if let Some((p, _)) = self.approval.deviation() {
-            // Its end is no news.
-            self.approval_told.changes_to(p);
-        }
-        if is_head {
+        if !self.reentry_due && idx == self.active_chain_head_idx {
             Ok(StoredBlock { idx, hash })
-        } else {
+        } else if side {
             Err(NotCreated::Left(Creation::Open))
+        } else {
+            Err(NotCreated::Left(Creation::Refused))
         }
     }
 

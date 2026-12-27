@@ -419,6 +419,8 @@ impl<
         // review RP5).
         self.grace_state = super::grace::GraceState::Unarmed;
         self.grace_marker = 0;
+        self.grace_told.forget();
+        self.support_off_told.forget();
         // DEC-315: the mempool restarts empty, as after FR59's restart; no
         // FR32 trigger exists for the FR3 → Ready return.
         self.mempool.clear();
@@ -724,17 +726,42 @@ impl<
             if let Ok(Some(idx)) = self.ancestor_at(head, sequence) {
                 let entry = self.blocks.get(idx);
                 record!(info, "head block={}", logging::name(entry));
-                if let Some(node) = entry.and_then(BlockEntry::equivocator_filter) {
-                    record!(
-                        info,
-                        "credit-drop state=starts creator={} fact={}",
-                        filtered(node, MAX_NODES),
-                        logging::name(entry)
-                    );
-                }
+                self.record_drop_start(idx);
                 if old_top.get().is_some_and(|old_top| sequence > old_top) {
                     self.record_drop_end(sequence);
                 }
+            }
+        }
+    }
+
+    /// Record 25 for a fact block that is active now, without its bytes.
+    fn record_drop_start(&self, idx: u32) {
+        let fact = self.blocks.get(idx);
+        if let Some(node) = fact.and_then(BlockEntry::equivocator_filter) {
+            record!(
+                info,
+                "credit-drop state=starts creator={} fact={}",
+                filtered(node, MAX_NODES),
+                logging::name(fact)
+            );
+        }
+    }
+
+    /// Record 25 on the way to Ready: the drops of the fact blocks less than
+    /// `H` below the head run, lowest first. Record 2 ended them when the node
+    /// left Ready.
+    pub(super) fn record_running_drops(&self) {
+        if !logging::ON {
+            return;
+        }
+        let head = self.active_chain_head_idx;
+        let top = self.blocks.get(head).map(BlockEntry::sequence);
+        let (Some(top), Some(h)) = (top, self.verification_horizon()) else {
+            return;
+        };
+        for sequence in (top + 1).saturating_sub(h)..=top {
+            if let Ok(Some(idx)) = self.ancestor_at(head, sequence) {
+                self.record_drop_start(idx);
             }
         }
     }

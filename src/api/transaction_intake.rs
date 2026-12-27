@@ -315,7 +315,11 @@ impl<
         logging::trial_end(
             "transaction",
             name,
-            result_of(&judgment.outcome, true),
+            match judgment.outcome {
+                // Each entrance has its own answer to it (DEC-620).
+                Outcome::Rejected(R::OutputUnavailable) => "unavailable",
+                ref outcome => result_of(outcome, false),
+            },
             cause_of(judgment.cause.as_ref()),
         );
         judgment

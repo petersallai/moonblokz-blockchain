@@ -1087,7 +1087,7 @@ fn an_evidence_over_an_obligated_drop_is_refused() {
 /// (Story 9.2: its replays #24..=#26 of the chain-config #8..=#10 on
 /// [`config_run_chain_on`], `d` at #23): returns the node, `d`'s slot and
 /// the head's (the replay #26).
-fn failing_proposer() -> (Chain16<FailingLongStorage>, u32, u32) {
+pub(super) fn failing_proposer() -> (Chain16<FailingLongStorage>, u32, u32) {
     let (g, mut l, blocks) = config_run_chain_on(2, failing_long_storage(2));
     let d = deviation_after(&g, &blocks[22], 2, 1);
     assert_eq!(receive(&mut l, &d), ReceiveBlockOutcome::AcceptedSilently);

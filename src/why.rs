@@ -287,7 +287,7 @@ impl Explain for CreationError {
             Self::Project(_) => "project",
             Self::Sign => "sign",
             Self::Admit(_) => "admit",
-            Self::NotHead => "not-head",
+            Self::NotHead(_) => "not-head",
             Self::Restore => "restore",
         }
     }
@@ -366,6 +366,8 @@ impl Explain for Withheld {
             Self::Unverified => "unverified",
             Self::ParentNotActive => "parent-not-active",
             Self::NotAdmitted => "not-admitted",
+            Self::Restore => "restore",
+            Self::NotConnected => "not-connected",
             Self::ReplayMismatch => "replay-mismatch",
             Self::OtherBlockActive => "other-block-active",
             Self::NoDeviation => "no-deviation",
@@ -492,6 +494,6 @@ mod tests {
             }
             types += 1;
         }
-        assert_eq!((types, words), (20, 210));
+        assert_eq!((types, words), (20, 212));
     }
 }

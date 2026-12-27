@@ -155,11 +155,10 @@ fn receive_now<S: StorageTrait>(
 /// node #0's genesis, `a2`, `a3` and `y`. `y` is FR21-lighter than `a3`, so
 /// it stays a side branch (Story 8.7 F6).
 fn twin_chain_long() -> Chain16<LongStorage> {
-    let mut storage = LongStorage::new();
-    storage
-        .init([key_of(0); PRIVATE_KEY_SIZE], 0, [0u8; INIT_PARAMS_SIZE])
-        .ok()
-        .expect("the test backend initializes");
+    twin_chain_over(long_storage(0))
+}
+
+pub(super) fn twin_chain_over<S: StorageTrait>(storage: S) -> Chain16<S> {
     let mut bc = local_node(0, storage);
     let genesis = bc
         .process_genesis(CURRENCY, window_config_builder(16).content())

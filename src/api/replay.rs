@@ -194,31 +194,30 @@ impl<
         built?;
         let view = block.view();
         let hash = view.hash();
-        let idx = self
+        let (idx, fault) = self
             .admit_created(&view, &hash, tip)
             .map_err(CreationError::Admit)?;
-        if direct {
-            if idx != self.active_chain_head_idx {
-                return Err(CreationError::NotHead.into());
-            }
-        } else {
-            if !self.reentry_due && idx != self.active_chain_head_idx {
-                self.compare_and_switch([Some(idx), None]);
-            }
-            if self.reentry_due {
-                return Err(CreationError::Restore.into());
-            }
-        }
-        self.last_emit_ms = now;
-        self.record_run_obligation(idx);
-        if self.reentry_due {
-            return Err(CreationError::Restore.into());
+        if direct && idx != self.active_chain_head_idx {
+            return Err(CreationError::NotHead(fault).into());
         }
         let kind = match view.payload_type() {
             PAYLOAD_TYPE_TRANSACTION => logging::word("carry-forward"),
             other => logging::kind(other),
         };
         self.record_created(kind, &view, &hash, None);
+        if !direct {
+            if !self.reentry_due && idx != self.active_chain_head_idx {
+                self.compare_and_switch([Some(idx), None]);
+            }
+            if self.reentry_due {
+                return Err(NotCreated::Left(Creation::Refused));
+            }
+        }
+        self.last_emit_ms = now;
+        self.record_run_obligation(idx);
+        if self.reentry_due {
+            return Err(NotCreated::Left(Creation::Refused));
+        }
         Ok(StoredBlock { idx, hash })
     }
 

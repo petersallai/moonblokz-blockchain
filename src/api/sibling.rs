@@ -70,23 +70,23 @@ impl<
         self.build_sibling_into(d1, consumed_votes, &mut block)?;
         let view = block.view();
         let hash = view.hash();
-        let idx = self
+        let (idx, _) = self
             .admit_created(&view, &hash, anchor)
             .map_err(CreationError::Admit)?;
+        self.record_created(logging::word("sibling"), &view, &hash, Some(rank));
         // FR22 for a side block, as the own evidence in DEC-200's case.
         if !self.reentry_due && idx != self.active_chain_head_idx {
             self.compare_and_switch([Some(idx), None]);
         }
         if self.reentry_due {
-            return Err(CreationError::Restore.into());
+            return Err(NotCreated::Left(Creation::Refused));
         }
         self.open_own_approval(idx);
         self.last_emit_ms = now;
         self.record_run_obligation(idx);
         if self.reentry_due {
-            return Err(CreationError::Restore.into());
+            return Err(NotCreated::Left(Creation::Refused));
         }
-        self.record_created(logging::word("sibling"), &view, &hash, Some(rank));
         Ok(StoredBlock { idx, hash })
     }
 

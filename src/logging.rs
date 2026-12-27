@@ -121,6 +121,13 @@ impl<T: PartialEq> PartialEq for Note<T> {
     }
 }
 
+#[cfg(test)]
+impl<T> fmt::Debug for Note<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Note")
+    }
+}
+
 impl<T: fmt::Display> fmt::Display for Note<T> {
     #[cfg(feature = "logging")]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -304,17 +304,18 @@ impl<
     /// the signature it just made is the one peers verify), the run rules (a
     /// head extension's step judges them) — and, at the root, support and
     /// FR13. `Ok(idx)` with the block promoted when `idx` is the active head
-    /// afterwards; otherwise it stays Stored (`Extension::Local`).
+    /// afterwards; otherwise it stays Stored (`Extension::Local`), and the
+    /// second value is that fault.
     pub(super) fn admit_created(
         &mut self,
         block: &BlockView,
         hash: &[u8; 32],
         parent: u32,
-    ) -> Result<u32, AdmitError> {
+    ) -> Result<(u32, Note<Option<Why>>), AdmitError> {
         self.tier1_gate_enforceable(block)?;
         let prev_hash: [u8; 32] = block.previous_hash().try_into().unwrap_or([0; 32]);
         self.admit_resolved(block, hash, Some(parent), prev_hash, true, Source::Own)
-            .map(|admitted| admitted.idx)
+            .map(|admitted| (admitted.idx, admitted.fault))
     }
 
     /// Record 6 for a block that was stored: where it stands now.
@@ -852,13 +853,16 @@ impl<
             && self.is_ready()
             && let Some(hash) = self.choose_redissemination(&block)
         {
-            record!(debug, "resent tx={}", logging::Hex(hash));
             outcome = ReceiveBlockOutcome::AcceptedAndSendReDisseminatedTx(hash);
         }
-        (
-            outcome,
-            self.settle_call(before, now, Creation::Open, false, None),
-        )
+        let next = self.settle_call(before, now, Creation::Open, false, None);
+        // The end of the call can leave Ready and empty the mempool.
+        if let ReceiveBlockOutcome::AcceptedAndSendReDisseminatedTx(hash) = &outcome
+            && self.is_ready()
+        {
+            record!(debug, "resent tx={}", logging::Hex(*hash));
+        }
+        (outcome, next)
     }
 }
 

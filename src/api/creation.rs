@@ -71,8 +71,8 @@ pub(crate) enum CreationError {
     Project(CreationFault),
     Sign,
     Admit(AdmitError),
-    /// Stored, but it did not become the active head.
-    NotHead,
+    /// Stored, but it did not become the active head; the fault, if known.
+    NotHead(Note<Option<logging::Why>>),
     /// The call has to build the node's state again.
     Restore,
 }
@@ -86,7 +86,10 @@ impl CreationError {
             | Self::Project(fault) => logging::why(fault),
             Self::Admit(error) => logging::why(error),
             Self::Sign => logging::cause("signing"),
-            Self::NotHead => logging::cause("stored"),
+            Self::NotHead(fault) => match fault.get().flatten() {
+                Some(why) => Note::new(|| why),
+                None => logging::cause("stored"),
+            },
             Self::Restore => logging::cause("re-entry"),
         }
     }
@@ -534,11 +537,11 @@ impl<
     ) -> Result<StoredBlock, NotCreated> {
         let view = block.view();
         let hash = view.hash();
-        let idx = self
+        let (idx, fault) = self
             .admit_created(&view, &hash, head)
             .map_err(CreationError::Admit)?;
         if idx != self.active_chain_head_idx {
-            return Err(CreationError::NotHead.into());
+            return Err(CreationError::NotHead(fault).into());
         }
         self.record_created(logging::kind(view.payload_type()), &view, &hash, Some(rank));
         if rank > 0 {
@@ -662,15 +665,22 @@ impl<
         })
     }
 
-    /// Record 32: the block builder refused what the fill had checked.
+    /// Record 32: the block builder refused what the fill had checked. Once,
+    /// until a record 18 or a new head: the next attempt meets the entry again.
     #[cold]
     #[inline(never)]
-    fn record_fill_guard(&self, head: u32) {
-        record!(
-            error,
-            "impossible site=fill-builder head={}",
-            logging::name(self.blocks.get(head))
-        );
+    pub(super) fn record_fill_guard(&self, head: u32) {
+        const SITE: &str = "fill-builder";
+        if logging::cause(SITE)
+            .get()
+            .is_some_and(|cause| self.creation_told.changes_to((SITE, SITE, cause)))
+        {
+            record!(
+                error,
+                "impossible site={SITE} head={}",
+                logging::name(self.blocks.get(head))
+            );
+        }
     }
 
     /// FR45's greedy fill (DEC-405, DEC-449) on the head's post-state, then

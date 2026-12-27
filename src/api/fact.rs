@@ -237,6 +237,14 @@ impl<'a, S: StorageTrait, const MAX_BLOCKS: usize, const MAX_NODES: usize, const
     }
 }
 
+/// Whether the read says that the slot's content is lost.
+pub(super) fn is_lost(err: &StorageError) -> bool {
+    matches!(
+        err,
+        StorageError::IntegrityFailure | StorageError::BlockAbsent
+    )
+}
+
 /// One read of slot `idx` that notes it in `corrupt` when its content is lost
 /// and none is noted yet (`Blockchain::read_slot`, for a reader that borrows
 /// the block table beside the vote engine). Lost is a failed integrity check,
@@ -250,10 +258,7 @@ pub(super) fn read_noting<S: StorageTrait>(
     buf: &mut [u8; MAX_BLOCK_SIZE],
 ) -> Result<bool, StorageError> {
     let read = storage.read_block_into(idx, buf);
-    if matches!(
-        read,
-        Err(StorageError::IntegrityFailure | StorageError::BlockAbsent)
-    ) {
+    if read.as_ref().is_err_and(is_lost) {
         if faults.corrupt.get() == NONE_REF {
             faults.corrupt.set(idx);
         }

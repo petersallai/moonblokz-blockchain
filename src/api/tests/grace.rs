@@ -413,6 +413,40 @@ fn a_candidate_is_admitted_exactly_at_its_ranks_instant() {
     }
 }
 
+/// Record 21: each fault of the rewind has its own cause, and none of them
+/// passes for a creator the schedule does not admit yet.
+#[test]
+fn a_fault_of_the_rewind_is_not_a_rank_that_waits() {
+    use crate::api::support::Withheld;
+    let mut seen = [0; 2];
+    for reads in 0..8 {
+        let (g, mut l, blocks) = super::creation::creator_chain_on(3, failing_storage(3), 80);
+        accepted_at_zero(&mut l);
+        let view = pay(10, F, 1);
+        let view = TransactionView::from_bytes(view.as_bytes()).expect("a transaction");
+        let _ = l.receive_transaction(view, 10);
+        let d = deviation_after(&g, &blocks[5], 5, 1);
+        let _ = receive_at(&mut l, &d, I + 10);
+        let at = l.rank_instant(5).expect("armed");
+        l.storage.failing_slot = slot(&l, &d);
+        l.storage.reads_left.set(reads);
+        l.storage.failures_left.set(1);
+        match l.grace_admits(2, at) {
+            Ok(()) => assert_eq!(l.storage.failures_left.get(), 1, "read {reads}"),
+            Err(Withheld::Unreadable) => {
+                assert!(l.is_ready() && !l.reentry_due);
+                seen[0] += 1;
+            }
+            Err(Withheld::Restore) => {
+                assert!(!l.is_ready() || l.reentry_due || l.storage.failures_left.get() == 0);
+                seen[1] += 1;
+            }
+            Err(other) => panic!("read {reads}: {other:?}"),
+        }
+    }
+    assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+}
+
 /// AC3 (DEC-489) — in the run case the order is read at `p − 1`: `d` by
 /// node #5 resets `u` (FR37) and moves every node below `u` up a rank on
 /// the live engine; `grace_admits` still answers by the order at #5.
@@ -438,8 +472,11 @@ fn the_run_case_reads_the_order_at_p_minus_1() {
     let live: std::vec::Vec<u32> = (0..=5)
         .map(|n| l.vote_engine.accumulated_vote_of(n))
         .collect();
-    assert!(!l.grace_admits(c, at - 1), "the order at #5 does not");
-    assert!(l.grace_admits(c, at), "admitted at its rank at #5");
+    assert!(
+        l.grace_admits(c, at - 1).is_err(),
+        "the order at #5 does not"
+    );
+    assert!(l.grace_admits(c, at).is_ok(), "admitted at its rank at #5");
     let restored: std::vec::Vec<u32> = (0..=5)
         .map(|n| l.vote_engine.accumulated_vote_of(n))
         .collect();
