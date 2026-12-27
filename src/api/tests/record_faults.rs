@@ -215,6 +215,22 @@ fn two_approvals_at_one_position_have_two_ends() {
     assert_eq!(ends, want, "{:?}", d.view().hash());
 }
 
+/// Record 20 for every read that can fail while an approval opens.
+#[test]
+fn an_approval_names_the_fault_that_kept_it_closed() {
+    roomy(|| {
+        let own_head = || {
+            let (g, mut l, blocks) = config_run_chain_on(2, failing_long_storage(2));
+            receive(&mut l, &deviation_after(&g, &blocks[22], 2, 1));
+            l
+        };
+        tells(
+            sweep(own_head, |l| l.open_own_approval(l.active_chain_head_idx)),
+            &["approval opened - -", "approval not-opened - unreadable"],
+        );
+    });
+}
+
 /// Record 20: no approval opens where no subgroup is left.
 #[test]
 fn an_approval_without_a_subgroup_is_told() {
