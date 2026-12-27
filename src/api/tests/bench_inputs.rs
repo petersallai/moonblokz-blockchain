@@ -8,8 +8,9 @@
 //! `$MOONBLOKZ_BENCH_INPUTS/<scheme>/`; the approval-evidence variant (an
 //! evidence at 3 signers and one at 4, each received alone by a Ready node)
 //! the same three files to `<scheme>/evidence/`; and Story 12.5's creation
-//! variant (below) to `<scheme>/creation/`. Test keys only; the output is
-//! never committed. Run per scheme `S`:
+//! variant (below) to `<scheme>/creation/`; and Story 11.5's `parity` variant
+//! (`bench_inputs/parity.rs`) to `<scheme>/parity/`. Test keys only; the output
+//! is never committed. Run per scheme `S`:
 //!
 //! ```text
 //! MOONBLOKZ_BENCH_INPUTS=/some/dir cargo test --release --lib \
@@ -24,7 +25,11 @@
 //! MARK (an ASCII label of at most 32 B that opens a phase; the bench prints
 //! one result line per phase), `0x10` BLOCK (`receive_block`), `0x11` TX
 //! (`receive_transaction`), `0x12` SUPPORT (`receive_support`, the bytes
-//! `SupportView::from_bytes` parses), `0x13` TICK (12.5, `on_tick`), `0x20`
+//! `SupportView::from_bytes` parses), `0x13` TICK (12.5, `on_tick`); (11.5,
+//! numbers u32 LE) `0x14` GENESIS (currency u64 LE ‖ configuration), `0x15`
+//! LOCAL TX, `0x16` REQUEST (requester ‖ what it holds), `0x17` STORED (the
+//! last block a tick gave out), `0x18` STATE (a transaction), `0x19` BALANCE (a
+//! node), `0x1A` UTXOS (an address), `0x1B` BY HASH, `0x1C` BY SEQUENCE; `0x20`
 //! RESTART (a fresh `Blockchain` over the current storage, then
 //! `initialize_from_storage`), `0x21` ERASE (`storage.init` with the latest
 //! identity, a fresh `Blockchain`, then `initialize_from_storage`, which
@@ -38,7 +43,12 @@
 //! `Rejected`; restart 1 `StartedCollecting`, 2 `ResumedReady`, 3
 //! `ResumedCollecting`, 4 `Rejected`; tick 1 `Idle`, 2 `RelayReleasedBlock`,
 //! 3 `SendCreatedBlock`, 4 `SendSupport`, 5 `SendParentRecoveryRequest`, 6
-//! `SendMempoolReplenishmentRequest`.
+//! `SendMempoolReplenishmentRequest`. The calls of 11.5 have no code (0): the
+//! bench prints a digest of every complete answer, which is compared with the
+//! same replay on the computer.
+//!
+//! **The reads (11.5).** Every session of every variant ends with the read
+//! calls (`with_reads`), under a MARK `reads`.
 //!
 //! **The clock.** A session opens with an ERASE or RESTART (itself run at
 //! `virtual_now(idx) = (idx + 1) << 32` ms, `idx` the record's position,
@@ -47,7 +57,7 @@
 //! first CLOCK fixes `anchor = virtual_now(its idx)`; from then on every
 //! record runs at `anchor + offset`, the latest CLOCK's offset (a later CLOCK
 //! changes only the offset). CLOCK, MARK and IDENTITY are not timed. Only the
-//! creation variant has CLOCK and TICK records.
+//! creation and parity variants have CLOCK and TICK records.
 //!
 //! **The creation variant (12.5).** Sessions on Story 6.4's support chain
 //! (`creator_chain`), as node 1 (the creator-order top at #5), node 5 (the
@@ -94,7 +104,8 @@
 //! record fills the mempool past its capacity (the FR33 eviction draw) —
 //! FR13's draw picks *which* entry, never *whether*. The creation variant's
 //! `NextCall`s follow the replenishment jitter, so its node runs on the
-//! bench's seed ([`BENCH_SEED`]).
+//! bench's seed ([`BENCH_SEED`]). So does the parity variant, which overfills
+//! the mempool on purpose.
 //!
 //! **`counts.tsv`.** The replay also records, per record the bench times (one
 //! row per `R` line: every record but IDENTITY, MARK and CLOCK; `idx` is the
@@ -109,6 +120,8 @@
 //! `idle`, for every timed record after the session's first CLOCK, else `-`.
 //! A past instant (a term due, not taken) is negative or below the record's
 //! own offset.
+
+mod parity;
 
 use super::creation::{creator_chain, pay};
 use super::fact::fact_at;
@@ -125,6 +138,15 @@ const KIND_BLOCK: u8 = 0x10;
 const KIND_TX: u8 = 0x11;
 const KIND_SUPPORT: u8 = 0x12;
 const KIND_TICK: u8 = 0x13;
+const KIND_GENESIS: u8 = 0x14;
+const KIND_LOCAL_TX: u8 = 0x15;
+const KIND_REQUEST: u8 = 0x16;
+const KIND_STORED: u8 = 0x17;
+const KIND_STATE: u8 = 0x18;
+const KIND_BALANCE: u8 = 0x19;
+const KIND_UTXOS: u8 = 0x1A;
+const KIND_BY_HASH: u8 = 0x1B;
+const KIND_BY_SEQUENCE: u8 = 0x1C;
 const KIND_RESTART: u8 = 0x20;
 const KIND_ERASE: u8 = 0x21;
 const KIND_CLOCK: u8 = 0x22;
@@ -206,6 +228,7 @@ fn signer_of(node: u32) -> Crypto {
 }
 
 /// One record, with what the self-check checks beyond the file.
+#[derive(Clone)]
 struct Record {
     kind: u8,
     expect: u8,
@@ -1885,11 +1908,13 @@ struct Replay {
     /// fixed at its own `virtual_now`, and the latest CLOCK's offset.
     anchor: Option<u64>,
     offset: u64,
-    /// The block the last tick created or released.
+    /// The last block the session's ticks created or released.
     stored: Option<StoredBlock>,
     /// The last timed record's `next=` text inside a clock session (`None`
     /// otherwise): the builder copies it into the record ([`Record::next`]).
     last_next: Option<String>,
+    /// What the last timed record answered, as text.
+    answer: String,
     /// Whether every record's `next=` text must equal the one the builder's
     /// mirror recorded (the creation variant's self-check, AC1).
     check_next: bool,
@@ -1916,6 +1941,7 @@ impl Replay {
             offset: 0,
             stored: None,
             last_next: None,
+            answer: String::new(),
             check_next: false,
             awaiting_erase: false,
             tsv,
@@ -1953,6 +1979,7 @@ impl Replay {
             // at `virtual_now`.
             self.anchor = None;
             self.offset = 0;
+            self.stored = None;
         }
         let now = self.now(i);
         let before = verification_counts();
@@ -1989,7 +2016,9 @@ impl Replay {
                     .expect("storage initializes");
                 let mut fresh = bench_node(storage, identity, self.seed);
                 self.awaiting_erase = false;
-                let code = restart_code(&fresh.initialize_from_storage(now).0);
+                let outcome = fresh.initialize_from_storage(now).0;
+                self.answer = std::format!("{outcome:?}");
+                let code = restart_code(&outcome);
                 assert_eq!(
                     code, 1,
                     "record {i} ({label}): an erased store starts Collecting"
@@ -2001,23 +2030,28 @@ impl Replay {
                 let identity = self.identity.expect("IDENTITY first");
                 let old = self.node.take().expect("a node to restart");
                 let mut fresh = bench_node(old.storage, identity, self.seed);
-                let code = restart_code(&fresh.initialize_from_storage(now).0);
+                let outcome = fresh.initialize_from_storage(now).0;
+                self.answer = std::format!("{outcome:?}");
+                let code = restart_code(&outcome);
                 self.node = Some(fresh);
                 (code, None)
             }
             KIND_BLOCK => {
                 let view = BlockView::from_bytes(payload).ok().expect("a block");
                 let (outcome, next) = self.node().receive_block(view, now);
+                self.answer = std::format!("{outcome:?}");
                 (block_code(&outcome), Some(next))
             }
             KIND_TX => {
                 let view = TransactionView::from_bytes(payload).expect("a transaction");
                 let (outcome, next) = self.node().receive_transaction(view, now);
+                self.answer = std::format!("{outcome:?}");
                 (tx_code(&outcome), Some(next))
             }
             KIND_SUPPORT => {
                 let view = SupportView::from_bytes(payload).expect("a support");
                 let (outcome, next) = self.node().receive_support(view, now);
+                self.answer = std::format!("{outcome:?}");
                 let code = match outcome {
                     ReceiveSupportOutcome::Accepted => 1,
                     ReceiveSupportOutcome::Rejected => 2,
@@ -2033,14 +2067,15 @@ impl Replay {
                 );
                 let (outcome, next) = self.node().on_tick(now);
                 let code = tick_code(&outcome);
-                self.stored = match outcome {
-                    TickOutcome::SendCreatedBlock(stored)
-                    | TickOutcome::RelayReleasedBlock(stored) => Some(stored),
-                    _ => None,
-                };
+                self.answer = std::format!("{outcome:?}");
+                if let TickOutcome::SendCreatedBlock(stored)
+                | TickOutcome::RelayReleasedBlock(stored) = outcome
+                {
+                    self.stored = Some(stored);
+                }
                 (code, Some(next))
             }
-            other => panic!("unknown kind {other:#x}"),
+            _ => (0, self.uncoded(record.kind, payload, now)),
         };
         if record.expect != 0 {
             assert_eq!(code, record.expect, "record {i} ({label}): outcome code");
@@ -2079,6 +2114,143 @@ impl Replay {
         }
         self.tsv.push('\n');
         Some(code)
+    }
+}
+
+impl Replay {
+    /// The calls without an outcome code: the bench checks them by the digest
+    /// of the answer alone (Story 11.5).
+    fn uncoded(&mut self, kind: u8, payload: &[u8], now: u64) -> Option<NextCall> {
+        let stored = self.stored.take();
+        let node = self.node();
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        let view = || TransactionView::from_bytes(payload).expect("a transaction");
+        let number = || u32::from_le_bytes(payload.try_into().expect("a number"));
+        let sequence_of = |view: BlockView<'_>| view.sequence();
+        let (answer, next) = match kind {
+            KIND_GENESIS => {
+                let (currency, config) = payload.split_at(8);
+                let currency = u64::from_le_bytes(currency.try_into().expect("8"));
+                let founded = node.process_genesis(currency, config);
+                assert!(founded.is_ok(), "genesis");
+                (String::from("Genesis"), None)
+            }
+            KIND_LOCAL_TX => {
+                let (outcome, next) = node.submit_local_transaction(view(), now);
+                (std::format!("{outcome:?}"), Some(next))
+            }
+            KIND_REQUEST => {
+                let words: Vec<u32> = payload
+                    .chunks(4)
+                    .map(|word| u32::from_le_bytes(word.try_into().expect("4")))
+                    .collect();
+                let (outcome, next) =
+                    node.receive_replenishment_request(words[0], &words[1..], now);
+                (std::format!("{outcome:?}"), Some(next))
+            }
+            KIND_STORED => {
+                let stored = stored.as_ref().expect("a block to be sent");
+                let read = node.stored_block(stored, &mut buf).map(sequence_of);
+                (std::format!("{read:?}"), None)
+            }
+            KIND_STATE => (
+                std::format!("{:?}", node.query_transaction_state(&view())),
+                None,
+            ),
+            KIND_BALANCE => (std::format!("{:?}", node.query_balance(number())), None),
+            KIND_UTXOS => {
+                let mut all = Vec::new();
+                let address = payload.try_into().expect("an address");
+                let read = node.query_address_utxos(address, |utxo| all.push(utxo));
+                (std::format!("{read:?} {all:?}"), None)
+            }
+            KIND_BY_HASH => {
+                let hash = payload.try_into().expect("a hash");
+                let read = node.query_block_by_hash(hash, &mut buf).map(sequence_of);
+                (std::format!("{read:?}"), None)
+            }
+            KIND_BY_SEQUENCE => {
+                let read = node.query_block_by_sequence(number(), &mut buf);
+                (std::format!("{:?}", read.map(sequence_of)), None)
+            }
+            other => panic!("unknown kind {other:#x}"),
+        };
+        self.answer = answer;
+        self.stored = stored;
+        next
+    }
+}
+
+/// Whether a record of `kind` ends the session before it.
+fn ends_a_session(kind: u8) -> bool {
+    matches!(kind, KIND_IDENTITY | KIND_RESTART | KIND_ERASE)
+}
+
+/// `inputs` with the read calls at the end of every session (Story 11.5): the
+/// balance of each known node and of one more, each block of the window by its
+/// sequence and the one above, the head by its hash, the outputs of node #0,
+/// the state of the session's last transaction.
+fn with_reads(inputs: Inputs, seed: [u8; 32]) -> Inputs {
+    let mut out = Inputs::default();
+    let mut replay = Replay::new(seed, false);
+    let mut last = far_transfer().as_bytes().to_vec();
+    let mut records = inputs.records.into_iter().peekable();
+    while records.peek().is_some() {
+        // A MARK belongs to the record after it.
+        let mut next = Vec::new();
+        while let Some(mark) = records.next_if(|record| record.kind == KIND_MARK) {
+            next.push(mark);
+        }
+        next.extend(records.next());
+        if next
+            .last()
+            .is_some_and(|record| ends_a_session(record.kind))
+        {
+            reads(&mut out, &mut replay, &last);
+        }
+        for mut record in next {
+            if matches!(record.kind, KIND_TX | KIND_LOCAL_TX) {
+                last.clone_from(&record.payload);
+            }
+            replay.step(out.records.len(), &record);
+            // An instant from before the session's anchor moves with the
+            // number of records; the self-check compares with this one.
+            record.next = replay.last_next.take();
+            out.records.push(record);
+        }
+    }
+    reads(&mut out, &mut replay, &last);
+    out
+}
+
+/// The read calls of [`with_reads`] for the session that ends here, if one is
+/// open.
+fn reads(out: &mut Inputs, replay: &mut Replay, last: &[u8]) {
+    if replay.awaiting_erase {
+        return;
+    }
+    let Some(node) = &replay.node else { return };
+    let first = out.records.len();
+    let (window, head) = match node.active_snake_chain_window() {
+        Ok(window) => {
+            let head = node.blocks.get(node.active_chain_head_idx);
+            (window, *head.expect("a head").hash())
+        }
+        Err(_) => ((0, 0), [0; 32]),
+    };
+    let unknown = node.node_info.max_known_node_id() + 1;
+    out.mark("reads");
+    for id in 0..=unknown {
+        out.push(KIND_BALANCE, 0, &id.to_le_bytes());
+    }
+    for sequence in window.0..=window.1 + 1 {
+        out.push(KIND_BY_SEQUENCE, 0, &sequence.to_le_bytes());
+    }
+    out.push(KIND_BY_HASH, 0, &head);
+    out.push(KIND_UTXOS, 0, &node_zero_key());
+    out.push(KIND_STATE, 0, last);
+    for at in first..out.records.len() {
+        replay.step(at, &out.records[at]);
     }
 }
 
@@ -2135,11 +2307,11 @@ fn writes_the_bench_inputs() {
     ] = std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(|| {
-            let main = generate();
+            let main = with_reads(generate(), main_seed());
             let main_counts = self_check(&main, main_seed(), false);
-            let evidence = generate_evidence();
+            let evidence = with_reads(generate_evidence(), main_seed());
             let evidence_counts = self_check(&evidence, main_seed(), false);
-            let creation = generate_creation();
+            let creation = with_reads(generate_creation(), BENCH_SEED);
             let creation_counts = self_check(&creation, BENCH_SEED, true);
             [
                 (main, main_counts),
@@ -2154,4 +2326,5 @@ fn writes_the_bench_inputs() {
     write_inputs(&dir, &main, &main_counts);
     write_inputs(&dir.join("evidence"), &evidence, &evidence_counts);
     write_inputs(&dir.join("creation"), &creation, &creation_counts);
+    parity::write(&dir.join("parity"));
 }

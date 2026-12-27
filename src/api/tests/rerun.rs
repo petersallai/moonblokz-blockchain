@@ -196,7 +196,7 @@ fn storage_differences<S: StorageTrait>(a: &mut S, b: &mut S) -> Vec<&'static st
 // --- The initial state and the events --------------------------------------------
 
 #[derive(Clone, Copy, PartialEq)]
-enum Fault {
+pub(super) enum Fault {
     /// This access fails and changes nothing; the next one can succeed.
     Fails(Op),
     /// This read of a block finds the slot's content lost, and so does every
@@ -206,9 +206,9 @@ enum Fault {
 
 /// The accesses that fail: each fault with the number of the access among
 /// those of its operation, from the start.
-type Faults = Vec<(Fault, u32)>;
+pub(super) type Faults = Vec<(Fault, u32)>;
 
-struct ListedFaults {
+pub(super) struct ListedFaults {
     inner: LongStorage,
     faults: Faults,
     /// The accesses so far, by [`Op`].
@@ -290,10 +290,11 @@ impl StorageTrait for ListedFaults {
 
 /// Everything from outside that can change a node (FR63).
 #[derive(Clone, Debug)]
-enum Event {
+pub(super) enum Event {
     /// The start, or a restart over the same storage.
     Boot,
-    Genesis(Vec<u8>),
+    /// The currency and the configuration.
+    Genesis(u64, Vec<u8>),
     Block(Vec<u8>),
     Transaction(Vec<u8>),
     LocalTransaction(Vec<u8>),
@@ -331,7 +332,7 @@ impl Event {
     fn kind(&self) -> &'static str {
         KINDS[match self {
             Self::Boot => 0,
-            Self::Genesis(_) => 1,
+            Self::Genesis(..) => 1,
             Self::Block(_) => 2,
             Self::Transaction(_) => 3,
             Self::LocalTransaction(_) => 4,
@@ -407,7 +408,7 @@ impl Run {
         let node = &mut self.node;
         let answer = match event {
             Event::Boot => shown(node.initialize_from_storage(now)),
-            Event::Genesis(config) => match node.process_genesis(CURRENCY, config) {
+            Event::Genesis(currency, config) => match node.process_genesis(*currency, config) {
                 Ok(blocks) => std::format!(
                     "Genesis {:?} {:?}",
                     hash_of(blocks.block_zero.view()),
@@ -493,11 +494,11 @@ impl Run {
 }
 
 /// A recorded sequence with its initial state, but the seed.
-struct Session {
-    name: &'static str,
-    local: u32,
+pub(super) struct Session {
+    pub(super) name: &'static str,
+    pub(super) local: u32,
     faults: Faults,
-    events: Vec<(u64, Event)>,
+    pub(super) events: Vec<(u64, Event)>,
     /// How many events come before the node makes anything of its own.
     receives: usize,
 }
@@ -520,14 +521,14 @@ impl Session {
 }
 
 /// Builds a session on a running node, whose state decides what comes next.
-struct Recorder {
+pub(super) struct Recorder {
     run: Option<Run>,
-    session: Session,
+    pub(super) session: Session,
     now: u64,
 }
 
 impl Recorder {
-    fn new(name: &'static str, local: u32, faults: Faults) -> Self {
+    pub(super) fn new(name: &'static str, local: u32, faults: Faults) -> Self {
         let recorder = Self {
             run: Some(Run::new(local, SEED, &faults)),
             session: Session {
@@ -543,7 +544,7 @@ impl Recorder {
     }
 
     /// The event `after` ms later.
-    fn then(mut self, after: u64, event: Event) -> Self {
+    pub(super) fn then(mut self, after: u64, event: Event) -> Self {
         self.now += after;
         let run = self.run.take().expect("runs").step(self.now, &event);
         self.run = Some(run);
@@ -551,15 +552,15 @@ impl Recorder {
         self
     }
 
-    fn block(self, after: u64, block: &Block) -> Self {
+    pub(super) fn block(self, after: u64, block: &Block) -> Self {
         self.then(after, Event::Block(block.serialized_bytes().to_vec()))
     }
 
-    fn support(self, message: &SupportMessage) -> Self {
+    pub(super) fn support(self, message: &SupportMessage) -> Self {
         self.then(1, Event::Support(body_of(message).to_vec()))
     }
 
-    fn node(&self) -> &Chain16<ListedFaults> {
+    pub(super) fn node(&self) -> &Chain16<ListedFaults> {
         &self.run.as_ref().expect("runs").node
     }
 
@@ -569,7 +570,7 @@ impl Recorder {
     }
 
     /// Ticks until the node has created a block.
-    fn until_a_block(mut self) -> Self {
+    pub(super) fn until_a_block(mut self) -> Self {
         for _ in 0..20 {
             self = self.then(200_000, Event::Tick);
             if self.answered("SendCreatedBlock") {
@@ -586,7 +587,7 @@ impl Recorder {
     }
 
     /// Every read call but the two that need a transaction or a block sent.
-    fn asked(mut self) -> Self {
+    pub(super) fn asked(mut self) -> Self {
         for sequence in 0..8 {
             self = self.then(0, Event::BySequence(sequence));
         }
@@ -598,7 +599,7 @@ impl Recorder {
     }
 
     /// The end of every session: a restart between two rounds of questions.
-    fn restarted(self) -> Session {
+    pub(super) fn restarted(self) -> Session {
         self.asked()
             .then(1, Event::Tick)
             .then(INTERVAL, Event::Tick)
@@ -612,12 +613,15 @@ impl Recorder {
 
 // --- The sessions ----------------------------------------------------------------
 
+pub(super) fn genesis_config() -> Vec<u8> {
+    window_config_builder(16).content().to_vec()
+}
+
 /// Node #0 founds the chain, registers node #1 and creates a block.
 fn founder() -> Session {
     let registration = registration_tx(1, 0, 1, NODE_ONE_KEY);
-    let config = window_config_builder(16).content().to_vec();
     Recorder::new("founder", 0, Vec::new())
-        .then(5, Event::Genesis(config))
+        .then(5, Event::Genesis(CURRENCY, genesis_config()))
         .then(1, Event::Tick)
         .then(1, Event::LocalTransaction(registration.as_bytes().to_vec()))
         .then(INTERVAL, Event::Tick)
@@ -627,7 +631,7 @@ fn founder() -> Session {
 
 /// Node #3 supports a deviation, sends a transaction again, answers requests,
 /// and switches from one deviation to the better one.
-fn supporter() -> Session {
+pub(super) fn supporter() -> Session {
     let (g, _, blocks) = support_chain(3);
     let mut to = Recorder::new("supporter", 3, Vec::new());
     for at in [1, 0, 2, 3, 4, 5] {
@@ -683,13 +687,18 @@ fn proposer() -> Session {
 /// Node #1 joins with blocks out of order, fills its mempool past the limit,
 /// answers requests, holds a transaction of its own and creates a block.
 fn filled(name: &'static str, faults: Faults) -> Session {
+    filled_with::<24>(name, faults).restarted()
+}
+
+/// [`filled`] with `N` transactions, before its end.
+pub(super) fn filled_with<const N: usize>(name: &'static str, faults: Faults) -> Recorder {
     let (_, _, blocks) = support_chain(1);
     let mut to = Recorder::new(name, 1, faults);
     for at in [1, 0, 2, 4, 3, 5] {
         to = to.block(INTERVAL - 200_000, &blocks[at]);
         to = to.then(200_000, Event::Tick);
     }
-    let txs: [_; 24] = core::array::from_fn(|k| {
+    let txs: [_; N] = core::array::from_fn(|k| {
         let fee = TEST_TRANSFER_FEE + k as u32 % 5;
         pay(10 + k as u64, fee, k as u64)
     });
@@ -710,12 +719,12 @@ fn filled(name: &'static str, faults: Faults) -> Session {
         .until_a_block()
         .then(1, Event::StoredBlock)
         .then(1, Event::Tick);
-    to.restarted()
+    to
 }
 
 /// Node #3 follows a chain with UTXO outputs and switches between two blocks
 /// that spend the same output (FR35, FR39).
-fn spender() -> Session {
+pub(super) fn spender() -> Session {
     let (g, mint) = faulty_utxo_genesis();
     let spend = |outputs: &[Result<u64, (u32, u64)>]| {
         let tx = utxo_tx(5, &[(4, 0, 60 + CX_FEE)], None, outputs);
@@ -1439,5 +1448,77 @@ fn a_difference_in_the_storage_is_named() {
         assert_eq!(storage_differences(&mut a, &mut b), [""; 0]);
         assert!(b.set_chain_configuration(&blocks[1]).is_ok());
         assert_eq!(storage_differences(&mut a, &mut b), ["control data"]);
+    });
+}
+
+// --- Many nodes in one process (FR62) --------------------------------------------
+
+/// The seven sessions side by side in one thread, one event of each in turn,
+/// answer as each does alone.
+#[test]
+fn nodes_in_one_thread_do_not_disturb_each_other() {
+    roomy(|| {
+        let mut runs: Vec<_> = sessions().iter().map(|s| Some(s.start(SEED))).collect();
+        let longest = sessions().iter().map(|s| s.events.len()).max();
+        for at in 0..longest.expect("sessions") {
+            for (run, session) in runs.iter_mut().zip(sessions()) {
+                if let Some((now, event)) = session.events.get(at) {
+                    *run = run.take().map(|run| run.step(*now, event));
+                }
+            }
+        }
+        for (run, session) in runs.iter().zip(sessions()) {
+            let (run, alone) = (run.as_ref().expect("runs"), session.run(SEED));
+            assert_eq!(run.answers, alone.answers, "{}", session.name);
+            assert_eq!(run.differs(&alone), [""; 0], "{}", session.name);
+        }
+    });
+}
+
+/// So do nodes in threads of their own, all running at the same time.
+#[test]
+fn nodes_in_threads_of_their_own_do_not_disturb_each_other() {
+    roomy(|| {
+        let together = std::sync::Barrier::new(sessions().len());
+        let answers = |session: &Session| {
+            together.wait();
+            session.run(SEED).answers
+        };
+        let all: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = sessions()
+                .iter()
+                .map(|session| {
+                    std::thread::Builder::new()
+                        .stack_size(64 << 20)
+                        .spawn_scoped(scope, || answers(session))
+                        .expect("a thread")
+                })
+                .collect();
+            let ended = threads.into_iter().map(|thread| thread.join());
+            ended.map(|answers| answers.expect("ends")).collect()
+        });
+        for (answers, session) in all.iter().zip(sessions()) {
+            assert_eq!(*answers, session.run(SEED).answers, "{}", session.name);
+        }
+    });
+}
+
+/// A node borrows a storage that is a local variable: it is built, used and
+/// dropped, and the next one over the same storage goes on from there. Nothing
+/// has to live as long as the program.
+#[test]
+fn a_node_needs_nothing_static() {
+    roomy(|| {
+        let mut storage = local_storage(0);
+        let head = {
+            let mut node: Chain16<&mut _> = local_node(0, &mut storage);
+            node.initialize_from_storage(0);
+            let founded = node.process_genesis(CURRENCY, &genesis_config());
+            assert!(founded.is_ok());
+            head_of(&node)
+        };
+        let mut node: Chain16<&mut _> = local_node(0, &mut storage);
+        assert_eq!(node.initialize_from_storage(1).0, InitOutcome::ResumedReady);
+        assert_eq!(head_of(&node), head);
     });
 }

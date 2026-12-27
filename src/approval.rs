@@ -28,10 +28,8 @@ use crate::logging::{self, Cause};
 /// backend-specific. Owned rather than borrowed: about 108 bytes carried on
 /// the stack only along `receive_block`'s return, instead of a static scratch
 /// buffer and a lifetime on the outcome.
-// Same derive discipline as the outcome enums: no `Copy`/`Clone` in production;
-// `Debug` only under test.
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+// Same derive discipline as the outcome enums.
+#[derive(Debug, PartialEq, Eq)]
 pub struct SupportMessage {
     /// The endorsing (local) node.
     pub supporter_node_id: u32,
