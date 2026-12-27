@@ -1,6 +1,7 @@
 //! Tests of `api/genesis.rs`.
 
 use super::super::genesis::{dedupe_salt, exchange_salt};
+use super::rerun::differences;
 use super::*;
 use rand_xoshiro::rand_core::SeedableRng;
 use rand_xoshiro::{SplitMix64, Xoshiro256PlusPlus};
@@ -190,12 +191,9 @@ fn init_sets_expected_defaults() {
 }
 
 /// `init` must produce exactly what the by-value specification `new()`
-/// produces. Both sides are destructured exhaustively (no `..`): adding a
-/// field to `Blockchain` is a compile error in `new()`'s literal *and*
-/// here until it is initialized and compared. The opaque backends
-/// (`crypto`, `storage`, `chain_config`) are moved in as given on both
-/// sides and carry no `PartialEq`; every field this crate writes is
-/// compared. Never compare the two byte-for-byte: padding is
+/// produces. [`differences`] compares every field: adding one to `Blockchain`
+/// is a compile error in `new()`'s literal *and* there until it is initialized
+/// and compared. Never compare the two byte-for-byte: padding is
 /// uninitialized, and Miri rejects reading it.
 #[test]
 fn init_is_equivalent_to_new() {
@@ -235,7 +233,7 @@ fn init_is_equivalent_to_new() {
         crate::test_seed(0xDEAD_BEEF),
     );
     let (crypto, storage, chain_config) = construction_backends();
-    let spec = Blockchain::<
+    let mut spec = Blockchain::<
         _,
         _,
         _,
@@ -255,149 +253,8 @@ fn init_is_equivalent_to_new() {
         crate::test_seed(0xDEAD_BEEF),
     );
 
-    let Blockchain {
-        crypto: _,
-        storage: _,
-        chain_config: _,
-        local_node_id,
-        node_zero_public_key,
-        lifecycle_phase,
-        restart_refused,
-        blocks,
-        chain_heads,
-        node_info,
-        vote_engine,
-        last_parent_request_emit_timestamp,
-        t_accept,
-        grace_base,
-        grace_state,
-        grace_marker,
-        last_emit_ms,
-        run_obligation,
-        run_obligation_tip,
-        next_obligation,
-        active_chain_head_idx,
-        tentative_config_block_idx,
-        snake_chain_tail_idx,
-        active_branch_value,
-        circulating_currency,
-        active_set,
-        non_conflict,
-        support_dedupe,
-        approval,
-        active_open_run,
-        reentry_due,
-        reentry_cause: _,
-        slot_faults,
-        stalled: _,
-        creation_told: _,
-        approval_told: _,
-        support_off_told: _,
-        grace_told: _,
-        twins_told: _,
-        parent_told: _,
-        check_fault: _,
-        reevaluation_due,
-        mempool,
-        redissemination,
-        replenishment_at,
-        replenishment_jitter,
-        exchange,
-        recent_answers,
-    } = &*built;
-    let Blockchain {
-        crypto: _,
-        storage: _,
-        chain_config: _,
-        local_node_id: spec_local_node_id,
-        node_zero_public_key: spec_node_zero_public_key,
-        lifecycle_phase: spec_lifecycle_phase,
-        restart_refused: spec_restart_refused,
-        blocks: spec_blocks,
-        chain_heads: spec_chain_heads,
-        node_info: spec_node_info,
-        vote_engine: spec_vote_engine,
-        last_parent_request_emit_timestamp: spec_last_parent_request_emit_timestamp,
-        t_accept: spec_t_accept,
-        grace_base: spec_grace_base,
-        grace_state: spec_grace_state,
-        grace_marker: spec_grace_marker,
-        last_emit_ms: spec_last_emit_ms,
-        run_obligation: spec_run_obligation,
-        run_obligation_tip: spec_run_obligation_tip,
-        next_obligation: spec_next_obligation,
-        active_chain_head_idx: spec_active_chain_head_idx,
-        tentative_config_block_idx: spec_tentative_config_block_idx,
-        snake_chain_tail_idx: spec_snake_chain_tail_idx,
-        active_branch_value: spec_active_branch_value,
-        circulating_currency: spec_circulating_currency,
-        active_set: spec_active_set,
-        non_conflict: spec_non_conflict,
-        support_dedupe: spec_support_dedupe,
-        approval: spec_approval,
-        active_open_run: spec_active_open_run,
-        reentry_due: spec_reentry_due,
-        reentry_cause: _,
-        slot_faults: spec_slot_faults,
-        stalled: _,
-        creation_told: _,
-        approval_told: _,
-        support_off_told: _,
-        grace_told: _,
-        twins_told: _,
-        parent_told: _,
-        check_fault: _,
-        reevaluation_due: spec_reevaluation_due,
-        mempool: spec_mempool,
-        redissemination: spec_redissemination,
-        replenishment_at: spec_replenishment_at,
-        replenishment_jitter: spec_replenishment_jitter,
-        exchange: spec_exchange,
-        recent_answers: spec_recent_answers,
-    } = &spec;
-
-    assert_eq!(local_node_id, spec_local_node_id);
-    assert_eq!(node_zero_public_key, spec_node_zero_public_key);
-    assert!(lifecycle_phase == spec_lifecycle_phase);
-    assert!(restart_refused == spec_restart_refused);
-    assert!(blocks == spec_blocks);
-    assert!(chain_heads == spec_chain_heads);
-    assert!(node_info == spec_node_info);
-    assert!(vote_engine == spec_vote_engine);
-    assert_eq!(
-        last_parent_request_emit_timestamp,
-        spec_last_parent_request_emit_timestamp
-    );
-    assert_eq!(active_chain_head_idx, spec_active_chain_head_idx);
-    assert_eq!(tentative_config_block_idx, spec_tentative_config_block_idx);
-    assert_eq!(snake_chain_tail_idx, spec_snake_chain_tail_idx);
-    assert_eq!(active_branch_value, spec_active_branch_value);
-    assert_eq!(circulating_currency, spec_circulating_currency);
-    assert!(active_set == spec_active_set);
-    assert!(non_conflict == spec_non_conflict);
-    assert!(support_dedupe == spec_support_dedupe);
-    assert!(approval == spec_approval);
-    assert_eq!(active_open_run, spec_active_open_run);
-    assert_eq!(reentry_due, spec_reentry_due);
-    assert_eq!(slot_faults.corrupt, spec_slot_faults.corrupt);
-    assert_eq!(reevaluation_due, spec_reevaluation_due);
-    assert_eq!(t_accept, spec_t_accept);
-    assert_eq!(grace_base, spec_grace_base);
-    assert_eq!(grace_state, spec_grace_state);
-    assert_eq!(grace_marker, spec_grace_marker);
-    assert_eq!(last_emit_ms, spec_last_emit_ms);
-    assert_eq!(run_obligation, spec_run_obligation);
-    assert_eq!(run_obligation_tip, spec_run_obligation_tip);
-    assert_eq!(next_obligation, spec_next_obligation);
-    assert!(redissemination == spec_redissemination);
-    assert_eq!(replenishment_at, spec_replenishment_at);
-    assert!(replenishment_jitter == spec_replenishment_jitter);
-    assert!(exchange == spec_exchange);
-    assert!(recent_answers == spec_recent_answers);
-    // The mempool has no `PartialEq`; both sides are its own in-place `init`
-    // with the same sub-seed and node id, so its observable state compares.
-    assert_eq!(mempool.entry_count(), spec_mempool.entry_count());
-    assert_eq!(mempool.byte_usage(), spec_mempool.byte_usage());
+    // `NoCrypto` has no state and no public key.
+    assert_eq!(differences(built, &mut spec, |_, _| true), [""; 0]);
 }
 
 /// AC1, AC4, AC5 — successful genesis bootstrap on `local_node_id == 0`

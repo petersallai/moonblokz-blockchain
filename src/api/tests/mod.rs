@@ -66,6 +66,7 @@ mod record_faults;
 mod records;
 mod redissemination;
 mod replay;
+mod rerun;
 mod restart;
 mod rules;
 mod schedule;

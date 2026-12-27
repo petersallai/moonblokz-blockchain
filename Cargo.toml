@@ -29,6 +29,8 @@ log = { version = "0.4", default-features = false, optional = true }
 # field by field. Never part of a production build.
 [dev-dependencies]
 moonblokz-vote = { path = "../moonblokz-vote", default-features = false, features = ["test-oracle"] }
+# The replay tests compare the whole mempool (FR63, DEC-632).
+moonblokz-mempool = { path = "../moonblokz-mempool", default-features = false, features = ["test-oracle"] }
 # The tests' storage is the in-memory backend.
 moonblokz-storage = { path = "../moonblokz-storage", default-features = false, features = ["backend-memory"] }
 

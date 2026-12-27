@@ -321,6 +321,7 @@ pub(crate) fn digest(content: Option<&[u8]>) -> Note<OrNone<Hex<32>>> {
 
 /// The last fault written, so that a repeating one is written when it changes
 /// (DEC-645). With logging off it has no size.
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct Told<T: Copy + PartialEq>(Note<core::cell::Cell<Option<T>>>);
 
 impl<T: Copy + PartialEq> Told<T> {
@@ -347,6 +348,7 @@ impl<T: Copy + PartialEq> Told<T> {
 const _: () = assert!(size_of::<Told<(u32, u32)>>() == 0);
 
 /// The last things told, for an event that every scan meets again.
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct Seen(Note<core::cell::Cell<([u32; 8], usize)>>);
 
 impl Seen {
@@ -371,8 +373,10 @@ impl Seen {
 /// The fault of this node that ended the last full check. While the next
 /// checks end in the same one, their records are `debug!` (DEC-650): every
 /// received block can start a check.
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct CheckFault(Note<CheckState>);
 
+#[cfg_attr(test, derive(PartialEq))]
 struct CheckState {
     last: Option<Why>,
     repeats: bool,

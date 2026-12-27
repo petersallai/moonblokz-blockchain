@@ -249,7 +249,9 @@ impl<
     /// [`TickOutcome::RelayReleasedBlock`] names, read into `buf` (DEC-447,
     /// DEC-457): `None` when its slot no longer holds that block (it was
     /// deleted, or the slot reused) or the read failed — the caller drops the
-    /// outcome (the DEC-378 precedent). One read; nothing changes.
+    /// outcome (the DEC-378 precedent). One read. Like the queries it notes a
+    /// corrupt slot, which the next state-changing call releases (DEC-588), so
+    /// it is an event of a replay (FR63).
     pub fn stored_block<'b>(
         &self,
         created: &StoredBlock,
