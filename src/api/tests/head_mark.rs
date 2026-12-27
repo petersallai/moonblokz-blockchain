@@ -672,8 +672,57 @@ fn the_old_head_survives_the_bound_on_the_tips() {
     assert_eq!(outcome, InitOutcome::ResumedReady);
     assert_eq!(head_of(&bc), (5, hash(&r5)));
     stay_final(&bc, &finals);
-    assert!(!holds(&bc, &bad) && !holds(&bc, &a[5]));
+    // The branches FR2 cannot take go first (DEC-655); the pass then deletes the
+    // invalid one.
+    assert!(!holds(&bc, &bad) && holds(&bc, &a[5]));
     assert_eq!(marks(&bc.storage), before);
+}
+
+/// DEC-655, the model's `lateMarkTest`: a switch was saved, the crash came before its
+/// mark. The bound then takes the branches FR2 cannot take, not that head,
+/// which no mark names; whatever the order of the slots.
+#[test]
+fn an_unmarked_heavier_head_survives_the_bound_on_the_tips() {
+    let a = active();
+    let r = rival(&a);
+    let r5 = rival_head(&a, &r);
+    let bad = forged(&a[5], 9000);
+    let orphans = [orphan(9, 1), orphan(9, 2), orphan(9, 3)];
+    for first in [&bad, &r5] {
+        let mut bc = node();
+        for block in a.iter().chain(&r) {
+            take(&mut bc, block);
+        }
+        let mut storage = bc.storage;
+        for block in [first, &r5, &bad].iter().copied().chain(&orphans) {
+            put(&mut storage, block);
+        }
+        let (bc, outcome) = restarted(storage);
+        assert_eq!(outcome, InitOutcome::ResumedReady);
+        assert_eq!(head_of(&bc), (5, hash(&r5)));
+        assert!(holds(&bc, &a[5]));
+    }
+}
+
+/// While no branch is whole, as in a node that still collects, the order of the
+/// tips decides as before: by the block, not by its slot.
+#[test]
+fn among_fragments_the_bound_keeps_its_order() {
+    let blocks: Vec<Block> = (1..=8).map(|salt| orphan(9, salt)).collect();
+    let kept = |order: &[usize]| {
+        let mut storage = slots();
+        for at in order {
+            put(&mut storage, &blocks[*at]);
+        }
+        let (bc, _) = restarted(storage);
+        blocks.iter().map(|b| holds(&bc, b)).collect::<Vec<_>>()
+    };
+    let first = kept(&[0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(first, kept(&[7, 2, 5, 0, 3, 6, 1, 4]));
+    assert!(
+        first.contains(&true) && first.contains(&false),
+        "the bound is reached"
+    );
 }
 
 /// The rival's #5, a clean block of node #0's, with its real value.
@@ -1614,4 +1663,143 @@ fn the_restarts_choice_matches_the_model() {
         assert_eq!(picked, pick, "case {number}");
     }
     assert!(decided >= 40, "{decided} cases show the marks at work");
+}
+
+/// DEC-653: the lowest block of a waiting branch that cannot be read when a
+/// running node builds its heads again leaves the tree. The branch above it
+/// asks for the hash of that block; before, it asked for an all-zero hash,
+/// which no node can answer, and stayed useless until a restart.
+#[test]
+fn an_unreadable_tail_leaves_the_tree_of_a_running_node() {
+    // The slot reads as failed, or fails its integrity check.
+    for corrupts in [false, true] {
+        let (mut bc, a, r) = world();
+        // The active chain ends at #5; #6 is missing, #7 and #8 wait for it.
+        let (mut other, _, _) = world();
+        let six = balance_snapshot(&other, 6, hash(&a[5]));
+        take(&mut other, &six);
+        let seven = top_extension(&other, 0, 12);
+        take(&mut other, &seven);
+        let eight = top_extension(&other, 0, 13);
+        take(&mut other, &eight);
+        assert_eq!(head_of(&other), (8, hash(&eight)));
+        take(&mut bc, &seven);
+        take(&mut bc, &eight);
+        let wanted = |bc: &mut Node, now| match bc.on_tick(now).0 {
+            TickOutcome::SendParentRecoveryRequest(request) => (
+                *request.missing_parent_hash(),
+                request.claimed_parent_sequence(),
+            ),
+            _ => panic!("no request at {now}"),
+        };
+        assert_eq!(wanted(&mut bc, 10_000_000), (hash(&six), 6));
+
+        if corrupts {
+            corrupt(&mut bc, &seven);
+        } else {
+            let slot = slot_in(&bc.storage, &seven);
+            bc.storage.unreadable.push(slot);
+        }
+        // Another slot is lost: its release builds the heads again.
+        corrupt(&mut bc, &r[1]);
+        meet(&mut bc, &r[1]);
+        assert!(bc.is_ready());
+        assert!(!holds(&bc, &r[1]) && !holds(&bc, &seven) && holds(&bc, &eight));
+        assert_eq!(wanted(&mut bc, 900_000_000), (hash(&seven), 7));
+
+        // The branch comes back to life with the two blocks it lacks.
+        bc.storage.unreadable.clear();
+        take(&mut bc, &seven);
+        take(&mut bc, &six);
+        bc.on_tick(1_900_000_000);
+        assert_eq!(head_of(&bc), (8, hash(&eight)));
+    }
+}
+
+/// DEC-653 (FR19) — a head table built while the lowest block of a waiting
+/// branch cannot be read: the block leaves the tree, as at a restart, so no
+/// request names a parent nobody knows. In Ready, on leaving Ready and in the
+/// index repair. The branch is whole again when its blocks come.
+#[test]
+fn an_unreadable_lowest_block_leaves_a_running_node() {
+    const ZERO: [u8; 32] = [0; 32];
+    /// The parents asked for until nothing new is.
+    fn asked(bc: &mut Node) -> Vec<[u8; 32]> {
+        (1..6u64)
+            .filter_map(|k| match bc.on_tick(k * 1_000_000_000).0 {
+                TickOutcome::SendParentRecoveryRequest(r) => Some(*r.missing_parent_hash()),
+                _ => None,
+            })
+            .collect()
+    }
+    for case in ["ready", "leaving", "repair"] {
+        let (mut bc, a, r) = world();
+        let six = balance_snapshot(&bc, 6, hash(&a[5]));
+        // #1 drops out there: the configuration is due again.
+        let seven = chain_config_block_from(7, hash(&six), &mut window_config_builder(W6));
+        let eight = transfer(8, hash(&seven), 0, 13);
+        for block in [&seven, &eight] {
+            take(&mut bc, block);
+        }
+        let slot = slot_in(&bc.storage, &seven);
+        bc.storage.unreadable.push(slot);
+        super::logging::listen();
+        match case {
+            // Another slot is lost: its release rebuilds the heads.
+            "ready" => {
+                corrupt(&mut bc, &r[1]);
+                meet(&mut bc, &r[1]);
+                assert!(bc.is_ready());
+            }
+            "leaving" => {
+                corrupt(&mut bc, &a[4]);
+                meet(&mut bc, &a[4]);
+                assert!(!bc.is_ready());
+            }
+            _ => {
+                // #r1 names a freed slot: a defect no input makes.
+                let low = bc.blocks.find(3, &hash(&r[0])).expect("held");
+                assert!(bc.blocks.delete(low));
+                bc.unlink_dangling_parents();
+            }
+        }
+        assert!(!holds(&bc, &seven), "{case}: left the tree");
+        assert!(holds(&bc, &eight), "{case}: its child stays");
+        let line = std::format!(
+            "DEBUG deleted first={} count=1 cause=unreadable",
+            super::logging::name(&seven)
+        );
+        assert!(super::logging::heard_of(&line), "{case}");
+        bc.storage.unreadable.clear();
+        let asked = asked(&mut bc);
+        assert!(!asked.contains(&ZERO), "{case}: {asked:02x?}");
+        assert!(asked.contains(&hash(&seven)), "{case}: {asked:02x?}");
+        if case == "ready" {
+            receive(&mut bc, &seven);
+            receive(&mut bc, &six);
+            // FR9 lets one small block a time onto the head.
+            for k in 10..14u64 {
+                bc.on_tick(k * 1_000_000_000);
+            }
+            assert_eq!(head_of(&bc), (8, hash(&eight)), "whole again");
+        }
+    }
+
+    // A slot found corrupt keeps its own way: record 13, not 11.
+    let (mut bc, a, r) = world();
+    let seven = transfer(7, [0xAB; 32], 0, 12);
+    take(&mut bc, &seven);
+    corrupt(&mut bc, &seven);
+    corrupt(&mut bc, &r[1]);
+    super::logging::listen();
+    meet(&mut bc, &r[1]);
+    let lines = super::logging::heard();
+    assert!(!lines.iter().any(|line| line.contains("cause=unreadable")));
+    let released = lines
+        .iter()
+        .filter(|l| l.contains(" slot-released "))
+        .count();
+    assert_eq!(released, if cfg!(feature = "logging") { 2 } else { 0 });
+    assert!(!holds(&bc, &seven) && bc.is_ready());
+    assert_eq!(head_of(&bc), (5, hash(&a[5])));
 }

@@ -10,7 +10,7 @@
 //! own. An admitted lower rank makes it in deviation form, an ordinary
 //! deviation whose accumulator it opens (DEC-501 (a), DEC-505).
 
-use super::creation::{Creation, unbuilt_block};
+use super::creation::{Creation, CreationError, CreationFault, NotCreated, unbuilt_block};
 use super::switch::Twin;
 use super::*;
 use moonblokz_chain_types::{TWIN_FACT_SIZE, calculate_hash, write_twin_fact};
@@ -144,7 +144,6 @@ impl<
                 Twin::Yes { .. } => {
                     self.blocks.mark_signature_verified(y);
                 }
-                // Record 24 (twin found / forgery deleted) comes with Story 11.6.
                 Twin::Forged => self.delete_offender(y, None, logging::cause("forged")),
                 Twin::No | Twin::Unknown => continue,
             }
@@ -214,6 +213,10 @@ impl<
             }
             best = Some((DueFact { y, x, c, s }, verified));
         }
+        if let Some((due, true)) = best {
+            let block = self.blocks.get(due.y).map(|y| (y.sequence(), *y.hash()));
+            self.record_twin(true, due.c, block, due.x);
+        }
         best.map(|(due, _)| due)
     }
 
@@ -235,7 +238,7 @@ impl<
         due: DueFact,
         rank: u32,
         now: u64,
-    ) -> Result<StoredBlock, Creation> {
+    ) -> Result<StoredBlock, NotCreated> {
         match self.twin_of(due.y, due.x) {
             Twin::Yes { verified_now } => {
                 if verified_now {
@@ -243,20 +246,23 @@ impl<
                 }
             }
             Twin::Forged => {
-                // Record 24 (twin found / forgery deleted) comes with Story 11.6.
                 self.delete_offender(due.y, None, logging::cause("forged"));
-                return Err(Creation::Open);
+                return Err(NotCreated::Left(Creation::Open));
             }
-            Twin::No | Twin::Unknown => return Err(Creation::Refused),
+            Twin::No => return Err(CreationError::Build(CreationFault::NotDue).into()),
+            Twin::Unknown => {
+                return Err(CreationError::Build(CreationFault::TwinUnjudged).into());
+            }
         }
-        let (header, payload_hash) = self.twin_proof(due.y).ok_or(Creation::Refused)?;
+        let (header, payload_hash) = self
+            .twin_proof(due.y)
+            .ok_or(CreationError::Build(CreationFault::Unreadable))?;
         let form = match rank {
             0 => None,
-            _ => Some(self.deviation_form(due.c).ok_or(Creation::Refused)?),
+            _ => Some(self.deviation_form(due.c).map_err(CreationError::Header)?),
         };
         let mut block = unbuilt_block();
-        self.build_twin_fact_into(head, f, due.c, (&header, &payload_hash), form, &mut block)
-            .ok_or(Creation::Refused)?;
+        self.build_twin_fact_into(head, f, due.c, (&header, &payload_hash), form, &mut block)?;
         // DEC-501 (a): a lower rank's fact block is an ordinary deviation
         // (Story 6.13 P1), its accumulator the deviation's.
         self.admit_own_head(&block, head, rank, now)
@@ -279,7 +285,7 @@ impl<
     /// the chain's mining reward, as an ordinary block) with the snapshot
     /// `grown(av(c))` at the head (I-43 rule 7); with it, the deviation form
     /// `form` carries. The FR71 payload goes through the chain-types writer —
-    /// the proof and the snapshot (DEC-504). `None` when it does not fit the
+    /// the proof and the snapshot (DEC-504). An error when it does not fit the
     /// block-size limit (configuration check 20 makes room on every accepted
     /// chain, DEC-507) or the vote growth or the signing fails.
     #[inline(never)]
@@ -291,25 +297,19 @@ impl<
         (proof_header, proof_payload_hash): (&[u8; HEADER_SIZE], &[u8; HASH_SIZE]),
         form: Option<FactForm>,
         out: &mut Block,
-    ) -> Option<()> {
+    ) -> Result<(), CreationError> {
         let local = self.local_node_id;
         if HEADER_SIZE + TWIN_FACT_SIZE > self.enforceable_block_size_limit() as usize {
-            return None;
+            return Err(CreationError::Build(CreationFault::NoRoom));
         }
-        let head_hash = *self.blocks.get(head)?.hash();
+        let head_hash = *self
+            .blocks
+            .get(head)
+            .ok_or(CreationError::Header(CreationFault::MissingBlock))?
+            .hash();
         let form = match form {
             Some(form) => form,
-            None => {
-                let (_, _, reward) = self.creation_parameters()?;
-                let engine = &self.vote_engine;
-                FactForm {
-                    consumed_votes: engine.grown(engine.accumulated_vote_of(local)).ok()?,
-                    top: local,
-                    top_votes: 0,
-                    snapshot: engine.grown(engine.accumulated_vote_of(c)).ok()?,
-                    mined_amount: reward,
-                }
-            }
+            None => self.normal_form(c).map_err(CreationError::Header)?,
         };
         let mut builder = BlockBuilder::new().header(BlockHeader {
             version: SUPPORTED_VERSION,
@@ -323,25 +323,51 @@ impl<
             previous_hash: head_hash,
             signature: [0; SIGNATURE_SIZE],
         });
-        let payload = builder.twin_fact_payload_mut(TWIN_FACT_SIZE).ok()?;
-        write_twin_fact(payload, proof_header, proof_payload_hash, form.snapshot).ok()?;
-        builder.build_signed_into(&self.crypto, out).ok()
+        let content = CreationError::Build(CreationFault::Content);
+        let Ok(payload) = builder.twin_fact_payload_mut(TWIN_FACT_SIZE) else {
+            return Err(content);
+        };
+        if write_twin_fact(payload, proof_header, proof_payload_hash, form.snapshot).is_err() {
+            return Err(content);
+        }
+        builder
+            .build_signed_into(&self.crypto, out)
+            .map_err(|_| CreationError::Sign)
+    }
+
+    /// The normal-form header fields of the top's fact block on the head.
+    fn normal_form(&self, c: u32) -> Result<FactForm, CreationFault> {
+        let (_, _, mined_amount) = self
+            .creation_parameters()
+            .ok_or(CreationFault::NoConfiguration)?;
+        let engine = &self.vote_engine;
+        let grown = |node| {
+            engine
+                .grown(engine.accumulated_vote_of(node))
+                .map_err(CreationFault::Vote)
+        };
+        Ok(FactForm {
+            consumed_votes: grown(self.local_node_id)?,
+            top: self.local_node_id,
+            top_votes: 0,
+            snapshot: grown(c)?,
+            mined_amount,
+        })
     }
 
     /// DEC-501 (a) — the deviation-form header fields of a fact block at `f`
     /// by an admitted lower rank on the head `f − 1`: the live engine is the
     /// order at `f − 1`, so no rewind. FR45's reward at the head.
-    fn deviation_form(&self, c: u32) -> Option<FactForm> {
-        let (_, _, mined_amount) = self.creation_parameters()?;
+    fn deviation_form(&self, c: u32) -> Result<FactForm, CreationFault> {
         let engine = &self.vote_engine;
-        let grown = |node| engine.grown(engine.accumulated_vote_of(node)).ok();
-        let top = engine.top_creator()?;
-        Some(FactForm {
-            consumed_votes: grown(self.local_node_id)?,
+        let top = engine.top_creator().ok_or(CreationFault::NoTop)?;
+        let top_votes = engine
+            .grown(engine.accumulated_vote_of(top))
+            .map_err(CreationFault::Vote)?;
+        Ok(FactForm {
             top,
-            top_votes: grown(top)?,
-            snapshot: grown(c)?,
-            mined_amount,
+            top_votes,
+            ..self.normal_form(c)?
         })
     }
 }

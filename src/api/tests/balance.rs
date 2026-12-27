@@ -6,6 +6,7 @@ use super::creation::PARKED;
 use super::fact::LongStorage;
 use super::*;
 use crate::api::balance::balance_k_max;
+use crate::api::creation::{CreationError, CreationFault, NotCreated};
 
 // --- The `K_max` cut world ---------------------------------------------------
 
@@ -318,10 +319,15 @@ fn a_replay_whose_reward_overflows_is_refused() {
     let head = bc.active_chain_head_idx;
     let header = bc.creation_header(head, 6, false).expect("a header");
     let mut out = crate::api::creation::unbuilt_block();
-    assert_eq!(bc.build_balance_replay_into(header, &mut out), None);
+    assert_eq!(
+        bc.build_balance_replay_into(header, &mut out),
+        Err(CreationError::Build(CreationFault::CreditOverflow))
+    );
     assert!(matches!(
         bc.emit_replay(head, 6, 0, 0),
-        Err(crate::api::creation::Creation::Refused)
+        Err(NotCreated::Failed(CreationError::Build(
+            CreationFault::CreditOverflow
+        )))
     ));
     assert_eq!(head_of(&bc), (5, b5.view().hash()), "nothing made");
 }
@@ -341,7 +347,7 @@ fn a_replay_with_an_unkeyed_node_is_refused() {
         let header = g.creation_header(head, 16, false).expect("a header");
         let mut out = crate::api::creation::unbuilt_block();
         assert!(
-            g.build_balance_replay_into(header, &mut out).is_some(),
+            g.build_balance_replay_into(header, &mut out).is_ok(),
             "precondition: built while every node is keyed"
         );
         let unkeyed = seeds.len() as u32 - 2;
@@ -349,7 +355,10 @@ fn a_replay_with_an_unkeyed_node_is_refused() {
         g.node_info.release_seed_source(source);
         assert!(g.node_info.is_seeded(unkeyed) && g.seed_key(unkeyed).is_none());
         let header = g.creation_header(head, 16, false).expect("a header");
-        assert_eq!(g.build_balance_replay_into(header, &mut out), None);
+        assert_eq!(
+            g.build_balance_replay_into(header, &mut out),
+            Err(CreationError::Build(CreationFault::MissingKey))
+        );
     });
     roomy(|| {
         let (mut g, _, seeds) = cut_world();
@@ -361,7 +370,7 @@ fn a_replay_with_an_unkeyed_node_is_refused() {
         let mut out = crate::api::creation::unbuilt_block();
         assert_eq!(
             g.build_balance_replay_into(header, &mut out),
-            None,
+            Err(CreationError::Build(CreationFault::MissingKey)),
             "NONE_REF"
         );
     });
@@ -370,13 +379,16 @@ fn a_replay_with_an_unkeyed_node_is_refused() {
     let header = bc.creation_header(head, 6, false).expect("a header");
     let mut out = crate::api::creation::unbuilt_block();
     assert!(
-        bc.build_balance_replay_into(header, &mut out).is_some(),
+        bc.build_balance_replay_into(header, &mut out).is_ok(),
         "precondition: built while every node is keyed"
     );
     let source = bc.node_info.seed_source_of(1).expect("node #1 seeded");
     bc.node_info.release_seed_source(source);
     let header = bc.creation_header(head, 6, false).expect("a header");
-    assert_eq!(bc.build_balance_replay_into(header, &mut out), None);
+    assert_eq!(
+        bc.build_balance_replay_into(header, &mut out),
+        Err(CreationError::Build(CreationFault::MissingKey))
+    );
 }
 
 /// AC3 (the canonical check's local failure) — a registered node without a
@@ -1178,11 +1190,13 @@ fn sibling_without_the_owed_replay_gets_no_support() {
         "precondition: held beside d"
     );
     on_each_supporter_of(&blocks, &d, |l, local| {
+        super::logging::listen();
         assert_eq!(
             support_for(l, &x),
             None,
             "node {local}: no replay, no support"
         );
+        super::logging::told_once("DEBUG support state=withheld", &x, "cause=replay-mismatch");
         assert_eq!(verified(l, &x), Some(true), "node {local}: verified");
         assert_eq!(head_of(l), (16, d.view().hash()));
         assert!(

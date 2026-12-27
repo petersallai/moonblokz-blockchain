@@ -3,6 +3,7 @@
 //! `chain_heads` holds. The order and the exceptions follow the formal model
 //! (`moonblokz-model`, `blocktree.qnt`: `victim`, `admit`, `rebuilt`).
 
+use super::restart::Unread;
 use super::*;
 
 /// The table that is full.
@@ -66,7 +67,8 @@ struct Candidate {
     hash: [u8; 32],
     /// The class and the class's first key; the lower goes first. Ready: an
     /// unconnected branch `(0, u32::MAX − distance)`, a connected one `(1,
-    /// value)`; [`Resort::OwnYields`]: `(waits, fork)`; otherwise `(0, 0)`.
+    /// value)`; [`Resort::OwnYields`]: `(waits, fork)`. Elsewhere `(0, 0)`, at
+    /// a rebuild `(1, 0)` for a branch FR2 could take (DEC-655).
     key: (u8, u64),
 }
 
@@ -142,7 +144,7 @@ impl<
     /// [`Self::kept_branches`], own branches last (DEC-563). Outside Ready the
     /// blocks the head marks exclude go before all that (DEC-467). Returns the
     /// first tail-point that could not be read for its missing parent's hash.
-    pub(super) fn rebuild_chain_heads(&mut self) -> Option<(u32, Cause)> {
+    pub(super) fn rebuild_chain_heads(&mut self) -> Option<Unread> {
         if !self.is_ready() {
             self.drop_blocks_the_marks_exclude();
         }
@@ -266,7 +268,9 @@ impl<
             return None;
         }
         let key = if !self.is_ready() {
-            (0, 0)
+            // At a rebuild a branch FR2 cannot take goes first (DEC-655).
+            let whole = arriving.is_none() && self.is_acquisition_candidate(tip, self.fr2_length());
+            (u8::from(whole), 0)
         } else {
             let (fork, lowest) = self.branch_foot(tip);
             match self.blocks.get(self.active_chain_head_idx) {

@@ -105,7 +105,7 @@ impl<
     /// `replay_block_reward`, no fee). A replay is always its own block
     /// (FR45).
     ///
-    /// `None` — the caller's [`Creation::Refused`] — on an overflow, a failed
+    /// An error on an overflow, a failed
     /// build, no configuration, and (DEC-511, a runtime guard) when a
     /// registered node has no key: unseeded or released. On a valid chain in
     /// a complete projection coverage excludes it (every registered node is
@@ -122,27 +122,44 @@ impl<
         &self,
         header: BlockHeader,
         out: &mut Block,
-    ) -> Option<()> {
-        let config = self.chain_config.active_configuration()?;
-        self.own_credit_fits(header.mined_amount, 0, config.replay_block_reward())?;
+    ) -> Result<(), CreationError> {
+        let build = CreationError::Build;
+        let config = self
+            .chain_config
+            .active_configuration()
+            .ok_or(build(CreationFault::NoConfiguration))?;
+        self.own_credit_fits(header.mined_amount, 0, config.replay_block_reward())
+            .ok_or(build(CreationFault::CreditOverflow))?;
         let watermark = self.node_info.max_known_node_id();
         let count = (watermark as usize + 1).min(balance_k_max(config.block_size_limit()));
         let mut builder = BlockBuilder::new().header(header);
         let mut last = None;
         for _ in 0..count {
-            let key = self.next_canonical(last).ok()??;
+            let key = self
+                .next_canonical(last)
+                .ok()
+                .flatten()
+                .ok_or(build(CreationFault::MissingKey))?;
             let node = key.1;
             let info = NodeInfo::new(
                 node,
                 self.node_info.balance_of(node),
                 self.vote_engine.accumulated_vote_of(node),
-                self.node_info.public_key_of(node)?,
+                self.node_info
+                    .public_key_of(node)
+                    .ok_or(build(CreationFault::MissingKey))?,
             );
-            builder.add_node_info(&info).ok()?;
+            builder
+                .add_node_info(&info)
+                .map_err(|_| build(CreationFault::Content))?;
             last = Some(key);
         }
-        builder.set_max_node_id(watermark).ok()?;
-        builder.build_signed_into(&self.crypto, out).ok()
+        builder
+            .set_max_node_id(watermark)
+            .map_err(|_| build(CreationFault::Content))?;
+        builder
+            .build_signed_into(&self.crypto, out)
+            .map_err(|_| CreationError::Sign)
     }
 
     /// DEC-517's stateless canonical check on `payload` at the block's

@@ -128,7 +128,7 @@ fn held_children<S: StorageTrait>(bc: &Chain16<S>) -> usize {
 /// (bit 6) and the DEC-420 flag, and reported `Deferred` with the exact wait;
 /// the head stays; the `NextCall` is the release instant.
 #[test]
-fn a_small_early_block_is_deferred_with_the_exact_wait() {
+pub(super) fn a_small_early_block_is_deferred_with_the_exact_wait() {
     let (mut bc, b1) = paced();
     let (replica, _) = paced();
     let x = small(2, b1.view().hash(), 7);
@@ -586,7 +586,7 @@ fn a_release_in_a_call_ending_in_a_re_entry_is_not_relayed() {
 /// then loses its FR37 parameters (same values, so the order is unchanged):
 /// every vote effect answers `NotParameterized`, a local fault.
 #[test]
-fn a_persistently_refused_release_does_not_spin_the_tick() {
+pub(super) fn a_persistently_refused_release_does_not_spin_the_tick() {
     let (g, mut l, blocks) = support_chain_on(1, local_storage(1), 16, |_| {});
     clock(&mut l);
     let pending = transfer_by(0, 1, 1, 500, 5, TEST_TRANSFER_FEE, 1, 1);
@@ -625,6 +625,10 @@ fn a_persistently_refused_release_does_not_spin_the_tick() {
             "WARN stalled block={} cause=not-parameterized",
             logging::name(&d6)
         )],
+    );
+    logging::said(
+        &["not-created"],
+        &["WARN not-created kind=ordinary seq=6 step=header cause=not-parameterized"],
     );
 }
 

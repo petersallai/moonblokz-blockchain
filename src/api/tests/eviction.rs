@@ -823,7 +823,7 @@ fn own_branches_of_one_fork_yield_by_tip_and_hash() {
 /// A slot and an entry are missing (`bothFullTest`): one whole branch frees
 /// both, though the block table's own victim is only a tip.
 #[test]
-fn one_eviction_frees_the_slot_and_the_entry() {
+pub(super) fn one_eviction_frees_the_slot_and_the_entry() {
     let (mut bc, c) = world();
     let near = run(6, [0xB1; 32], 0, &[0, 0], 1);
     let far = run(8, [0xB2; 32], 0, &[0, 0], 10);

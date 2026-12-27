@@ -67,7 +67,9 @@ fn mint(seq: u32, prev: [u8; 32]) -> Block {
 fn carry(g: &Chain24) -> Option<Block> {
     let (seq, prev) = (head_of(g).0 + 1, head_of(g).1);
     let mut buf = [0u8; MAX_TRANSACTION_SIZE];
-    let len = g.build_carry_forward_into(g.dropped_at_head()?, &mut buf)?;
+    let len = g
+        .build_carry_forward_into(g.dropped_at_head()?, &mut buf)
+        .ok()?;
     let bytes = buf[..len].to_vec();
     Some(tx_block(seq, prev, 0, move |b| {
         b.add_transaction_bytes(&bytes).ok().expect("fits");

@@ -51,7 +51,7 @@ fn same_live_state<S: StorageTrait, T: StorageTrait>(a: &Chain16<S>, b: &Chain16
 /// same `u` (9.2's `the_sibling_runs_replays_are_built_at_its_off_chain_tip`
 /// world). `d`'s next position, #24, drops the chain-config #8. Returns the
 /// peer `g` (holding both), the local node, the blocks #0..=#22, `d`, `y`.
-fn off_chain_run_on<S: StorageTrait>(
+pub(super) fn off_chain_run_on<S: StorageTrait>(
     storage: S,
 ) -> (
     Chain16<LongStorage>,
@@ -170,9 +170,10 @@ fn a_failed_restore_re_enters_collecting() {
         assert!(restore_failed_at.is_some(), "a restore failed");
         // The own emission projects twice: to build the replay, then to record
         // the next position's obligation. Each of the two restores can fail.
-        let mut reentered = 0;
+        let (mut reentered, mut stored) = (0, 0);
         for reads in 0..6 {
             let (_, mut l, _, d, y) = off_chain_run_on(failing_long_storage(2));
+            let held = l.blocks.len();
             let d_idx = slot(&l, &d);
             accumulate(&mut l, &d, d_idx, 1);
             let due = l.t_accept + insertion_delay(&l);
@@ -185,13 +186,24 @@ fn a_failed_restore_re_enters_collecting() {
             logging::listen();
             let (outcome, _) = l.on_tick(due);
             assert!(!l.reentry_due, "consumed at the root");
-            let restore_failed =
-                logging::heard_of("from=ready to=collecting cause=projection-restore head=");
+            let lines = logging::heard();
+            let told = |text: &str| {
+                !cfg!(feature = "logging") || lines.iter().any(|line| line.contains(text))
+            };
+            let restore_failed = told("from=ready to=collecting cause=projection-restore head=");
             if counted(&READY_EXITS) == exits {
                 continue;
             }
             reentered += 1;
             assert!(restore_failed, "reads {reads}");
+            // Before the block is made, or after: it is stored then.
+            let made = l.blocks.len() > held;
+            stored += usize::from(made);
+            let text = match made {
+                false => "not-created kind=chain-config seq=24 step=restore cause=re-entry",
+                true => "INFO created block=24:",
+            };
+            assert!(told(text), "{lines:?}");
             assert_eq!(l.storage.failures_left.get(), 0, "the fault was hit");
             assert!(
                 !matches!(outcome, TickOutcome::SendCreatedBlock(_)),
@@ -202,7 +214,7 @@ fn a_failed_restore_re_enters_collecting() {
             assert_eq!(l.mempool.entry_count(), 0);
             assert_eq!(derived(&l), derived(&twin), "re-derived");
         }
-        assert_eq!(reentered, 2);
+        assert_eq!((reentered, stored), (2, 1));
     });
 }
 

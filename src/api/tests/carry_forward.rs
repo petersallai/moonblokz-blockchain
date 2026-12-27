@@ -583,7 +583,9 @@ const AT_FEE: [u64; 2] = [1, 1];
 fn carry_template(g: &Chain16<LongStorage>, seq: u32, prev: [u8; 32]) -> Option<Block> {
     let mut buf = [0u8; MAX_TRANSACTION_SIZE];
     assert_eq!(head_of(g), (seq - 1, prev), "on g's head");
-    let len = g.build_carry_forward_into(g.dropped_at_head()?, &mut buf)?;
+    let len = g
+        .build_carry_forward_into(g.dropped_at_head()?, &mut buf)
+        .ok()?;
     let bytes = buf[..len].to_vec();
     Some(tx_block(seq, prev, 0, move |b| {
         b.add_transaction_bytes(&bytes).ok().expect("fits");
@@ -908,8 +910,10 @@ fn direct_runs_carry_forwards_are_paced_by_fr29() {
             "#{seq}: paced"
         );
         let expected = carry_template(&g, seq, head_of(&g).1).expect("owed");
+        super::logging::listen();
         let (outcome, _) = l.on_tick(due);
         let replay = created_block(&l, outcome);
+        super::logging::tells_created(&replay, "carry-forward", "none");
         let view = replay.view();
         assert_eq!(view.sequence(), seq);
         assert_eq!(
@@ -953,8 +957,12 @@ fn direct_runs_carry_forwards_are_paced_by_fr29() {
     }
     let tip = l.active_chain_head_idx;
     assert_eq!(l.run_step(emitted), Some((tip, ApprovalStep::Evidence)));
+    super::logging::listen();
     let (outcome, _) = l.on_tick(emitted);
     let evidence = created_block(&l, outcome);
+    super::logging::tells_created(&evidence, "approval", "none");
+    // Closed by its own evidence: not given up.
+    super::logging::said::<&str>(&["approval"], &[]);
     assert_eq!(
         (evidence.view().sequence(), evidence.view().payload_type()),
         (CONFIG_RUN_P + 4, PAYLOAD_TYPE_APPROVAL)
@@ -1444,11 +1452,17 @@ fn support_refuses_a_carry_forward_where_nothing_is_owed_body() {
             r2,
         );
         let without = deviation_after(&state, last, r2, 7);
+        super::logging::listen();
         assert_eq!(
             supporters_of(held, &y, &with, 2, &[r1, r2], true),
             0,
             "{why}: an unowed carry-forward"
         );
+        let refused = std::format!(
+            "support state=withheld block={} cause=replay-mismatch",
+            super::logging::name(&with)
+        );
+        assert!(super::logging::heard_of(&refused));
         assert!(
             supporters_of(held, &y, &without, 2, &[r1, r2], true) > 0,
             "{why}: x as y"
@@ -1883,4 +1897,42 @@ fn horizon_switch(spend_both: bool, cases: &[(&str, T24, bool)]) {
             assert_eq!(node.blocks.utxo_available(eight, 1), Some(true), "{what}");
         }
     }
+}
+
+/// Record 18 (FR64): each reason a node that owes a carry-forward can fail to
+/// build it.
+#[test]
+fn a_carry_forward_that_cannot_be_built_names_its_reason() {
+    roomy(|| {
+        use crate::api::creation::{CreationError, CreationFault};
+        let (mut g, mut l, mut blocks) = carry_run_chain(2);
+        carry_top_through(&mut g, &mut l, &mut blocks, CONFIG_RUN_P);
+        let mut bc = super::fixtures::peer_on(0, failing_long_storage(0), &blocks);
+        let (head, s) = (bc.active_chain_head_idx, CONFIG_RUN_P + 1);
+        assert_eq!(bc.next_obligation, Some(TailObligation::Utxo));
+        let dropped = bc.dropped_at_head().expect("a drop");
+        let build = |bc: &Chain16<FailingLongStorage>, dropped: u32| {
+            let header = bc.creation_header(head, s, false).expect("a header");
+            let mut out = crate::api::creation::unbuilt_block();
+            bc.build_replay_into(TailObligation::Utxo, dropped, header, &mut out)
+        };
+        assert_eq!(build(&bc, dropped), Ok(()), "the control");
+        assert_eq!(
+            build(&bc, head),
+            Err(CreationError::CarryForward(CreationFault::NothingOwed)),
+            "a block without outputs"
+        );
+        bc.storage.failing_slot = dropped;
+        assert_eq!(
+            build(&bc, dropped),
+            Err(CreationError::CarryForward(CreationFault::Unreadable))
+        );
+        bc.storage.failing_slot = NONE_REF;
+        bc.node_info
+            .credit(0, u64::MAX - bc.node_info.balance_of(0));
+        assert_eq!(
+            build(&bc, dropped),
+            Err(CreationError::Build(CreationFault::CreditOverflow))
+        );
+    });
 }

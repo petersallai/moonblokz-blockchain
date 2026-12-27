@@ -18,6 +18,9 @@ const ON: bool = cfg!(feature = "logging");
 // tests do not mix.
 std::thread_local! {
     static LINES: core::cell::RefCell<Option<Vec<String>>> = const { core::cell::RefCell::new(None) };
+    // Every line of this thread, through any number of `listen`s; for
+    // `all_of` alone.
+    static ALL: core::cell::RefCell<Option<Vec<String>>> = const { core::cell::RefCell::new(None) };
 }
 
 #[cfg(feature = "logging")]
@@ -31,6 +34,11 @@ impl log::Log for Capture {
 
     fn log(&self, record: &log::Record) {
         let line = std::format!("{} {}", record.level(), record.args());
+        ALL.with(|all| {
+            if let Some(all) = all.borrow_mut().as_mut() {
+                all.push(line.clone());
+            }
+        });
         LINES.with(|lines| {
             if let Some(lines) = lines.borrow_mut().as_mut() {
                 lines.push(line);
@@ -51,11 +59,41 @@ pub(super) fn listen() {
     LINES.with(|lines| *lines.borrow_mut() = Some(Vec::new()));
 }
 
+/// Every line of `scenario`, which may listen itself.
+pub(super) fn all_of(scenario: impl FnOnce()) -> Vec<String> {
+    listen();
+    ALL.with(|all| *all.borrow_mut() = Some(Vec::new()));
+    scenario();
+    ALL.with(|all| all.borrow_mut().take()).expect("gathers")
+}
+
 /// The lines since [`listen`], which are none in a build without records.
 pub(super) fn heard() -> Vec<String> {
-    LINES
+    let lines = LINES
         .with(|lines| lines.borrow_mut().take())
-        .expect("listens")
+        .expect("listens");
+    framed(&lines);
+    lines
+}
+
+/// Record 33 (AC6.1): between two calls each trial has its end, the last
+/// started first. Every test that listens checks it.
+fn framed(lines: &[String]) {
+    let mut open = Vec::new();
+    for line in lines {
+        if let Some(trial) = line.strip_prefix("TRACE trial ") {
+            open.push(std::format!("{trial} "));
+        } else if let Some(end) = line.strip_prefix("TRACE trial-end ") {
+            let trial = open.pop().expect("a trial that started");
+            assert!(end.starts_with(&trial), "{end} ends {trial}");
+            // A projection has no cause of its own; its reader tells one.
+            let projection = ["reason=own-branch", "reason=votes-at-parent"];
+            if projection.iter().any(|reason| trial.starts_with(reason)) {
+                assert!(end.ends_with(" cause=none"), "{end}");
+            }
+        }
+    }
+    assert!(open.is_empty(), "no end: {open:?}");
 }
 
 /// Whether a line since [`listen`] contains `text`; true in a build without
@@ -91,9 +129,9 @@ pub(super) fn digest(config: &Block) -> String {
 pub(super) fn said<T: AsRef<str>>(events: &[&str], want: &[T]) {
     LINES.with(|lines| {
         let lines = lines.borrow();
+        let lines = lines.as_ref().expect("listens");
+        framed(lines);
         let lines: Vec<&str> = lines
-            .as_ref()
-            .expect("listens")
             .iter()
             .map(String::as_str)
             .filter(|line| {
@@ -105,6 +143,50 @@ pub(super) fn said<T: AsRef<str>>(events: &[&str], want: &[T]) {
         let want: Vec<&str> = want.iter().map(AsRef::as_ref).collect();
         assert_eq!(lines, if ON { want } else { Vec::new() });
     });
+}
+
+/// One line since [`listen`] starts with `start`; it names `block` and ends
+/// with `end`. None in a build without records. Goes on listening.
+pub(super) fn told_once(start: &str, block: &Block, end: &str) {
+    LINES.with(|lines| {
+        let lines = lines.borrow();
+        let lines = lines.as_ref().expect("listens");
+        let mut told = lines.iter().filter(|line| line.starts_with(start));
+        if ON {
+            let line = told.next().expect("a line");
+            let block = std::format!(" block={} ", name(block));
+            let whole = std::format!("{line} ").contains(&block);
+            assert!(whole && line.ends_with(end), "{line}");
+        }
+        assert_eq!(told.next(), None, "once");
+    });
+}
+
+/// Record 24 since [`listen`]: one line, of `twin` beside the active block.
+pub(super) fn tells_twin(state: &str, twin: &Block, active: &Block) {
+    said(
+        &["twin"],
+        &[std::format!(
+            "DEBUG twin state={state} creator={} block={} active={}",
+            active.view().creator(),
+            name(twin),
+            name(active)
+        )],
+    );
+}
+
+/// Record 17 of the block of a `kind`, made from a `rank`.
+pub(super) fn tells_created(block: &Block, kind: &str, rank: &str) {
+    let view = block.view();
+    said(
+        &["created"],
+        &[std::format!(
+            "INFO created block={} kind={kind} rank={rank} txs={} bytes={}",
+            name(block),
+            view.transactions().map_or(0, |list| list.iter().count()),
+            block.len()
+        )],
+    );
 }
 
 /// Record 11 since [`listen`]: `block` alone, for `cause`.
@@ -126,7 +208,7 @@ fn phase(from: &str, to: &str, cause: &str, head: &str) -> String {
 /// a full check brings, then one `head` per block received, one that FR9 pacing
 /// held (#5) included, and none for the losing rival.
 #[test]
-fn a_joining_node_says_how_it_became_ready() {
+pub(super) fn a_joining_node_says_how_it_became_ready() {
     let (_, a, r) = world();
     let mut bc = node();
     listen();
@@ -152,9 +234,25 @@ fn a_joining_node_says_how_it_became_ready() {
 /// The founder's genesis locks a configuration and is a phase change too, and
 /// #1 is the head by then.
 #[test]
-fn genesis_is_a_phase_change() {
+pub(super) fn genesis_is_a_phase_change() {
     listen();
-    let (_, _, b1) = ready_genesis(16);
+    let (_, b0, b1) = ready_genesis(16);
+    // Record 17 for both, though no order names a rank for them.
+    let created = |block: &Block, kind: &str| {
+        std::format!(
+            "INFO created block={} kind={kind} rank=none txs={} bytes={}",
+            name(block),
+            block
+                .view()
+                .transactions()
+                .map_or(0, |list| list.iter().count()),
+            block.len()
+        )
+    };
+    said(
+        &["created"],
+        &[created(&b0, "ordinary"), created(&b1, "chain-config")],
+    );
     said(
         &["config", "phase"],
         &[
@@ -473,7 +571,7 @@ fn records_change_nothing_on_the_other_paths() {
             (0, at, Some(5), 10, 0),
             (1, at, Some(5), 11, 4),
             (1, at, Some(5), 10, 70),
-            (1, at, Some(0), 8, 40),
+            (1, at, Some(0), 8, 39),
             (1, at, Some(0), 10, 50),
             (0, None, None, 0, 14),
             (1, at, None, 1, 0),
@@ -487,7 +585,7 @@ fn records_change_nothing_on_the_other_paths() {
 /// The lines at `info!` and above.
 fn told() -> Vec<String> {
     let mut lines = heard();
-    lines.retain(|line| !line.starts_with("DEBUG"));
+    lines.retain(|line| !line.starts_with("DEBUG") && !line.starts_with("TRACE"));
     lines
 }
 
@@ -498,7 +596,7 @@ fn assert_told(want: &[String]) {
 /// Record 1: what the restart found stands before the full check, which can
 /// take hours, and its result at the end.
 #[test]
-fn a_restart_says_what_it_found_and_where_it_ended() {
+pub(super) fn a_restart_says_what_it_found_and_where_it_ended() {
     let (bc, a, _) = world();
     let storage = bc.storage;
     listen();
@@ -660,7 +758,7 @@ fn a_refused_restart_says_why() {
 
 /// Record 3's reasons.
 #[test]
-fn a_collecting_node_says_what_is_missing() {
+pub(super) fn a_collecting_node_says_what_is_missing() {
     let collecting = |tip: &Block, length: u32, needed: &str, reason: &str| {
         said(
             &["collecting"],
@@ -795,7 +893,7 @@ fn a_configuration_says_what_became_of_it() {
 /// Record 6, one line per received block: every result, and the causes the
 /// other tests do not meet.
 #[test]
-fn a_received_block_says_what_became_of_it() {
+pub(super) fn a_received_block_says_what_became_of_it() {
     let line = |block: &Block, result: &str| {
         let view = block.view();
         std::format!(
@@ -850,7 +948,7 @@ fn a_received_block_says_what_became_of_it() {
 
 /// Record 8: the block that comes next, and what this node has to do with it.
 #[test]
-fn a_new_head_says_what_comes_next() {
+pub(super) fn a_new_head_says_what_comes_next() {
     let (mut bc, b1) = super::pacing::paced();
     let a2 = alt(2, b1.view().hash(), 0, 0, 1, 20, true);
     listen();
@@ -1134,7 +1232,7 @@ fn an_unreadable_mark_is_a_storage_error() {
 /// Record 11 for a block that only the lock can measure, and for a fork the
 /// head leaves behind.
 #[test]
-fn a_block_that_no_longer_fits_is_deleted() {
+pub(super) fn a_block_that_no_longer_fits_is_deleted() {
     // A chain of `W + H` small blocks, and a large one on another branch.
     let mut prev = [0xAB; 32];
     let mut chain: Vec<Block> = Vec::new();
@@ -1184,7 +1282,7 @@ fn a_block_that_no_longer_fits_is_deleted() {
 
 /// Record 13 of an active slot: what the node gives up with it.
 #[test]
-fn a_lost_active_slot_is_an_error() {
+pub(super) fn a_lost_active_slot_is_an_error() {
     let (mut bc, a, _) = world();
     let idx = slot_in(&bc.storage, &a[5]);
     corrupt(&mut bc, &a[5]);
@@ -1201,7 +1299,7 @@ fn a_lost_active_slot_is_an_error() {
 
 /// Record 4's progress: every 64 blocks, and not at the end.
 #[test]
-fn a_long_check_says_how_far_it_is() {
+pub(super) fn a_long_check_says_how_far_it_is() {
     type Long = ChainCap<MemoryBackend<{ 90 * MAX_BLOCK_SIZE + 8000 }>, 72, 88>;
     let long = |local: u32| -> Long {
         let mut storage = MemoryBackend::new();
@@ -1280,7 +1378,7 @@ fn a_check_that_cannot_read_says_so() {
 
 /// Record 15's results that no received block leads to, or not alone.
 #[test]
-fn a_comparison_says_what_it_led_to() {
+pub(super) fn a_comparison_says_what_it_led_to() {
     let compare = |tip: &Block, value: &str, active: u64, result: &str| {
         said(
             &["compare", "switch"],
@@ -1353,7 +1451,7 @@ fn a_comparison_says_what_it_led_to() {
 
 /// Record 16 of a switch that succeeds: the steps, and the new heads after it.
 #[test]
-fn a_switch_says_how_far_it_went() {
+pub(super) fn a_switch_says_how_far_it_went() {
     let (mut bc, a, r) = world();
     let names = std::format!(
         "from={} to={} ancestor={}",
@@ -1385,7 +1483,7 @@ fn a_switch_says_how_far_it_went() {
 /// Record 10 is bounded alike: once until the head changes or another block
 /// stands in the slot.
 #[test]
-fn a_stalled_head_is_told_once() {
+pub(super) fn a_stalled_head_is_told_once() {
     let (mut bc, a, r) = world();
     let slot_of_four = slot(&bc, &a[4]);
     let line =
@@ -1413,7 +1511,7 @@ fn a_stalled_head_is_told_once() {
 /// DEC-645: a fault is written when it differs from the last one written, and
 /// again after the place has worked.
 #[test]
-fn a_repeating_fault_is_told_once() {
+pub(super) fn a_repeating_fault_is_told_once() {
     let (mut bc, a, _) = world();
     let [one, two] = [&a[3], &a[4]].map(|block| slot_in(&bc.storage, block));
     let line =
@@ -1449,7 +1547,7 @@ fn a_repeating_fault_is_told_once() {
 /// Record 32: neither a block nor a storage fault reaches these, so each test
 /// breaks the state by hand (DEC-648).
 #[test]
-fn what_cannot_happen_is_an_error() {
+pub(super) fn what_cannot_happen_is_an_error() {
     // The value the comparison ranked.
     let (mut bc, a, r) = world();
     let tip = slot(&bc, &r[1]);
@@ -1495,6 +1593,8 @@ fn what_cannot_happen_is_an_error() {
     bc.snake_chain_tail_idx = NONE_REF;
     listen();
     bc.commit_switch(head, head, 0, 1, 0);
+    bc.record_support_state();
+    said(&["support-off"], &["ERROR support-off cause=switch-tail"]);
     let step = TailStep {
         value: 0,
         creator: 0,

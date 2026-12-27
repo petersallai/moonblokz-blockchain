@@ -133,6 +133,25 @@ impl<
         idx: u32,
         derivation: &BlockDerivation,
     ) -> HeldVotes {
+        let name = logging::name_in(block);
+        logging::trial("held-block", name);
+        let votes = self.try_held_votes(block, idx, derivation);
+        let (verdict, cause) = match &votes {
+            HeldVotes::Valid => ("valid", None),
+            HeldVotes::Invalid(err) => ("invalid", Some(logging::why(err))),
+            HeldVotes::Local(err) => ("failed", Some(logging::why(err))),
+        };
+        logging::trial_end("held-block", name, verdict, logging::OrNone(cause));
+        votes
+    }
+
+    /// The trial of [`Self::judge_held_votes`].
+    fn try_held_votes(
+        &mut self,
+        block: &BlockView<'_>,
+        idx: u32,
+        derivation: &BlockDerivation,
+    ) -> HeldVotes {
         let (liveness, hold_exit) = (derivation.liveness, derivation.hold_exit);
         match self.run_vote_step(block, idx, false, liveness, hold_exit) {
             VoteRun::Ran(Ok(())) => {}

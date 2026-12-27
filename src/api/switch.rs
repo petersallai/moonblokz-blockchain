@@ -27,6 +27,12 @@ pub(super) enum Twin {
     Unknown,
 }
 
+/// The equivocator of a fact block from its table entry, `None` where node ids
+/// can be larger than the entry holds.
+fn filtered(node: u16, max_nodes: usize) -> logging::OrNone<u16> {
+    logging::OrNone((!super::fact::ids_exceed_filter(max_nodes)).then_some(node))
+}
+
 /// The block a switch failed on, the value of its parent's branch and the
 /// cause of its deletion.
 type Offender = (u32, u64, Cause);
@@ -212,35 +218,77 @@ impl<
     /// caller marks the bit.
     /// No state is kept: the check reads both blocks each time, one after the
     /// other into its one read buffer (DEC-136).
-    #[inline(never)]
     pub(super) fn twin_of(&self, x: u32, y: u32) -> Twin {
+        let (twin, creator) = self.compare_twins(x, y);
+        if let Some(creator) = creator {
+            self.record_twin(
+                !matches!(twin, Twin::Forged),
+                creator,
+                self.blocks.get(x).map(|x| (x.sequence(), *x.hash())),
+                y,
+            );
+        }
+        twin
+    }
+
+    /// Record 24: `block` claims the creator of the active block at `active`,
+    /// and its signature is valid or not. A valid twin is told once, though
+    /// every scan meets it again.
+    pub(super) fn record_twin(
+        &self,
+        valid: bool,
+        creator: u32,
+        block: Option<(u32, [u8; HASH_SIZE])>,
+        active: u32,
+    ) {
+        let Some((sequence, hash)) = block.filter(|_| logging::ON) else {
+            return;
+        };
+        if valid && !self.twins_told.is_new(NonConflictRing::key_of(&hash)) {
+            return;
+        }
+        record!(
+            debug,
+            "twin state={} creator={creator} block={} active={}",
+            if valid { "found" } else { "forged" },
+            logging::name_of(sequence, &hash),
+            logging::name(self.blocks.get(active))
+        );
+    }
+
+    /// [`Self::twin_of`], and the creator both blocks claim when it could be
+    /// judged.
+    #[inline(never)]
+    fn compare_twins(&self, x: u32, y: u32) -> (Twin, Option<u32>) {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let Some(creator) = self.view_retained(y, &mut buf).map(|view| view.creator()) else {
-            return Twin::Unknown;
+            return (Twin::Unknown, None);
         };
         let Some(verified) = self
             .blocks
             .get(x)
             .map(|entry| entry.is_signature_verified())
         else {
-            return Twin::Unknown;
+            return (Twin::Unknown, None);
         };
         let Some(view) = self.view_retained(x, &mut buf) else {
-            return Twin::Unknown;
+            return (Twin::Unknown, None);
         };
         if view.creator() != creator {
-            return Twin::No;
+            return (Twin::No, None);
         }
-        if verified {
-            return Twin::Yes {
+        let twin = if verified {
+            Twin::Yes {
                 verified_now: false,
-            };
-        }
-        match self.verify_block_creator_signature(&view) {
-            Some(true) => Twin::Yes { verified_now: true },
-            Some(false) => Twin::Forged,
-            None => Twin::Unknown,
-        }
+            }
+        } else {
+            match self.verify_block_creator_signature(&view) {
+                Some(true) => Twin::Yes { verified_now: true },
+                Some(false) => Twin::Forged,
+                None => return (Twin::Unknown, None),
+            }
+        };
+        (twin, Some(creator))
     }
 
     /// FR22's one comparison and the FR23 switch it may run. A switch whose
@@ -371,6 +419,8 @@ impl<
         // review RP5).
         self.grace_state = super::grace::GraceState::Unarmed;
         self.grace_marker = 0;
+        self.grace_told.forget();
+        self.support_off_told.forget();
         // DEC-315: the mempool restarts empty, as after FR59's restart; no
         // FR32 trigger exists for the FR3 → Ready return.
         self.mempool.clear();
@@ -401,8 +451,9 @@ impl<
             }
         }
         self.stalled.forget();
+        self.creation_told.forget();
         self.enter_phase(LifecyclePhase::Collecting);
-        self.rebuild_chain_heads();
+        self.rebuild_readable_heads(None);
         record!(
             info,
             "phase from=ready to=collecting cause={} head={} given_up={} dropped={}",
@@ -471,6 +522,11 @@ impl<
         let to = logging::name(self.blocks.get(head));
         let fork = logging::name(self.blocks.get(ancestor));
         let above = Note::new(|| self.blocks.get(ancestor).map(BlockEntry::sequence));
+        let old_top = Note::new(|| {
+            self.blocks
+                .get(self.active_chain_head_idx)
+                .map_or(0, BlockEntry::sequence)
+        });
         record!(info, "switch from={} to={} ancestor={}", from, to, fork);
         let mut end = SwitchEnd::new();
         let outcome = self.carry_out_switch(head, ancestor, &mut end);
@@ -484,7 +540,7 @@ impl<
                 end.undone,
                 end.applied
             );
-            self.record_new_heads(above);
+            self.record_new_heads(above, old_top);
         } else {
             record!(
                 warn,
@@ -643,6 +699,8 @@ impl<
             return self.abort_switch(ancestor, old_head, old_value, None, advances);
         }
         self.note_steps(end, ancestor, old_head, false, logging::cause("none"));
+        // Before the commit, which may delete the undone blocks.
+        self.record_undone_drops(ancestor, old_head);
         self.commit_switch(head, old_head, old_value, advances, released_value);
         if advances > 0 {
             self.active_set.set_tail_creator(virtual_tail_creator);
@@ -651,10 +709,11 @@ impl<
     }
 
     /// FR64: one record for each block a completed switch made active, lowest
-    /// first, with what is in RAM (DEC-636). `above` is the common ancestor's
-    /// sequence.
+    /// first, with what is in RAM (DEC-636), and what it does to the credit
+    /// drops. `above` is the common ancestor's sequence, `old_top` the old
+    /// head's: the drops that ended below it are told.
     #[inline(always)]
-    fn record_new_heads(&self, above: Note<Option<u32>>) {
+    fn record_new_heads(&self, above: Note<Option<u32>>, old_top: Note<u32>) {
         if !logging::ON {
             return;
         }
@@ -665,8 +724,91 @@ impl<
         };
         for sequence in above + 1..=top {
             if let Ok(Some(idx)) = self.ancestor_at(head, sequence) {
-                record!(info, "head block={}", logging::name(self.blocks.get(idx)));
+                let entry = self.blocks.get(idx);
+                record!(info, "head block={}", logging::name(entry));
+                self.record_drop_start(idx);
+                if old_top.get().is_some_and(|old_top| sequence > old_top) {
+                    self.record_drop_end(sequence);
+                }
             }
+        }
+    }
+
+    /// Record 25 for a fact block that is active now, without its bytes.
+    fn record_drop_start(&self, idx: u32) {
+        let fact = self.blocks.get(idx);
+        if let Some(node) = fact.and_then(BlockEntry::equivocator_filter) {
+            record!(
+                info,
+                "credit-drop state=starts creator={} fact={}",
+                filtered(node, MAX_NODES),
+                logging::name(fact)
+            );
+        }
+    }
+
+    /// Record 25 on the way to Ready: the drops of the fact blocks less than
+    /// `H` below the head run, lowest first. Record 2 ended them when the node
+    /// left Ready.
+    pub(super) fn record_running_drops(&self) {
+        if !logging::ON {
+            return;
+        }
+        let head = self.active_chain_head_idx;
+        let top = self.blocks.get(head).map(BlockEntry::sequence);
+        let (Some(top), Some(h)) = (top, self.verification_horizon()) else {
+            return;
+        };
+        for sequence in (top + 1).saturating_sub(h)..=top {
+            if let Ok(Some(idx)) = self.ancestor_at(head, sequence) {
+                self.record_drop_start(idx);
+            }
+        }
+    }
+
+    /// Record 25: the head at `sequence` is the last block to which the drop of
+    /// a fact block `H` below applies.
+    #[inline(always)]
+    pub(super) fn record_drop_end(&self, sequence: u32) {
+        if !logging::ON {
+            return;
+        }
+        let fact = self
+            .verification_horizon()
+            .and_then(|h| {
+                self.ancestor_at(self.active_chain_head_idx, sequence.checked_sub(h)?)
+                    .ok()?
+            })
+            .and_then(|idx| self.blocks.get(idx));
+        if let Some(node) = fact.and_then(BlockEntry::equivocator_filter) {
+            record!(
+                info,
+                "credit-drop state=ends creator={} fact={} cause=passed",
+                filtered(node, MAX_NODES),
+                logging::name(fact)
+            );
+        }
+    }
+
+    /// Record 25 for the fact blocks a completed switch undid.
+    #[inline(always)]
+    fn record_undone_drops(&self, ancestor: u32, old_head: u32) {
+        if !logging::ON {
+            return;
+        }
+        let mut idx = old_head;
+        while idx != ancestor
+            && let Some(entry) = self.blocks.get(idx)
+        {
+            if let Some(node) = entry.equivocator_filter() {
+                record!(
+                    info,
+                    "credit-drop state=ends creator={} fact={} cause=undone",
+                    filtered(node, MAX_NODES),
+                    logging::name(Some(entry))
+                );
+            }
+            idx = entry.parent_ref();
         }
     }
 
@@ -700,7 +842,8 @@ impl<
                 .tail_successor(released)
                 .and_then(|next| Some((next, self.header_at(next)?.0)))
             else {
-                self.active_set.invalidate();
+                self.active_set
+                    .invalidate(logging::cause("tail-unreadable"));
                 return;
             };
             self.active_set.add(creator);
@@ -1087,6 +1230,7 @@ impl<
         released_value: u64,
     ) {
         self.stalled.forget();
+        self.creation_told.forget();
         self.expire_mempool();
         let old_head_seq = self.blocks.get(old_head).map(|entry| entry.sequence());
         self.chain_heads.recompute_all_caches(&self.blocks);
@@ -1105,7 +1249,7 @@ impl<
                     logging::name(self.blocks.get(head)),
                     logging::name(self.blocks.get(self.snake_chain_tail_idx))
                 );
-                self.active_set.invalidate();
+                self.active_set.invalidate(logging::cause("switch-tail"));
                 return;
             }
         }

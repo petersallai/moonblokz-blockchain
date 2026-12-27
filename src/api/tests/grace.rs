@@ -7,8 +7,8 @@ use super::*;
 use crate::creator::{admitted, rank_of};
 
 /// ID 1, ID 2 and ID 31 at their defaults (DEC-411).
-const I: u64 = 900_000;
-const W2: u64 = 240_000;
+pub(super) const I: u64 = 900_000;
+pub(super) const W2: u64 = 240_000;
 const S31: u64 = 900_000;
 const F: u32 = TEST_TRANSFER_FEE;
 
@@ -24,7 +24,7 @@ fn accepted_at_zero<S: StorageTrait>(bc: &mut Chain16<S>) {
 }
 
 /// The support chain on node `local`, ID 20 at its default, clocked.
-fn grace_chain(local: u32) -> (SupportChain, SupportChain, [Block; 6]) {
+pub(super) fn grace_chain(local: u32) -> (SupportChain, SupportChain, [Block; 6]) {
     grace_chain_at(local, 80)
 }
 
@@ -35,7 +35,11 @@ fn grace_chain_at(local: u32, percent: u8) -> (SupportChain, SupportChain, [Bloc
     (g, l, blocks)
 }
 
-fn submit_at<S: StorageTrait>(bc: &mut Chain16<S>, tx: &NodeTransfer, now: u64) -> NextCall {
+pub(super) fn submit_at<S: StorageTrait>(
+    bc: &mut Chain16<S>,
+    tx: &NodeTransfer,
+    now: u64,
+) -> NextCall {
     let view = TransactionView::from_bytes(tx.as_bytes()).expect("a transaction");
     let (outcome, next) = bc.receive_transaction(view, now);
     assert_eq!(outcome, ReceiveTransactionOutcome::AcceptedToMempool);
@@ -279,7 +283,14 @@ fn a_re_entry_disarms_the_schedule() {
 #[test]
 fn the_expiries_admit_one_rank_each_at_their_instants() {
     let (_, mut l, _) = grace_chain(2);
+    super::logging::listen();
     submit_at(&mut l, &pay(10, F, 1), 10);
+    super::logging::said(
+        &["grace"],
+        &[std::format!(
+            "DEBUG grace state=starts seq=6 from={I} cause=candidate"
+        )],
+    );
     for (k, at) in [(1, I + W2), (2, I + W2 + S31), (3, I + W2 + 2 * S31)] {
         assert_eq!(l.rank_instant(k), Some(at));
         assert_eq!(l.grace_rank(at), k);
@@ -402,6 +413,40 @@ fn a_candidate_is_admitted_exactly_at_its_ranks_instant() {
     }
 }
 
+/// Record 21: each fault of the rewind has its own cause, and none of them
+/// passes for a creator the schedule does not admit yet.
+#[test]
+fn a_fault_of_the_rewind_is_not_a_rank_that_waits() {
+    use crate::api::support::Withheld;
+    let mut seen = [0; 2];
+    for reads in 0..8 {
+        let (g, mut l, blocks) = super::creation::creator_chain_on(3, failing_storage(3), 80);
+        accepted_at_zero(&mut l);
+        let view = pay(10, F, 1);
+        let view = TransactionView::from_bytes(view.as_bytes()).expect("a transaction");
+        let _ = l.receive_transaction(view, 10);
+        let d = deviation_after(&g, &blocks[5], 5, 1);
+        let _ = receive_at(&mut l, &d, I + 10);
+        let at = l.rank_instant(5).expect("armed");
+        l.storage.failing_slot = slot(&l, &d);
+        l.storage.reads_left.set(reads);
+        l.storage.failures_left.set(1);
+        match l.grace_admits(2, at) {
+            Ok(()) => assert_eq!(l.storage.failures_left.get(), 1, "read {reads}"),
+            Err(Withheld::Unreadable) => {
+                assert!(l.is_ready() && !l.reentry_due);
+                seen[0] += 1;
+            }
+            Err(Withheld::Restore) => {
+                assert!(!l.is_ready() || l.reentry_due || l.storage.failures_left.get() == 0);
+                seen[1] += 1;
+            }
+            Err(other) => panic!("read {reads}: {other:?}"),
+        }
+    }
+    assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+}
+
 /// AC3 (DEC-489) — in the run case the order is read at `p − 1`: `d` by
 /// node #5 resets `u` (FR37) and moves every node below `u` up a rank on
 /// the live engine; `grace_admits` still answers by the order at #5.
@@ -427,8 +472,11 @@ fn the_run_case_reads_the_order_at_p_minus_1() {
     let live: std::vec::Vec<u32> = (0..=5)
         .map(|n| l.vote_engine.accumulated_vote_of(n))
         .collect();
-    assert!(!l.grace_admits(c, at - 1), "the order at #5 does not");
-    assert!(l.grace_admits(c, at), "admitted at its rank at #5");
+    assert!(
+        l.grace_admits(c, at - 1).is_err(),
+        "the order at #5 does not"
+    );
+    assert!(l.grace_admits(c, at).is_ok(), "admitted at its rank at #5");
     let restored: std::vec::Vec<u32> = (0..=5)
         .map(|n| l.vote_engine.accumulated_vote_of(n))
         .collect();
@@ -442,7 +490,7 @@ fn the_run_case_reads_the_order_at_p_minus_1() {
 /// admitted is supported at the expiry that admits it, exactly once; the
 /// registry term is that instant (DEC-454).
 #[test]
-fn a_refused_candidate_is_supported_at_its_expiry_exactly_once() {
+pub(super) fn a_refused_candidate_is_supported_at_its_expiry_exactly_once() {
     let (g, mut l, blocks) = grace_chain(3);
     // No own creation (DEC-446): each tick reaches the support arm.
     l.crypto = Crypto::new([key_of(9); PRIVATE_KEY_SIZE])
@@ -451,10 +499,13 @@ fn a_refused_candidate_is_supported_at_its_expiry_exactly_once() {
     submit_at(&mut l, &pay(10, F, 1), 10);
     let r = rank(&l, 4);
     let x = deviation_after(&g, &blocks[5], 4, 1);
+    super::logging::listen();
     let (outcome, next) = receive_at(&mut l, &x, I + 10);
+    super::logging::told_once("DEBUG support state=withheld", &x, "cause=not-admitted");
     assert_eq!(outcome, ReceiveBlockOutcome::AcceptedSilently);
     assert_eq!(instant(next), Some(I + W2), "the first expiry");
     let at = l.rank_instant(r).expect("armed");
+    super::logging::listen();
     let (outcome, _) = l.on_tick(at - 1);
     assert_eq!(support_of(&outcome), None, "1 ms before");
     let (outcome, _) = l.on_tick(at);
@@ -464,6 +515,12 @@ fn a_refused_candidate_is_supported_at_its_expiry_exactly_once() {
     assert_eq!(l.grace_marker, r);
     let (outcome, next) = l.on_tick(at);
     assert_eq!(support_of(&outcome), None, "exactly once");
+    // Each rank once, however many calls it lasts.
+    let ranks: std::vec::Vec<_> = (1..=r)
+        .map(|k| std::format!("DEBUG grace state=admits seq=6 rank={k}"))
+        .collect();
+    super::logging::said(&["grace"], &ranks[ranks.len().saturating_sub(2)..]);
+    super::logging::told_once("DEBUG support state=sent", &x, "");
     assert!(instant(next).is_some_and(|t| t > at), "no loop");
 }
 

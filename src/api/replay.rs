@@ -9,7 +9,7 @@
 //! (`ChainConfigMismatch`) pass by construction. A replay is always its own
 //! block: it carries no transaction (FR45).
 
-use super::creation::{Creation, unbuilt_block};
+use super::creation::{CreationError, CreationFault, NotCreated, unbuilt_block};
 use super::*;
 
 impl<
@@ -44,9 +44,9 @@ impl<
     /// chain-config block, checks FR36's credit before signing (DEC-493,
     /// [`Self::own_credit_fits`]: `mined_amount` plus `replay_block_reward`,
     /// a chain-config block carries no fee) and copies the whole payload.
-    /// `None` on a failed read (DEC-320's release and re-fetch is Story
+    /// An error on a failed read (DEC-320's release and re-fetch is Story
     /// 9.9's, DEC-525), another payload type, an overflow or a failed build:
-    /// the caller's [`Creation::Refused`]. Its own frame: the read buffer
+    /// a [`CreationError`]. Its own frame: the read buffer
     /// and the builder.
     #[inline(never)]
     pub(super) fn build_chain_config_replay_into(
@@ -54,23 +54,32 @@ impl<
         dropped: u32,
         header: BlockHeader,
         out: &mut Block,
-    ) -> Option<()> {
+    ) -> Result<(), CreationError> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
-        let view = self.view_retained(dropped, &mut buf)?;
+        let build = CreationError::Build;
+        let view = self
+            .view_retained(dropped, &mut buf)
+            .ok_or(build(CreationFault::Unreadable))?;
         if view.payload_type() != PAYLOAD_TYPE_CHAIN_CONFIG {
-            return None;
+            return Err(build(CreationFault::WrongKind));
         }
         // FR36 (c): the replay always earns the reward, read directly — the
         // dropped block's own `replay_reward` is 0 when it is block #0's
         // chain-config (FR36-exempt at genesis).
         let reward = self
             .chain_config
-            .active_configuration()?
+            .active_configuration()
+            .ok_or(build(CreationFault::NoConfiguration))?
             .replay_block_reward();
-        self.own_credit_fits(header.mined_amount, 0, reward)?;
+        self.own_credit_fits(header.mined_amount, 0, reward)
+            .ok_or(build(CreationFault::CreditOverflow))?;
         let mut builder = BlockBuilder::new().header(header);
-        builder.set_chain_config_payload(view.payload()).ok()?;
-        builder.build_signed_into(&self.crypto, out).ok()
+        builder
+            .set_chain_config_payload(view.payload())
+            .map_err(|_| build(CreationFault::Content))?;
+        builder
+            .build_signed_into(&self.crypto, out)
+            .map_err(|_| CreationError::Sign)
     }
 
     /// The replay a drop of `obligation`'s kind owes, under `header`, into
@@ -78,7 +87,7 @@ impl<
     /// [`Self::build_chain_config_replay_into`]) or the canonical balance
     /// block on the current projection (FR50, Story 9.3,
     /// [`Self::build_balance_replay_into`]) or the carry-forward block (FR51,
-    /// Story 9.5, [`Self::build_carry_forward_replay_into`]); `None` for no
+    /// Story 9.5, [`Self::build_carry_forward_replay_into`]); an error for no
     /// obligation.
     pub(super) fn build_replay_into(
         &self,
@@ -86,14 +95,14 @@ impl<
         dropped: u32,
         header: BlockHeader,
         out: &mut Block,
-    ) -> Option<()> {
+    ) -> Result<(), CreationError> {
         match obligation {
             TailObligation::ChainConfig => {
                 self.build_chain_config_replay_into(dropped, header, out)
             }
             TailObligation::Balance => self.build_balance_replay_into(header, out),
             TailObligation::Utxo => self.build_carry_forward_replay_into(dropped, header, out),
-            TailObligation::None => None,
+            TailObligation::None => Err(CreationError::Build(CreationFault::NothingOwed)),
         }
     }
 
@@ -109,25 +118,31 @@ impl<
         dropped: u32,
         header: BlockHeader,
         out: &mut Block,
-    ) -> Option<()> {
+    ) -> Result<(), CreationError> {
         let reward = self
             .chain_config
-            .active_configuration()?
+            .active_configuration()
+            .ok_or(CreationError::Build(CreationFault::NoConfiguration))?
             .replay_block_reward();
-        self.own_credit_fits(header.mined_amount, 0, reward)?;
+        self.own_credit_fits(header.mined_amount, 0, reward)
+            .ok_or(CreationError::Build(CreationFault::CreditOverflow))?;
         let mut tx = [0u8; MAX_TRANSACTION_SIZE];
-        let len = self.build_carry_forward_into(dropped, &mut tx)?;
+        let len = self
+            .build_carry_forward_into(dropped, &mut tx)
+            .map_err(CreationError::CarryForward)?;
         let mut builder = BlockBuilder::new().header(header);
-        builder.add_transaction_bytes(&tx[..len]).ok()?;
-        builder.build_signed_into(&self.crypto, out).ok()
+        builder
+            .add_transaction_bytes(&tx[..len])
+            .map_err(|_| CreationError::Build(CreationFault::Content))?;
+        builder
+            .build_signed_into(&self.crypto, out)
+            .map_err(|_| CreationError::Sign)
     }
 
     /// The FR49 / FR50 replay at `s` on the active head `head` outside any run
     /// (the creation gate's): the top's normal form, an admitted lower
     /// rank's deviation form (FR47), whose accumulator it opens. The dropping
     /// block is the slot [`Self::dropped_by_extension`] gives for `head`.
-    /// A failure is [`Creation::Refused`] (DEC-452): a failed read, an
-    /// overflow, or a refused admission.
     #[inline(never)]
     pub(super) fn emit_replay(
         &mut self,
@@ -135,21 +150,14 @@ impl<
         s: u32,
         rank: u32,
         now: u64,
-    ) -> Result<StoredBlock, Creation> {
-        let w = self.active_chain_length().ok_or(Creation::Refused)?;
-        let Ok(Some(dropped)) = self.dropped_by_extension(head, self.snake_chain_tail_idx, w)
-        else {
-            return Err(Creation::Refused);
-        };
-        // A missing head entry or parameters is a local failure here too
-        // (code review P1): `Open` would re-arm the due replay at `now`.
-        let header = self
-            .creation_header(head, s, rank > 0)
-            .map_err(|_| Creation::Refused)?;
-        let obligation = self.next_obligation.ok_or(Creation::Refused)?;
+    ) -> Result<StoredBlock, NotCreated> {
+        let dropped = self
+            .dropped_at_head()
+            .ok_or(CreationError::Build(CreationFault::MissingBlock))?;
+        let header = self.creation_header(head, s, rank > 0)?;
+        let obligation = self.next_obligation.unwrap_or(TailObligation::None);
         let mut block = unbuilt_block();
-        self.build_replay_into(obligation, dropped, header, &mut block)
-            .ok_or(Creation::Refused)?;
+        self.build_replay_into(obligation, dropped, header, &mut block)?;
         self.admit_own_head(&block, head, rank, now)
     }
 
@@ -165,50 +173,50 @@ impl<
     /// header's `mined_amount` and FR36's credit check are the ones a peer's
     /// Tier 3 judges against (FR63). `now` becomes the origin only for a
     /// replay that is emitted, and the next position is classified there
-    /// (DEC-538). A failure is [`Creation::Refused`] (DEC-452); a refused
-    /// admission is a bug, as in [`Self::admit_own_head`].
+    /// (DEC-538). A refused admission is a bug, as in
+    /// [`Self::admit_own_head`].
     #[inline(never)]
-    pub(super) fn emit_run_replay(&mut self, tip: u32, now: u64) -> Result<StoredBlock, Creation> {
-        let refused = Creation::Refused;
+    pub(super) fn emit_run_replay(
+        &mut self,
+        tip: u32,
+        now: u64,
+    ) -> Result<StoredBlock, NotCreated> {
         let direct = tip == self.active_chain_head_idx;
         let mut block = unbuilt_block();
-        let mut built = None;
+        let mut built = Err(CreationError::Project(CreationFault::Rewind));
         let mut build = |bc: &Self| built = bc.build_run_replay_into(tip, &mut block);
         if direct {
             build(self);
         } else if let Projected::RestoreFailed = self.branch_projection(tip, build) {
             self.ask_reentry(true, logging::cause("projection-restore"));
-            return Err(refused);
+            return Err(CreationError::Restore.into());
         }
-        built.ok_or(refused)?;
+        built?;
         let view = block.view();
         let hash = view.hash();
-        let idx = self.admit_created(&view, &hash, tip).map_err(|err| {
-            debug_assert!(
-                !matches!(
-                    err,
-                    AdmitError::Rejected(_) | AdmitError::InvalidExtension(_)
-                ),
-                "a created run replay was refused"
-            );
-            refused
-        })?;
-        if direct {
-            if idx != self.active_chain_head_idx {
-                return Err(refused);
-            }
-        } else {
+        let (idx, fault) = self
+            .admit_created(&view, &hash, tip)
+            .map_err(CreationError::Admit)?;
+        if direct && idx != self.active_chain_head_idx {
+            return Err(CreationError::NotHead(fault).into());
+        }
+        let kind = match view.payload_type() {
+            PAYLOAD_TYPE_TRANSACTION => logging::word("carry-forward"),
+            other => logging::kind(other),
+        };
+        self.record_created(kind, &view, &hash, None);
+        if !direct {
             if !self.reentry_due && idx != self.active_chain_head_idx {
                 self.compare_and_switch([Some(idx), None]);
             }
             if self.reentry_due {
-                return Err(refused);
+                return Err(NotCreated::Left(Creation::Refused));
             }
         }
         self.last_emit_ms = now;
         self.record_run_obligation(idx);
         if self.reentry_due {
-            return Err(refused);
+            return Err(NotCreated::Left(Creation::Refused));
         }
         Ok(StoredBlock { idx, hash })
     }
@@ -216,17 +224,28 @@ impl<
     /// The run replay on `tip` into `out`, on the derived state as it stands
     /// (the head's, or [`Self::emit_run_replay`]'s projected branch): the
     /// block `tip`'s extension drops, its obligation (the first match), the
-    /// override-form header, then [`Self::build_replay_into`]. `None` on a
-    /// failed read, no obligation it builds, or a failed build.
-    fn build_run_replay_into(&self, tip: u32, out: &mut Block) -> Option<()> {
-        let entry = self.blocks.get(tip)?;
+    /// override-form header, then [`Self::build_replay_into`].
+    fn build_run_replay_into(&self, tip: u32, out: &mut Block) -> Result<(), CreationError> {
+        let build = CreationError::Build;
+        let entry = self
+            .blocks
+            .get(tip)
+            .ok_or(build(CreationFault::MissingBlock))?;
         let (tip_seq, tip_hash) = (entry.sequence(), *entry.hash());
-        let w = self.active_chain_length()?;
+        let w = self
+            .active_chain_length()
+            .ok_or(build(CreationFault::NoConfiguration))?;
         let dropped = self
             .dropped_by_extension(tip, self.snake_chain_tail_idx, w)
-            .ok()??;
-        let obligation = self.tail_obligation(dropped).ok()?;
-        let header = self.post_deviation_header(tip_seq, tip_hash)?;
+            .ok()
+            .flatten()
+            .ok_or(build(CreationFault::MissingBlock))?;
+        let obligation = self
+            .tail_obligation(dropped)
+            .map_err(|_| build(CreationFault::Unreadable))?;
+        let header = self
+            .post_deviation_header(tip_seq, tip_hash)
+            .ok_or(CreationError::Header(CreationFault::SequenceCeiling))?;
         self.build_replay_into(obligation, dropped, header, out)
     }
 }

@@ -527,6 +527,11 @@ impl<const MAX_BRANCH_COUNT: usize> ChainHeadsTable<MAX_BRANCH_COUNT> {
         Some(head.tail_or_connection_idx)
     }
 
+    /// The head block of the entry in `slot`.
+    pub(crate) fn tip_at(&self, slot: usize) -> Option<u32> {
+        self.heads.get(slot).map(|head| head.head_idx)
+    }
+
     /// FR59 — counterpart to [`Self::stored_head_tail`]; see its rationale.
     pub(crate) fn set_missing_parent_hash(&mut self, slot: usize, hash: &[u8; 32]) {
         if let Some(head) = self.heads.get_mut(slot)

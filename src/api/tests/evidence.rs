@@ -849,13 +849,13 @@ fn a_foreign_evidence_above_d_does_not_release() {
     let (_, e, _) = evidence_by(4);
     let ev = evidence_of(&e, 2);
     let (_, mut l, _, d, d_idx) = proposer_chain(5);
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     let foreign = evidence_block(7, d.view().hash(), 3, &ev);
     plant_child(&mut l, &foreign, d_idx, true, true);
-    assert!(l.approval_live(), "not the proposer's");
+    assert!(l.approval_live().is_ok(), "not the proposer's");
     let own = evidence_block(7, d.view().hash(), 5, &ev);
     plant_child(&mut l, &own, d_idx, true, true);
-    assert!(!l.approval_live(), "the proposer's own releases");
+    assert!(l.approval_live().is_err(), "the proposer's own releases");
 }
 
 /// Review (AC8) — outside the pass the evidence check reads the
@@ -865,7 +865,7 @@ fn a_foreign_evidence_above_d_does_not_release() {
 fn an_invalid_counter_is_a_local_fault() {
     let (mut g, _, e) = evidence_observer(4);
     let ready = ready_projection(&g);
-    g.active_set.invalidate();
+    g.active_set.invalidate(crate::logging::cause("test"));
     assert_eq!(judge_on(&mut g, &e, &ready), Err(None));
 }
 
@@ -2565,7 +2565,7 @@ fn the_own_side_evidence_releases_the_accumulator() {
     let (_, mut l, _, d, d_idx, y) = sibling_proposer();
     accumulate(&mut l, &d, d_idx, 2);
     let e = l.build_evidence_block(d_idx).expect("evidence");
-    assert!(l.approval_live());
+    assert!(l.approval_live().is_ok());
     plant_child(&mut l, &e, d_idx, true, true);
     let e_idx = l.blocks.find(7, &e.view().hash()).expect("held");
     assert!(
@@ -2573,7 +2573,11 @@ fn the_own_side_evidence_releases_the_accumulator() {
         "a side block"
     );
     assert_eq!(head_of(&l), (6, y.view().hash()));
-    assert!(!l.approval_live(), "released");
+    assert_eq!(
+        l.approval_live(),
+        Err(crate::api::support::ApprovalEnd::OwnEvidence),
+        "released"
+    );
     assert!(l.build_evidence_block(d_idx).is_none());
     assert!(l.build_evidence_block(e_idx).is_none());
     assert_eq!(
@@ -2590,7 +2594,7 @@ fn an_evidence_on_another_fork_stops_nothing() {
     let (_, e, _) = evidence_by(4);
     let ev = evidence_of(&e, 2);
     let (g, mut l, blocks, _, d_idx) = proposer_chain(5);
-    assert!(l.open_approval(d_idx));
+    assert!(l.open_approval(d_idx).is_ok());
     let x5 = normal_after(&g, &blocks[4], 2, 51);
     let x6 = normal_after(&g, &x5, 2, 52);
     for block in [&x5, &x6] {
@@ -2603,7 +2607,7 @@ fn an_evidence_on_another_fork_stops_nothing() {
     let other = evidence_block(7, x6.view().hash(), 5, &ev);
     assert_eq!(evidence_of(&other, 2).deviation_sequence, 6);
     plant_child(&mut l, &other, x6_idx, true, true);
-    assert!(l.approval_live(), "another p − 1");
+    assert!(l.approval_live().is_ok(), "another p − 1");
 }
 
 // -- AC13.3: AR16 replay --

@@ -125,6 +125,7 @@ impl<
         let moved = head != start.grace_head;
         start.grace_head = head;
         if !self.is_ready() {
+            self.grace_told.forget();
             self.grace_state = GraceState::Unarmed;
             self.grace_marker = 0;
             start.anchor = anchor;
@@ -144,6 +145,7 @@ impl<
             .grace_parameters()
             .map_or(0, |(interval, _, _)| interval);
         self.grace_base = now.saturating_add(u64::from(interval));
+        self.grace_told.forget();
         self.grace_state = GraceState::Unarmed;
         self.grace_marker = 0;
     }
@@ -180,14 +182,48 @@ impl<
         let Some((count, reaches)) = fill else {
             return;
         };
-        if self.grace_state == GraceState::Unarmed
-            && (count > 0 || self.replay_due_at_awaited() || self.fact_due_direct(scan))
-        {
+        let mut starts = None;
+        if self.grace_state == GraceState::Unarmed {
+            starts = if count > 0 {
+                Some(logging::word("candidate"))
+            } else if self.replay_due_at_awaited() {
+                Some(logging::word("replay"))
+            } else if self.fact_due_direct(scan) {
+                Some(logging::word("fact"))
+            } else {
+                None
+            };
+        }
+        if starts.is_some() {
             self.grace_base = self.grace_base.max(now);
             self.grace_state = GraceState::Armed;
         }
         if self.grace_state == GraceState::Armed && reaches {
             self.grace_base = self.grace_base.min(now);
+        }
+        self.record_grace(starts, now);
+    }
+
+    /// Record 19: the schedule starts, and the highest rank it admits by now.
+    fn record_grace(&self, starts: Option<Note<&'static str>>, now: u64) {
+        if !logging::ON {
+            return;
+        }
+        if let Some(cause) = starts {
+            record!(
+                debug,
+                "grace state=starts seq={} from={} cause={cause}",
+                logging::OrNone(self.grace_position().map(|(p, _)| p)),
+                self.grace_base
+            );
+        }
+        let rank = self.grace_rank(now);
+        if rank > 0 && self.grace_told.changes_to(rank) {
+            record!(
+                debug,
+                "grace state=admits seq={} rank={rank}",
+                logging::OrNone(self.grace_position().map(|(p, _)| p))
+            );
         }
     }
 
@@ -310,10 +346,14 @@ impl<
     }
 
     /// [`GraceCheck`]'s answer for `creator`.
-    pub(super) fn grace_admitted(&mut self, creator: u32, grace: GraceCheck) -> bool {
+    pub(super) fn grace_admitted(
+        &mut self,
+        creator: u32,
+        grace: GraceCheck,
+    ) -> Result<(), Withheld> {
         match grace {
             GraceCheck::At(now) => self.grace_admits(creator, now),
-            GraceCheck::Admitted => true,
+            GraceCheck::Admitted => Ok(()),
         }
     }
 
@@ -323,7 +363,14 @@ impl<
     /// (a refused projection admits nothing; a failed restore re-enters at
     /// once, DEC-205). Rank 0 alone needs no rewind: the top's own block at
     /// `P_g` is never a support candidate.
-    pub(super) fn grace_admits(&mut self, creator: u32, now: u64) -> bool {
+    pub(super) fn grace_admits(&mut self, creator: u32, now: u64) -> Result<(), Withheld> {
+        let answer = |admits| {
+            if admits {
+                Ok(())
+            } else {
+                Err(Withheld::NotAdmitted)
+            }
+        };
         let k = self.grace_rank(now);
         // The Story 6.4 support tests: every rank admitted, on the real order.
         #[cfg(test)]
@@ -333,21 +380,21 @@ impl<
             k
         };
         let Some((p, anchor)) = self.grace_position() else {
-            return false;
+            return answer(false);
         };
         let head = self.active_chain_head_idx;
         if anchor == head {
-            return admitted(&self.vote_engine, creator, k);
+            return answer(admitted(&self.vote_engine, creator, k));
         }
         if k == 0 {
-            return false;
+            return answer(false);
         }
-        let Some(opener) = self.ancestor_at(head, p).ok().flatten() else {
-            return false;
-        };
-        let Some((run_creator, _)) = self.header_at(opener) else {
-            return false;
-        };
+        let opener = self
+            .ancestor_at(head, p)
+            .ok()
+            .flatten()
+            .ok_or(Withheld::MissingBlock)?;
+        let (run_creator, _) = self.header_at(opener).ok_or(Withheld::Unreadable)?;
         let mut admits = false;
         match self.vote_projection(opener, head, run_creator, true, |bc, at_tip| {
             if !at_tip {
@@ -355,11 +402,12 @@ impl<
             }
             true
         }) {
-            Projected::Done => admits,
-            Projected::Refused => false,
+            Projected::Done => answer(admits),
+            // The closure refuses nothing: a read failed.
+            Projected::Refused => Err(Withheld::Unreadable),
             Projected::RestoreFailed => {
                 self.reenter_after_failed_restore();
-                false
+                Err(Withheld::Restore)
             }
         }
     }
@@ -457,7 +505,7 @@ impl<
                 continue;
             }
             if let Some(message) =
-                self.evaluate_support(idx, creator, first_voted, GraceCheck::Admitted)
+                self.decide_support(idx, creator, first_voted, GraceCheck::Admitted)
             {
                 self.grace_marker = rank;
                 return Some(message);

@@ -180,6 +180,7 @@ impl<
         // prefix, or it could not have made the active block. The active block
         // is read for it: a corrupt slot is noted and released at the end of
         // the call (DEC-584). What intake cannot judge, DEC-608 settles later.
+        let mut twin_of = None;
         let signature_verified = is_block_zero
             || (self.lifecycle_phase == LifecyclePhase::Ready
                 && self
@@ -194,14 +195,21 @@ impl<
                             parent_on_chain.map_or(tail.sequence(), |seq| seq.max(tail.sequence()));
                         self.key_is_branch_independent(block.creator(), bound)
                             || parent_on_chain.is_some_and(|seq| {
-                                self.active_creator_above(seq) == Some(block.creator())
+                                let is_twin =
+                                    self.active_creator_above(seq) == Some(block.creator());
+                                twin_of = is_twin.then_some(seq + 1);
+                                is_twin
                             })
                     })
                 && match self.verify_block_creator_signature(block) {
                     Some(false) => {
+                        self.record_twin_at_intake(false, block, twin_of);
                         return Err(AdmitError::Rejected(Tier1Failure::CreatorSignatureInvalid));
                     }
-                    Some(true) => true,
+                    Some(true) => {
+                        self.record_twin_at_intake(true, block, twin_of);
+                        true
+                    }
                     // No key verdict: nothing is judged or marked here.
                     None => false,
                 });
@@ -257,6 +265,18 @@ impl<
         self.header_at(above).map(|(creator, _)| creator)
     }
 
+    /// Record 24 for a received block that claims the creator of the active
+    /// block at `active`, when intake read that creator.
+    fn record_twin_at_intake(&self, valid: bool, block: &BlockView, active: Option<u32>) {
+        let head = self.active_chain_head_idx;
+        if logging::ON
+            && let Some(Ok(Some(active))) = active.map(|seq| self.ancestor_at(head, seq))
+        {
+            let name = Some((block.sequence(), block.hash()));
+            self.record_twin(valid, block.creator(), name, active);
+        }
+    }
+
     /// The Tier 1 gate under the enforceable limits (FR9: a tentative
     /// configuration must not reject).
     fn tier1_gate_enforceable(&self, block: &BlockView) -> Result<(), AdmitError> {
@@ -284,17 +304,18 @@ impl<
     /// the signature it just made is the one peers verify), the run rules (a
     /// head extension's step judges them) — and, at the root, support and
     /// FR13. `Ok(idx)` with the block promoted when `idx` is the active head
-    /// afterwards; otherwise it stays Stored (`Extension::Local`).
+    /// afterwards; otherwise it stays Stored (`Extension::Local`), and the
+    /// second value is that fault.
     pub(super) fn admit_created(
         &mut self,
         block: &BlockView,
         hash: &[u8; 32],
         parent: u32,
-    ) -> Result<u32, AdmitError> {
+    ) -> Result<(u32, Note<Option<Why>>), AdmitError> {
         self.tier1_gate_enforceable(block)?;
         let prev_hash: [u8; 32] = block.previous_hash().try_into().unwrap_or([0; 32]);
         self.admit_resolved(block, hash, Some(parent), prev_hash, true, Source::Own)
-            .map(|admitted| admitted.idx)
+            .map(|admitted| (admitted.idx, admitted.fault))
     }
 
     /// Record 6 for a block that was stored: where it stands now.
@@ -815,7 +836,7 @@ impl<
             && let Some(x_idx) = self.blocks.find(sequence, &hash)
         {
             self.restart_grace_if_moved(&mut before, now);
-            if let Some(message) = self.evaluate_support(
+            if let Some(message) = self.decide_support(
                 x_idx,
                 block.creator(),
                 block.first_voted_node(),
@@ -834,10 +855,14 @@ impl<
         {
             outcome = ReceiveBlockOutcome::AcceptedAndSendReDisseminatedTx(hash);
         }
-        (
-            outcome,
-            self.settle_call(before, now, Creation::Open, false, None),
-        )
+        let next = self.settle_call(before, now, Creation::Open, false, None);
+        // The end of the call can leave Ready and empty the mempool.
+        if let ReceiveBlockOutcome::AcceptedAndSendReDisseminatedTx(hash) = &outcome
+            && self.is_ready()
+        {
+            record!(debug, "resent tx={}", logging::Hex(*hash));
+        }
+        (outcome, next)
     }
 }
 

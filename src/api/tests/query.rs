@@ -456,11 +456,13 @@ fn is_verified<S: StorageTrait>(bc: &Chain16<S>, block: &Block) -> bool {
 fn a_late_forged_twin_is_refused_before_the_write() {
     let (mut bc, blocks) = reseeded();
     let slots = slots_of(&bc.storage);
+    super::logging::listen();
     assert_eq!(
         receive(&mut bc, &beside(&blocks, 4, 0x66)),
         ReceiveBlockOutcome::Rejected(RejectReason::InvalidEvidence)
     );
     assert!(slots_of(&bc.storage) == slots, "nothing written");
+    super::logging::tells_twin("forged", &beside(&blocks, 4, 0x66), &blocks[4]);
     assert_eq!(ask(&bc, &first_tx(&blocks[5])), confirmed(1, false, false));
 }
 

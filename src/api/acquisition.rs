@@ -115,10 +115,7 @@ impl<
         // configuration held the active-length condition is not evaluated.
         // Acceptance keeps `W + 2·H` within the `u32` block-storage capacity
         // (check 16), so the sum fits a `u32`.
-        let required = self
-            .active_chain_length()
-            .zip(self.verification_horizon())
-            .map(|(w, h)| w + h);
+        let required = self.fr2_length();
         let mut candidates = self.tips();
         for (idx, candidate) in candidates.iter_mut().enumerate() {
             *candidate = *candidate
@@ -161,11 +158,18 @@ impl<
     /// then delete its head — a valid block when the segment is still shorter
     /// than its own chain's `W` (block #0 alone, or a held configuration of
     /// another chain). A later admission re-evaluates.
-    fn is_acquisition_candidate(&self, tip: u32, required: Option<u32>) -> bool {
+    pub(super) fn is_acquisition_candidate(&self, tip: u32, required: Option<u32>) -> bool {
         self.segment(tip).is_some_and(|segment| {
             (segment.earliest == 0 || required.is_some_and(|required| segment.len >= required))
                 && self.scan_candidate_chain_config(tip, NONE_REF).0 != NONE_REF
         })
+    }
+
+    /// `W + H`, the length a window-anchored segment needs (DEC-177).
+    pub(super) fn fr2_length(&self) -> Option<u32> {
+        self.active_chain_length()
+            .zip(self.verification_horizon())
+            .map(|(w, h)| w + h)
     }
 
     /// The continuous blocks from `tip` down. RAM only.
@@ -197,10 +201,7 @@ impl<
         if !logging::ON {
             return;
         }
-        let required = self
-            .active_chain_length()
-            .zip(self.verification_horizon())
-            .map(|(w, h)| w + h);
+        let required = self.fr2_length();
         let tips = self.tips();
         let best = (0..MAX_BLOCKS as u32)
             .filter(|idx| tips[*idx as usize])
@@ -462,6 +463,7 @@ impl<
                     // becomes live.
                     self.check_fault.settle();
                     self.set_lifecycle_phase(LifecyclePhase::Ready, logging::cause("valid"));
+                    self.record_running_drops();
                     // Side branches retained while Collecting are connected by
                     // the caller, after every cleanup (Story 6.1 AC3).
                     return false;
@@ -616,7 +618,7 @@ impl<
     pub(super) fn reset_vote_engine(&mut self) {
         // The active set is part of the projection (Story 6.4 D2): invalid
         // until the next ready entry builds it.
-        self.active_set.invalidate();
+        self.active_set.invalidate(logging::cause("reset"));
         match self.chain_config.active_configuration() {
             // FR37 parameters from the chain, and an empty working set.
             Some(config) => self

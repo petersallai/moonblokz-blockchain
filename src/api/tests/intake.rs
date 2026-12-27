@@ -56,7 +56,7 @@ pub(super) fn transfer_by(
 }
 
 /// Node #0's self-transfer anchored at `anchor`, at the minimum fee.
-fn zero_transfer(anchor: u32, vote: u32, comment: u64) -> NodeTransfer {
+pub(super) fn zero_transfer(anchor: u32, vote: u32, comment: u64) -> NodeTransfer {
     transfer_by(0, 1, 0, 5, anchor, TEST_TRANSFER_FEE, vote, comment)
 }
 
@@ -901,11 +901,15 @@ fn a_registrations_acceptance_window_starts_at_the_tail() {
     let mut founder = w6_founder_at_eight();
     let at_tail = registration_tx(3, 0, 1, NODE_ONE_KEY);
     let below_tail = registration_tx(2, 0, 1, 0x32);
+    super::logging::listen();
     assert_eq!(
         submit(&mut founder, below_tail.as_bytes()),
         O::Rejected,
         "S_tail − 1"
     );
+    assert!(super::logging::heard_of(
+        "result=rejected cause=anchor-below-window"
+    ));
     assert_eq!(
         submit(&mut founder, at_tail.as_bytes()),
         O::AcceptedToMempool,

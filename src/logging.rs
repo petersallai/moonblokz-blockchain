@@ -13,7 +13,10 @@ use core::fmt;
 #[cfg(not(feature = "logging"))]
 use core::marker::PhantomData;
 
-use moonblokz_chain_types::{BlockView, calculate_hash};
+use moonblokz_chain_types::{
+    BlockView, PAYLOAD_TYPE_APPROVAL, PAYLOAD_TYPE_BALANCE, PAYLOAD_TYPE_CHAIN_CONFIG,
+    PAYLOAD_TYPE_TWIN_FACT, TransactionView, TwinFactView, calculate_hash,
+};
 
 use crate::blocks::BlockEntry;
 use crate::lifecycle::LifecyclePhase;
@@ -24,12 +27,16 @@ pub(crate) const ON: bool = cfg!(feature = "logging");
 
 /// `record!(level, "name key={}", value)` — one record. With logging off the
 /// arguments are type-checked and never evaluated.
-/// `record!(repeats => Level, …)` writes at `debug` when `repeats` holds.
+/// `record!(repeats => Level, …)` writes at `debug` when `repeats` holds,
+/// `record!(holds => One / Other, …)` at one of two levels.
 #[cfg(feature = "logging")]
 macro_rules! record {
     ($repeats:expr => $level:ident, $($arg:tt)+) => {
+        record!($repeats => Debug / $level, $($arg)+)
+    };
+    ($holds:expr => $level:ident / $other:ident, $($arg:tt)+) => {
         ::log::log!(
-            if $repeats { ::log::Level::Debug } else { ::log::Level::$level },
+            if $holds { ::log::Level::$level } else { ::log::Level::$other },
             $($arg)+
         )
     };
@@ -37,9 +44,9 @@ macro_rules! record {
 }
 #[cfg(not(feature = "logging"))]
 macro_rules! record {
-    ($repeats:expr => $level:ident, $($arg:tt)+) => {
+    ($holds:expr => $level:ident $(/ $other:ident)?, $($arg:tt)+) => {
         if false {
-            let _ = $repeats;
+            let _ = $holds;
             let _ = ::core::format_args!($($arg)+);
         }
     };
@@ -104,6 +111,20 @@ impl<T> Note<T> {
     #[inline(always)]
     pub(crate) fn new(_value: impl FnOnce() -> T) -> Self {
         Self(PhantomData)
+    }
+}
+
+#[cfg(test)]
+impl<T: PartialEq> PartialEq for Note<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.value() == other.value()
+    }
+}
+
+#[cfg(test)]
+impl<T> fmt::Debug for Note<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Note")
     }
 }
 
@@ -188,6 +209,7 @@ pub(crate) fn phase(phase: &LifecyclePhase) -> Note<&'static str> {
 }
 
 /// Bytes in hexadecimal, whole.
+#[derive(Clone, Copy)]
 pub(crate) struct Hex<const N: usize>(pub(crate) [u8; N]);
 
 impl<const N: usize> fmt::Display for Hex<N> {
@@ -215,6 +237,80 @@ pub(crate) fn name_of(sequence: u32, hash: &[u8; 32]) -> Note<Name> {
 #[inline(always)]
 pub(crate) fn no_name() -> Note<Name> {
     Note::new(|| Name(None))
+}
+
+/// The name of the block `view` reads.
+#[inline(always)]
+pub(crate) fn name_in(view: &BlockView<'_>) -> Note<Name> {
+    Note::new(|| Name(Some((view.sequence(), view.hash()))))
+}
+
+/// A transaction's name, its whole hash.
+#[inline(always)]
+pub(crate) fn tx_name(tx: &TransactionView<'_>) -> Note<Hex<32>> {
+    Note::new(|| Hex(tx.hash()))
+}
+
+/// Record 27: the entry `tx` left the mempool, came back or changed its state.
+#[inline(always)]
+pub(crate) fn tx_state(
+    tx: Note<Hex<32>>,
+    change: &'static str,
+    cause: impl fmt::Display,
+    block: Note<Name>,
+) {
+    record!(
+        debug,
+        "tx-state tx={tx} change={change} cause={cause} block={block}"
+    );
+}
+
+/// [`tx_state`] inside a predicate of the mempool, which is asked once for
+/// each entry: gives `hit` back, and writes when it holds.
+#[inline(always)]
+pub(crate) fn changed(
+    hit: bool,
+    entry: &TransactionView<'_>,
+    change: &'static str,
+    cause: impl fmt::Display,
+    block: Note<Name>,
+) -> bool {
+    if hit {
+        tx_state(tx_name(entry), change, cause, block);
+    }
+    hit
+}
+
+/// Record 33: a trial starts. What it does to the state is undone.
+#[inline(always)]
+pub(crate) fn trial(reason: &'static str, of: impl fmt::Display) {
+    record!(trace, "trial reason={reason} of={of}");
+}
+
+/// Record 33: the trial's end, on every way out.
+#[inline(always)]
+pub(crate) fn trial_end(
+    reason: &'static str,
+    of: impl fmt::Display,
+    verdict: &'static str,
+    cause: impl fmt::Display,
+) {
+    record!(
+        trace,
+        "trial-end reason={reason} of={of} verdict={verdict} cause={cause}"
+    );
+}
+
+/// The kind of a created block, by its payload.
+#[inline(always)]
+pub(crate) fn kind(payload_type: u8) -> Note<&'static str> {
+    Note::new(|| match payload_type {
+        PAYLOAD_TYPE_BALANCE => "balance",
+        PAYLOAD_TYPE_CHAIN_CONFIG => "chain-config",
+        PAYLOAD_TYPE_APPROVAL => "approval",
+        PAYLOAD_TYPE_TWIN_FACT => "twin-fact",
+        _ => "ordinary",
+    })
 }
 
 /// The digest of a configuration's content.
@@ -249,6 +345,28 @@ impl<T: Copy + PartialEq> Told<T> {
 
 #[cfg(not(feature = "logging"))]
 const _: () = assert!(size_of::<Told<(u32, u32)>>() == 0);
+
+/// The last things told, for an event that every scan meets again.
+pub(crate) struct Seen(Note<core::cell::Cell<([u32; 8], usize)>>);
+
+impl Seen {
+    pub(crate) fn new() -> Self {
+        Self(Note::new(|| core::cell::Cell::new(([0; 8], 0))))
+    }
+
+    /// Whether `key` is not among them; remembers it in the oldest one's place.
+    pub(crate) fn is_new(&self, key: u32) -> bool {
+        self.0.value().is_some_and(|seen| {
+            let (mut keys, next) = seen.get();
+            let new = !keys.contains(&key);
+            if new {
+                keys[next] = key;
+                seen.set((keys, (next + 1) % keys.len()));
+            }
+            new
+        })
+    }
+}
 
 /// The fault of this node that ended the last full check. While the next
 /// checks end in the same one, their records are `debug!` (DEC-650): every
@@ -328,6 +446,8 @@ pub(crate) struct HeadFacts {
     /// UTXO outputs the block spends and adds.
     spent: u16,
     added: u16,
+    /// A twin fact block's equivocator and its votes before.
+    pub(crate) fact: Option<(u32, u32)>,
 }
 
 #[inline(always)]
@@ -340,6 +460,10 @@ pub(crate) fn head_facts(view: &BlockView<'_>) -> Note<HeadFacts> {
             votes: view.consumed_votes().into(),
             spent: 0,
             added: 0,
+            fact: (view.payload_type() == PAYLOAD_TYPE_TWIN_FACT)
+                .then(|| TwinFactView::from_payload(view.payload()))
+                .flatten()
+                .map(|fact| (fact.creator(), fact.snapshot())),
         };
         for tx in view.transactions().iter().flat_map(|list| list.iter()) {
             facts.transactions += 1;

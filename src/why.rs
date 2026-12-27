@@ -9,7 +9,9 @@ use moonblokz_storage::StorageError;
 use moonblokz_vote::VoteEngineError;
 
 use crate::api::{
-    AdmitError, GateClosed, LockFailure, ProcessingError, SaveFailure, ValidationReason,
+    AdmitError, ApprovalEnd, CreationError, CreationFault, GateClosed, LockFailure, NotAnswered,
+    NotOpened, ProcessingError, SaveFailure, SupportRefusal, SupportTaken, TxCause,
+    ValidationReason, Withheld,
 };
 use crate::reconciliation::SwitchRefusal;
 use crate::staged_validation::Tier1Failure;
@@ -275,6 +277,170 @@ impl Explain for GateClosed {
     }
 }
 
+/// The step at which a creation failed; its cause is [`CreationError::cause`].
+impl Explain for CreationError {
+    fn word(&self) -> &'static str {
+        match self {
+            Self::Header(_) => "header",
+            Self::CarryForward(_) => "carry-forward",
+            Self::Build(_) => "build",
+            Self::Project(_) => "project",
+            Self::Sign => "sign",
+            Self::Admit(_) => "admit",
+            Self::NotHead(_) => "not-head",
+            Self::Restore => "restore",
+        }
+    }
+}
+
+impl Explain for CreationFault {
+    fn word(&self) -> &'static str {
+        match self {
+            Self::MissingBlock => "missing-block",
+            Self::Unreadable => "unreadable",
+            Self::NoConfiguration => "no-configuration",
+            Self::SequenceCeiling => "sequence-ceiling",
+            Self::NoTop => "no-top",
+            Self::Vote(err) => err.word(),
+            Self::WrongKind => "wrong-kind",
+            Self::FeeDeclined => "fee-declined",
+            Self::NothingOwed => "nothing-owed",
+            Self::CreditOverflow => "credit-overflow",
+            Self::MissingKey => "missing-key",
+            Self::NoRoom => "no-room",
+            Self::Content => "content",
+            Self::Step(err) => err.word(),
+            Self::TwinUnjudged => "twin-unjudged",
+            Self::NotDue => "not-due",
+            Self::Aggregate => "aggregate",
+            Self::Rewind => "rewind",
+            Self::CreatorNotTop => "creator-not-top",
+            Self::VoteSum => "vote-sum",
+        }
+    }
+}
+
+impl Explain for NotOpened {
+    fn word(&self) -> &'static str {
+        match self {
+            Self::NotReady => "not-ready",
+            Self::ActiveSetOff => "active-set-off",
+            Self::NoConfiguration => "no-configuration",
+            Self::MissingBlock => "missing-block",
+            Self::Unreadable => "unreadable",
+            Self::ParentNotActive => "parent-not-active",
+            Self::RunBound => "run-bound",
+            Self::BelowFloor => "below-floor",
+            Self::NoDeviation => "no-deviation",
+            Self::OtherBlockActive => "other-block-active",
+            Self::NoSubgroup => "no-subgroup",
+        }
+    }
+}
+
+impl Explain for ApprovalEnd {
+    fn word(&self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::NotReady => "not-ready",
+            Self::RunBound => "run-bound",
+            Self::BlockDeleted => "block-deleted",
+            Self::ParentNotActive => "parent-not-active",
+            Self::BelowFloor => "below-floor",
+            Self::OwnEvidence => "own-evidence",
+            Self::OtherEvidence => "other-evidence",
+            Self::RegularBlock => "regular-block",
+        }
+    }
+}
+
+impl Explain for Withheld {
+    fn word(&self) -> &'static str {
+        match self {
+            Self::NotReady => "not-ready",
+            Self::ActiveSetOff => "active-set-off",
+            Self::MissingBlock => "missing-block",
+            Self::Unreadable => "unreadable",
+            Self::BelowFloor => "below-floor",
+            Self::OtherSupported => "other-supported",
+            Self::Unverified => "unverified",
+            Self::ParentNotActive => "parent-not-active",
+            Self::NotAdmitted => "not-admitted",
+            Self::Restore => "restore",
+            Self::NotConnected => "not-connected",
+            Self::ReplayMismatch => "replay-mismatch",
+            Self::OtherBlockActive => "other-block-active",
+            Self::NoDeviation => "no-deviation",
+            Self::EvidenceHeld => "evidence-held",
+            Self::RegularBlock => "regular-block",
+            Self::NotMember => "not-member",
+            Self::RingFull => "ring-full",
+        }
+    }
+}
+
+impl Explain for SupportTaken {
+    fn word(&self) -> &'static str {
+        match self {
+            Self::Counted => "counted",
+            Self::Verified => "verified",
+            Self::Unverified => "unverified",
+            Self::ApprovalOver => "approval-over",
+            Self::HeldAlready => "held-already",
+            Self::Surplus => "surplus",
+            Self::MissingKey => "missing-key",
+        }
+    }
+}
+
+impl Explain for SupportRefusal {
+    fn word(&self) -> &'static str {
+        match self {
+            Self::RestartRefused => "restart-refused",
+            Self::Duplicate => "duplicate",
+            Self::UnknownNode => "unknown-node",
+            Self::EvidenceHeld => "evidence-held",
+            Self::WrongProposer => "wrong-proposer",
+            Self::RegularBlock => "regular-block",
+            Self::NotMember => "not-member",
+            Self::SignatureInvalid => "signature-invalid",
+        }
+    }
+}
+
+impl Explain for TxCause {
+    fn word(&self) -> &'static str {
+        match self {
+            Self::NotReady => "not-ready",
+            Self::MissingHead => "missing-head",
+            Self::SequenceCeiling => "sequence-ceiling",
+            Self::TooLarge => "too-large",
+            Self::CarryForward => "carry-forward",
+            Self::BeyondHorizon => "beyond-horizon",
+            Self::Rule(err) => err.word(),
+            Self::TooManyOutputs => "too-many-outputs",
+            Self::HeldAlready => "held-already",
+            Self::OnChain => "on-chain",
+            Self::ScanUnread => "scan-unread",
+            Self::FutureReference => "future-reference",
+            Self::Step(err) => err.word(),
+            Self::NoRoom => "no-room",
+        }
+    }
+}
+
+impl Explain for NotAnswered {
+    fn word(&self) -> &'static str {
+        match self {
+            Self::NotReady => "not-ready",
+            Self::TooSoon => "too-soon",
+            Self::NoConfiguration => "no-configuration",
+            Self::NoNextBlock => "no-next-block",
+            Self::NothingToSend => "nothing-to-send",
+        }
+    }
+}
+
 /// Test comparison and output through the words: the errors of the storage and
 /// the configuration crates have neither trait.
 #[cfg(test)]
@@ -328,6 +494,6 @@ mod tests {
             }
             types += 1;
         }
-        assert_eq!((types, words), (11, 116));
+        assert_eq!((types, words), (20, 212));
     }
 }

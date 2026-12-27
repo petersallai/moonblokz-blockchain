@@ -353,7 +353,7 @@ fn a_re_add_skips_a_key_the_pool_already_holds() {
 /// with a transfer of its own, node #0's `x4` with a forged vote header, and
 /// node #1's `x5` on it. `x3` alone ranks below `z3` (one value, no larger, a
 /// higher hash on a tie), so the restored chain stays the head (DEC-574).
-fn failed_switch_world() -> (TestChain, Block, [Block; 3]) {
+pub(super) fn failed_switch_world() -> (TestChain, Block, [Block; 3]) {
     let (mut bc, _, b1) = ready_genesis(16);
     let a2 = alt(2, b1.view().hash(), 0, 0, 1, 7, true);
     assert_eq!(receive(&mut bc, &a2), ReceiveBlockOutcome::AcceptedSilently);
@@ -375,7 +375,10 @@ fn failed_switch_world() -> (TestChain, Block, [Block; 3]) {
 
 /// A full pool of node #1's transfers (not own for node #0), the first
 /// `deferred` of them Deferred.
-fn fill_pool<S: StorageTrait>(bc: &mut Chain16<S>, deferred: usize) -> std::vec::Vec<NodeTransfer> {
+pub(super) fn fill_pool<S: StorageTrait>(
+    bc: &mut Chain16<S>,
+    deferred: usize,
+) -> std::vec::Vec<NodeTransfer> {
     let fillers: std::vec::Vec<NodeTransfer> = (0..TEST_MEMPOOL_ENTRIES as u64)
         .map(|i| transfer_by(1, NODE_ONE_KEY, 2, 100 + i, 1, TEST_TRANSFER_FEE, 0, 0))
         .collect();
@@ -386,7 +389,7 @@ fn fill_pool<S: StorageTrait>(bc: &mut Chain16<S>, deferred: usize) -> std::vec:
 }
 
 /// The transactions of `block`, as bytes.
-fn txs_of(block: &Block) -> std::vec::Vec<std::vec::Vec<u8>> {
+pub(super) fn txs_of(block: &Block) -> std::vec::Vec<std::vec::Vec<u8>> {
     block
         .view()
         .transactions()
@@ -939,13 +942,19 @@ fn scan_pending<S: StorageTrait>(bc: &Chain16<S>, bytes: &[u8]) -> bool {
 
 /// Node #1's transfer to node #0 of `amount`, anchored at `anchor`, voting
 /// for `vote`, at `fee`.
-fn one_transfer(amount: u64, anchor: u32, fee: u32, vote: u32, comment: u64) -> NodeTransfer {
+pub(super) fn one_transfer(
+    amount: u64,
+    anchor: u32,
+    fee: u32,
+    vote: u32,
+    comment: u64,
+) -> NodeTransfer {
     transfer_by(1, NODE_ONE_KEY, 0, amount, anchor, fee, vote, comment)
 }
 
 /// The block of `bc`'s top at `seq` on `prev`, `bc`'s active head, carrying
 /// `txs` (I-10).
-fn transfers_block<S: StorageTrait>(
+pub(super) fn transfers_block<S: StorageTrait>(
     bc: &Chain16<S>,
     seq: u32,
     prev: &Block,
@@ -1262,7 +1271,11 @@ fn a_rescan_past_an_unreadable_block_removes_a_confirmed_entry() {
     assert!(scan_pending(&bc, included.as_bytes()));
     bc.storage.failing_read_slot = slot(&bc, &b6);
     let b7 = transfers_block(&bc, 7, &b6, &[&carrier(7)]);
+    super::logging::listen();
     assert!(accepted(&receive(&mut bc, &b7)));
+    assert!(super::logging::heard_of(
+        " change=in-block cause=on-chain block=none"
+    ));
     assert!(!in_pool(&bc, included.as_bytes()), "found in #5");
     assert!(scan_pending(&bc, fresh.as_bytes()) && is_deferred(&bc, fresh.as_bytes()));
 }

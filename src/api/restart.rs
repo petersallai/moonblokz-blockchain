@@ -1,7 +1,16 @@
 //! FR59 restart: the block tree rebuilt from durable storage (Story 5.10).
 
+use super::fact::is_lost;
 use super::*;
 use moonblokz_storage::ControlPlaneData;
+
+/// The lowest block of a waiting branch that could not be read.
+pub(super) struct Unread {
+    pub(super) tail: u32,
+    /// Its content is lost: a corrupt or an empty slot (DEC-616).
+    pub(super) lost: bool,
+    pub(super) cause: Cause,
+}
 
 /// What an FR59 rebuild sweep found beside the tree: how many slots held
 /// something that could not be turned into a block, which separates a damaged
@@ -517,13 +526,34 @@ impl<
         // all-zero sentinel and `select_parent_recovery` emits FR19 requests for
         // a hash that can never resolve — for the lifetime of the node. The
         // crate warns about exactly that state twice already.
-        while let Some((tail, cause)) = self.rebuild_chain_heads() {
-            let config = self.config_source();
-            self.leave_out(&mut stats, tail, cause);
-            self.reload_lost_configuration(config, "unreadable");
-        }
+        self.rebuild_readable_heads(Some(&mut stats));
 
         stats
+    }
+
+    /// Builds `chain_heads` from the block table. The lowest block of a waiting
+    /// branch leaves the tree when it cannot be read: nobody would know which
+    /// parent the branch waits for (DEC-647, DEC-653). Its child, now the
+    /// lowest, asks for it.
+    ///
+    /// `restart` counts these blocks. In a running node a block in a corrupt
+    /// slot stays: the end of the call releases it (DEC-584), after the one
+    /// noted before it if there is one, and comes back here.
+    pub(super) fn rebuild_readable_heads(&mut self, mut restart: Option<&mut RebuildStats>) {
+        while let Some(Unread { tail, lost, cause }) = self.rebuild_chain_heads() {
+            if lost && restart.is_none() {
+                return;
+            }
+            let config = self.config_source();
+            let block = logging::name(self.blocks.get(tail));
+            if let Some(stats) = &mut restart {
+                self.leave_out(stats, tail, cause);
+            } else {
+                self.delete_alone(tail);
+                record!(debug, "deleted first={} count=1 cause=unreadable", block);
+            }
+            self.reload_lost_configuration(config, "unreadable");
+        }
     }
 
     /// Takes the block at `idx`, whose later read failed, out of the rebuilt
@@ -543,7 +573,7 @@ impl<
     /// derive. One read per Stored head; an unreadable tail keeps its value,
     /// and the first one is returned. Used by the FR59 rebuild and the index
     /// self-repair.
-    pub(super) fn seed_missing_parent_hashes(&mut self) -> Option<(u32, Cause)> {
+    pub(super) fn seed_missing_parent_hashes(&mut self) -> Option<Unread> {
         let mut unread = None;
         for slot in 0..MAX_BRANCH_COUNT {
             let Some(tail_idx) = self.chain_heads.stored_head_tail(slot) else {
@@ -551,7 +581,13 @@ impl<
             };
             match self.previous_hash_of(tail_idx) {
                 Ok(prev_hash) => self.chain_heads.set_missing_parent_hash(slot, &prev_hash),
-                Err(cause) => unread = unread.or(Some((tail_idx, cause))),
+                Err((lost, cause)) => {
+                    unread = unread.or(Some(Unread {
+                        tail: tail_idx,
+                        lost,
+                        cause,
+                    }))
+                }
             }
         }
         unread
@@ -561,7 +597,8 @@ impl<
     /// whose `parent_ref` names a freed slot is unlinked, becoming the
     /// tail-point of a Stored fragment that FR19 parent recovery asks for
     /// again. The tree is then classified afresh and the new tail-points' missing
-    /// parents read from storage. Nothing is deleted; no deletion path leaves
+    /// parents read from storage. Nothing is deleted but a tail-point that
+    /// cannot be read ([`Self::rebuild_readable_heads`]); no deletion path leaves
     /// such a reference (every deletion is child-closed and the tail release
     /// unlinks the new tail), so this only guards against a defect.
     /// O(`MAX_BLOCKS`), plus one read per Stored head when anything changed.
@@ -582,17 +619,20 @@ impl<
             // parents hold none.
             self.chain_heads
                 .on_blocks_deleted(&mut self.blocks, &[], NONE_REF);
-            self.seed_missing_parent_hashes();
+            if self.seed_missing_parent_hashes().is_some() {
+                self.rebuild_readable_heads(None);
+            }
         }
     }
 
     /// The `previous_hash` of the block in durable slot `idx`, trimmed to its
-    /// recovered exact length; why, when the slot cannot be read or measured.
-    fn previous_hash_of(&self, idx: u32) -> Result<[u8; 32], Cause> {
+    /// recovered exact length; whether the content is lost and why, when the
+    /// slot cannot be read or measured.
+    fn previous_hash_of(&self, idx: u32) -> Result<[u8; 32], (bool, Cause)> {
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         self.read_slot(idx, &mut buf)
-            .map_err(|err| logging::why(&err))?;
-        Self::previous_hash_in(&buf)
+            .map_err(|err| (is_lost(&err), logging::why(&err)))?;
+        Self::previous_hash_in(&buf).map_err(|cause| (false, cause))
     }
 
     /// The `previous_hash` in a slot's bytes.

@@ -11,6 +11,8 @@
 use moonblokz_chain_types::{HASH_SIZE, calculate_hash};
 use moonblokz_crypto::{MAX_AGGREGATED_SIGNATURES, MULTI_SIGNATURE_SIZE};
 
+use crate::logging::{self, Cause};
+
 /// FR12 — the support message a node returns, through
 /// [`crate::ReceiveBlockOutcome::AcceptedAndSendSupport`], when it endorses a
 /// deviating block (D4, owned).
@@ -472,6 +474,8 @@ impl SupportDedupe {
 pub(crate) struct ActiveSetCounter<const MAX_NODES: usize> {
     counts: [u16; MAX_NODES],
     tail_creator: u32,
+    /// What invalidated it last.
+    off: Cause,
 }
 
 /// The `tail_creator` of an invalid counter.
@@ -483,7 +487,7 @@ impl<const MAX_NODES: usize> ActiveSetCounter<MAX_NODES> {
     pub(crate) fn init(slot: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
         let p = slot.as_mut_ptr();
         // SAFETY: `p` comes from a live `&mut MaybeUninit<Self>`, so it is
-        // non-null, aligned, valid for writes of `Self` and not aliased; both
+        // non-null, aligned, valid for writes of `Self` and not aliased; all
         // fields are written before the slot is assumed initialized, and zero
         // is a valid `u16`.
         unsafe {
@@ -491,6 +495,7 @@ impl<const MAX_NODES: usize> ActiveSetCounter<MAX_NODES> {
                 .cast::<u16>()
                 .write_bytes(0, MAX_NODES);
             (&raw mut (*p).tail_creator).write(COUNTER_INVALID);
+            (&raw mut (*p).off).write(logging::cause("not-built"));
         }
         // SAFETY: every field of `Self` was written above.
         unsafe { slot.assume_init_mut() }
@@ -503,6 +508,7 @@ impl<const MAX_NODES: usize> ActiveSetCounter<MAX_NODES> {
         Self {
             counts: [0; MAX_NODES],
             tail_creator: COUNTER_INVALID,
+            off: logging::cause("not-built"),
         }
     }
 
@@ -512,8 +518,14 @@ impl<const MAX_NODES: usize> ActiveSetCounter<MAX_NODES> {
     }
 
     /// Marks the counter invalid until the next ready entry rebuilds it.
-    pub(crate) fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self, cause: Cause) {
         self.tail_creator = COUNTER_INVALID;
+        self.off = cause;
+    }
+
+    /// What invalidated the counter, for record 23.
+    pub(crate) fn off(&self) -> Cause {
+        self.off
     }
 
     /// The creator of the current window tail.
@@ -543,7 +555,7 @@ impl<const MAX_NODES: usize> ActiveSetCounter<MAX_NODES> {
         }
         match self.counts.get_mut(creator as usize) {
             Some(count) if *count < u16::MAX => *count += 1,
-            _ => self.invalidate(),
+            _ => self.invalidate(logging::cause("count-overflow")),
         }
     }
 
@@ -555,7 +567,7 @@ impl<const MAX_NODES: usize> ActiveSetCounter<MAX_NODES> {
         }
         match self.counts.get_mut(creator as usize) {
             Some(count) if *count > 0 => *count -= 1,
-            _ => self.invalidate(),
+            _ => self.invalidate(logging::cause("count-underflow")),
         }
     }
 

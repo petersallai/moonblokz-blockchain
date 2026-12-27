@@ -22,6 +22,7 @@ use super::redissemination::utxo_outputs;
 use super::twin::TwinScan;
 use super::*;
 use crate::creator::rank_of;
+use crate::why::Explain;
 
 /// What a call's own creation attempt leaves for the creation call it
 /// returns (DEC-452, amending DEC-450). Every root but `on_tick` passes
@@ -43,6 +44,105 @@ pub(super) enum Creation {
     /// state-changing call, so a persistent fault cannot turn into a signing
     /// loop (DEC-452).
     Refused,
+}
+
+/// Why a creation attempt gave no block to hand out.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(super) enum NotCreated {
+    /// No failure: the [`Creation`] the call returns.
+    Left(Creation),
+    /// A local failure: [`Creation::Refused`], told by record 18.
+    Failed(CreationError),
+}
+
+impl From<CreationError> for NotCreated {
+    fn from(error: CreationError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// The step at which a block the local node owed was not made, and why.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) enum CreationError {
+    Header(CreationFault),
+    CarryForward(CreationFault),
+    Build(CreationFault),
+    /// The approval evidence: the state at the deviation or at its tip.
+    Project(CreationFault),
+    Sign,
+    Admit(AdmitError),
+    /// Stored, but it did not become the active head; the fault, if known.
+    NotHead(Note<Option<logging::Why>>),
+    /// The call has to build the node's state again.
+    Restore,
+}
+
+impl CreationError {
+    pub(super) fn cause(&self) -> Cause {
+        match self {
+            Self::Header(fault)
+            | Self::CarryForward(fault)
+            | Self::Build(fault)
+            | Self::Project(fault) => logging::why(fault),
+            Self::Admit(error) => logging::why(error),
+            Self::Sign => logging::cause("signing"),
+            Self::NotHead(fault) => match fault.get().flatten() {
+                Some(why) => Note::new(|| why),
+                None => logging::cause("stored"),
+            },
+            Self::Restore => logging::cause("re-entry"),
+        }
+    }
+
+    /// The node's own checks refused the block it built: a bug.
+    pub(super) fn is_own_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::Admit(AdmitError::Rejected(_) | AdmitError::InvalidExtension(_))
+        )
+    }
+}
+
+/// Why a step of [`CreationError`] failed.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) enum CreationFault {
+    /// A block the step needs is not in the table.
+    MissingBlock,
+    /// A block the step needs could not be read.
+    Unreadable,
+    NoConfiguration,
+    SequenceCeiling,
+    /// The creator order has no top.
+    NoTop,
+    Vote(VoteEngineError),
+    /// The dropped or repeated block has a payload the step cannot carry on.
+    WrongKind,
+    /// The custodian fee could not be resolved.
+    FeeDeclined,
+    /// The next block owes no replay, or no output is worth carrying.
+    NothingOwed,
+    /// FR36: the block's credit does not fit the local balance.
+    CreditOverflow,
+    /// A registered node without a key.
+    MissingKey,
+    /// The content does not fit the block.
+    NoRoom,
+    /// The block builder refused the content.
+    Content,
+    /// The carry-forward does not apply.
+    Step(ProcessingError),
+    /// The twin could not be judged.
+    TwinUnjudged,
+    /// The evidence is not due any more: the run step's own conditions.
+    NotDue,
+    /// The supports do not aggregate.
+    Aggregate,
+    /// The vote engine could not be taken back to the deviation.
+    Rewind,
+    /// The deviation's `first_voted_node` is not the top at its parent.
+    CreatorNotTop,
+    /// DEC-216's sum of the supporters' votes has no value.
+    VoteSum,
 }
 
 /// Which gate keeps the local node from creating the next block.
@@ -93,6 +193,16 @@ fn fits_class(builder: &BlockBuilder, tx: &TransactionView<'_>) -> bool {
                     .is_none_or(|reg| reg.new_public_key() != held_registration.new_public_key())
         }
         None => registration.is_none() || other.as_complex().is_none(),
+    })
+}
+
+/// The kind of the replay a drop of `owed` asks for, for records 17 and 18.
+pub(super) fn replay_kind(owed: Option<TailObligation>) -> Note<&'static str> {
+    Note::new(|| match owed {
+        Some(TailObligation::ChainConfig) => "chain-config",
+        Some(TailObligation::Balance) => "balance",
+        Some(TailObligation::Utxo) => "carry-forward",
+        Some(TailObligation::None) | None => "none",
     })
 }
 
@@ -390,10 +500,22 @@ impl<
     /// the top builds the deviation form and, its block the active head,
     /// opens its accumulator (FR47, FR27; Story 8.5 AC5).
     #[inline(never)]
-    pub(super) fn create_block(&mut self, now: u64) -> Result<StoredBlock, Creation> {
-        let (head, s, rank) = self.creation_gate(now).ok_or(Creation::Open)?;
+    pub(super) fn create_block(&mut self, now: u64) -> Result<StoredBlock, NotCreated> {
+        let (head, s, rank) = self
+            .creation_gate(now)
+            .ok_or(NotCreated::Left(Creation::Open))?;
         let mut block = unbuilt_block();
-        self.assemble(head, s, now, rank > 0, &mut block)?;
+        let parent = self.head_name();
+        logging::trial("creation", parent);
+        let filled = self.assemble(head, s, now, rank > 0, &mut block);
+        let (verdict, cause) = match &filled {
+            Ok(()) => ("built", None),
+            Err(NotCreated::Left(Creation::FillShort)) => ("fill-short", None),
+            Err(NotCreated::Left(_)) => ("nothing-to-include", None),
+            Err(NotCreated::Failed(err)) => ("failed", Some(err.cause())),
+        };
+        logging::trial_end("creation", parent, verdict, logging::OrNone(cause));
+        filled?;
         self.admit_own_head(&block, head, rank, now)
     }
 
@@ -404,38 +526,92 @@ impl<
     /// when it became the active head; an `Extension::Local` step stores it
     /// under the head unemitted (DEC-451 then refuses a second child). Its
     /// builder guarantees validity (the fill, I-43, FR49's byte-equal copy),
-    /// so a refusal is a bug. Shared by the ordinary block, the fact block
-    /// and the replay.
+    /// so a refusal is a bug ([`Self::conclude_creation`]). Shared by the
+    /// ordinary block, the fact block and the replay.
     pub(super) fn admit_own_head(
         &mut self,
         block: &Block,
         head: u32,
         rank: u32,
         now: u64,
-    ) -> Result<StoredBlock, Creation> {
+    ) -> Result<StoredBlock, NotCreated> {
         let view = block.view();
         let hash = view.hash();
-        match self.admit_created(&view, &hash, head) {
-            Ok(idx) if idx == self.active_chain_head_idx => {
-                if rank > 0 {
-                    self.open_approval(idx);
-                    self.last_emit_ms = now;
-                    self.record_run_obligation(idx);
-                }
-                Ok(StoredBlock { idx, hash })
-            }
-            Ok(_) => Err(Creation::Refused),
-            Err(err) => {
-                debug_assert!(
-                    !matches!(
-                        err,
-                        AdmitError::Rejected(_) | AdmitError::InvalidExtension(_)
-                    ),
-                    "a created block was refused"
-                );
-                Err(Creation::Refused)
-            }
+        let (idx, fault) = self
+            .admit_created(&view, &hash, head)
+            .map_err(CreationError::Admit)?;
+        if idx != self.active_chain_head_idx {
+            return Err(CreationError::NotHead(fault).into());
         }
+        self.record_created(logging::kind(view.payload_type()), &view, &hash, Some(rank));
+        if rank > 0 {
+            self.open_own_approval(idx);
+            self.last_emit_ms = now;
+            self.record_run_obligation(idx);
+        }
+        Ok(StoredBlock { idx, hash })
+    }
+
+    /// Record 17: the local node made a block and stored it.
+    pub(super) fn record_created(
+        &self,
+        kind: Note<&'static str>,
+        view: &BlockView<'_>,
+        hash: &[u8; HASH_SIZE],
+        rank: Option<u32>,
+    ) {
+        self.creation_told.forget();
+        record!(
+            info,
+            "created block={} kind={kind} rank={} txs={} bytes={}",
+            logging::name_of(view.sequence(), hash),
+            logging::OrNone(rank),
+            view.transactions().map_or(0, |list| list.iter().count()),
+            view.serialized_bytes().len()
+        );
+    }
+
+    /// The end of every creation attempt, of a block of `kind` above `parent`:
+    /// record 18 for a failure, once until the kind, the step or the cause
+    /// changes, because every received message can start the next attempt
+    /// (DEC-452). `checked`: the builder guarantees that the block is valid.
+    /// Its own frame: inlined, it widens the tick's, below which the evidence
+    /// is verified.
+    #[inline(never)]
+    pub(super) fn conclude_creation(
+        &self,
+        kind: Note<&'static str>,
+        parent: u32,
+        checked: bool,
+        made: Result<StoredBlock, NotCreated>,
+    ) -> Result<StoredBlock, Creation> {
+        made.map_err(|not| {
+            let error = match not {
+                NotCreated::Left(creation) => return creation,
+                NotCreated::Failed(error) => error,
+            };
+            let cause = error.cause();
+            let told = kind.get().zip(cause.get());
+            if told.is_some_and(|(kind, cause)| {
+                self.creation_told.changes_to((kind, error.word(), cause))
+            }) {
+                let seq = logging::OrNone(
+                    self.blocks
+                        .get(parent)
+                        .map(|entry| entry.sequence().saturating_add(1)),
+                );
+                let step = error.word();
+                record!(
+                    error.is_own_refusal() => Error / Warn,
+                    "not-created kind={kind} seq={seq} step={step} cause={cause}"
+                );
+            }
+            debug_assert!(
+                !(checked && error.is_own_refusal()),
+                "a created block was refused"
+            );
+            Creation::Refused
+        })
     }
 
     /// The header of the local node's block at `s` on the active head `head`
@@ -449,22 +625,28 @@ impl<
         head: u32,
         s: u32,
         deviation: bool,
-    ) -> Result<BlockHeader, Creation> {
-        let (Some(previous_hash), Some((_, _, mined_amount))) = (
-            self.blocks.get(head).map(|entry| *entry.hash()),
-            self.creation_parameters(),
-        ) else {
-            return Err(Creation::Open);
-        };
+    ) -> Result<BlockHeader, CreationError> {
+        let header = CreationError::Header;
+        let previous_hash = *self
+            .blocks
+            .get(head)
+            .ok_or(header(CreationFault::MissingBlock))?
+            .hash();
+        let (_, _, mined_amount) = self
+            .creation_parameters()
+            .ok_or(header(CreationFault::NoConfiguration))?;
         let local = self.local_node_id;
         let grown = |node: u32| {
             self.vote_engine
                 .grown(self.vote_engine.accumulated_vote_of(node))
-                .map_err(|_| Creation::Refused)
+                .map_err(|err| header(CreationFault::Vote(err)))
         };
         let consumed_votes = grown(local)?;
         let (first_voted_node, consumed_votes_from_first_voted_node) = if deviation {
-            let top = self.vote_engine.top_creator().ok_or(Creation::Refused)?;
+            let top = self
+                .vote_engine
+                .top_creator()
+                .ok_or(header(CreationFault::NoTop))?;
             (top, grown(top)?)
         } else {
             (local, 0)
@@ -481,6 +663,24 @@ impl<
             previous_hash,
             signature: [0; SIGNATURE_SIZE],
         })
+    }
+
+    /// Record 32: the block builder refused what the fill had checked. Once,
+    /// until a record 18 or a new head: the next attempt meets the entry again.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn record_fill_guard(&self, head: u32) {
+        const SITE: &str = "fill-builder";
+        if logging::cause(SITE)
+            .get()
+            .is_some_and(|cause| self.creation_told.changes_to((SITE, SITE, cause)))
+        {
+            record!(
+                error,
+                "impossible site={SITE} head={}",
+                logging::name(self.blocks.get(head))
+            );
+        }
     }
 
     /// FR45's greedy fill (DEC-405, DEC-449) on the head's post-state, then
@@ -509,11 +709,11 @@ impl<
         now: u64,
         deviation: bool,
         out: &mut Block,
-    ) -> Result<(), Creation> {
+    ) -> Result<(), NotCreated> {
         let (Some(w), Some((percent, interval, _))) =
             (self.active_chain_length(), self.creation_parameters())
         else {
-            return Err(Creation::Open);
+            return Err(CreationError::Header(CreationFault::NoConfiguration).into());
         };
         let mut builder = BlockBuilder::new().header(self.creation_header(head, s, deviation)?);
         let limit = self.enforceable_block_size_limit() as usize;
@@ -535,22 +735,30 @@ impl<
         let mut buf = [0u8; MAX_TRANSACTION_SIZE];
         let (mut payload, mut outputs, mut included) = (2usize, 0usize, 0usize);
         if self.carry_due() {
-            let len = self
+            let carry = |fault| NotCreated::from(CreationError::CarryForward(fault));
+            let dropped = self
                 .dropped_at_head()
-                .and_then(|dropped| self.build_carry_forward_into(dropped, &mut buf))
-                .ok_or(Creation::Refused)?;
-            let tx = TransactionView::from_bytes(&buf[..len]).ok_or(Creation::Refused)?;
-            let projection = Projection::COMPLETE;
-            if HEADER_SIZE + payload + len > limit
-                || self
-                    .apply_transaction(&tx, NONE_REF, head, s, &projection, &mut derivation)
-                    .is_err()
-            {
-                return Err(Creation::Refused);
+                .ok_or_else(|| carry(CreationFault::MissingBlock))?;
+            let len = self
+                .build_carry_forward_into(dropped, &mut buf)
+                .map_err(carry)?;
+            let tx = TransactionView::from_bytes(&buf[..len])
+                .ok_or_else(|| carry(CreationFault::Content))?;
+            if HEADER_SIZE + payload + len > limit {
+                return Err(carry(CreationFault::NoRoom));
             }
+            self.apply_transaction(
+                &tx,
+                NONE_REF,
+                head,
+                s,
+                &Projection::COMPLETE,
+                &mut derivation,
+            )
+            .map_err(|err| carry(CreationFault::Step(err)))?;
             if builder.add_transaction_bytes(tx.as_bytes()).is_err() {
                 self.invert_transaction(&tx, head, false);
-                return Err(Creation::Refused);
+                return Err(carry(CreationFault::Content));
             }
             payload += len;
             outputs += utxo_outputs(&tx);
@@ -564,6 +772,7 @@ impl<
         }) {
             cursor = Some(slot);
             let Some(tx) = TransactionView::from_bytes(&buf[..len]) else {
+                self.record_fill_guard(head);
                 continue;
             };
             let tx_outputs = utxo_outputs(&tx);
@@ -575,15 +784,18 @@ impl<
                 continue;
             }
             let projection = Projection::COMPLETE;
-            if self
-                .apply_transaction(&tx, NONE_REF, head, s, &projection, &mut derivation)
-                .is_err()
+            if let Err(err) =
+                self.apply_transaction(&tx, NONE_REF, head, s, &projection, &mut derivation)
             {
-                self.mempool
-                    .defer_where(|entry| entry.as_bytes() == tx.as_bytes());
+                self.mempool.defer_where(|entry| {
+                    let failed = entry.as_bytes() == tx.as_bytes();
+                    let cause = logging::why(&err);
+                    logging::changed(failed, entry, "deferred", cause, logging::no_name())
+                });
                 continue;
             }
             if builder.add_transaction_bytes(tx.as_bytes()).is_err() {
+                self.record_fill_guard(head);
                 self.invert_transaction(&tx, head, false);
                 continue;
             }
@@ -603,15 +815,15 @@ impl<
             }
         }
         if included == 0 {
-            return Err(Creation::Open);
+            return Err(NotCreated::Left(Creation::Open));
         }
         if !reaches_threshold(payload, limit, percent)
             && now < self.t_accept.saturating_add(u64::from(interval))
         {
-            return Err(Creation::FillShort);
+            return Err(NotCreated::Left(Creation::FillShort));
         }
         builder
             .build_signed_into(&self.crypto, out)
-            .map_err(|_| Creation::Refused)
+            .map_err(|_| CreationError::Sign.into())
     }
 }
