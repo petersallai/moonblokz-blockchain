@@ -1,14 +1,17 @@
 //! Deterministic replay (FR63, Story 11.4): a recorded sequence of events, run
 //! again from the same initial state, gives the same answers, the same log and
 //! the same node, field by field. The initial state is the node number with its
-//! key, the seed, and a storage with a fixed list of reads that fail (DEC-631);
+//! key, the seed, and a storage with a fixed list of accesses that fail
+//! (DEC-631, DEC-660);
 //! everything else from outside is an [`Event`]. The replays of configuration
 //! blocks (FR49) are in `replay.rs`.
 
+use super::super::fact::Op;
 use super::creation::{INTERVAL, pay};
 use super::fact::LongStorage;
 use super::intake::transfer_by;
 use super::logging::{heard, listen};
+use super::schedule::crc32_ieee;
 use super::*;
 use moonblokz_chain_types::calculate_hash;
 use std::cell::{Cell, RefCell};
@@ -170,13 +173,16 @@ fn storage_differences<S: StorageTrait>(a: &mut S, b: &mut S) -> Vec<&'static st
     }
     let control = match (a.load_control_data(), b.load_control_data()) {
         (Ok(p), Ok(q)) => {
-            let config = |data: &ControlPlaneData| {
-                let block = data.chain_configuration.as_ref();
-                block.map(|block| block.serialized_bytes().to_vec())
+            let parts = |data: ControlPlaneData| {
+                let ControlPlaneData {
+                    own_node_id,
+                    init_params,
+                    chain_configuration,
+                } = data;
+                let config = chain_configuration.map(|block| block.serialized_bytes().to_vec());
+                (own_node_id, init_params, config)
             };
-            p.own_node_id == q.own_node_id
-                && p.init_params == q.init_params
-                && config(&p) == config(&q)
+            parts(p) == parts(q)
         }
         (Err(p), Err(q)) => discriminant(&p) == discriminant(&q),
         _ => false,
@@ -189,22 +195,41 @@ fn storage_differences<S: StorageTrait>(a: &mut S, b: &mut S) -> Vec<&'static st
 
 // --- The initial state and the events --------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq)]
 enum Fault {
-    /// This read fails, the next one can succeed.
-    Io,
-    /// The slot's content is lost until it is written again.
+    /// This access fails and changes nothing; the next one can succeed.
+    Fails(Op),
+    /// This read of a block finds the slot's content lost, and so does every
+    /// other until it is written again.
     Corrupt,
 }
 
-/// The reads that fail, by their number from the start.
-type Faults = Vec<(u32, Fault)>;
+/// The accesses that fail: each fault with the number of the access among
+/// those of its operation, from the start.
+type Faults = Vec<(Fault, u32)>;
 
 struct ListedFaults {
     inner: LongStorage,
     faults: Faults,
-    reads: Cell<u32>,
+    /// The accesses so far, by [`Op`].
+    counts: [Cell<u32>; 6],
     corrupt: RefCell<Vec<u32>>,
+}
+
+impl ListedFaults {
+    fn count(&self, op: Op) -> &Cell<u32> {
+        &self.counts[op as usize]
+    }
+
+    /// Counts the access; its number, or the error the list has for it.
+    fn access(&self, op: Op) -> Result<u32, StorageError> {
+        let count = self.count(op);
+        let number = count.replace(count.get() + 1);
+        if self.faults.contains(&(Fault::Fails(op), number)) {
+            return Err(StorageError::BackendIo { code: 9 });
+        }
+        Ok(number)
+    }
 }
 
 impl StorageTrait for ListedFaults {
@@ -218,6 +243,7 @@ impl StorageTrait for ListedFaults {
     }
 
     fn save_block(&mut self, idx: u32, block: &Block, flag: bool) -> Result<(), StorageError> {
+        self.access(Op::Save)?;
         self.corrupt.get_mut().retain(|slot| *slot != idx);
         self.inner.save_block(idx, block, flag)
     }
@@ -227,11 +253,9 @@ impl StorageTrait for ListedFaults {
         idx: u32,
         out: &mut [u8; MAX_BLOCK_SIZE],
     ) -> Result<bool, StorageError> {
-        let read = self.reads.replace(self.reads.get() + 1);
-        match self.faults.iter().find(|(number, _)| *number == read) {
-            Some((_, Fault::Io)) => return Err(StorageError::BackendIo { code: 9 }),
-            Some((_, Fault::Corrupt)) => self.corrupt.borrow_mut().push(idx),
-            None => {}
+        let number = self.access(Op::Read)?;
+        if self.faults.contains(&(Fault::Corrupt, number)) {
+            self.corrupt.borrow_mut().push(idx);
         }
         if self.corrupt.borrow().contains(&idx) {
             return Err(StorageError::IntegrityFailure);
@@ -240,10 +264,12 @@ impl StorageTrait for ListedFaults {
     }
 
     fn mark_block(&mut self, idx: u32) -> Result<(), StorageError> {
+        self.access(Op::Mark)?;
         self.inner.mark_block(idx)
     }
 
     fn is_marked(&self, idx: u32) -> Result<bool, StorageError> {
+        self.access(Op::ReadMark)?;
         self.inner.is_marked(idx)
     }
 
@@ -252,16 +278,18 @@ impl StorageTrait for ListedFaults {
     }
 
     fn set_chain_configuration(&mut self, block: &Block) -> Result<(), StorageError> {
+        self.access(Op::ControlWrite)?;
         self.inner.set_chain_configuration(block)
     }
 
     fn load_control_data(&mut self) -> Result<ControlPlaneData, StorageError> {
+        self.access(Op::ControlRead)?;
         self.inner.load_control_data()
     }
 }
 
 /// Everything from outside that can change a node (FR63).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Event {
     /// The start, or a restart over the same storage.
     Boot,
@@ -270,7 +298,8 @@ enum Event {
     Transaction(Vec<u8>),
     LocalTransaction(Vec<u8>),
     Support(Vec<u8>),
-    Request(u32),
+    /// A replenishment request: its sender, and what the sender holds.
+    Request(u32, Vec<u32>),
     Tick,
     /// The read of the last block the node gave out to be sent.
     StoredBlock,
@@ -307,7 +336,7 @@ impl Event {
             Self::Transaction(_) => 3,
             Self::LocalTransaction(_) => 4,
             Self::Support(_) => 5,
-            Self::Request(_) => 6,
+            Self::Request(..) => 6,
             Self::Tick => 7,
             Self::StoredBlock => 8,
             Self::State(_) => 9,
@@ -327,7 +356,7 @@ struct Run {
     seed: u64,
     /// What [`Event::StoredBlock`] reads.
     given_out: Option<StoredBlock>,
-    /// The complete answer to each event.
+    /// The complete answer to each event, and the phase it leaves.
     answers: Vec<String>,
 }
 
@@ -357,7 +386,7 @@ impl Run {
         let storage = ListedFaults {
             inner,
             faults: faults.clone(),
-            reads: Cell::new(0),
+            counts: Default::default(),
             corrupt: RefCell::default(),
         };
         Self {
@@ -396,8 +425,8 @@ impl Run {
                 let body = SupportView::from_bytes(body).expect("a support");
                 shown(node.receive_support(body, now))
             }
-            Event::Request(requester) => {
-                shown(node.receive_replenishment_request(*requester, &[], now))
+            Event::Request(requester, held) => {
+                shown(node.receive_replenishment_request(*requester, held, now))
             }
             Event::Tick => {
                 let (outcome, next) = node.on_tick(now);
@@ -431,7 +460,8 @@ impl Run {
                 std::format!("{:?}", read.map(hash_of))
             }
         };
-        self.answers.push(answer);
+        let phase = node.current_phase();
+        self.answers.push(std::format!("{answer} {phase:?}"));
         self
     }
 
@@ -447,8 +477,8 @@ impl Run {
         let mut found = field_differences(&self.node, &other.node, |a, b| {
             a.public_key().serialize() == b.public_key().serialize()
         });
-        if a.reads != b.reads {
-            found.push("number of reads");
+        if a.counts != b.counts {
+            found.push("number of accesses");
         }
         if a.corrupt != b.corrupt {
             found.push("corrupt slots");
@@ -549,7 +579,7 @@ impl Recorder {
         panic!("no block created");
     }
 
-    /// The outputs of the test key and the balances behind them.
+    /// The outputs of the test key.
     fn utxos(self) -> Self {
         let address = *test_crypto().public_key().serialize();
         self.then(0, Event::Utxos(address))
@@ -603,12 +633,18 @@ fn supporter() -> Session {
     for at in [1, 0, 2, 3, 4, 5] {
         to = to.block(INTERVAL, &blocks[at]);
     }
+    let mut held = Vec::new();
     for (amount, fee) in [(50, 4), (60, 3), (61, 3), (62, 3)] {
         let tx = pay(amount, fee * TEST_TRANSFER_FEE, amount);
+        held.push(crc32_ieee(&calculate_hash(tx.as_bytes())));
         to = to.then(1, Event::Transaction(tx.as_bytes().to_vec()));
     }
     for requester in 4..7 {
-        to = to.then(1, Event::Request(requester));
+        to = to.then(1, Event::Request(requester, Vec::new()));
+    }
+    // One who lacks the last alone, asks again too soon, and lacks nothing.
+    for known in [3, 3, 4] {
+        to = to.then(1, Event::Request(7, held[..known].to_vec()));
     }
     let light = deviation_after(&g, &blocks[5], 2, 3);
     let heavy = deviation_after(&g, &blocks[5], 5, 4);
@@ -662,7 +698,7 @@ fn filled(name: &'static str, faults: Faults) -> Session {
         to = to.then(1, Event::Transaction(bytes(tx)));
     }
     for requester in 3..6 {
-        to = to.then(1, Event::Request(requester));
+        to = to.then(1, Event::Request(requester, Vec::new()));
     }
     for tx in &txs {
         to = to.then(0, Event::State(bytes(tx)));
@@ -698,54 +734,79 @@ fn spender() -> Session {
     to.restarted()
 }
 
-/// [`filled`] with two faults: a passing one while a transaction is judged,
-/// and a slot that is corrupt when the created block is read to be sent. The
-/// node loses that block, goes back to collecting and comes to Ready again.
+/// [`filled`] with two faults of a read: a passing one while the node releases
+/// a held block, and a slot that is corrupt when the created block is read to
+/// be sent. The node loses that block, goes back to Collecting and comes to
+/// Ready again.
 fn faulty() -> Session {
-    let whole = filled("filled", Vec::new());
-    let reads_before = |kind: &str| {
-        let at = whole
-            .events
-            .iter()
-            .position(|(_, event)| event.kind() == kind)
-            .expect("an event of that kind");
-        let run = whole.start(SEED).all(&whole.events[..at]);
-        run.node.storage.reads.get()
+    let reads_before = |session: &Session, reached: &dyn Fn(&Event, &str) -> bool| {
+        let mut run = session.start(SEED);
+        for (now, event) in &session.events {
+            let reads = run.node.storage.count(Op::Read).get();
+            run = run.step(*now, event);
+            if reached(event, run.answers.last().expect("an answer")) {
+                return reads;
+            }
+        }
+        panic!("the session gets there");
     };
-    let faults = std::vec![
-        (reads_before("transaction") + 3, Fault::Io),
-        (reads_before("stored block"), Fault::Corrupt),
-    ];
+    let whole = filled("filled", Vec::new());
+    let release = reads_before(&whole, &|_, answer| answer.contains("RelayReleasedBlock"));
+    let mut faults = std::vec![(Fault::Fails(Op::Read), release)];
+    // The first fault moves the reads that follow it.
+    let once = filled("faulty", faults.clone());
+    let sent = reads_before(&once, &|event, _| matches!(event, Event::StoredBlock));
+    faults.push((Fault::Corrupt, sent));
     filled("faulty", faults)
 }
 
-/// What a session answers, and what stands in its storage at the end.
-fn digest_of(sessions: &[Session]) -> [u8; HASH_SIZE] {
-    let mut all = Vec::new();
-    for session in sessions {
-        let mut run = session.run(SEED);
-        for answer in &run.answers {
-            all.extend_from_slice(answer.as_bytes());
-            all.push(b'\n');
-        }
-        let storage = &mut run.node.storage.inner;
-        let mut buf = [0u8; MAX_BLOCK_SIZE];
-        for idx in 0..storage.capacity() {
-            match storage.read_block_into(idx, &mut buf) {
-                Ok(flag) => {
-                    all.push(1 + u8::from(flag));
-                    all.extend_from_slice(&buf);
-                }
-                Err(_) => all.push(0),
-            }
-            all.push(u8::from(matches!(storage.is_marked(idx), Ok(true))));
-        }
-        let config = storage.load_control_data().ok().expect("control data");
-        if let Some(block) = config.chain_configuration {
-            all.extend_from_slice(block.serialized_bytes());
-        }
+/// Node #3 on a storage that fails now and then, one fault for each operation
+/// but the read of a block: a block is not saved, the configuration is not
+/// locked, a head is not marked, a mark is not read, and one restart finds no
+/// control plane.
+fn worn() -> Session {
+    let (_, _, blocks) = support_chain(3);
+    let faults = std::vec![
+        (Fault::Fails(Op::Save), 2),
+        (Fault::Fails(Op::ControlWrite), 0),
+        (Fault::Fails(Op::Mark), 1),
+        (Fault::Fails(Op::ReadMark), 9),
+        (Fault::Fails(Op::ControlRead), 1),
+    ];
+    let mut to = Recorder::new("worn", 3, faults);
+    for at in [0, 1, 2, 2, 3, 4, 5] {
+        to = to.block(INTERVAL, &blocks[at]);
     }
-    calculate_hash(&all)
+    to = to.then(1, Event::Tick);
+    to.session.receives = to.session.events.len();
+    to.then(1, Event::Boot).then(1, Event::Boot).restarted()
+}
+
+/// What a session answers, and what stands in its storage at the end.
+fn result_of(session: &Session) -> Vec<u8> {
+    let mut all = Vec::new();
+    let mut run = session.run(SEED);
+    for answer in &run.answers {
+        all.extend_from_slice(answer.as_bytes());
+        all.push(b'\n');
+    }
+    let storage = &mut run.node.storage.inner;
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    for idx in 0..storage.capacity() {
+        match storage.read_block_into(idx, &mut buf) {
+            Ok(flag) => {
+                all.push(1 + u8::from(flag));
+                all.extend_from_slice(&buf);
+            }
+            Err(_) => all.push(0),
+        }
+        all.push(u8::from(matches!(storage.is_marked(idx), Ok(true))));
+    }
+    let config = storage.load_control_data().ok().expect("control data");
+    if let Some(block) = config.chain_configuration {
+        all.extend_from_slice(block.serialized_bytes());
+    }
+    all
 }
 
 /// The sessions, recorded once.
@@ -759,6 +820,7 @@ fn sessions() -> &'static [Session] {
             spender(),
             filled("filled", Vec::new()),
             faulty(),
+            worn(),
         ]
     })
 }
@@ -810,9 +872,6 @@ fn the_sessions_reach_every_path() {
                 kinds.dedup();
                 assert!(!answer.contains("NoUsableTree"), "{}", session.name);
             }
-            for (number, fault) in &session.faults {
-                assert!(*number < run.node.storage.reads.get(), "{fault:?} not met");
-            }
             // What an event of the kind answers, and what the log tells of it.
             let (answers, told): (&[(&str, &str)], &[&str]) = match session.name {
                 "founder" => (
@@ -830,6 +889,7 @@ fn the_sessions_reach_every_path() {
                     &[
                         ("transaction", "AcceptedToMempool"),
                         ("request", "SendTransaction"),
+                        ("request", "Nothing"),
                         ("block", "ReDisseminatedTx"),
                         ("support", "Accepted"),
                         ("support", "Rejected"),
@@ -868,6 +928,13 @@ fn the_sessions_reach_every_path() {
                     ],
                     &["storage-error ", "slot-released "],
                 ),
+                "worn" => (
+                    &[
+                        ("boot", "Rejected(ControlPlaneUnreadable)"),
+                        ("boot", "ResumedReady"),
+                    ],
+                    &["op=save ", "op=control-write ", "op=mark ", "op=read-mark "],
+                ),
                 other => panic!("{other}"),
             };
             for (kind, needle) in answers {
@@ -894,6 +961,104 @@ fn the_sessions_reach_every_path() {
     });
 }
 
+/// The paths that the answers show only together, so that they are checked
+/// with the log off too.
+#[test]
+fn the_sessions_take_their_turns() {
+    roomy(|| {
+        // The phases a session goes through before its last restart.
+        let phases = |name: &str| {
+            let session = session(name);
+            let run = session.run(SEED);
+            let mut events = session.events.iter();
+            let last = events.rposition(|(_, event)| matches!(event, Event::Boot));
+            let mut phases: Vec<String> = run.answers[..last.expect("a restart")]
+                .iter()
+                .map(|answer| answer.rsplit(' ').next().expect("a phase").into())
+                .collect();
+            phases.dedup();
+            phases
+        };
+        assert_eq!(phases("filled"), ["Collecting", "Ready"]);
+        // Ready is lost with the corrupt slot, and comes again without a restart.
+        assert_eq!(
+            phases("faulty"),
+            ["Collecting", "Ready", "Collecting", "Ready"]
+        );
+        // A switch: another block at the height of the head.
+        for name in ["supporter", "spender"] {
+            let session = session(name);
+            let mut run = session.start(SEED);
+            let (mut head, mut switches) = (None, 0);
+            for (now, event) in &session.events[..session.receives] {
+                run = run.step(*now, event);
+                let new = run.node.is_ready().then(|| head_of(&run.node));
+                if let (Some((s, old)), Some((t, new))) = (head, new) {
+                    switches += u32::from(t <= s && old != new);
+                }
+                head = new;
+            }
+            assert!(switches > 0, "{name}");
+        }
+        // The approval of the proposer stands on its storage.
+        let run = session("proposer").run(SEED);
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        assert!((0..run.node.storage.capacity()).any(|idx| {
+            let read = run.node.storage.inner.read_block_into(idx, &mut buf);
+            let view = Chain16::<LongStorage>::exact_view(&buf);
+            read.is_ok()
+                && view.is_some_and(|view| {
+                    view.payload_type() == moonblokz_chain_types::PAYLOAD_TYPE_APPROVAL
+                })
+        }));
+        // An eviction: fewer transactions are held than were taken in.
+        let filled = session("filled");
+        let run = filled.receive(SEED);
+        let count = |kind: &str, texts: &[&str]| {
+            let events = filled.events.iter().zip(&run.answers);
+            events
+                .filter(|((_, event), answer)| {
+                    event.kind() == kind && texts.iter().any(|text| answer.contains(text))
+                })
+                .count()
+        };
+        let taken = count("transaction", &["AcceptedToMempool", "Deferred"]);
+        assert!(count("state", &["Ok(InMempool)"]) < taken);
+    });
+}
+
+/// Without any one of its faults a session runs differently: no fault is
+/// listed that nothing meets.
+#[test]
+fn every_listed_fault_changes_the_run() {
+    roomy(|| {
+        for name in ["faulty", "worn"] {
+            let session = session(name);
+            for left_out in 0..session.faults.len() {
+                let mut faults = session.faults.clone();
+                let (fault, number) = faults.remove(left_out);
+                let mut a = session.start(SEED);
+                let mut b = Run::new(session.local, SEED, &faults);
+                let mut differs = false;
+                for (now, event) in &session.events {
+                    a = a.step(*now, event);
+                    b = b.step(*now, event);
+                    differs |= match fault {
+                        // These change no answer: a head stays without its mark,
+                        // and a mark that was not read is written once more.
+                        Fault::Fails(Op::Mark) => !a.stores_differ(&mut b).is_empty(),
+                        Fault::Fails(Op::ReadMark) => {
+                            a.node.storage.count(Op::Mark) != b.node.storage.count(Op::Mark)
+                        }
+                        _ => a.answers.last() != b.answers.last(),
+                    };
+                }
+                assert!(differs, "{name}: fault {left_out}, access {number}");
+            }
+        }
+    });
+}
+
 // --- Another seed ---------------------------------------------------------------
 
 /// What a random choice may change in a node that only receives.
@@ -914,13 +1079,16 @@ fn another_seed_leaves_the_chain_alone() {
     roomy(|| {
         for name in ["supporter", "spender", "filled"] {
             let session = session(name);
-            let mut a = session.receive(SEED);
             for seed in 8..14 {
-                let mut b = session.receive(seed);
-                let mut found = a.differs(&b);
-                assert!(found.contains(&"mempool"), "the seed arrives");
-                found.retain(|field| !CHOICES.contains(field));
-                assert_eq!(found, [""; 0], "{name}, seed {seed}");
+                let (mut a, mut b) = (session.start(SEED), session.start(seed));
+                for (now, event) in &session.events[..session.receives] {
+                    a = a.step(*now, event);
+                    b = b.step(*now, event);
+                    let mut found = a.differs(&b);
+                    assert!(found.contains(&"mempool"), "the seed arrives");
+                    found.retain(|field| !CHOICES.contains(field));
+                    assert_eq!(found, [""; 0], "{name}, seed {seed}, {}", event.kind());
+                }
                 assert_eq!(a.stores_differ(&mut b), [""; 0], "{name}, seed {seed}");
             }
         }
@@ -938,9 +1106,9 @@ fn every_choice_depends_on_the_seed() {
             let answers = session.events.iter().zip(run.answers);
             answers
                 .filter(|((_, event), _)| event.kind() == kind)
-                .map(|(_, answer)| match answer.rsplit_once(" at ") {
-                    Some((outcome, _)) => outcome.into(),
-                    None => answer,
+                .map(|(_, answer)| {
+                    let next = answer.rfind(" at ").or(answer.rfind(" idle"));
+                    answer[..next.unwrap_or(answer.len())].into()
                 })
                 .collect()
         };
@@ -1018,27 +1186,46 @@ fn another_seed_can_make_another_valid_block() {
 /// The digest of every answer of the sessions and of what they store. Two runs
 /// in one build cannot show that the node behaves as it did yesterday; this
 /// constant does, over versions of the dependencies, with the log on and off,
-/// and before and after a move of the sources.
+/// and before and after a move of the sources (DEC-658). For the 2015 B tier,
+/// the only one whose tests run.
 const DIGEST: &str = if cfg!(feature = "schnorr") {
-    "fa301886ac74fff69e6632ce7e34ad6de69ac8c3673b2e0e1cd52dedbbb22a03"
+    "d4f168058da8173ea96434e4123eff579d1e0cfa3d69471547d4d2b4c3802dac"
 } else if cfg!(feature = "bls-min-sig") {
-    "d6351fe7665d5bfa4636b6cb8892a2c0e87644fc5536bb619002d8abbdb92519"
+    "cfb6b93846cd820916746b1bf2e47a94dfb346bbaa23cb5d0cdb56d5144a3e72"
 } else {
-    "fc4f3585d1b4bc5dee0b2e5bfbde90f9d8bdfe326109fa83cf76aeab641c063c"
+    "7b3b4d4bf70186d07bd7cb7c180c2cac3a6873b9bbc2db25a755a018d8b8badd"
 };
 
 #[test]
 fn the_sessions_end_as_they_always_did() {
     roomy(|| {
-        let digest: String = digest_of(sessions())
-            .iter()
-            .map(|byte| std::format!("{byte:02x}"))
-            .collect();
+        let hex = |bytes: &[u8]| -> String {
+            let digest = calculate_hash(bytes);
+            digest
+                .iter()
+                .map(|byte| std::format!("{byte:02x}"))
+                .collect()
+        };
+        let (mut all, mut each) = (Vec::new(), String::new());
+        for session in sessions() {
+            // The recorder follows the node, so the events can change as well.
+            let mut events = Vec::new();
+            for (now, event) in &session.events {
+                events.extend_from_slice(std::format!("{now} {event:?}\n").as_bytes());
+            }
+            let result = result_of(session);
+            let (events, answers) = (&hex(&events)[..8], &hex(&result)[..8]);
+            each += &std::format!("\n{}: events {events}, result {answers}", session.name);
+            all.extend_from_slice(&result);
+        }
         assert_eq!(
-            digest, DIGEST,
-            "the node answers or stores something else than before. If a story \
-             changes this on purpose (a renamed outcome counts), put the left \
-             value into `DIGEST`, for each of the three schemes, and write the \
+            hex(&all),
+            DIGEST,
+            "the node answers or stores something else than before. The parts, to \
+             compare with those of an earlier commit (put a wrong `DIGEST` there):\
+             {each}\n\
+             If a story changes this on purpose (a renamed outcome counts), put the \
+             left value into `DIGEST`, for each of the three schemes, and write the \
              reason into its Completion Notes. Otherwise find the change."
         );
     });
@@ -1129,10 +1316,27 @@ fn a_difference_in_any_field_is_named() {
         ];
         assert_eq!(equal, if ON { &[][..] } else { &told[..] });
         assert_eq!(field_differences(&a, &b, |_, _| false), ["crypto"]);
-        // A node at its start has no configuration.
-        let mut new = session("supporter").start(SEED).node;
-        core::mem::swap(&mut b.chain_config, &mut new.chain_config);
-        assert_eq!(field_differences(&a, &b, same_key), ["chain_config"]);
+        // The configuration: none, tentative, locked, and locked with another
+        // content.
+        let crypto = test_crypto();
+        let configs = [(0, 16), (1, 16), (2, 16), (2, 6)].map(|(state, w)| {
+            let mut node = session("supporter").start(SEED).node;
+            let mut content = window_config_builder(w);
+            let content = content.build_signed(&crypto);
+            let loaded = match state {
+                0 => Ok(()),
+                1 => node.chain_config.load_tentative(content),
+                _ => node.chain_config.load_durable(content),
+            };
+            assert!(loaded.is_ok());
+            node
+        });
+        for (at, a) in configs.iter().enumerate() {
+            for (other, b) in configs.iter().enumerate() {
+                let found = field_differences(a, b, same_key);
+                assert_eq!(found, ["chain_config"][usize::from(at == other)..]);
+            }
+        }
     });
 }
 
@@ -1145,8 +1349,8 @@ fn a_difference_in_the_run_is_named() {
         assert_eq!(a.differs(&run(3)), [""; 0]);
         assert_eq!(a.differs(&run(4)), ["crypto", "local_node_id", "mempool"]);
         let b = run(3);
-        b.node.storage.reads.set(1);
-        assert_eq!(a.differs(&b), ["number of reads"]);
+        b.node.storage.count(Op::Save).set(1);
+        assert_eq!(a.differs(&b), ["number of accesses"]);
         let b = run(3);
         b.node.storage.corrupt.borrow_mut().push(9);
         assert_eq!(a.differs(&b), ["corrupt slots"]);
@@ -1163,7 +1367,7 @@ fn a_difference_in_the_run_is_named() {
 #[test]
 fn a_listed_fault_hits_its_read() {
     roomy(|| {
-        let faults = std::vec![(1, Fault::Io), (2, Fault::Corrupt)];
+        let faults = std::vec![(Fault::Fails(Op::Read), 1), (Fault::Corrupt, 2)];
         let mut storage = Run::new(3, SEED, &faults).node.storage;
         let (_, _, blocks) = support_chain(3);
         for idx in [0, 1] {
