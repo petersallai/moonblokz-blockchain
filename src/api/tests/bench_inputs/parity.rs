@@ -234,7 +234,7 @@ fn the_variant_reaches_its_answers() {
     roomy(|| {
         let inputs = generate();
         let mut replay = Replay::new(BENCH_SEED, false);
-        let (mut reached, mut switched) = (Vec::new(), Vec::new());
+        let (mut reached, mut switched, mut codes) = (Vec::new(), Vec::new(), Vec::new());
         let head = |replay: &Replay| {
             let node = replay.node.as_ref()?;
             let head = node.blocks.get(node.active_chain_head_idx)?;
@@ -242,7 +242,8 @@ fn the_variant_reaches_its_answers() {
         };
         for (at, record) in inputs.records.iter().enumerate() {
             let before = head(&replay);
-            if replay.step(at, record).is_some() {
+            codes.push(replay.step(at, record));
+            if codes[at].is_some() {
                 reached.push((record.kind, replay.answer.clone()));
             }
             if let (KIND_BLOCK, Some(old), Some(new)) = (record.kind, before, head(&replay))
@@ -252,6 +253,17 @@ fn the_variant_reaches_its_answers() {
                 switched.push(replay.label.clone());
             }
         }
+        // Of the crowd, the mempool of 128 has evicted some, and says so.
+        let mut crowd = inputs.records.iter().zip(&codes);
+        crowd.find(|(record, _)| record.payload == b"crowded");
+        let states: Vec<u8> = crowd
+            .take_while(|(record, _)| record.kind != KIND_LOCAL_TX)
+            .filter(|(record, _)| record.kind == KIND_STATE)
+            .map(|(_, code)| code.expect("a state"))
+            .collect();
+        let of = |code| states.iter().filter(|state| **state == code).count();
+        const { assert!(CROWD > 128) };
+        assert_eq!((of(3), of(2)), (128, CROWD - 128));
         // A chain switch between two deviations, and one that takes back a
         // spent output. How many there are depends on the hashes.
         switched.dedup();
@@ -338,6 +350,10 @@ fn the_variant_reaches_its_answers() {
             .filter(|(kind, start)| !has(*kind, start))
             .collect();
         assert!(missing.is_empty(), "not reached: {missing:x?}");
+        // The replay on the production profile is held to these codes.
+        for (record, code) in inputs.records.iter().zip(&codes) {
+            assert_eq!(record.expect, code.unwrap_or(0));
+        }
         // A balance above 2^32, of a node that got it in one transfer.
         let node_one = std::format!("{:?}", LARGE / 5);
         const { assert!(LARGE / 5 > 1 << 32) };

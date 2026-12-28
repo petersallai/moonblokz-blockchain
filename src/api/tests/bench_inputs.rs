@@ -43,9 +43,12 @@
 //! `Rejected`; restart 1 `StartedCollecting`, 2 `ResumedReady`, 3
 //! `ResumedCollecting`, 4 `Rejected`; tick 1 `Idle`, 2 `RelayReleasedBlock`,
 //! 3 `SendCreatedBlock`, 4 `SendSupport`, 5 `SendParentRecoveryRequest`, 6
-//! `SendMempoolReplenishmentRequest`. The calls of 11.5 have no code (0): the
-//! bench prints a digest of every complete answer, which is compared with the
-//! same replay on the computer.
+//! `SendMempoolReplenishmentRequest`; the calls of 11.5: `local_code`,
+//! `request_code`, `state_code`, a genesis 1, any other read 1 if it succeeds
+//! and 2 if not. The bench also prints a digest of every complete answer,
+//! which is compared with the same replay on the computer. The two compare one
+//! profile with itself; that it reaches the answers meant here is what the
+//! codes check.
 //!
 //! **The reads (11.5).** Every session of every variant ends with the read
 //! calls (`with_reads`), under a MARK `reads`.
@@ -1778,7 +1781,7 @@ fn bench_node(
 }
 
 /// The clock record `i` is replayed at outside a clock session — the RP2040
-/// bench's own (`moonblokz-node-rp2040/src/bin/bench.rs`, Story 8.4 review
+/// bench's own (`moonblokz-node-rp2040/src/replay.rs`, Story 8.4 review
 /// P5): one step of 2^32 ms per record, past any FR9 wait (ID 1 is a `u32`
 /// of ms), so no block is paced and the expected outcomes are the unpaced
 /// ones.
@@ -1829,6 +1832,38 @@ fn tick_code(outcome: &TickOutcome) -> u8 {
         TickOutcome::SendSupport(_) => 4,
         TickOutcome::SendParentRecoveryRequest(_) => 5,
         TickOutcome::SendMempoolReplenishmentRequest => 6,
+    }
+}
+
+fn local_code(outcome: &LocalTransactionOutcome) -> u8 {
+    use LocalRejectReason as R;
+    match outcome {
+        LocalTransactionOutcome::Created => 1,
+        LocalTransactionOutcome::Held(HeldReason::Waiting) => 2,
+        LocalTransactionOutcome::Held(HeldReason::NotChecked) => 3,
+        LocalTransactionOutcome::Rejected(R::NotReady) => 4,
+        LocalTransactionOutcome::Rejected(R::AlreadyConfirmed) => 5,
+        LocalTransactionOutcome::Rejected(R::DuplicateInMempool) => 6,
+        LocalTransactionOutcome::Rejected(R::OutputUnavailable) => 7,
+        LocalTransactionOutcome::Rejected(R::Invalid) => 8,
+        LocalTransactionOutcome::Rejected(R::MempoolFull) => 9,
+    }
+}
+
+fn request_code(outcome: &ReplenishmentRequestOutcome) -> u8 {
+    match outcome {
+        ReplenishmentRequestOutcome::NotReady => 1,
+        ReplenishmentRequestOutcome::Nothing => 2,
+        ReplenishmentRequestOutcome::SendTransaction(_) => 3,
+    }
+}
+
+fn state_code(state: &Result<TransactionState, TxStateQueryError>) -> u8 {
+    match state {
+        Err(_) => 1,
+        Ok(TransactionState::Unknown) => 2,
+        Ok(TransactionState::InMempool) => 3,
+        Ok(TransactionState::Confirmed { .. }) => 4,
     }
 }
 
@@ -2075,7 +2110,7 @@ impl Replay {
                 }
                 (code, Some(next))
             }
-            _ => (0, self.uncoded(record.kind, payload, now)),
+            _ => self.other(record.kind, payload, now),
         };
         if record.expect != 0 {
             assert_eq!(code, record.expect, "record {i} ({label}): outcome code");
@@ -2118,26 +2153,28 @@ impl Replay {
 }
 
 impl Replay {
-    /// The calls without an outcome code: the bench checks them by the digest
-    /// of the answer alone (Story 11.5).
-    fn uncoded(&mut self, kind: u8, payload: &[u8], now: u64) -> Option<NextCall> {
+    /// The calls of Story 11.5: the code, and the `NextCall` of those that
+    /// have one. A read gives 1 if it succeeds and 2 if not.
+    fn other(&mut self, kind: u8, payload: &[u8], now: u64) -> (u8, Option<NextCall>) {
         let stored = self.stored.take();
         let node = self.node();
         let mut buf = [0u8; MAX_BLOCK_SIZE];
         let view = || TransactionView::from_bytes(payload).expect("a transaction");
         let number = || u32::from_le_bytes(payload.try_into().expect("a number"));
         let sequence_of = |view: BlockView<'_>| view.sequence();
-        let (answer, next) = match kind {
+        let read_code = |ok: bool| if ok { 1 } else { 2 };
+        let (answer, code, next) = match kind {
             KIND_GENESIS => {
                 let (currency, config) = payload.split_at(8);
                 let currency = u64::from_le_bytes(currency.try_into().expect("8"));
                 let founded = node.process_genesis(currency, config);
                 assert!(founded.is_ok(), "genesis");
-                (String::from("Genesis"), None)
+                (String::from("Genesis"), 1, None)
             }
             KIND_LOCAL_TX => {
                 let (outcome, next) = node.submit_local_transaction(view(), now);
-                (std::format!("{outcome:?}"), Some(next))
+                let code = local_code(&outcome);
+                (std::format!("{outcome:?}"), code, Some(next))
             }
             KIND_REQUEST => {
                 let words: Vec<u32> = payload
@@ -2146,38 +2183,50 @@ impl Replay {
                     .collect();
                 let (outcome, next) =
                     node.receive_replenishment_request(words[0], &words[1..], now);
-                (std::format!("{outcome:?}"), Some(next))
+                let code = request_code(&outcome);
+                (std::format!("{outcome:?}"), code, Some(next))
             }
             KIND_STORED => {
                 let stored = stored.as_ref().expect("a block to be sent");
                 let read = node.stored_block(stored, &mut buf).map(sequence_of);
-                (std::format!("{read:?}"), None)
+                (std::format!("{read:?}"), read_code(read.is_some()), None)
             }
-            KIND_STATE => (
-                std::format!("{:?}", node.query_transaction_state(&view())),
-                None,
-            ),
-            KIND_BALANCE => (std::format!("{:?}", node.query_balance(number())), None),
+            KIND_STATE => {
+                let state = node.query_transaction_state(&view());
+                (std::format!("{state:?}"), state_code(&state), None)
+            }
+            KIND_BALANCE => {
+                let read = node.query_balance(number());
+                (std::format!("{read:?}"), read_code(read.is_ok()), None)
+            }
             KIND_UTXOS => {
                 let mut all = Vec::new();
                 let address = payload.try_into().expect("an address");
                 let read = node.query_address_utxos(address, |utxo| all.push(utxo));
-                (std::format!("{read:?} {all:?}"), None)
+                (
+                    std::format!("{read:?} {all:?}"),
+                    read_code(read.is_ok()),
+                    None,
+                )
             }
             KIND_BY_HASH => {
                 let hash = payload.try_into().expect("a hash");
                 let read = node.query_block_by_hash(hash, &mut buf).map(sequence_of);
-                (std::format!("{read:?}"), None)
+                (std::format!("{read:?}"), read_code(read.is_ok()), None)
             }
             KIND_BY_SEQUENCE => {
                 let read = node.query_block_by_sequence(number(), &mut buf);
-                (std::format!("{:?}", read.map(sequence_of)), None)
+                (
+                    std::format!("{:?}", read.as_ref().map(|view| view.sequence())),
+                    read_code(read.is_ok()),
+                    None,
+                )
             }
             other => panic!("unknown kind {other:#x}"),
         };
         self.answer = answer;
         self.stored = stored;
-        next
+        (code, next)
     }
 }
 
@@ -2189,7 +2238,8 @@ fn ends_a_session(kind: u8) -> bool {
 /// `inputs` with the read calls at the end of every session (Story 11.5): the
 /// balance of each known node and of one more, each block of the window by its
 /// sequence and the one above, the head by its hash, the outputs of node #0,
-/// the state of the session's last transaction.
+/// the state of the file's last transaction so far. Each record gets the code
+/// seen here, unless it has one.
 fn with_reads(inputs: Inputs, seed: [u8; 32]) -> Inputs {
     let mut out = Inputs::default();
     let mut replay = Replay::new(seed, false);
@@ -2212,10 +2262,23 @@ fn with_reads(inputs: Inputs, seed: [u8; 32]) -> Inputs {
             if matches!(record.kind, KIND_TX | KIND_LOCAL_TX) {
                 last.clone_from(&record.payload);
             }
-            replay.step(out.records.len(), &record);
-            // An instant from before the session's anchor moves with the
-            // number of records; the self-check compares with this one.
-            record.next = replay.last_next.take();
+            let code = replay.step(out.records.len(), &record);
+            let next = replay.last_next.take();
+            // Only an instant from before the session's anchor moves with the
+            // number of records.
+            let before =
+                |next: &Option<String>| next.as_ref().is_some_and(|next| next.starts_with('-'));
+            assert!(
+                record.next.is_none()
+                    || record.next == next
+                    || (before(&record.next) && before(&next)),
+                "the reads moved a NextCall: {:?}, {next:?}",
+                record.next
+            );
+            record.next = next;
+            if record.expect == 0 {
+                record.expect = code.unwrap_or(0);
+            }
             out.records.push(record);
         }
     }
@@ -2250,7 +2313,8 @@ fn reads(out: &mut Inputs, replay: &mut Replay, last: &[u8]) {
     out.push(KIND_UTXOS, 0, &node_zero_key());
     out.push(KIND_STATE, 0, last);
     for at in first..out.records.len() {
-        replay.step(at, &out.records[at]);
+        let code = replay.step(at, &out.records[at]);
+        out.records[at].expect = code.unwrap_or(0);
     }
 }
 
