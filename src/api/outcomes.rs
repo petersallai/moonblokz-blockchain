@@ -100,8 +100,7 @@ pub struct GenesisBlocks {
 ///
 /// Story 5.1 realized the empty-storage (fresh-join) outcome; Story 5.10 (FR59)
 /// added the restart-from-durable-blocks arms below.
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum InitOutcome {
     /// Storage held no blocks (fresh join): the node stays in `Collecting` as a
     /// pure receiver and acquires the chain from the mesh (FR1).
@@ -125,8 +124,7 @@ pub enum InitOutcome {
 
 /// Why an FR59 restart refused the durable store (architecture §3.6: a failed
 /// precondition is a `Rejected` outcome, never a panic).
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum RestartRejectReason {
     /// Durable blocks are present but the control plane could not be read, so the
     /// configuration those blocks were validated under cannot be established.
@@ -150,8 +148,7 @@ pub enum RestartRejectReason {
 /// [`Blockchain::receive_transaction`]: exactly one per call, derived from the
 /// active chain at the head and independent of transport origin. A status
 /// only (FR10's minimal response).
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum ReceiveTransactionOutcome {
     /// FR1 — the module is not in `Ready`, or left it during this call
     /// (DEC-619).
@@ -176,8 +173,7 @@ pub enum ReceiveTransactionOutcome {
 /// The answer of [`Blockchain::submit_local_transaction`] (FR55, DEC-604,
 /// DEC-620). The sender's vote counts as used after `Created` and
 /// `Held(Waiting)`, never after `Rejected`.
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum LocalTransactionOutcome {
     /// In the mempool, and a candidate for the next block that can carry it: a
     /// clean slot takes no registration and no UTXO output.
@@ -190,8 +186,7 @@ pub enum LocalTransactionOutcome {
 }
 
 /// Why [`Blockchain::submit_local_transaction`] holds a transaction (DEC-620).
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum HeldReason {
     /// Something is still to come: an unknown node, a balance short of the
     /// debit, a later slot or block. It becomes ordinary by itself when that
@@ -205,8 +200,7 @@ pub enum HeldReason {
 }
 
 /// Why [`Blockchain::submit_local_transaction`] did not take a transaction.
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum LocalRejectReason {
     /// FR1 — the module is not in `Ready`, or left it during this call
     /// (DEC-619). Send the transaction again when it is.
@@ -240,8 +234,7 @@ pub enum LocalRejectReason {
 }
 
 /// The answer of [`Blockchain::query_balance`] (FR41, DEC-599).
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct NodeBalance {
     pub balance: u64,
     pub accumulated_vote: u32,
@@ -249,8 +242,7 @@ pub struct NodeBalance {
 
 /// Why a node-balance query [`Blockchain::query_balance`] returned no balance:
 /// neither reason may be read as a zero balance (FR41).
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum BalanceQueryError {
     /// FR1 — the module is not in `Ready`; value state does not exist yet.
     NotReady,
@@ -260,8 +252,7 @@ pub enum BalanceQueryError {
 
 /// One unspent output, as [`Blockchain::query_address_utxos`] reports it
 /// (FR41): the reference a UTXO input spends it by (ADR-016), and its amount.
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct AddressUtxo {
     pub block_sequence: u32,
     pub output_index: u16,
@@ -270,8 +261,7 @@ pub struct AddressUtxo {
 
 /// Why the list of [`Blockchain::query_address_utxos`] is missing or
 /// incomplete.
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum UtxoQueryError {
     /// FR1 — the module is not in `Ready`; nothing was delivered.
     NotReady,
@@ -285,8 +275,7 @@ pub enum UtxoQueryError {
 
 /// Why a block-retrieval query ([`Blockchain::query_block_by_hash`] /
 /// [`Blockchain::query_block_by_sequence`]) returned no block.
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum BlockQueryError {
     /// FR1/FR42 — the module is not in `Ready`; block-retrieval is not served.
     NotReady,
@@ -302,8 +291,7 @@ pub enum BlockQueryError {
 }
 
 /// The answer of [`Blockchain::query_transaction_state`] (FR40).
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum TransactionState {
     /// Not known to the module (neither in the mempool nor confirmed on-chain).
     Unknown,
@@ -326,8 +314,7 @@ pub enum TransactionState {
 
 /// Why a transaction-state query [`Blockchain::query_transaction_state`]
 /// returned no state.
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum TxStateQueryError {
     /// FR1/FR40 — the module is not in `Ready`; transaction state is unavailable.
     NotReady,
@@ -362,10 +349,10 @@ pub enum TxStateQueryError {
 /// `(AcceptedSilently, NextCall::At(next tick))` instead. This variant is
 /// therefore **not** added to `ReceiveBlockOutcome` (it would never be emitted).
 /// See the Story 4.4 "Emission surface" Dev Note.
-// Same derive discipline as `AdmitError`/`LifecyclePhase`: no `Copy`/`Clone` in
-// production (binary-size cost on embedded targets); `Debug` only under test.
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+// No `Copy`/`Clone` in production (binary-size cost on embedded targets).
+// `Debug` in every build: the board's answers are compared by it (DEC-661),
+// and the linker drops it where nothing prints.
+#[derive(Debug, PartialEq, Eq)]
 pub enum ReceiveBlockOutcome {
     /// FR11 — the block's `(sequence, block_hash)` is already in the retained
     /// block-tree; it is not re-stored and not re-advanced through FR9.
@@ -410,8 +397,7 @@ pub enum ReceiveBlockOutcome {
 /// which queues the message for relay; `Rejected` and `None` are dropped, with
 /// no relay. The bridge itself is AR12's.
 // Same derive discipline as `ReceiveBlockOutcome`.
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum ReceiveSupportOutcome {
     /// Every applicable FR26 check holds: relay the message.
     Accepted,
@@ -422,8 +408,7 @@ pub enum ReceiveSupportOutcome {
 /// Why a block was refused at intake. Per the FR10 minimal-response convention
 /// the caller observes only this discriminant, never the granular
 /// [`Tier1Failure`].
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum RejectReason {
     /// FR60 — outside the active `snake_chain` window (`S_new >= S_head + W` or
     /// `S_new < S_tail`). Ready-state only; never produced in collecting state.
@@ -456,10 +441,8 @@ pub enum RejectReason {
 /// [`Blockchain::on_tick`] as [`TickOutcome::SendParentRecoveryRequest`] — the
 /// FR46 scheduler surface, **not** inline from `receive_block` (the FR46 global
 /// emit cooldown is a tick concept; see the Story 4.4 "Emission surface" note).
-// Same derive discipline as the outcome enums: no `Copy`/`Clone` in production;
-// `Debug` only under test.
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+// Same derive discipline as the outcome enums.
+#[derive(Debug, PartialEq, Eq)]
 pub struct ParentRecoveryRequest {
     missing_parent_hash: [u8; 32],
     claimed_parent_sequence: u32,
@@ -485,8 +468,7 @@ impl ParentRecoveryRequest {
 }
 
 /// Outcome of [`Blockchain::receive_replenishment_request`] (FR43, DEC-602).
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum ReplenishmentRequestOutcome {
     /// The node is not Ready (FR1): no answer.
     NotReady,
@@ -508,8 +490,7 @@ pub enum ReplenishmentRequestOutcome {
 /// behaviour due but not taken in this call keeps its term armed, so the
 /// `NextCall` is `At(t)` with `t ≤ now`, which calls back at once; a locally
 /// refused one waits for the next state-changing call (DEC-452).
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum TickOutcome {
     /// No time-driven behavior fired this tick.
     Idle,
@@ -537,8 +518,7 @@ pub enum TickOutcome {
 /// A reference to a block stored in this node's block table (DEC-447,
 /// DEC-457): its slot and its hash, so a slot reused since then is never read
 /// as that block ([`Blockchain::stored_block`] answers `None`).
-#[cfg_attr(test, derive(Debug))]
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct StoredBlock {
     pub(super) idx: u32,
     pub(super) hash: [u8; 32],
