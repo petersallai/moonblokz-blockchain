@@ -1,3 +1,5 @@
+> **This repository has moved.** MoonBlokz is developed in one repository now: [moonblokz/moonblokz](https://github.com/moonblokz/moonblokz). The content of this one is in [`crates/moonblokz-blockchain`](https://github.com/moonblokz/moonblokz/tree/main/crates/moonblokz-blockchain), with its history. This copy is archived and no longer changes.
+
 # moonblokz-blockchain
 
 Authoritative MoonBlokz blockchain interpretation crate.
